@@ -12,7 +12,7 @@ export default function Root(): ReactNode {
 			<body>
 				<nav>
 					<a href="/">Home</a> <a href="/about">About</a> <a href="/pricing">Pricing</a>{" "}
-					<a href="/contact">Contact</a>
+					<a href="/contact">Contact</a> <a href="/privacy">Privacy</a> <a href="/tos">Terms</a>
 				</nav>
 				<main>
 					<Outlet />

@@ -66,6 +66,11 @@ export type RouteDef = {
 	prerender?: boolean;
 	/** The server's time budget for streamed queries on a document load. After it, the client resumes them. */
 	queryTimeoutMs?: number;
+	/**
+	 * `"page"` keys a layout's payload by the page URL, so each page gets its own copy. Use it when the
+	 * layout's loader reads `url` or `search`. Without it, one payload serves every page under the layout.
+	 */
+	key?: "page";
 	children?: readonly RouteDef[];
 };
 
@@ -82,6 +87,7 @@ export type RouteOptions<Path extends string, Schema> = CommonOptions & {
 
 /** The options of `layout()`. A layout has no params and no search schema of its own. */
 export type LayoutOptions = CommonOptions & {
+	key?: "page";
 	prefetch?: (args: PrefetchArgs<Record<string, never>, SearchRecord>) => void;
 };
 
@@ -132,7 +138,7 @@ export function route<
 export type Match = {
 	route: RouteDef;
 	params: Params;
-	/** The cache key of the segment's payload. A layout has no params, so its key is its id. */
+	/** The cache key of the segment's payload: `id@url` for a page or a `key: "page"` layout, else the id. */
 	key: string;
 };
 
@@ -192,7 +198,7 @@ function findChain(
 /**
  * The chain of segments (each layout, then the page) that renders a path, or `undefined`. The path
  * may have a query string. A page with a `search` schema keys its segment by the query too, so each
- * query gets its own payload; other pages ignore it.
+ * query gets its own payload; other pages ignore it. A layout with `key: "page"` gets the page's key.
  *
  * @example
  * matchRoutes(routes, "/endpoints/ep_1")?.map((match) => match.key); // => ["root", "shell", "endpoint@/endpoints/ep_1"]
@@ -207,11 +213,11 @@ export function matchRoutes(routes: readonly RouteDef[], path: string): Match[] 
 	const sorted = new URLSearchParams(query);
 	sorted.sort();
 	const search = page?.search != null && sorted.size > 0 ? `?${sorted.toString()}` : "";
-	return found.chain.map((item) =>
-		item === page
-			? { route: item, params: found.params, key: `${item.id}@${pathname}${search}` }
-			: { route: item, params: {}, key: item.id },
-	);
+	return found.chain.map((item) => ({
+		route: item,
+		params: item === page ? found.params : {},
+		key: item === page || item.key === "page" ? `${item.id}@${pathname}${search}` : item.id,
+	}));
 }
 
 /**

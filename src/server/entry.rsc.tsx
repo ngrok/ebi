@@ -88,6 +88,21 @@ type ServerComponent = ComponentType<{
 	actionData: unknown;
 }>;
 
+/** Loader args that throw `EBI_LAYOUT_READS_URL` when a shared layout's loader reads them. */
+function urlGuard(id: string): { search: unknown; url: URL } {
+	const fail = (): never => {
+		throw new EbiError({ code: "EBI_LAYOUT_READS_URL", detail: `layout \`${id}\`` });
+	};
+	return {
+		get search() {
+			return fail();
+		},
+		get url() {
+			return fail();
+		},
+	};
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function renderSegment({
 	match,
@@ -108,12 +123,12 @@ async function renderSegment({
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
 	const module = await route.server();
-	const loaderData = await module.loader?.({
-		params,
-		search: routeSearch(route, url.search),
-		request,
-		url,
-	});
+	// One payload of a shared layout serves every page under it, so its loader must not read the URL.
+	const urlArgs =
+		route.path == null && route.key !== "page"
+			? urlGuard(route.id)
+			: { search: routeSearch(route, url.search), url };
+	const loaderData = await module.loader?.({ params, request, ...urlArgs });
 	if (loaderData instanceof Response) {
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw loaderData;
@@ -442,7 +457,9 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 		// Segment files for client navigation from a CDN. Client routes need none.
 		const segments = matches.filter(
 			(match) =>
-				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
+				match.route.client == null &&
+				!segmentsDone.has(match.key) &&
+				!(isParam && match.key.includes("@")),
 		);
 		for (const match of segments) {
 			segmentsDone.add(match.key);

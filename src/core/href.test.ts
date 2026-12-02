@@ -85,6 +85,20 @@ describe("matchRoutes keys", () => {
 		);
 	});
 
+	it('keys a `key: "page"` layout by the page URL, and a shared layout by its id', () => {
+		const table = [
+			layout("root", {}, [
+				layout("legal", { key: "page" }, [route("tos", "/legal/:doc", { client })]),
+			]),
+		];
+
+		expect(matchRoutes(table, "/legal/tos?x=1")?.map((match) => match.key)).toStrictEqual([
+			"root",
+			"legal@/legal/tos",
+			"tos@/legal/tos",
+		]);
+	});
+
 	it("ignores the query of a page with no search schema", () => {
 		expect(matchRoutes(routes, "/files/a?x=1")?.at(-1)?.key).toBe("files@/files/a");
 	});

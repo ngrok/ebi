@@ -47,6 +47,11 @@ export const errors = {
 		cause: "`href()` got no value for a param of the path pattern.",
 		fix: 'Pass each param of the pattern in `params`, such as `href("/endpoints/:id", { params: { id } })`.',
 	},
+	EBI_LAYOUT_READS_URL: {
+		cause:
+			"A layout's loader reads `url` or `search`, but one payload of the layout serves every page under it.",
+		fix: 'Add `key: "page"` to the layout, so each page gets its own payload. Or move the read into the page.',
+	},
 	EBI_SEARCH_ASYNC: {
 		cause: "A route's `search` schema validates asynchronously.",
 		fix: "Use a schema that validates at once. The router reads search params on each render, so it cannot wait.",

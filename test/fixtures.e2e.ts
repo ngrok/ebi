@@ -139,6 +139,19 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a layout keyed by page shows each page's loader data, with no request", async () => {
+		const { page, requests } = await openPage("site", "/privacy");
+		await hover(page, "/tos");
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/tos"]');
+			await page.waitForSelector("h1:text('Terms of Service')");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("a cold navigation to a partial prerender fetches its shell and its hole", async () => {
 		const { page, requests } = await openPage("site", "/");
 		const during = await requestsDuring(requests, async () => {

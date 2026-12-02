@@ -200,10 +200,12 @@ async function load(path: string): Promise<string | undefined> {
 	if (matches == null || leaf == null) {
 		return undefined;
 	}
-	// A prerendered page's layouts have static files; so does the page itself when it has no params.
+	// A prerendered page's shared layouts have static files. A segment keyed by the page URL has one
+	// only when the page has no params and no search key.
 	const hasFile = (match: Match): boolean =>
 		leaf.route.prerender === true &&
-		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
+		(!match.key.includes("@") ||
+			(Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
 	const fetches: Promise<string | undefined>[] = [];
 	const dynamicKeys: string[] = [];
