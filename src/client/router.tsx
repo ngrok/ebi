@@ -382,60 +382,71 @@ function seed(client: QueryClient, entries: readonly QueryEntry[]): void {
 	}
 }
 
-function SegmentAt({ depth }: { depth: number }): ReactNode {
-	const outlet = useContext(OutletContext);
-	const client = useQueryClient();
-	const segment = outlet.segments[depth];
-	if (segment == null) {
-		return null;
-	}
-	const { plan } = outlet;
-	if (plan != null && depth >= plan.depth) {
-		if (depth === plan.depth) {
-			return <RenderBoundary boundary={segment.boundary} error={plan.error} />;
+/**
+ * The segment component. Why an object key: a minifier renames a function but keeps a property name,
+ * and the function takes its name from the key. The server finds the name in a component stack.
+ */
+const segmentComponents = {
+	EbiSegment({ depth }: { depth: number }): ReactNode {
+		const outlet = useContext(OutletContext);
+		const client = useQueryClient();
+		const segment = outlet.segments[depth];
+		if (segment == null) {
+			return null;
 		}
-		return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
-	}
-	const isLeaf = depth === outlet.segments.length - 1;
-	// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
-	if (isLeaf && outlet.queries != null) {
-		const entries = use(outlet.queries);
-		// A query missed the server's budget. The server hands this boundary to the client, which renders it
-		// fresh and resumes the server's request. Hydrating it instead would race the late data.
-		if (!isBrowser && entries.some((entry) => !entry.ok && entry.late != null)) {
-			throw CLIENT_RENDER;
-		}
-		seed(client, entries);
-	}
-	const content = (
-		<OutletContext key={isLeaf ? segment.key : segment.id} value={{ ...outlet, depth: depth + 1 }}>
-			{
-				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
-				segment.element as ReactNode
+		const { plan } = outlet;
+		if (plan != null && depth >= plan.depth) {
+			if (depth === plan.depth) {
+				return <RenderBoundary boundary={segment.boundary} error={plan.error} />;
 			}
-		</OutletContext>
-	);
-	// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
-	if (segment.boundary == null && depth > 0) {
-		return content;
-	}
-	return (
-		<RouteErrorBoundary
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
-			fallback={segment.boundary as ComponentType | undefined}
-			resetKey={outlet.url}
-		>
-			{content}
-		</RouteErrorBoundary>
-	);
-}
+			return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
+		}
+		const isLeaf = depth === outlet.segments.length - 1;
+		// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
+		if (isLeaf && outlet.queries != null) {
+			const entries = use(outlet.queries);
+			// A query missed the server's budget. The server hands this boundary to the client, which renders it
+			// fresh and resumes the server's request. Hydrating it instead would race the late data.
+			if (!isBrowser && entries.some((entry) => !entry.ok && entry.late != null)) {
+				throw CLIENT_RENDER;
+			}
+			seed(client, entries);
+		}
+		const content = (
+			<OutletContext
+				key={isLeaf ? segment.key : segment.id}
+				value={{ ...outlet, depth: depth + 1 }}
+			>
+				{
+					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+					segment.element as ReactNode
+				}
+			</OutletContext>
+		);
+		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
+		if (segment.boundary == null && depth > 0) {
+			return content;
+		}
+		return (
+			<RouteErrorBoundary
+				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+				fallback={segment.boundary as ComponentType | undefined}
+				resetKey={outlet.url}
+			>
+				{content}
+			</RouteErrorBoundary>
+		);
+	},
+};
+// oxlint-disable-next-line typescript/unbound-method -- the method reads no `this`; the object only names it.
+const SegmentAt = segmentComponents.EbiSegment;
 
 /**
- * The frame of each segment in a component stack. Why: the server renderer has no error boundaries, so
- * the server counts these frames in an error's component stack to find the segment that threw. React
- * writes a frame with the function's own name, so a minified name still matches.
+ * The name of each segment frame in a component stack. Why: the server renderer has no error
+ * boundaries, so the server counts these frames in an error's component stack to find the segment
+ * that threw. A frame can read `at EbiSegment (` or `at Object.EbiSegment (`.
  */
-export const SEGMENT_FRAME = `at ${SegmentAt.name} (`;
+export const SEGMENT_FRAME = `${SegmentAt.name} (`;
 
 /** Renders the child segment of the current layout. */
 export function Outlet(): ReactNode {

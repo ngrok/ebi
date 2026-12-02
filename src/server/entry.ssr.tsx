@@ -58,7 +58,10 @@ function holdOpen(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array
 	);
 }
 
-/** The depth of the deepest segment in a component stack, or `undefined` when it has none. */
+/**
+ * The depth of the deepest segment in a component stack, or `undefined` when it has none. Then the
+ * caller puts the error on the page segment.
+ */
 function segmentDepth(componentStack: string | null | undefined): number | undefined {
 	const count =
 		componentStack?.split("\n").filter((line) => line.includes(SEGMENT_FRAME)).length ?? 0;
