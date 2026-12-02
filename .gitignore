@@ -182,3 +182,5 @@ test/fixtures/*/build
 
 # Amp orb portal metadata
 .amp/portals/*
+# The route tree that TanStack Start generates for its baseline fixture
+test/fixtures/app-start/app/routeTree.gen.ts

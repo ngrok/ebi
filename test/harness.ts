@@ -1,9 +1,11 @@
 // Builds a fixture app and serves it, for `test/fixtures.ts` and `test/bench.ts`. The server sends a
-// file of the client build when one matches, as a CDN does, and else calls the ebi handler.
+// file of the client build when one matches, as a CDN does, and else calls the app's handler. A
+// Next.js baseline runs on `next start` instead.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -13,13 +15,19 @@ import { createBuilder } from "vite";
 
 export const fixturesDirectory = join(import.meta.dirname, "fixtures");
 
+function isNext(name: string): boolean {
+	return existsSync(join(fixturesDirectory, name, "next.config.mjs"));
+}
+
 /** Builds a fixture with the built package. Run `pnpm run build` first. */
 export async function buildFixture(name: string): Promise<void> {
-	// A React Router baseline builds with its own CLI, which sets up its entry files.
-	if (existsSync(join(fixturesDirectory, name, "react-router.config.js"))) {
-		execFileSync("react-router", ["build", join(fixturesDirectory, name)], {
+	// A React Router or Next.js baseline builds with its own CLI, which sets up its entry files.
+	const isReactRouter = existsSync(join(fixturesDirectory, name, "react-router.config.js"));
+	if (isReactRouter || isNext(name)) {
+		const cli = isReactRouter ? "react-router" : "next";
+		execFileSync(cli, ["build", join(fixturesDirectory, name)], {
 			stdio: ["ignore", "ignore", "inherit"],
-			env: { ...process.env, NODE_ENV: "production" },
+			env: { ...process.env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" },
 		});
 		return;
 	}
@@ -77,7 +85,7 @@ async function send(response: Response, out: ServerResponse): Promise<void> {
 
 type FetchHandler = (request: Request) => Promise<Response>;
 
-/** The request handler of a server build: ebi's default export, else a React Router build. */
+/** The request handler of a server build: a default export with `fetch` (ebi, TanStack Start), else a React Router build. */
 async function handlerOf(file: string): Promise<FetchHandler> {
 	const build: { default?: { fetch: FetchHandler } } = await import(pathToFileURL(file).href);
 	if (build.default != null) {
@@ -97,7 +105,11 @@ async function handlerOf(file: string): Promise<FetchHandler> {
 export async function listen(name: string, port = 0): Promise<string> {
 	const root = join(fixturesDirectory, name, "build");
 	const clientDirectory = join(root, "client");
-	const fetchHandler = await handlerOf(join(root, "server", "index.js"));
+	// Why two names: TanStack Start names its server entry `server.js`.
+	const entry = ["index.js", "server.js"]
+		.map((file) => join(root, "server", file))
+		.find((file) => existsSync(file));
+	const fetchHandler = await handlerOf(entry ?? join(root, "server", "index.js"));
 	const server = createServer((message, out) => {
 		const origin = `http://${message.headers.host ?? "localhost"}`;
 		const pathname = new URL(message.url ?? "/", origin).pathname;
@@ -155,6 +167,46 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	};
 }
 
+async function freePort(): Promise<number> {
+	const server = createNetServer();
+	await new Promise<void>((resolve) => {
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	const { port } = server.address() as AddressInfo;
+	await new Promise((resolve) => {
+		server.close(resolve);
+	});
+	return port;
+}
+
+/** Starts `next start` for a built Next.js fixture, and resolves with its URL once it is ready. */
+async function serveWithNext(name: string): Promise<Served> {
+	const port = await freePort();
+	const child = spawn("next", ["start", join(fixturesDirectory, name), "-p", String(port)], {
+		env: { ...process.env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" },
+		stdio: ["ignore", "pipe", "inherit"],
+	});
+	await new Promise<void>((resolve, reject) => {
+		let buffered = "";
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			buffered += chunk;
+			if (buffered.includes("Ready")) {
+				resolve();
+			}
+		});
+		child.once("exit", (code) => {
+			reject(new Error(`next start for ${name} exited with ${String(code)}`));
+		});
+	});
+	return {
+		url: `http://127.0.0.1:${port}`,
+		close: () => {
+			child.kill();
+		},
+	};
+}
+
 /**
  * Serves a built fixture in a child process. Why a process for each: plugin-rsc keeps its module
  * loader on `globalThis`, so two server builds in one process would load each other's modules.
@@ -162,6 +214,9 @@ async function serveWithAppServer(name: string): Promise<Served> {
 export async function serveFixture(name: string): Promise<Served> {
 	if (existsSync(join(fixturesDirectory, name, "build", "server", "ssr", "app-server.js"))) {
 		return serveWithAppServer(name);
+	}
+	if (isNext(name)) {
+		return serveWithNext(name);
 	}
 	const child = spawn(process.execPath, [join(import.meta.dirname, "serve.ts"), name], {
 		stdio: ["ignore", "pipe", "inherit"],
