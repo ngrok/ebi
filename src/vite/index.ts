@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
 import { loadEnv } from "vite";
 import type { Plugin } from "vite";
@@ -21,6 +22,8 @@ const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
+/** The window event that the routes module sends in development after the routes file changes. */
+const ROUTES_EVENT = "ebi:routes";
 
 /**
  * Why a text rewrite of the routes file: in each build, the route modules of the other side must not
@@ -83,12 +86,27 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 			},
 			load(id) {
 				if (id === `\0${ROUTES}`) {
+					const file = JSON.stringify(routesFile);
 					// Why a wrapper: `api` is optional, and a named import of a missing export fails the build.
-					return [
-						`import * as app from ${JSON.stringify(routesFile)};`,
-						"export default app.default;",
+					const lines = [
+						`import * as app from ${file};`,
 						// Why `Reflect.get`: a member read of a missing export makes the bundler warn.
 						`export const api = Reflect.get(app, "api");`,
+					];
+					if (this.environment.name !== "client" || this.environment.mode !== "dev") {
+						return [...lines, "export default app.default;"].join("\n");
+					}
+					// Why: an edit to the routes file swaps the table in place and tells the router, so the
+					// page keeps its client state instead of a reload.
+					return [
+						...lines,
+						"const routes = [...app.default];",
+						"export default routes;",
+						`import.meta.hot.accept(${file}, (next) => {`,
+						"\tif (next == null) return;",
+						"\troutes.splice(0, routes.length, ...next.default);",
+						`\tdispatchEvent(new Event(${JSON.stringify(ROUTES_EVENT)}));`,
+						"});",
 					].join("\n");
 				}
 				if (id === `\0${APP_SERVER}`) {
@@ -148,5 +166,7 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				ssr: packageFile("server/entry.ssr"),
 			},
 		}),
+		// Why: React Fast Refresh. An edit to a client component keeps its state instead of reloading the page.
+		...react(),
 	];
 }

@@ -30,7 +30,11 @@ import type {
 	Segment,
 } from "../core/routes.js";
 
-const routesById = new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
+function indexRoutes(): Map<string, RouteDef> {
+	return new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
+}
+// Why `let`: in development, an edit to the routes file swaps the table, and the router indexes it again.
+let routesById = indexRoutes();
 const isBrowser = typeof document !== "undefined";
 function ignore(): null {
 	return null;
@@ -606,6 +610,31 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			globalThis.removeEventListener("popstate", onPop);
 		};
 	}, [navigate, prefetch]);
+
+	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
+	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
+	// segments again and renders them in place, so client state and the Query cache stay.
+	useEffect(() => {
+		const hot = import.meta.hot;
+		if (hot == null) {
+			return;
+		}
+		const refresh = (): void => {
+			cache.clear();
+			void navigate(location.href, { pop: true });
+		};
+		const swapRoutes = (): void => {
+			routesById = indexRoutes();
+			clientModules.clear();
+			refresh();
+		};
+		hot.on("rsc:update", refresh);
+		globalThis.addEventListener("ebi:routes", swapRoutes);
+		return () => {
+			hot.off("rsc:update", refresh);
+			globalThis.removeEventListener("ebi:routes", swapRoutes);
+		};
+	}, [navigate]);
 
 	const api = useMemo<RouterApi>(
 		() => ({

@@ -53,6 +53,15 @@ export default [
 
 Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/index.js` exports `{ fetch }`.
 
+## Develop
+
+`vite dev` updates the page in place after each save. The page keeps its client state and its TanStack Query cache:
+
+- A server component, a server layout, or a loader: the router fetches the page's server segments again and renders them in place.
+- A client component or a client route: React Fast Refresh swaps the component and keeps its state.
+- CSS: Vite swaps the stylesheet.
+- The routes file: the router swaps its route table, then fetches the page's server segments again.
+
 ## Typed links and search params
 
 Register the route table once, and each link, param, and search param is checked against it. No code generation: the route table is the source.
@@ -144,7 +153,6 @@ CI runs the benchmark on each pull request, writes the tables to the job summary
 
 ## What is not done
 
-- A dev server with HMR is not tested yet. `vite dev` serves pages, but the fixtures check only the production build.
 - Error boundaries and not-found pages.
 - Cache invalidation after a mutation: a `revalidate` by key.
 - A CSP nonce and an auth check that also protects prerendered segments.

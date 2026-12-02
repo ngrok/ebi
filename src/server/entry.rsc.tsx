@@ -212,6 +212,12 @@ function redirectTarget(value: unknown): string | null {
 	return value instanceof Response ? value.headers.get("location") : null;
 }
 
+/**
+ * Why `no-store` in development: after an edit, the browser must not answer a segment request from
+ * its HTTP cache with the payload of the old code.
+ */
+const navigationCacheControl = import.meta.env.DEV ? "no-store" : "private, max-age=30";
+
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
 	const target = new URL(url.searchParams.get("path") ?? "/", url);
@@ -233,7 +239,7 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				}),
 			),
 		);
-		return flightResponse({ segments }, { "cache-control": "private, max-age=30" });
+		return flightResponse({ segments }, { "cache-control": navigationCacheControl });
 	} catch (error) {
 		const location = redirectTarget(error);
 		if (location != null) {

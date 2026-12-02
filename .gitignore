@@ -179,6 +179,8 @@ mise.local.toml
 
 # Output of the fixture apps that `test/fixtures.ts` and `test/bench.ts` build
 test/fixtures/*/build
+# The copy of the dev fixture that `test/dev.e2e.ts` edits
+test/fixtures/.dev-work
 
 # Amp orb portal metadata
 .amp/portals/*
