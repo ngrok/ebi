@@ -88,19 +88,30 @@ type ServerComponent = ComponentType<{
 	actionData: unknown;
 }>;
 
-/** Loader args that throw `EBI_LAYOUT_READS_URL` when a shared layout's loader reads them. */
-function urlGuard(id: string): { search: unknown; url: URL } {
+/**
+ * The loader args of a shared layout. Reading `url` or `search` throws `EBI_LAYOUT_READS_URL`. The two
+ * getters are not enumerable, so a wrapper that copies the args with a spread does not trip them.
+ */
+function guardedArgs(
+	id: string,
+	args: { params: Match["params"]; request: Request },
+): { params: Match["params"]; request: Request; search: unknown; url: URL } {
 	const fail = (): never => {
 		throw new EbiError({ code: "EBI_LAYOUT_READS_URL", detail: `layout \`${id}\`` });
 	};
-	return {
-		get search() {
+	const guarded = {
+		...args,
+		get search(): unknown {
 			return fail();
 		},
-		get url() {
+		get url(): URL {
 			return fail();
 		},
 	};
+	return Object.defineProperties(guarded, {
+		search: { enumerable: false },
+		url: { enumerable: false },
+	});
 }
 
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
@@ -124,11 +135,11 @@ async function renderSegment({
 	}
 	const module = await route.server();
 	// One payload of a shared layout serves every page under it, so its loader must not read the URL.
-	const urlArgs =
+	const loaderArgs =
 		route.path == null && route.key !== "page"
-			? urlGuard(route.id)
-			: { search: routeSearch(route, url.search), url };
-	const loaderData = await module.loader?.({ params, request, ...urlArgs });
+			? guardedArgs(route.id, { params, request })
+			: { params, request, search: routeSearch(route, url.search), url };
+	const loaderData = await module.loader?.(loaderArgs);
 	if (loaderData instanceof Response) {
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw loaderData;
