@@ -18,12 +18,15 @@ beforeAll(async () => {
 	await buildFixture("site");
 	await buildFixture("app");
 	await buildFixture("site-app-server");
-	const [site, app, onAppServer] = await Promise.all([
+	await buildFixture("errors");
+	const [site, app, onAppServer, errors] = await Promise.all([
 		serveFixture("site"),
 		serveFixture("app"),
 		serveFixture("site-app-server"),
+		serveFixture("errors"),
 	]);
 	servers.site = site;
+	servers.errors = errors;
 	servers["site-app-server"] = onAppServer;
 	servers.app = app;
 	browser = await chromium.launch(
@@ -38,7 +41,7 @@ afterAll(async () => {
 	}
 });
 
-type Fixture = "site" | "app" | "site-app-server";
+type Fixture = "site" | "app" | "site-app-server" | "errors";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -255,6 +258,133 @@ describe("app", () => {
 		await page.waitForSelector("#slow:text('late data')");
 
 		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+});
+
+describe("errors", () => {
+	/** A document load of the errors fixture: its status, and the text of an element. */
+	async function load(
+		path: string,
+	): Promise<{ status: number; html: string; location: string | null }> {
+		const response = await fetch(base("errors") + path, { redirect: "manual" });
+		return {
+			status: response.status,
+			html: await response.text(),
+			location: response.headers.get("location"),
+		};
+	}
+
+	it("a loader's notFound() sends a 404 with the nearest boundary", async () => {
+		const { status, html } = await load("/docs/missing");
+
+		expect(status).toBe(404);
+		expect(html).toMatch(/id="docs-error">404 Not Found/u);
+		// The root layout stays; the docs boundary renders in place of the docs layout.
+		expect(html).toContain("<nav>");
+	});
+
+	it("a loader error sends a 500 and hides its message in production", async () => {
+		const { status, html } = await load("/docs/broken");
+
+		expect(status).toBe(500);
+		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
+		expect(html).not.toContain("the docs database is down");
+	});
+
+	it("a route's own boundary renders inside its layout", async () => {
+		const { status, html } = await load("/docs/own");
+
+		expect(status).toBe(500);
+		expect(html).toMatch(/id="docs-layout"/u);
+		expect(html).toMatch(/id="own-error">/u);
+	});
+
+	it("a server component's notFound() sends a 404", async () => {
+		const { status, html } = await load("/docs/gone");
+
+		expect(status).toBe(404);
+		expect(html).toMatch(/id="docs-error">404 Not Found/u);
+	});
+
+	it("a URL with no route sends a 404 with the root boundary", async () => {
+		const { status, html } = await load("/nope");
+
+		expect(status).toBe(404);
+		expect(html).toMatch(/id="root-error">404 Not Found/u);
+	});
+
+	it("a redirect from a page or a layout loader redirects the document", async () => {
+		await expect(load("/docs/old")).resolves.toMatchObject({ status: 302, location: "/docs" });
+		await expect(load("/legacy")).resolves.toMatchObject({ status: 302, location: "/docs" });
+	});
+
+	it("an error page hydrates with no error", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		page.on("console", (message) => {
+			// Why the URL check: Chromium logs the 404 status of the document itself as an error.
+			if (message.type() === "error" && message.location().url !== page.url()) {
+				errors.push(message.text());
+			}
+		});
+		await page.goto(`${base("errors")}/docs/missing`, { waitUntil: "networkidle" });
+
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a client navigation shows the boundary, and the next navigation clears it", async () => {
+		const { page, requests } = await openPage("errors", "/docs");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/docs/missing");
+			await page.waitForSelector("#docs-error:text('404 Not Found')");
+		});
+
+		expect(during).toStrictEqual([
+			"/_ebi/rsc?path=%2Fdocs%2Fmissing&keys=missing%40%2Fdocs%2Fmissing",
+		]);
+
+		await coldClick(page, "/docs");
+		await page.waitForSelector("#index");
+
+		await expect(page.locator("#docs-error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a client navigation follows a redirect from a page or a layout", async () => {
+		const { page } = await openPage("errors", "/docs/own");
+		await coldClick(page, "/docs/old");
+		await page.waitForURL(/\/docs$/u);
+		await page.waitForSelector("#index");
+		await coldClick(page, "/legacy");
+		await page.waitForSelector("#index");
+
+		expect(new URL(page.url()).pathname).toBe("/docs");
+
+		await page.close();
+	});
+
+	it("a client navigation to a URL with no route loads the 404 document", async () => {
+		const { page } = await openPage("errors", "/docs");
+		await coldClick(page, "/nope");
+		await page.waitForSelector("#root-error:text('404 Not Found')");
+
+		expect(new URL(page.url()).pathname).toBe("/nope");
+
+		await page.close();
+	});
+
+	it("an error in a client route renders its boundary in the browser", async () => {
+		const { page } = await openPage("errors", "/docs/client");
+		await page.click("#break");
+		await page.waitForSelector("#own-error:text('client failure')");
+
+		await expect(page.locator("#docs-layout").count()).resolves.toBe(1);
 
 		await page.close();
 	});

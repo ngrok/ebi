@@ -19,6 +19,8 @@ import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { matchRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
+import type { ErrorPlan } from "./route-error.js";
 import type {
 	Match,
 	NavPayload,
@@ -54,7 +56,7 @@ export function setDecoder(next: Decoder): void {
 
 // ---------- route modules ----------
 
-type ClientModule = { default: ComponentType<{ params: Params }> };
+type ClientModule = { default: ComponentType<{ params: Params }>; ErrorBoundary?: ComponentType };
 /** A promise with the fields React reads, so `use()` of a settled promise does not suspend. */
 type ReadablePromise<T> = Promise<T> & {
 	status?: "fulfilled" | "rejected";
@@ -91,10 +93,20 @@ function loadClient(id: string): Promise<ClientModule> {
 	return loaded;
 }
 
+const RouterContext = createContext<RouterApi | null>(null);
+
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
 export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
-	const Component = use(loadClient(id)).default;
-	return <Component params={params} />;
+	const module = use(loadClient(id));
+	const resetKey = useContext(RouterContext)?.url.href ?? "";
+	const page = <module.default params={params} />;
+	return module.ErrorBoundary == null ? (
+		page
+	) : (
+		<RouteErrorBoundary fallback={module.ErrorBoundary} resetKey={resetKey}>
+			{page}
+		</RouteErrorBoundary>
+	);
 }
 
 // ---------- route data ----------
@@ -176,7 +188,9 @@ async function fetchDynamic(path: string, keys: readonly string[]): Promise<stri
 		return payload.redirect;
 	}
 	for (const segment of payload.segments) {
-		cache.set(segment.key, { segment, partial: false, at: Date.now(), ttl: DYNAMIC_TTL });
+		// A segment with a route error is not cached: the next visit tries again.
+		const ttl = segment.error == null ? DYNAMIC_TTL : 0;
+		cache.set(segment.key, { segment, partial: false, at: Date.now(), ttl });
 	}
 	return undefined;
 }
@@ -336,12 +350,14 @@ type RouterApi = {
 	prefetch: (to: string) => void;
 };
 
-const RouterContext = createContext<RouterApi | null>(null);
 const OutletContext = createContext<{
 	segments: Segment[];
 	depth: number;
 	queries?: Payload["queries"];
-}>({ segments: [], depth: 0 });
+	/** Where the payload's route error renders, if it has one. */
+	plan?: ErrorPlan | undefined;
+	url: string;
+}>({ segments: [], depth: 0, url: "" });
 
 /** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
 export const CLIENT_RENDER_DIGEST = "ebi-client-render";
@@ -373,6 +389,13 @@ function SegmentAt({ depth }: { depth: number }): ReactNode {
 	if (segment == null) {
 		return null;
 	}
+	const { plan } = outlet;
+	if (plan != null && depth >= plan.depth) {
+		if (depth === plan.depth) {
+			return <RenderBoundary boundary={segment.boundary} error={plan.error} />;
+		}
+		return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
+	}
 	const isLeaf = depth === outlet.segments.length - 1;
 	// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
 	if (isLeaf && outlet.queries != null) {
@@ -384,13 +407,26 @@ function SegmentAt({ depth }: { depth: number }): ReactNode {
 		}
 		seed(client, entries);
 	}
-	return (
+	const content = (
 		<OutletContext key={isLeaf ? segment.key : segment.id} value={{ ...outlet, depth: depth + 1 }}>
 			{
 				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
 				segment.element as ReactNode
 			}
 		</OutletContext>
+	);
+	// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
+	if (segment.boundary == null && depth > 0) {
+		return content;
+	}
+	return (
+		<RouteErrorBoundary
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+			fallback={segment.boundary as ComponentType | undefined}
+			resetKey={outlet.url}
+		>
+			{content}
+		</RouteErrorBoundary>
 	);
 }
 
@@ -427,6 +463,22 @@ function isPlainClick(event: MouseEvent): boolean {
 	);
 }
 
+/** How long a document segment stays fresh: a layout or a prerendered page for good, a page for a while, an error not at all. */
+function initialTtl({
+	segment,
+	prerendered,
+	isLeaf,
+}: {
+	segment: Segment;
+	prerendered: boolean;
+	isLeaf: boolean;
+}): number {
+	if (segment.error != null) {
+		return 0;
+	}
+	return prerendered || !isLeaf ? Infinity : DYNAMIC_TTL;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(
@@ -441,7 +493,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					segment,
 					partial: false,
 					at: Date.now(),
-					ttl: prerendered || segment !== leaf ? Infinity : DYNAMIC_TTL,
+					ttl: initialTtl({ segment, prerendered, isLeaf: segment === leaf }),
 				});
 			}
 		}
@@ -667,7 +719,15 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	return (
 		<RouterContext value={api}>
 			<QueryClientProvider client={client}>
-				<OutletContext value={{ segments: state.segments, depth: 0, queries: state.queries }}>
+				<OutletContext
+					value={{
+						segments: state.segments,
+						depth: 0,
+						queries: state.queries,
+						plan: errorPlan(state.segments),
+						url: state.url,
+					}}
+				>
 					<SegmentAt depth={0} />
 				</OutletContext>
 			</QueryClientProvider>

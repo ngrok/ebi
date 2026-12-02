@@ -13,3 +13,8 @@ export {
 	useSearch,
 	useSearchParams,
 } from "./router.js";
+export {
+	//,
+	isRouteErrorResponse,
+	useRouteError,
+} from "./route-error.js";

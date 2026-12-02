@@ -2,6 +2,7 @@
 // the CLI, so it imports nothing at run time.
 import type { PathParams, SearchRecord } from "./href.js";
 import type { InferOutput, StandardSchemaV1 } from "./standard-schema.js";
+import type { RouteErrorValue } from "./route-error.js";
 //
 // Why `server: true` exists: in the ssr and client builds the Vite plugin rewrites
 // `server: () => import(...)` to `server: true`, so server-only route code never reaches those bundles.
@@ -39,11 +40,13 @@ export type ServerRouteModule = {
 		/** The React Router-shaped location, for meta functions shared with React Router apps. */
 		location: { pathname: string; search: string };
 	}) => readonly MetaDescriptor[];
+	/** Renders in place of the route when its loader or component throws. A `"use client"` component. */
+	ErrorBoundary?: unknown;
 };
 
 export type MetaDescriptor = Record<string, unknown>;
 
-export type ClientRouteModule = { default: unknown };
+export type ClientRouteModule = { default: unknown; ErrorBoundary?: unknown };
 
 export type RouteDef = {
 	id: string;
@@ -249,8 +252,17 @@ export function segmentFile(key: string): string {
 	return `/_ebi/s/${encodeURIComponent(key).replaceAll("%", "~")}.rsc`;
 }
 
-/** One segment of a document or a navigation payload. `element` is a React node. */
-export type Segment = { id: string; key: string; element: unknown };
+/**
+ * One segment of a document or a navigation payload. `element` is a React node. `boundary` is the
+ * route's `ErrorBoundary`, a client component. `error` is set when the route's loader failed.
+ */
+export type Segment = {
+	id: string;
+	key: string;
+	element: unknown;
+	boundary?: unknown;
+	error?: RouteErrorValue;
+};
 
 export type QueryEntry =
 	| { key: readonly unknown[]; ok: true; data: unknown; at: number }

@@ -8,6 +8,7 @@ import { prerender } from "react-dom/static.edge";
 import { injectRSCPayload } from "rsc-html-stream/server";
 
 import { CLIENT_RENDER_DIGEST, Router } from "../client/router.js";
+import { decodeErrorDigest } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
 
 function bootstrapScriptContent(): string {
@@ -25,13 +26,16 @@ function root(flight: ReadableStream<Uint8Array>): ReactNode {
 
 /** Gives the client-render handoff its digest, and reports each other error. */
 function onError(error: unknown): string | undefined {
-	if (
+	const digest =
 		typeof error === "object" &&
 		error != null &&
 		"digest" in error &&
-		error.digest === CLIENT_RENDER_DIGEST
-	) {
-		return CLIENT_RENDER_DIGEST;
+		typeof error.digest === "string"
+			? error.digest
+			: undefined;
+	// The handoff, and a route error response such as `notFound()`: the browser reads the digest.
+	if (digest != null && (digest === CLIENT_RENDER_DIGEST || decodeErrorDigest(digest) != null)) {
+		return digest;
 	}
 	// oxlint-disable-next-line no-console -- the server has no other error sink yet; React swallows the error otherwise.
 	console.error(error);
@@ -54,16 +58,29 @@ function holdOpen(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array
 	);
 }
 
+/**
+ * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw, other
+ * than the planned client-render handoff.
+ */
 export async function renderHtml(
 	flight: ReadableStream<Uint8Array>,
-	{ allReady = false }: { allReady?: boolean } = {},
+	{
+		allReady = false,
+		onRenderError,
+	}: { allReady?: boolean; onRenderError?: (error: unknown) => void } = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
 	const html = await renderToReadableStream(root(forHtml), {
 		bootstrapScriptContent: bootstrapScriptContent(),
 		// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
-		onError,
+		onError(error) {
+			const digest = onError(error);
+			if (digest !== CLIENT_RENDER_DIGEST) {
+				onRenderError?.(error);
+			}
+			return digest;
+		},
 	});
 	if (allReady) {
 		await html.allReady;

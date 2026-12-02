@@ -53,3 +53,8 @@ export type {
 	Segment,
 	ServerRouteModule,
 } from "./routes.js";
+export type {
+	//,
+	ErrorResponse,
+	RouteErrorValue,
+} from "./route-error.js";

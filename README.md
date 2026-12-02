@@ -111,6 +111,46 @@ export default defineConfig({
 
 `node build/server/ssr/app-server.js` starts the server. Static pages and segment files (`/_ebi/s/*.rsc`) are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. With `appServer({ host: vercel() })`, the same build deploys to Vercel.
 
+## Errors, not-found pages, and redirects
+
+A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when the route's loader or component throws, or when a child with no boundary of its own throws. These are the rules of React Router.
+
+```tsx
+// app/error-boundary.tsx
+"use client";
+import { isRouteErrorResponse, useRouteError } from "@ngrok/ebi/client";
+
+export function ErrorBoundary() {
+	const error = useRouteError();
+	return isRouteErrorResponse(error) ? (
+		<h1>
+			{error.status} {error.statusText}
+		</h1>
+	) : (
+		<h1>Something went wrong</h1>
+	);
+}
+```
+
+```tsx
+// app/endpoint.tsx, a server route
+import { notFound } from "@ngrok/ebi/server";
+export { ErrorBoundary } from "./error-boundary";
+
+export async function loader({ params }) {
+	return (await getEndpoint(params.id)) ?? notFound();
+}
+```
+
+- `notFound()` in a loader or a server component sends a 404, and `useRouteError()` returns `{ status: 404, statusText: "Not Found" }`. A thrown `Response` works the same way with its own status.
+- Each other error sends a 500. In production, `useRouteError()` gets the message `Unexpected Server Error`, so a page does not show server internals. In development, it gets the error's message and stack.
+- A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. A catch-all page (`route("*", "/*", …)`) can call `notFound()` instead.
+- With no `ErrorBoundary` on the page, ebi renders its own error page.
+- `redirect()` from a loader or an action, thrown or returned, redirects a document load and a client navigation.
+- The server renders the boundary and sends the status, so error pages work with no JavaScript.
+
+The boundary of a root layout that renders `<html>` must render `<html>` too, because it renders in place of the layout.
+
 ## Dynamic holes
 
 ```tsx
@@ -153,7 +193,6 @@ CI runs the benchmark on each pull request, writes the tables to the job summary
 
 ## What is not done
 
-- Error boundaries and not-found pages.
 - Cache invalidation after a mutation: a `revalidate` by key.
 - A CSP nonce and an auth check that also protects prerendered segments.
 - A deploy test on the `vercel()` host. The fixtures check the `node` host only.

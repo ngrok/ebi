@@ -1,0 +1,164 @@
+"use client";
+// Route error boundaries: what `useRouteError()` returns, where a route error renders, and the page
+// that ebi renders when no route has an `ErrorBoundary`.
+import { Component, createContext, useContext } from "react";
+import type { ComponentType, ReactNode } from "react";
+
+import { decodeErrorDigest } from "../core/route-error.js";
+import type { ErrorResponse, RouteErrorValue } from "../core/route-error.js";
+import type { Segment } from "../core/routes.js";
+
+const RouteErrorContext = createContext<unknown>(null);
+
+/**
+ * The error that the nearest route `ErrorBoundary` renders for. A thrown `Response` or `notFound()`
+ * gives `{ status, statusText, data }`; check it with `isRouteErrorResponse`. Other values are errors.
+ *
+ * @example
+ * export function ErrorBoundary() {
+ *   const error = useRouteError();
+ *   return isRouteErrorResponse(error) ? <h1>{error.status}</h1> : <h1>Something went wrong</h1>;
+ * }
+ */
+export function useRouteError(): unknown {
+	return useContext(RouteErrorContext);
+}
+
+/** Whether a route error is a response, such as the 404 of `notFound()`, and not a thrown error. */
+export function isRouteErrorResponse(error: unknown): error is ErrorResponse {
+	return (
+		typeof error === "object" &&
+		error != null &&
+		"status" in error &&
+		typeof error.status === "number" &&
+		"statusText" in error
+	);
+}
+
+/** The value that `useRouteError()` returns for a route error of the payload. */
+function toRouteError(value: RouteErrorValue): unknown {
+	if (value.kind === "response") {
+		return { status: value.status, statusText: value.statusText, data: value.data };
+	}
+	const error = new Error(value.message);
+	if (value.stack != null) {
+		error.stack = value.stack;
+	}
+	return Object.assign(error, value.digest == null ? {} : { digest: value.digest });
+}
+
+/** The value that `useRouteError()` returns for an error that a component threw in the browser. */
+function fromThrown(error: unknown): unknown {
+	const digest =
+		typeof error === "object" &&
+		error != null &&
+		"digest" in error &&
+		typeof error.digest === "string"
+			? error.digest
+			: undefined;
+	const decoded = digest == null ? undefined : decodeErrorDigest(digest);
+	return decoded == null ? error : toRouteError(decoded);
+}
+
+/** Where a payload's route error renders: the error, and the depth of the nearest boundary (-1: none). */
+export type ErrorPlan = { error: RouteErrorValue; depth: number };
+
+export function errorPlan(segments: readonly Segment[]): ErrorPlan | undefined {
+	const index = segments.findIndex((segment) => segment.error != null);
+	const error = segments[index]?.error;
+	if (error == null) {
+		return undefined;
+	}
+	const depth = segments.slice(0, index + 1).findLastIndex((segment) => segment.boundary != null);
+	return { error, depth };
+}
+
+/** A route's `ErrorBoundary` with the error it renders for. */
+export function RenderBoundary({
+	boundary,
+	error,
+}: {
+	boundary: unknown;
+	error: RouteErrorValue;
+}): ReactNode {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+	const Boundary = boundary as ComponentType;
+	return (
+		<RouteErrorContext value={toRouteError(error)}>
+			<Boundary />
+		</RouteErrorContext>
+	);
+}
+
+type BoundaryProps = { fallback: ComponentType | undefined; resetKey: string; children: ReactNode };
+type BoundaryState = { error: { value: unknown; resetKey: string } | null };
+
+/**
+ * Catches an error that a route throws in the browser, such as a failed query or an error in a server
+ * component, and renders the route's `ErrorBoundary`. A navigation to another URL clears the error.
+ */
+export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> {
+	public override state: BoundaryState = { error: null };
+
+	public static getDerivedStateFromError(error: unknown): Partial<BoundaryState> {
+		return { error: { value: fromThrown(error), resetKey: "" } };
+	}
+
+	public static getDerivedStateFromProps(
+		props: BoundaryProps,
+		state: BoundaryState,
+	): Partial<BoundaryState> | null {
+		if (state.error == null) {
+			return null;
+		}
+		if (state.error.resetKey === "") {
+			return { error: { ...state.error, resetKey: props.resetKey } };
+		}
+		return state.error.resetKey === props.resetKey ? null : { error: null };
+	}
+
+	public override render(): ReactNode {
+		const { error } = this.state;
+		if (error == null) {
+			return this.props.children;
+		}
+		const Fallback = this.props.fallback ?? DefaultErrorPage;
+		return (
+			<RouteErrorContext value={error.value}>
+				<Fallback />
+			</RouteErrorContext>
+		);
+	}
+}
+
+/** The page that ebi renders for a route error when no route on the page has an `ErrorBoundary`. */
+export function DefaultErrorPage(): ReactNode {
+	const error = useRouteError();
+	const title = isRouteErrorResponse(error)
+		? `${error.status} ${error.statusText}`
+		: "Unexpected Application Error";
+	const detail =
+		error instanceof Error && import.meta.env.DEV ? (error.stack ?? error.message) : null;
+	return (
+		<html lang="en">
+			<head>
+				<meta charSet="utf-8" />
+				<meta name="viewport" content="width=device-width, initial-scale=1" />
+				<title>{title}</title>
+			</head>
+			<body style={{ fontFamily: "system-ui, sans-serif", margin: "4rem auto", maxWidth: "48rem" }}>
+				<h1>{title}</h1>
+				{detail == null ? null : <pre style={{ whiteSpace: "pre-wrap" }}>{detail}</pre>}
+			</body>
+		</html>
+	);
+}
+
+/** Renders the default error page for a route error of the payload. */
+export function RenderDefault({ error }: { error: RouteErrorValue }): ReactNode {
+	return (
+		<RouteErrorContext value={toRouteError(error)}>
+			<DefaultErrorPage />
+		</RouteErrorContext>
+	);
+}
