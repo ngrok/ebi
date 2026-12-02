@@ -361,8 +361,9 @@ type State = {
 };
 type RouterApi = {
 	url: URL;
-	/** The page route and its params. */
+	location: Location;
 	segments: Segment[];
+	/** The page route and its params. */
 	leaf: Payload["leaf"];
 	navigation: Navigation;
 	navigate: (to: string, options?: NavigateOptions) => void;
@@ -770,9 +771,22 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 	}, [routeError]);
 
+	const url = useMemo(() => new URL(state.url, "http://ebi.local"), [state.url]);
+	// Why not `location`: that name would hide `window.location`, which the handlers above use.
+	const routerLocation = useMemo<Location>(
+		() => ({
+			pathname: url.pathname,
+			search: url.search,
+			hash: url.hash,
+			state: null,
+			key: url.pathname + url.search,
+		}),
+		[url],
+	);
 	const api = useMemo<RouterApi>(
 		() => ({
-			url: new URL(state.url, "http://ebi.local"),
+			url,
+			location: routerLocation,
 			segments: state.segments,
 			leaf: state.leaf,
 			navigation,
@@ -781,7 +795,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			},
 			prefetch,
 		}),
-		[state.url, state.segments, state.leaf, navigation, navigate, prefetch],
+		[url, routerLocation, state.segments, state.leaf, navigation, navigate, prefetch],
 	);
 
 	return (
@@ -820,15 +834,12 @@ export type Location = {
 	key: string;
 };
 
+/**
+ * The current location. Why the router owns the object: it stays the same between renders of one
+ * navigation, as in React Router, so a component can compare it with a stored location during render.
+ */
 export function useLocation(): Location {
-	const { url } = useRouter();
-	return {
-		pathname: url.pathname,
-		search: url.search,
-		hash: url.hash,
-		state: null,
-		key: url.pathname + url.search,
-	};
+	return useRouter().location;
 }
 
 export function useSearchParams(): [

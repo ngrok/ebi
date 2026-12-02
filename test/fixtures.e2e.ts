@@ -157,6 +157,21 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a component that compares the location during render sees one change for each navigation", async () => {
+		const { page } = await openPage("site", "/");
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.click('a[href="/about"]');
+		await page.waitForSelector("h1:text('About')");
+		await page.click('a[href="/"]');
+		await page.waitForSelector("h1:text('Home')");
+
+		await expect(page.textContent("#navigations")).resolves.toBe("2");
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("a cold navigation to a partial prerender fetches its shell and its hole", async () => {
 		const { page, requests } = await openPage("site", "/");
 		const during = await requestsDuring(requests, async () => {

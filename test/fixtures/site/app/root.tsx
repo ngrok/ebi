@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
 import { nonce } from "../../../../dist/server/index.js";
+import { NavSheet } from "./nav-sheet.tsx";
 
 export default function Root(): ReactNode {
 	return (
@@ -15,7 +16,7 @@ export default function Root(): ReactNode {
 			<body>
 				<nav>
 					<a href="/">Home</a> <a href="/about">About</a> <a href="/pricing">Pricing</a>{" "}
-					<a href="/contact">Contact</a>
+					<a href="/contact">Contact</a> <NavSheet />
 				</nav>
 				<main>
 					<Outlet />
