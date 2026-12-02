@@ -1,0 +1,96 @@
+# @ngrok/ebi
+
+A React Server Components framework on [Vite](https://vite.dev) for marketing sites and web apps. It is built on [`@vitejs/plugin-rsc`](https://github.com/vitejs/vite-plugin-react/tree/main/packages/plugin-rsc).
+
+- **Partial prerendering (PPR):** the build writes a static shell for each page. A request sends the shell at once and streams only the dynamic holes.
+- **Navigations with no request:** the client router keeps a cache of segments. A hover or focus prefetches the segments and the route's queries. The click then renders from the cache, with no request.
+- **TanStack Query built in:** a route declares its queries once. The router prefetches them on intent, and the server streams them into the first document with a time budget. A query that misses the budget resumes in the browser on the server's own request, so the browser does not start the request again.
+- **Loaders and actions:** a server route has a `loader` and an `action`. A form works with no JavaScript, and with JavaScript it submits in place.
+- **Near-zero client JavaScript:** a server route sends no route code to the browser. A client route sends only its own code.
+
+> Status: `0.x`, a prototype. The API can change in each minor release. See [What is not done](#what-is-not-done).
+
+## Install
+
+```sh
+pnpm add -E @ngrok/ebi @vitejs/plugin-rsc react react-dom vite
+pnpm add -E @tanstack/react-query # for client routes with queries
+```
+
+## Set up
+
+```ts
+// vite.config.ts
+import { ebi } from "@ngrok/ebi/vite";
+import { defineConfig } from "vite";
+
+export default defineConfig({ plugins: [ebi({ routes: "./app/routes.ts" })] });
+```
+
+```ts
+// app/routes.ts
+import { layout, route } from "@ngrok/ebi";
+
+export default [
+	layout("root", { server: () => import("./root") }, [
+		route("home", "/", { server: () => import("./home"), prerender: true }),
+		route("endpoint", "/endpoints/:endpointId", {
+			client: () => import("./endpoint"),
+			prefetch: ({ params, prefetch }) => {
+				prefetch(endpointQueries.detail(params.endpointId));
+			},
+			prerender: true,
+		}),
+	]),
+];
+```
+
+- `layout(id, options, children)`: a segment that wraps its children. A navigation between the children keeps it.
+- `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
+- `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
+- `prefetch`: the queries that the page mounts first.
+- `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
+
+Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/index.js` exports `{ fetch }`.
+
+## Dynamic holes
+
+```tsx
+import { dynamic, request } from "@ngrok/ebi/server";
+
+async function Region() {
+	await dynamic(); // the build stops here, so the Suspense fallback goes into the shell
+	return <p>Prices for {request().headers.get("x-region")}</p>;
+}
+```
+
+## For agents
+
+- `ebi routes [file] [--json]` prints the route manifest.
+- `ebi explain <code> [--json]` prints the cause and the fix of an error. Each framework error is an `EbiError` with a stable `code` and a `fix`.
+- [AGENTS.md](./AGENTS.md) is the guide for agents that work on this repo.
+
+## Benchmarks
+
+`pnpm run bench` builds the app fixture and its React Router 8 twin (the same pages, with loaders and `prefetch="intent"`) and measures them in Chromium. Medians of 3 rounds, Chromium 157 on one Linux machine:
+
+| Profile | Variant        | JS (gzip) | Cold navigation | Prefetched navigation | Requests (prefetched) |
+| ------- | -------------- | --------: | --------------: | --------------------: | --------------------: |
+| Desktop | ebi            |   89.1 KB |           38 ms |                  4 ms |                     0 |
+| Desktop | React Router 8 |  109.6 KB |           47 ms |                 44 ms |                     1 |
+| Mobile  | ebi            |   89.1 KB |          188 ms |                 19 ms |                     0 |
+| Mobile  | React Router 8 |  109.6 KB |          220 ms |                210 ms |                     1 |
+
+How we measured: a navigation's time runs from the click to the first DOM change that shows the page's heading, read with `performance.now()` in the page. "Mobile" is a 150 ms round trip, 1.6 Mbps down, and a 4× slower CPU. The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the React Router JavaScript does not. CI runs the benchmark on each push and writes the tables to the job summary.
+
+## What is not done
+
+- A dev server with HMR is not tested yet. `vite dev` serves pages, but the fixtures check only the production build.
+- Error boundaries and not-found pages.
+- Cache invalidation after a mutation: a `revalidate` by key.
+- Typed routes, `href`, and search params.
+- A CSP nonce and an auth check that also protects prerendered segments. An `@ngrok/app-server` adapter.
+
+## License
+
+MIT

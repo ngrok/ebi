@@ -1,0 +1,695 @@
+"use client";
+// The client router: a segment cache, intent prefetch, TanStack Query seeding, and form submits.
+// It also renders on the server (ssr environment) for the first HTML.
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import {
+	createContext,
+	startTransition,
+	use,
+	useCallback,
+	useContext,
+	useEffect,
+	useMemo,
+	useState,
+} from "react";
+import type { ComponentProps, ComponentType, ReactNode } from "react";
+import routes from "virtual:ebi/routes";
+
+import { EbiError } from "../core/errors.js";
+import { matchRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import type {
+	Match,
+	NavPayload,
+	Params,
+	Payload,
+	QueryEntry,
+	QueryOptionsLike,
+	Segment,
+} from "../core/routes.js";
+
+const routesById = new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
+const isBrowser = typeof document !== "undefined";
+function ignore(): null {
+	return null;
+}
+
+// ---------- decoding (set by the browser entry) ----------
+
+/** Turns Flight bytes into React nodes. The browser entry sets it, so the ssr build loads no Flight client. */
+export type Decoder = {
+	fetchPayload: (response: Promise<Response>) => Promise<NavPayload>;
+	readSegment: (stream: ReadableStream<Uint8Array>) => Promise<Segment>;
+};
+let decoder: Decoder;
+export function setDecoder(next: Decoder): void {
+	decoder = next;
+}
+
+// ---------- route modules ----------
+
+type ClientModule = { default: ComponentType<{ params: Params }> };
+/** A promise with the fields React reads, so `use()` of a settled promise does not suspend. */
+type ReadablePromise<T> = Promise<T> & {
+	status?: "fulfilled" | "rejected";
+	value?: T;
+	reason?: unknown;
+};
+const clientModules = new Map<string, Promise<ClientModule>>();
+
+// oxlint-disable-next-line typescript/promise-function-async -- `use()` needs the same promise on each call, and an async function would wrap it in a new one.
+function loadClient(id: string): Promise<ClientModule> {
+	const cached = clientModules.get(id);
+	if (cached != null) {
+		return cached;
+	}
+	const importModule = routesById.get(id)?.client;
+	if (typeof importModule !== "function") {
+		throw new EbiError({ code: "EBI_CLIENT_MODULE_MISSING", detail: `route \`${id}\`` });
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the default export is the page component.
+	const loaded: ReadablePromise<ClientModule> = importModule() as Promise<ClientModule>;
+	void loaded.then(
+		(module) => {
+			loaded.status = "fulfilled";
+			loaded.value = module;
+			return module;
+		},
+		(error: unknown) => {
+			loaded.status = "rejected";
+			loaded.reason = error;
+			return null;
+		},
+	);
+	clientModules.set(id, loaded);
+	return loaded;
+}
+
+/** A client route: its code runs in the browser, so navigating to it needs no server payload. */
+export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
+	const Component = use(loadClient(id)).default;
+	return <Component params={params} />;
+}
+
+// ---------- route data ----------
+
+const DataContext = createContext<{ loaderData?: unknown; actionData?: unknown }>({});
+
+export function RouteData({
+	loaderData,
+	actionData,
+	children,
+}: {
+	loaderData: unknown;
+	actionData: unknown;
+	children: ReactNode;
+}): ReactNode {
+	return <DataContext value={{ loaderData, actionData }}>{children}</DataContext>;
+}
+
+/** The data from the route's loader. The caller names its type: the payload carries none. */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of its own loader's data.
+export function useLoaderData<T = unknown>(): T {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from the route's own loader, which the Flight payload cannot carry.
+	return useContext(DataContext).loaderData as T;
+}
+
+/** The data from the route's action after a submit, or `undefined`. */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of its own action's data.
+export function useActionData<T = unknown>(): T | undefined {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from the route's own action, which the Flight payload cannot carry.
+	return useContext(DataContext).actionData as T | undefined;
+}
+
+// ---------- segment cache ----------
+
+type CacheEntry = { segment: Segment; partial: boolean; at: number; ttl: number };
+const cache = new Map<string, CacheEntry>();
+const inflight = new Map<string, Promise<string | undefined>>();
+const DYNAMIC_TTL = 30_000;
+
+function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
+	return entry != null && Date.now() - entry.at < entry.ttl;
+}
+
+async function fetchStatic(key: string): Promise<boolean> {
+	const response = await fetch(segmentFile(key));
+	if (!response.ok) {
+		return false;
+	}
+	const bytes = new Uint8Array(await response.arrayBuffer());
+	const partial = bytes[0] === SEGMENT_PARTIAL;
+	// Why no close for a partial segment: its holes must stay pending, so each shows its fallback until
+	// the dynamic payload replaces the segment. A closed stream would reject them as an error.
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(bytes.subarray(1));
+			if (!partial) {
+				controller.close();
+			}
+		},
+	});
+	const segment = await decoder.readSegment(stream);
+	cache.set(key, { segment, partial, at: Date.now(), ttl: Infinity });
+	return true;
+}
+
+/** Fetches the segments the client lacks in one request. Returns a redirect target, if any. */
+async function fetchDynamic(
+	pathname: string,
+	keys: readonly string[],
+): Promise<string | undefined> {
+	const query = keys.map((key) => encodeURIComponent(key)).join(",");
+	const url = `/_ebi/rsc?path=${encodeURIComponent(pathname)}&keys=${query}`;
+	const payload = await decoder.fetchPayload(
+		fetch(url, { headers: { accept: "text/x-component" } }),
+	);
+	if (payload.redirect != null) {
+		return payload.redirect;
+	}
+	for (const segment of payload.segments) {
+		cache.set(segment.key, { segment, partial: false, at: Date.now(), ttl: DYNAMIC_TTL });
+	}
+	return undefined;
+}
+
+/** A prerendered segment from its static file, else from the server. */
+async function fetchSegment(pathname: string, key: string): Promise<string | undefined> {
+	return (await fetchStatic(key)) ? undefined : fetchDynamic(pathname, [key]);
+}
+
+/** Records running work for its keys, so a click joins a hover's request instead of starting one. */
+async function track(
+	keys: readonly string[],
+	work: Promise<string | undefined>,
+): Promise<string | undefined> {
+	const settled = work.finally(() => {
+		for (const key of keys) {
+			inflight.delete(key);
+		}
+	});
+	for (const key of keys) {
+		inflight.set(key, settled);
+	}
+	return settled;
+}
+
+/** Fills the cache for a pathname. Intent prefetch and navigation share it. Returns a redirect target, if any. */
+async function load(pathname: string): Promise<string | undefined> {
+	const matches = matchRoutes(routes, pathname);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null) {
+		return undefined;
+	}
+	// A prerendered page's layouts have static files; so does the page itself when it has no params.
+	const hasFile = (match: Match): boolean =>
+		leaf.route.prerender === true && (match !== leaf || Object.keys(leaf.params).length === 0);
+	const modules: Promise<ClientModule>[] = [];
+	const fetches: Promise<string | undefined>[] = [];
+	const dynamicKeys: string[] = [];
+	for (const match of matches) {
+		const running = inflight.get(match.key);
+		if (match.route.client != null) {
+			modules.push(loadClient(match.route.id));
+		} else if (running != null) {
+			fetches.push(running);
+		} else if (isFresh(cache.get(match.key))) {
+			// Cached: nothing to fetch.
+		} else if (hasFile(match)) {
+			fetches.push(track([match.key], fetchSegment(pathname, match.key)));
+		} else {
+			dynamicKeys.push(match.key);
+		}
+	}
+	if (dynamicKeys.length > 0) {
+		fetches.push(track(dynamicKeys, fetchDynamic(pathname, dynamicKeys)));
+	}
+	await Promise.all(modules);
+	const redirects = await Promise.all(fetches);
+	return redirects.find((target) => target != null);
+}
+
+type View = {
+	segments: Segment[];
+	leaf: Payload["leaf"];
+	/** Keys of segments shown from a static shell whose holes still need a fetch. */
+	partial: string[];
+	/** A segment is past its time to live. */
+	stale: boolean;
+};
+
+/** The page for a pathname from the cache alone, or `undefined` when a segment is missing. */
+function viewFromCache(pathname: string): View | undefined {
+	const matches = matchRoutes(routes, pathname);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null) {
+		return undefined;
+	}
+	const view: View = {
+		segments: [],
+		leaf: { id: leaf.route.id, params: leaf.params },
+		partial: [],
+		stale: false,
+	};
+	for (const match of matches) {
+		if (match.route.client == null) {
+			const entry = cache.get(match.key);
+			if (entry == null) {
+				return undefined;
+			}
+			view.stale ||= !isFresh(entry);
+			if (entry.partial) {
+				view.partial.push(match.key);
+			}
+			view.segments.push(entry.segment);
+		} else {
+			view.segments.push({
+				id: match.route.id,
+				key: match.key,
+				element: <ClientRoute id={match.route.id} params={match.params} />,
+			});
+		}
+	}
+	return view;
+}
+
+/** Starts a query without waiting for it. A failure shows in the page's own query, so the prefetch ignores it. */
+function warm(client: QueryClient, options: QueryOptionsLike): void {
+	void client.query(options).catch(ignore);
+}
+
+function prefetchQueries(pathname: string, client: QueryClient): void {
+	for (const match of matchRoutes(routes, pathname) ?? []) {
+		match.route.prefetch?.({
+			params: match.params,
+			prefetch: (options) => {
+				warm(client, options);
+			},
+		});
+	}
+}
+
+// ---------- router ----------
+
+type Navigation = {
+	state: "idle" | "loading" | "submitting";
+	formAction?: string;
+	location?: string;
+};
+type NavigateOptions = { replace?: boolean };
+type State = {
+	url: string;
+	segments: Segment[];
+	leaf: Payload["leaf"];
+	queries?: Payload["queries"];
+};
+type RouterApi = {
+	url: URL;
+	navigation: Navigation;
+	navigate: (to: string, options?: NavigateOptions) => void;
+	prefetch: (to: string) => void;
+};
+
+const RouterContext = createContext<RouterApi | null>(null);
+const OutletContext = createContext<{
+	segments: Segment[];
+	depth: number;
+	queries?: Payload["queries"];
+}>({ segments: [], depth: 0 });
+
+/** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
+export const CLIENT_RENDER_DIGEST = "ebi-client-render";
+const CLIENT_RENDER = Object.assign(new Error(CLIENT_RENDER_DIGEST), {
+	digest: CLIENT_RENDER_DIGEST,
+});
+
+const seeded = new WeakSet<readonly QueryEntry[]>();
+function seed(client: QueryClient, entries: readonly QueryEntry[]): void {
+	if (seeded.has(entries)) {
+		return;
+	}
+	seeded.add(entries);
+	for (const entry of entries) {
+		if (entry.ok) {
+			client.setQueryData(entry.key, entry.data, { updatedAt: entry.at });
+		} else if (entry.late != null && isBrowser) {
+			// Missed the server's time budget: resume the server's own request instead of starting another.
+			const { late } = entry;
+			warm(client, { queryKey: entry.key, queryFn: async () => late });
+		}
+	}
+}
+
+function SegmentAt({ depth }: { depth: number }): ReactNode {
+	const outlet = useContext(OutletContext);
+	const client = useQueryClient();
+	const segment = outlet.segments[depth];
+	if (segment == null) {
+		return null;
+	}
+	const isLeaf = depth === outlet.segments.length - 1;
+	// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
+	if (isLeaf && outlet.queries != null) {
+		const entries = use(outlet.queries);
+		// A query missed the server's budget. The server hands this boundary to the client, which renders it
+		// fresh and resumes the server's request. Hydrating it instead would race the late data.
+		if (!isBrowser && entries.some((entry) => !entry.ok && entry.late != null)) {
+			throw CLIENT_RENDER;
+		}
+		seed(client, entries);
+	}
+	return (
+		<OutletContext key={isLeaf ? segment.key : segment.id} value={{ ...outlet, depth: depth + 1 }}>
+			{
+				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+				segment.element as ReactNode
+			}
+		</OutletContext>
+	);
+}
+
+/** Renders the child segment of the current layout. */
+export function Outlet(): ReactNode {
+	return <SegmentAt depth={useContext(OutletContext).depth} />;
+}
+
+/** How long a pointer rests on a link before the router prefetches it. */
+const INTENT_MS = 65;
+
+function sameOriginAnchor(target: EventTarget | null): HTMLAnchorElement | null {
+	const anchor = target instanceof Element ? target.closest("a") : null;
+	if (
+		anchor == null ||
+		anchor.href === "" ||
+		anchor.target !== "" ||
+		anchor.hasAttribute("download") ||
+		anchor.dataset.reload != null
+	) {
+		return null;
+	}
+	return new URL(anchor.href).origin === location.origin ? anchor : null;
+}
+
+function isPlainClick(event: MouseEvent): boolean {
+	return (
+		!event.defaultPrevented &&
+		event.button === 0 &&
+		!event.metaKey &&
+		!event.ctrlKey &&
+		!event.shiftKey &&
+		!event.altKey
+	);
+}
+
+/** The router root. The ssr and browser entries render it with the document's payload. */
+export function Router({ initial }: { initial: Payload }): ReactNode {
+	const [client] = useState(
+		() => new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } }),
+	);
+	const [state, setState] = useState<State>(() => {
+		if (isBrowser) {
+			const leaf = initial.segments.at(-1);
+			for (const segment of initial.segments) {
+				const prerendered = routesById.get(segment.id)?.prerender === true;
+				cache.set(segment.key, {
+					segment,
+					partial: false,
+					at: Date.now(),
+					ttl: prerendered || segment !== leaf ? Infinity : DYNAMIC_TTL,
+				});
+			}
+		}
+		return {
+			url: initial.url,
+			segments: initial.segments,
+			leaf: initial.leaf,
+			queries: initial.queries,
+		};
+	});
+	const [navigation, setNavigation] = useState<Navigation>({ state: "idle" });
+
+	const navigate = useCallback(
+		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
+			const target = new URL(to, location.href);
+			const path = target.pathname + target.search;
+			prefetchQueries(target.pathname, client);
+			let view = viewFromCache(target.pathname);
+			if (view == null || view.stale) {
+				setNavigation({ state: "loading", location: path });
+				let redirectTo: string | undefined;
+				try {
+					redirectTo = await load(target.pathname);
+				} catch {
+					// The payload failed: a document load still works, and shows the server's error page.
+					location.assign(target.href);
+					return;
+				}
+				if (redirectTo != null) {
+					await navigate(redirectTo, { replace: true });
+					return;
+				}
+				view = viewFromCache(target.pathname);
+				if (view == null) {
+					location.assign(target.href);
+					return;
+				}
+			} else {
+				// Client route modules: a prefetch loaded them, else the transition waits for them.
+				void load(target.pathname).catch(ignore);
+			}
+			if (!pop) {
+				history[replace ? "replaceState" : "pushState"](null, "", target.href);
+			}
+			const committed = view;
+			startTransition(() => {
+				setNavigation({ state: "idle" });
+				setState({ url: path, segments: committed.segments, leaf: committed.leaf });
+			});
+			if (!pop) {
+				globalThis.scrollTo(0, 0);
+			}
+			// A partial (PPR) segment rendered at once from its static shell; now fill its holes.
+			if (committed.partial.length > 0) {
+				await fetchDynamic(target.pathname, committed.partial);
+				const filled = viewFromCache(target.pathname);
+				if (filled != null) {
+					startTransition(() => {
+						setState((current) =>
+							current.url === path ? { ...current, segments: filled.segments } : current,
+						);
+					});
+				}
+			}
+		},
+		[client],
+	);
+
+	const prefetch = useCallback(
+		(to: string): void => {
+			const target = new URL(to, location.href);
+			prefetchQueries(target.pathname, client);
+			void load(target.pathname).catch(ignore);
+		},
+		[client],
+	);
+
+	useEffect(() => {
+		let pending: { anchor: HTMLAnchorElement; timer: ReturnType<typeof setTimeout> } | null = null;
+		const arm = (event: Event): void => {
+			const anchor = sameOriginAnchor(event.target);
+			if (anchor == null || pending?.anchor === anchor) {
+				return;
+			}
+			if (pending != null) {
+				clearTimeout(pending.timer);
+			}
+			const timer = setTimeout(() => {
+				pending = null;
+				prefetch(anchor.href);
+			}, INTENT_MS);
+			pending = { anchor, timer };
+		};
+		const disarm = (event: MouseEvent): void => {
+			if (pending == null) {
+				return;
+			}
+			if (event.relatedTarget instanceof Node && pending.anchor.contains(event.relatedTarget)) {
+				return;
+			}
+			clearTimeout(pending.timer);
+			pending = null;
+		};
+		const onClick = (event: MouseEvent): void => {
+			const anchor = sameOriginAnchor(event.target);
+			if (anchor == null || !isPlainClick(event)) {
+				return;
+			}
+			const url = new URL(anchor.href);
+			if (url.pathname === location.pathname && url.search === location.search && url.hash !== "") {
+				return;
+			}
+			event.preventDefault();
+			void navigate(anchor.href);
+		};
+		async function submit(action: URL, body: FormData): Promise<void> {
+			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
+			const payload = await decoder.fetchPayload(
+				fetch(action, { method: "POST", body, headers: { "x-ebi": "action" } }),
+			);
+			if (payload.redirect != null) {
+				setNavigation({ state: "idle" });
+				await navigate(payload.redirect);
+				return;
+			}
+			startTransition(() => {
+				setNavigation({ state: "idle" });
+				setState((current) => ({
+					...current,
+					segments: [...current.segments.slice(0, -1), ...payload.segments],
+				}));
+			});
+		}
+		const onSubmit = (event: SubmitEvent): void => {
+			const form = event.target;
+			if (
+				event.defaultPrevented ||
+				!(form instanceof HTMLFormElement) ||
+				form.method.toLowerCase() !== "post"
+			) {
+				return;
+			}
+			const action = new URL(form.action, location.href);
+			if (action.origin !== location.origin) {
+				return;
+			}
+			event.preventDefault();
+			submit(action, new FormData(form, event.submitter)).catch((error: unknown) => {
+				setNavigation({ state: "idle" });
+				reportError(error);
+			});
+		};
+		const onPop = (): void => {
+			void navigate(location.href, { pop: true });
+		};
+		document.addEventListener("mouseover", arm, { passive: true });
+		document.addEventListener("focusin", arm);
+		document.addEventListener("touchstart", arm, { passive: true });
+		document.addEventListener("mouseout", disarm, { passive: true });
+		document.addEventListener("click", onClick);
+		document.addEventListener("submit", onSubmit);
+		globalThis.addEventListener("popstate", onPop);
+		return () => {
+			document.removeEventListener("mouseover", arm);
+			document.removeEventListener("focusin", arm);
+			document.removeEventListener("touchstart", arm);
+			document.removeEventListener("mouseout", disarm);
+			document.removeEventListener("click", onClick);
+			document.removeEventListener("submit", onSubmit);
+			globalThis.removeEventListener("popstate", onPop);
+		};
+	}, [navigate, prefetch]);
+
+	const api = useMemo<RouterApi>(
+		() => ({
+			url: new URL(state.url, "http://ebi.local"),
+			navigation,
+			navigate: (to, options) => {
+				void navigate(to, options);
+			},
+			prefetch,
+		}),
+		[state.url, navigation, navigate, prefetch],
+	);
+
+	return (
+		<RouterContext value={api}>
+			<QueryClientProvider client={client}>
+				<OutletContext value={{ segments: state.segments, depth: 0, queries: state.queries }}>
+					<SegmentAt depth={0} />
+				</OutletContext>
+			</QueryClientProvider>
+		</RouterContext>
+	);
+}
+
+// ---------- hooks (a React Router-shaped subset) ----------
+
+function useRouter(): RouterApi {
+	const router = useContext(RouterContext);
+	if (router == null) {
+		throw new EbiError({ code: "EBI_NO_ROUTER" });
+	}
+	return router;
+}
+
+export type Location = {
+	pathname: string;
+	search: string;
+	hash: string;
+	state: null;
+	key: string;
+};
+
+export function useLocation(): Location {
+	const { url } = useRouter();
+	return {
+		pathname: url.pathname,
+		search: url.search,
+		hash: url.hash,
+		state: null,
+		key: url.pathname + url.search,
+	};
+}
+
+export function useSearchParams(): [
+	URLSearchParams,
+	(next: URLSearchParams | Record<string, string>) => void,
+] {
+	const { url, navigate } = useRouter();
+	return [
+		url.searchParams,
+		(next) => {
+			navigate(`${url.pathname}?${new URLSearchParams(next).toString()}`);
+		},
+	];
+}
+
+export function useNavigation(): Navigation {
+	return useRouter().navigation;
+}
+
+export function useNavigate(): (to: string | number, options?: NavigateOptions) => void {
+	const { navigate } = useRouter();
+	return (to, options) => {
+		if (typeof to === "number") {
+			history.go(to);
+		} else {
+			navigate(to, options);
+		}
+	};
+}
+
+/** Prefetches a path's segments and queries, as hover intent does. */
+export function usePrefetch(): (to: string) => void {
+	return useRouter().prefetch;
+}
+
+type NavLinkProps = Omit<ComponentProps<"a">, "href" | "className"> & {
+	to: string;
+	className?: string | ((state: { isActive: boolean; isPending: boolean }) => string);
+	end?: boolean;
+};
+
+export function NavLink({ to, className, end = false, ...rest }: NavLinkProps): ReactNode {
+	const { pathname } = useLocation();
+	const isActive = end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`);
+	return (
+		<a
+			href={to}
+			aria-current={isActive ? "page" : undefined}
+			className={
+				typeof className === "function" ? className({ isActive, isPending: false }) : className
+			}
+			{...rest}
+		/>
+	);
+}

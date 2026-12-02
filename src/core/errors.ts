@@ -1,0 +1,72 @@
+// The error catalog. Each error has a stable code, a cause, and a fix, so a person or an agent can act
+// on it with no search. `ebi explain <code>` prints an entry, and each thrown `EbiError` carries one.
+
+/** Each code, with its cause and its fix. A code never changes its meaning; a removed code stays reserved. */
+export const errors = {
+	EBI_ROUTE_DUPLICATE_ID: {
+		cause: "Two routes in `routes.ts` have the same id.",
+		fix: "Give each route a unique id. The id is the cache key of its segment.",
+	},
+	EBI_ROUTE_NO_MODULE: {
+		cause: "A route has neither `server` nor `client`.",
+		fix: "Add `server: () => import(...)` for a server route or `client: () => import(...)` for a client route.",
+	},
+	EBI_ROUTE_BOTH_MODULES: {
+		cause: "A route has both `server` and `client`.",
+		fix: 'Choose one. Put client components inside a server route with a `"use client"` module instead.',
+	},
+	EBI_LAYOUT_CLIENT: {
+		cause: "A layout has a `client` module.",
+		fix: "Make the layout a server route. A client layout would have to load before any child could render.",
+	},
+	EBI_PRERENDER_PARAMS_LOADER: {
+		cause: "A prerendered route with params has a loader that reads its params.",
+		fix: "Read params in a dynamic hole (after `await dynamic()`) or in a client route, so the shell stays the same for each URL.",
+	},
+	EBI_ACTION_MISSING: {
+		cause: "A POST reached a route with no `action` export.",
+		fix: "Export `action` from the route module, or point the form at a route that has one.",
+	},
+	EBI_CLIENT_MODULE_MISSING: {
+		cause: "The router tried to load the client module of a route that has none.",
+		fix: "Give the route `client: () => import(...)`, or check that the route id in the payload matches `routes.ts`.",
+	},
+	EBI_NOT_A_COMPONENT: {
+		cause: "A route module's default export is not a React component.",
+		fix: "Export the page component as the module's default export.",
+	},
+	EBI_NO_ROUTER: {
+		cause: "A router hook ran outside the ebi router.",
+		fix: "Call router hooks only in components that render inside a route. The ebi entries render the router for you.",
+	},
+	EBI_NOT_FOUND: {
+		cause: "No route matches the URL.",
+		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",
+	},
+} as const satisfies Record<string, { cause: string; fix: string }>;
+
+export type ErrorCode = keyof typeof errors;
+
+/**
+ * An error from the framework, with a stable `code` and the fix for it.
+ *
+ * @example
+ * throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: "route `home`" });
+ */
+export class EbiError extends Error {
+	public readonly code: ErrorCode;
+	public readonly fix: string;
+
+	public constructor({ code, detail }: { code: ErrorCode; detail?: string }) {
+		const entry = errors[code];
+		super(`${code}: ${entry.cause}${detail == null ? "" : ` (${detail})`} Fix: ${entry.fix}`);
+		this.name = "EbiError";
+		this.code = code;
+		this.fix = entry.fix;
+	}
+}
+
+/** Whether a string is a known error code. */
+export function isErrorCode(value: string): value is ErrorCode {
+	return Object.hasOwn(errors, value);
+}

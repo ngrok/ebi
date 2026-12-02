@@ -1,0 +1,82 @@
+import { EbiError } from "./errors.js";
+import type { RouteDef } from "./routes.js";
+
+/** One route as JSON: what `ebi routes --json` prints and what an agent reads. */
+export type ManifestRoute = {
+	id: string;
+	/** `null` for a layout. */
+	path: string | null;
+	kind: "layout" | "server" | "client";
+	params: string[];
+	parent: string | null;
+	prerender: boolean;
+	/** Whether the route declares queries for intent prefetch and streamed hydration. */
+	prefetch: boolean;
+};
+
+/**
+ * Checks a route table at build time and in development, and throws the first `EbiError` it finds.
+ *
+ * @example
+ * validateRoutes([route("home", "/", {})]); // throws EBI_ROUTE_NO_MODULE
+ */
+export function validateRoutes(routes: readonly RouteDef[]): void {
+	const ids = new Set<string>();
+	const visit = (list: readonly RouteDef[]) => {
+		for (const item of list) {
+			if (ids.has(item.id)) {
+				throw new EbiError({ code: "EBI_ROUTE_DUPLICATE_ID", detail: `id \`${item.id}\`` });
+			}
+			ids.add(item.id);
+			if (item.children != null) {
+				if (item.client != null) {
+					throw new EbiError({ code: "EBI_LAYOUT_CLIENT", detail: `layout \`${item.id}\`` });
+				}
+				visit(item.children);
+			} else if (item.server == null && item.client == null) {
+				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${item.id}\`` });
+			} else if (item.server != null && item.client != null) {
+				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: `route \`${item.id}\`` });
+			}
+		}
+	};
+	visit(routes);
+}
+
+/**
+ * The route table as JSON, in definition order.
+ *
+ * @example
+ * routeManifest(routes)[1]; // => { id: "home", path: "/", kind: "server", params: [], parent: "root", prerender: true, prefetch: false }
+ */
+function kindOf(item: RouteDef): ManifestRoute["kind"] {
+	if (item.children != null) {
+		return "layout";
+	}
+	return item.client == null ? "server" : "client";
+}
+
+export function routeManifest(routes: readonly RouteDef[]): ManifestRoute[] {
+	const out: ManifestRoute[] = [];
+	const visit = (list: readonly RouteDef[], parent: string | null) => {
+		for (const item of list) {
+			out.push({
+				id: item.id,
+				path: item.path ?? null,
+				kind: kindOf(item),
+				params: (item.path ?? "")
+					.split("/")
+					.filter((part) => part.startsWith(":"))
+					.map((part) => part.slice(1)),
+				parent,
+				prerender: item.prerender === true,
+				prefetch: item.prefetch != null,
+			});
+			if (item.children != null) {
+				visit(item.children, item.id);
+			}
+		}
+	};
+	visit(routes, null);
+	return out;
+}

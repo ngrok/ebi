@@ -1,0 +1,38 @@
+import { layout, route } from "../../../dist/core/index.js";
+import { endpointQueries } from "./app/queries.ts";
+
+export default [
+	layout("root", { server: () => import("./app/root.tsx") }, [
+		layout("shell", { server: () => import("./app/shell.tsx") }, [
+			route("endpoints", "/endpoints", {
+				client: () => import("./app/endpoints.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(endpointQueries.list());
+				},
+				prerender: true,
+			}),
+			route("endpoint", "/endpoints/:endpointId", {
+				client: () => import("./app/endpoint.tsx"),
+				prefetch: ({ params, prefetch }) => {
+					prefetch(endpointQueries.detail(params.endpointId ?? ""));
+				},
+				prerender: true,
+			}),
+			route("usage", "/usage", { server: () => import("./app/usage.tsx") }),
+			route("slow", "/slow", {
+				client: () => import("./app/slow.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(endpointQueries.slow());
+				},
+				queryTimeoutMs: 20,
+			}),
+		]),
+	]),
+];
+
+/** The fixture's API. The browser fetches it; the server calls the same data module directly. */
+export async function api(request: Request): Promise<Response | null> {
+	const { serve } = await import("./app/data.ts");
+	const body = await serve(new URL(request.url).pathname);
+	return body === undefined ? null : Response.json(body);
+}

@@ -1,0 +1,107 @@
+{
+  "name": "@ngrok/ebi",
+  "version": "0.0.0",
+  "description": "A React Server Components framework on Vite for sites and apps: partial prerendering, near-zero client JavaScript, instant prefetched navigation, and TanStack Query built in.",
+  "homepage": "https://github.com/ngrok/ebi#readme",
+  "bugs": {
+    "url": "https://github.com/ngrok/ebi/issues"
+  },
+  "license": "MIT",
+  "author": "ngrok",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ngrok/ebi"
+  },
+  "bin": {
+    "ebi": "./dist/cli/cli.js"
+  },
+  "files": [
+    "dist",
+    "package.json"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "import": "./dist/client/index.js"
+    },
+    "./query": {
+      "types": "./dist/query/index.d.ts",
+      "import": "./dist/query/index.js"
+    },
+    "./react-router": {
+      "types": "./dist/compat/react-router.d.ts",
+      "import": "./dist/compat/react-router.js"
+    },
+    "./vite": {
+      "types": "./dist/vite/index.d.ts",
+      "import": "./dist/vite/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "changeset": "changeset",
+    "fmt": "oxfmt --write .",
+    "fmt:check": "oxfmt --check .",
+    "lint": "oxlint --type-aware --deny-warnings",
+    "lint:fix": "oxlint --type-aware --fix",
+    "prepublishOnly": "pnpm run build",
+    "test": "vitest run",
+    "test:fixtures": "vitest run --config vitest.fixtures.config.ts",
+    "test:watch": "vitest watch",
+    "typecheck": "tsc --noEmit",
+    "bench": "node ./test/bench.ts"
+  },
+  "dependencies": {
+    "isbot": "^5",
+    "rsc-html-stream": "0.0.8"
+  },
+  "devDependencies": {
+    "@changesets/changelog-github": "1.0.1",
+    "@changesets/cli": "3.1.0",
+    "@react-router/dev": "8.5.3",
+    "@tanstack/react-query": "5.108.4",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-rsc": "0.5.41",
+    "isbot": "5.2.5",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "playwright": "1.65.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-router": "8.5.3",
+    "tsdown": "0.23.7",
+    "typescript": "7.0.2",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
+  },
+  "peerDependencies": {
+    "@tanstack/react-query": "^5.100.0",
+    "@vitejs/plugin-rsc": "^0.5.41",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "vite": "^8.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@tanstack/react-query": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": "^26.0.0"
+  },
+  "packageManager": "pnpm@12.25.1"
+}

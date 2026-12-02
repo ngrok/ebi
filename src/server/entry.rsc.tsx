@@ -1,0 +1,446 @@
+// The rsc environment entry: documents, segment payloads, actions, and the build-time prerender.
+import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
+import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
+import type { ComponentType, ReactElement } from "react";
+import type { PostponedState } from "react-dom/static";
+import routes, { api } from "virtual:ebi/routes";
+
+import { ClientRoute, RouteData } from "../client/router.js";
+import { EbiError } from "../core/errors.js";
+import {
+	matchRoutes,
+	SEGMENT_FULL,
+	SEGMENT_PARTIAL,
+	segmentFile,
+	staticPaths,
+	walkRoutes,
+} from "../core/routes.js";
+import type {
+	Match,
+	MetaDescriptor,
+	NavPayload,
+	Payload,
+	QueryEntry,
+	Segment,
+} from "../core/routes.js";
+import { routeQueries } from "../query/stream.js";
+import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
+import { neverResolves, scope } from "./request.js";
+
+type Ssr = {
+	renderHtml: typeof renderHtml;
+	prerenderHtml: typeof prerenderHtml;
+	resumeHtml: typeof resumeHtml;
+	stitch: typeof stitch;
+};
+async function ssr(): Promise<Ssr> {
+	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+}
+
+export type PprManifest = Record<string, { prelude: string; postponed: string }>;
+
+let manifest: Promise<PprManifest> | undefined;
+async function pprManifest(): Promise<PprManifest> {
+	if (import.meta.env.DEV) {
+		return {};
+	}
+	manifest ??= import("virtual:ebi/ppr-manifest").then(
+		(module) => module.default,
+		() => ({}),
+	);
+	return manifest;
+}
+
+/** The server's default time budget for a page's streamed queries on a document load. */
+const QUERY_BUDGET_MS = 300;
+
+function metaElement(descriptor: MetaDescriptor, index: number): ReactElement | null {
+	if (typeof descriptor.title === "string") {
+		return <title key={index}>{descriptor.title}</title>;
+	}
+	if (descriptor.tagName === "link") {
+		const { tagName: _tagName, ...attributes } = descriptor;
+		return <link key={index} {...attributes} />;
+	}
+	if ("script:ld+json" in descriptor) {
+		return (
+			<script
+				key={index}
+				type="application/ld+json"
+				// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON; `JSON.stringify` output holds no markup that could close the tag except `</`, which we escape.
+				dangerouslySetInnerHTML={{
+					__html: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
+				}}
+			/>
+		);
+	}
+	// The document sets its own charset.
+	if ("charSet" in descriptor) {
+		return null;
+	}
+	return <meta key={index} {...descriptor} />;
+}
+
+type ServerComponent = ComponentType<{
+	params: Match["params"];
+	loaderData: unknown;
+	actionData: unknown;
+}>;
+
+/** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
+async function renderSegment({
+	match,
+	url,
+	request,
+	actionData,
+}: {
+	match: Match;
+	url: URL;
+	request: Request;
+	actionData?: unknown;
+}): Promise<Segment> {
+	const { route, params, key } = match;
+	if (route.client != null) {
+		return { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+	}
+	if (typeof route.server !== "function") {
+		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
+	}
+	const module = await route.server();
+	const loaderData = await module.loader?.({ params, request, url });
+	if (loaderData instanceof Response) {
+		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
+		throw loaderData;
+	}
+	const meta = module.meta?.({
+		loaderData,
+		params,
+		url,
+		location: { pathname: url.pathname, search: url.search },
+	});
+	if (typeof module.default !== "function") {
+		throw new EbiError({ code: "EBI_NOT_A_COMPONENT", detail: `route \`${route.id}\`` });
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
+	const Component = module.default as ServerComponent;
+	return {
+		id: route.id,
+		key,
+		element: (
+			<RouteData loaderData={loaderData} actionData={actionData}>
+				{meta?.map((descriptor, index) => metaElement(descriptor, index))}
+				<Component params={params} loaderData={loaderData} actionData={actionData} />
+			</RouteData>
+		),
+	};
+}
+
+/** The page's declared queries, with the route's time budget. In a prerender they are a dynamic hole. */
+// oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
+function serverQueries(
+	leaf: Match,
+	{ prerendering }: { prerendering: boolean },
+): Promise<QueryEntry[]> | null {
+	if (leaf.route.prefetch == null) {
+		return null;
+	}
+	if (prerendering) {
+		return neverResolves();
+	}
+	return routeQueries({
+		prefetch: leaf.route.prefetch,
+		params: leaf.params,
+		budgetMs: leaf.route.queryTimeoutMs ?? QUERY_BUDGET_MS,
+	});
+}
+
+async function documentPayload({
+	url,
+	request,
+	matches,
+	leaf,
+	actionData,
+	prerendering = false,
+}: {
+	url: URL;
+	request: Request;
+	matches: readonly Match[];
+	leaf: Match;
+	actionData?: unknown;
+	prerendering?: boolean;
+}): Promise<Payload> {
+	return {
+		segments: await Promise.all(
+			matches.map(async (match) =>
+				renderSegment({
+					match,
+					url,
+					request,
+					actionData: match === leaf ? actionData : undefined,
+				}),
+			),
+		),
+		leaf: { id: leaf.route.id, params: leaf.params },
+		queries: serverQueries(leaf, { prerendering }),
+		url: url.pathname + url.search,
+	};
+}
+
+const flightHeaders = { "content-type": "text/x-component;charset=utf-8" };
+const htmlHeaders = {
+	"content-type": "text/html;charset=utf-8",
+	"cache-control": "private, no-store",
+};
+
+function flightResponse(payload: NavPayload, headers: Record<string, string> = {}): Response {
+	return new Response(renderToReadableStream(payload), {
+		headers: { ...flightHeaders, ...headers },
+	});
+}
+
+function redirectTarget(value: unknown): string | null {
+	return value instanceof Response ? value.headers.get("location") : null;
+}
+
+/** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
+async function navigationPayload(request: Request, url: URL): Promise<Response> {
+	const target = new URL(url.searchParams.get("path") ?? "/", url);
+	const matches = matchRoutes(routes, target.pathname);
+	if (matches == null) {
+		return new Response("Not Found", { status: 404 });
+	}
+	const keys = new Set(url.searchParams.get("keys")?.split(","));
+	const wanted = matches.filter(
+		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
+	);
+	try {
+		const segments = await Promise.all(
+			wanted.map(async (match) =>
+				renderSegment({
+					match,
+					url: target,
+					request: new Request(target, { headers: request.headers }),
+				}),
+			),
+		);
+		return flightResponse({ segments }, { "cache-control": "private, max-age=30" });
+	} catch (error) {
+		const location = redirectTarget(error);
+		if (location != null) {
+			return flightResponse({ segments: [], redirect: location });
+		}
+		throw error;
+	}
+}
+
+/** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
+async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
+	const module = typeof leaf.route.server === "function" ? await leaf.route.server() : undefined;
+	if (module?.action == null) {
+		throw new EbiError({ code: "EBI_ACTION_MISSING", detail: `route \`${leaf.route.id}\`` });
+	}
+	// Why a clone: the action may read the body itself, as React Router's actions do.
+	const formData = await request.clone().formData();
+	try {
+		return await module.action({ params: leaf.params, request, formData, url });
+	} catch (error) {
+		if (!(error instanceof Response)) {
+			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows the error as action data.
+			console.error("[ebi] action failed", error);
+		}
+		return error;
+	}
+}
+
+async function handle(request: Request, url: URL): Promise<Response> {
+	if (url.pathname === "/_ebi/rsc") {
+		return navigationPayload(request, url);
+	}
+	const matches = matchRoutes(routes, url.pathname);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null) {
+		return new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } });
+	}
+
+	let actionData: unknown;
+	if (request.method === "POST") {
+		try {
+			actionData = await runAction(request, url, leaf);
+		} catch (error) {
+			if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
+				return new Response("Method Not Allowed", { status: 405 });
+			}
+			throw error;
+		}
+		const location = redirectTarget(actionData);
+		// A submit from the client router: answer with the leaf segment, or the redirect.
+		if (request.headers.get("x-ebi") === "action") {
+			if (location != null) {
+				return flightResponse({ segments: [], redirect: location });
+			}
+			const segment = await renderSegment({ match: leaf, url, request, actionData });
+			return flightResponse({ segments: [segment], actionData });
+		}
+		if (actionData instanceof Response) {
+			return actionData;
+		}
+	}
+
+	// PPR: the prerendered shell goes out at once; the request renders only the holes.
+	const shell =
+		request.method === "GET" && !url.searchParams.has("__noppr")
+			? (await pprManifest())[leaf.route.id]
+			: undefined;
+	try {
+		const payload = await documentPayload({ url, request, matches, leaf, actionData });
+		const flight = renderToReadableStream(payload);
+		const html = await ssr();
+		if (shell != null) {
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
+			const postponed = JSON.parse(shell.postponed) as PostponedState;
+			return new Response(html.stitch(shell.prelude, html.resumeHtml(flight, postponed)), {
+				headers: { ...htmlHeaders, "x-ebi": "ppr" },
+			});
+		}
+		// Why allReady: without PPR, a streamed Suspense boundary lands in a hidden segment that only JS
+		// reveals, so no-JS visitors and crawlers miss it. PPR pages stream their holes instead.
+		return new Response(await html.renderHtml(flight, { allReady: true }), {
+			headers: htmlHeaders,
+		});
+	} catch (error) {
+		if (error instanceof Response) {
+			return error;
+		}
+		throw error;
+	}
+}
+
+async function handler(request: Request): Promise<Response> {
+	const url = new URL(request.url);
+	if (api != null && url.pathname.startsWith("/api/")) {
+		const response = await api(request);
+		if (response != null) {
+			return response;
+		}
+	}
+	return scope.run({ request }, async () => handle(request, url));
+}
+
+/** The server entry that plugin-rsc and app-server call. */
+const server = { fetch: handler };
+export default server;
+
+// ---------- build ----------
+
+/** How long a prerender keeps running after its last `dynamic()` before it cuts off the holes. */
+const FLIGHT_CUTOFF_MS = 250;
+
+/** Runs a Flight prerender. A render that reaches `dynamic()` is cut off once the rest settles: a partial prelude. */
+async function prerenderPayload({
+	render,
+	request,
+}: {
+	render: () => Promise<unknown>;
+	request: Request;
+}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
+	const controller = new AbortController();
+	let quiet: ReturnType<typeof setTimeout> | undefined;
+	const prerender = {
+		dynamicReached: false,
+		onDynamic: () => {
+			clearTimeout(quiet);
+			quiet = setTimeout(() => {
+				controller.abort(new Error("ebi: prerender cutoff"));
+			}, FLIGHT_CUTOFF_MS);
+		},
+	};
+	const result = await scope.run({ request, prerender }, async () =>
+		prerenderFlight(await render(), {
+			signal: controller.signal,
+			onError: (error: unknown) => {
+				if (!controller.signal.aborted) {
+					// oxlint-disable-next-line no-console -- a build-time render error; Vite shows the console output.
+					console.error(error);
+				}
+			},
+		}),
+	);
+	clearTimeout(quiet);
+	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
+	return { bytes, partial: prerender.dynamicReached };
+}
+
+/** One file the build writes into the client output, with a line for the build log. */
+export type BuildFile = { path: string; data: Uint8Array | string; log: string };
+
+/** The marker that stands in for each param of a prerendered route with params. */
+const PARAM_MARKER = "__ebi__";
+
+/**
+ * Called by the Vite plugin after the build. Writes:
+ * - a static HTML file for each fully static page (CDN),
+ * - one `.rsc` file per server segment, prefixed `F` (full) or `P` (partial, holes still open),
+ * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
+ */
+export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }> {
+	const files: BuildFile[] = [];
+	const ppr: PprManifest = {};
+	const segmentsDone = new Set<string>();
+	const html = await ssr();
+	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
+	const paths = [
+		...staticPaths(routes),
+		...[...walkRoutes(routes)]
+			.filter((route) => route.prerender === true && route.path?.includes(":") === true)
+			.map((route) => route.path?.replaceAll(/:[^/]+/gu, PARAM_MARKER) ?? ""),
+	];
+	for (const path of paths) {
+		const matches = matchRoutes(routes, path);
+		const leaf = matches?.at(-1);
+		if (matches == null || leaf == null) {
+			throw new EbiError({ code: "EBI_NOT_FOUND", detail: path });
+		}
+		const url = new URL(path, "http://ebi.local");
+		const request = new Request(url);
+		const isParam = path.includes(PARAM_MARKER);
+		const flight = await prerenderPayload({
+			render: async () => documentPayload({ url, request, matches, leaf, prerendering: true }),
+			request,
+		});
+		const page = await html.prerenderHtml({ flight: flight.bytes, partial: flight.partial });
+		if (page.postponed != null) {
+			ppr[leaf.route.id] = { prelude: page.prelude, postponed: JSON.stringify(page.postponed) };
+		} else if (!isParam) {
+			files.push({
+				path: path === "/" ? "/index.html" : `${path}/index.html`,
+				data: page.prelude,
+				log: `static html ${path}`,
+			});
+		}
+		// Segment files for client navigation from a CDN. Client routes need none.
+		const segments = matches.filter(
+			(match) =>
+				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
+		);
+		for (const match of segments) {
+			segmentsDone.add(match.key);
+			const out = await prerenderPayload({
+				render: async () => renderSegment({ match, url, request }),
+				request,
+			});
+			const data = new Uint8Array(out.bytes.length + 1);
+			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
+			data.set(out.bytes, 1);
+			files.push({
+				path: segmentFile(match.key),
+				data,
+				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
+			});
+		}
+	}
+	return { files, ppr };
+}
+
+if (import.meta.hot) {
+	import.meta.hot.accept();
+}

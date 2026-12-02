@@ -1,0 +1,131 @@
+// The ssr environment entry: Flight to HTML, the PPR prelude at build time, and resume per request.
+import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
+import { use } from "react";
+import type { ReactNode } from "react";
+import { renderToReadableStream, resume } from "react-dom/server.edge";
+import type { PostponedState } from "react-dom/static";
+import { prerender } from "react-dom/static.edge";
+import { injectRSCPayload } from "rsc-html-stream/server";
+
+import { CLIENT_RENDER_DIGEST, Router } from "../client/router.js";
+import type { Payload } from "../core/routes.js";
+
+function bootstrapScriptContent(): string {
+	return `import(${JSON.stringify(getClientEntryUrl())})`;
+}
+
+function root(flight: ReadableStream<Uint8Array>): ReactNode {
+	let payload: Promise<Payload> | undefined;
+	function SsrRoot(): ReactNode {
+		payload ??= createFromReadableStream<Payload>(flight);
+		return <Router initial={use(payload)} />;
+	}
+	return <SsrRoot />;
+}
+
+/** Gives the client-render handoff its digest, and reports each other error. */
+function onError(error: unknown): string | undefined {
+	if (
+		typeof error === "object" &&
+		error != null &&
+		"digest" in error &&
+		error.digest === CLIENT_RENDER_DIGEST
+	) {
+		return CLIENT_RENDER_DIGEST;
+	}
+	// oxlint-disable-next-line no-console -- the server has no other error sink yet; React swallows the error otherwise.
+	console.error(error);
+	return undefined;
+}
+
+function bytesStream(bytes: Uint8Array<ArrayBuffer>): ReadableStream<Uint8Array> {
+	return new Blob([bytes]).stream();
+}
+
+/** Keeps a Flight stream open, so React DOM sees the holes as pending, not as errors. */
+function holdOpen(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+	return stream.pipeThrough(
+		new TransformStream<Uint8Array, Uint8Array>({
+			flush: async () =>
+				new Promise<void>(() => {
+					// Never settles: the holes stay open until the prerender aborts.
+				}),
+		}),
+	);
+}
+
+export async function renderHtml(
+	flight: ReadableStream<Uint8Array>,
+	{ allReady = false }: { allReady?: boolean } = {},
+): Promise<ReadableStream<Uint8Array>> {
+	const [forHtml, forBrowser] = flight.tee();
+	const html = await renderToReadableStream(root(forHtml), {
+		bootstrapScriptContent: bootstrapScriptContent(),
+		// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
+		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
+		onError,
+	});
+	if (allReady) {
+		await html.allReady;
+	}
+	return html.pipeThrough(injectRSCPayload(forBrowser));
+}
+
+/** How long the HTML prerender waits for a partial page before it cuts off the open holes. */
+const HTML_CUTOFF_MS = 300;
+
+/** Build time. A partial Flight prelude gives an HTML prelude plus `postponed`; a full one gives a static page. */
+export async function prerenderHtml({
+	flight,
+	partial,
+}: {
+	flight: Uint8Array<ArrayBuffer>;
+	partial: boolean;
+}): Promise<{ prelude: string; postponed: PostponedState | null }> {
+	const controller = new AbortController();
+	const pending = prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
+		bootstrapScriptContent: bootstrapScriptContent(),
+		signal: controller.signal,
+		onError(error) {
+			if (!controller.signal.aborted) {
+				onError(error);
+			}
+		},
+	});
+	if (partial) {
+		setTimeout(() => {
+			controller.abort(new Error("ebi: html cutoff"));
+		}, HTML_CUTOFF_MS);
+	}
+	const result = await pending;
+	if (result.postponed != null) {
+		return { prelude: await new Response(result.prelude).text(), postponed: result.postponed };
+	}
+	// A static page carries its own Flight data for hydration.
+	const withData = result.prelude.pipeThrough(injectRSCPayload(bytesStream(flight)));
+	return { prelude: await new Response(withData).text(), postponed: null };
+}
+
+export async function resumeHtml(
+	flight: ReadableStream<Uint8Array>,
+	postponed: PostponedState,
+): Promise<ReadableStream<Uint8Array>> {
+	const [forHtml, forBrowser] = flight.tee();
+	const resumed = await resume(root(forHtml), postponed, { onError });
+	return resumed.pipeThrough(injectRSCPayload(forBrowser));
+}
+
+/** The prelude goes out at once; the resumed holes follow on the same response. */
+export function stitch(
+	prelude: string,
+	rest: Promise<ReadableStream<Uint8Array>>,
+): ReadableStream<Uint8Array> {
+	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+	const writer = writable.getWriter();
+	void (async () => {
+		await writer.write(new TextEncoder().encode(prelude));
+		writer.releaseLock();
+		await (await rest).pipeTo(writable);
+	})().catch(async (error: unknown) => writable.abort(error));
+	return readable;
+}

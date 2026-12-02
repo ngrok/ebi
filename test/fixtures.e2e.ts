@@ -1,0 +1,233 @@
+// End-to-end checks of the two fixture apps in a real browser: static pages, partial prerendering,
+// forms with and without JavaScript, and the number of requests that each navigation makes.
+// Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
+// `EBI_CHROME` can name a Chrome binary.
+import { chromium } from "playwright";
+import type { Browser, Page } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { buildFixture, serveFixture } from "./harness.ts";
+import type { Served } from "./harness.ts";
+
+let browser: Browser;
+const servers: Record<string, Served> = {};
+
+beforeAll(async () => {
+	// Why one at a time: the build prerenders in this process, and two React server renders that
+	// share module state must not overlap.
+	await buildFixture("site");
+	await buildFixture("app");
+	const [site, app] = await Promise.all([serveFixture("site"), serveFixture("app")]);
+	servers.site = site;
+	servers.app = app;
+	browser = await chromium.launch(
+		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
+	);
+});
+
+afterAll(async () => {
+	await browser.close();
+	for (const server of Object.values(servers)) {
+		server.close();
+	}
+});
+
+function base(name: "site" | "app"): string {
+	const server = servers[name];
+	if (server == null) {
+		throw new Error(`the ${name} fixture is not served`);
+	}
+	return server.url;
+}
+
+/** A fresh page and a list of the paths that it requests from the fixture's origin. */
+async function openPage(
+	name: "site" | "app",
+	path: string,
+): Promise<{ page: Page; requests: string[] }> {
+	const page = await browser.newPage();
+	const requests: string[] = [];
+	page.on("request", (request) => {
+		const url = new URL(request.url());
+		if (url.origin === base(name)) {
+			requests.push(url.pathname + url.search);
+		}
+	});
+	await page.goto(base(name) + path, { waitUntil: "networkidle" });
+	return { page, requests };
+}
+
+/** Hovers a link as a person does, and waits until its prefetch settles. */
+async function hover(page: Page, href: string): Promise<void> {
+	await page.hover(`a[href="${href}"]`);
+	await page.waitForLoadState("networkidle");
+	// Why a second wait: the prefetch starts after the hover intent delay, which `networkidle` can miss.
+	await page.waitForTimeout(150);
+	await page.waitForLoadState("networkidle");
+}
+
+/** Clicks a link with no hover first, so the router has no prefetch to reuse. */
+async function coldClick(page: Page, href: string): Promise<void> {
+	await page.evaluate((target) => {
+		document.querySelector<HTMLAnchorElement>(`a[href="${target}"]`)?.click();
+	}, href);
+}
+
+/** The requests that `action` makes. */
+async function requestsDuring(requests: string[], action: () => Promise<void>): Promise<string[]> {
+	const start = requests.length;
+	await action();
+	return requests.slice(start);
+}
+
+describe("site", () => {
+	it("a static page comes from the client build", async () => {
+		const response = await fetch(`${base("site")}/`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		await expect(response.text()).resolves.toMatch(/<h1>Home<\/h1>/u);
+	});
+
+	it("a partial prerender sends the shell, then fills the hole for the request", async () => {
+		const response = await fetch(`${base("site")}/pricing`, { headers: { "x-region": "eu" } });
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+
+		const html = await response.text();
+		const hole = html.search(/Prices for (?:<!-- -->)?eu/u);
+
+		// The shell comes first, with the fallback, then the hole.
+		expect(hole).toBeGreaterThan(html.indexOf("<h1>Pricing</h1>"));
+		expect(html).toContain("Loading prices");
+	});
+
+	it("a form works with no JavaScript", async () => {
+		const invalid = await fetch(`${base("site")}/contact`, {
+			method: "POST",
+			body: new URLSearchParams({ email: "nobody" }),
+		});
+
+		expect(invalid.status).toBe(200);
+		await expect(invalid.text()).resolves.toMatch(/Enter an email address/u);
+
+		const valid = await fetch(`${base("site")}/contact`, {
+			method: "POST",
+			body: new URLSearchParams({ email: "a@example.com" }),
+			redirect: "manual",
+		});
+
+		expect(valid.status).toBe(303);
+		expect(valid.headers.get("location")).toBe("/thanks");
+	});
+
+	it("a prefetched navigation makes no request", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await hover(page, "/about");
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+		});
+
+		expect(during).toStrictEqual([]);
+		expect(new URL(page.url()).pathname).toBe("/about");
+
+		await page.close();
+	});
+
+	it("a cold navigation to a partial prerender fetches its shell and its hole", async () => {
+		const { page, requests } = await openPage("site", "/");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("#region:text('Prices for')");
+		});
+
+		expect(during.toSorted()).toStrictEqual([
+			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing",
+			"/_ebi/s/pricing~40~2Fpricing.rsc",
+		]);
+
+		await page.close();
+	});
+
+	it("a form with JavaScript submits in place, then follows the redirect", async () => {
+		const { page, requests } = await openPage("site", "/contact");
+		await page.fill("input[name=email]", "nobody");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		await page.fill("input[name=email]", "a@example.com");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("h1:text('Thanks')");
+
+		expect(new URL(page.url()).pathname).toBe("/thanks");
+		// One document load: each submit went through the router.
+		expect(requests.filter((path) => path === "/contact")).toHaveLength(3);
+
+		await page.close();
+	});
+});
+
+describe("app", () => {
+	it("the document carries the page's query data", async () => {
+		const response = await fetch(`${base("app")}/endpoints`);
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
+	});
+
+	it("the first load makes no API request", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+
+		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a prefetched navigation to a client route makes no request", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		await hover(page, "/endpoints/ep_0003");
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/endpoints/ep_0003"]');
+			await page.waitForSelector("#endpoint:text('app-3.ngrok.app')");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("back after a navigation makes no request", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		await hover(page, "/endpoints/ep_0003");
+		await page.click('a[href="/endpoints/ep_0003"]');
+		await page.waitForSelector("#endpoint");
+		const during = await requestsDuring(requests, async () => {
+			await page.goBack();
+			await page.waitForSelector("h1:text('Endpoints')");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a cold navigation to a server route makes one request", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/usage");
+			await page.waitForSelector("#usage");
+		});
+
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+
+		await page.close();
+	});
+
+	it("a query past the server's budget resumes in the browser with no second request", async () => {
+		const { page, requests } = await openPage("app", "/slow");
+		await page.waitForSelector("#slow:text('late data')");
+
+		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+});
