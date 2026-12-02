@@ -17,6 +17,7 @@ import {
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	matchRoutes,
+	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
 	segmentFile,
@@ -204,8 +205,9 @@ async function renderSegment({
 		id: route.id,
 		key,
 		boundary,
+		data: loaderData,
 		element: (
-			<RouteData loaderData={loaderData} actionData={actionData}>
+			<RouteData id={route.id} loaderData={loaderData} actionData={actionData}>
 				{meta?.map((descriptor, index) => metaElement(descriptor, index))}
 				<Component params={params} loaderData={loaderData} actionData={actionData} />
 			</RouteData>
@@ -336,7 +338,9 @@ function redirectPayload(value: unknown): Response | null {
 	if (!(value instanceof Response) || location == null) {
 		return null;
 	}
-	const response = flightResponse({ segments: [], redirect: location });
+	// A `redirectDocument` response asks the client for a document load.
+	const reload = value.headers.has(RELOAD_DOCUMENT_HEADER);
+	const response = flightResponse({ segments: [], redirect: location, ...(reload && { reload }) });
 	for (const cookie of value.headers.getSetCookie()) {
 		response.headers.append("set-cookie", cookie);
 	}

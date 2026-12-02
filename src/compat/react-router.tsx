@@ -3,17 +3,22 @@
 // listeners, so a server component can render them with no client code.
 import type { ComponentProps, ReactNode } from "react";
 
-import { matchPath as matchPattern } from "../core/routes.js";
+import { matchPath as matchPattern, RELOAD_DOCUMENT_HEADER } from "../core/routes.js";
 import type { Params } from "../core/routes.js";
 
 export {
+	Navigate,
 	NavLink,
 	Outlet,
 	useActionData,
+	useFetcher,
 	useLoaderData,
 	useLocation,
+	useMatches,
 	useNavigate,
 	useNavigation,
+	useParams,
+	useRouteLoaderData,
 	useSearchParams,
 } from "../client/router.js";
 export {
@@ -21,6 +26,7 @@ export {
 	isRouteErrorResponse,
 	useRouteError,
 } from "../client/route-error.js";
+export type { UIMatch } from "../client/router.js";
 
 type To = string | { pathname?: string; search?: string; hash?: string };
 
@@ -99,6 +105,13 @@ export function redirect(to: string, init: number | ResponseInit = 302): Respons
 	return new Response(null, { status, headers: { location: to } });
 }
 
+/** A redirect that the client follows with a document load, not a client navigation. */
+export function redirectDocument(to: string, init: number | ResponseInit = 302): Response {
+	const response = redirect(to, init);
+	response.headers.set(RELOAD_DOCUMENT_HEADER, "true");
+	return response;
+}
+
 /** React Router's `data()` wraps a value with headers; ebi sends loader data as is. */
 export function data<T>(value: T): T {
 	return value;
@@ -121,23 +134,6 @@ export const Meta: () => null = Nothing;
 export const Links: () => null = Nothing;
 export const Scripts: () => null = Nothing;
 export const ScrollRestoration: () => null = Nothing;
-
-export type UIMatch = {
-	id: string;
-	handle?: unknown;
-	data?: unknown;
-	pathname: string;
-	params: Params;
-};
-
-export function useMatches(): UIMatch[] {
-	return [];
-}
-
-/** No route shares its loader data with others yet, so this returns `null`. */
-export function useRouteLoaderData(): unknown {
-	return null;
-}
 
 export function useBlocker(): { state: "unblocked"; proceed: undefined; reset: undefined } {
 	return { state: "unblocked", proceed: undefined, reset: undefined };
