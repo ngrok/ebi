@@ -89,16 +89,23 @@ async function Region() {
 
 ## Benchmarks
 
-`pnpm run bench` builds the app fixture and its React Router 8 twin (the same pages, with loaders and `prefetch="intent"`) and measures them in Chromium. Medians of 3 rounds, Chromium 157 on one Linux machine:
+`pnpm run bench` builds the app fixture and its React Router 8 twin (the same pages, with loaders and `prefetch="intent"`) and measures them in Chromium. Each round loads `/endpoints` as a document, reads its Core Web Vitals, and then clicks a link to `/endpoints/ep_0003`, once cold and once after a hover. Medians of 5 rounds, Chromium 157 on one Linux machine:
 
-| Profile | Variant        | JS (gzip) | Cold navigation | Prefetched navigation | Requests (prefetched) |
-| ------- | -------------- | --------: | --------------: | --------------------: | --------------------: |
-| Desktop | ebi            |   89.1 KB |           38 ms |                  4 ms |                     0 |
-| Desktop | React Router 8 |  109.6 KB |           47 ms |                 44 ms |                     1 |
-| Mobile  | ebi            |   89.1 KB |          188 ms |                 19 ms |                     0 |
-| Mobile  | React Router 8 |  109.6 KB |          220 ms |                210 ms |                     1 |
+| Profile | Variant        |   TTFB |    FCP |    LCP | CLS |   TBT |   INP | JS (gzip) | Cold navigation | Prefetched navigation | Requests (prefetched) |
+| ------- | -------------- | -----: | -----: | -----: | --: | ----: | ----: | --------: | --------------: | --------------------: | --------------------: |
+| Desktop | ebi            |   5 ms |  28 ms | 324 ms |   0 |  0 ms |  8 ms |   89.2 KB |           40 ms |                 16 ms |                     0 |
+| Desktop | React Router 8 |  57 ms |  84 ms |  84 ms |   0 |  0 ms | 16 ms |  109.6 KB |           48 ms |                 46 ms |                     1 |
+| Mobile  | ebi            | 152 ms | 228 ms | 228 ms |   0 | 61 ms | 40 ms |   89.2 KB |          200 ms |                 33 ms |                     0 |
+| Mobile  | React Router 8 | 152 ms | 248 ms | 248 ms |   0 | 43 ms | 56 ms |  109.6 KB |          235 ms |                217 ms |                     1 |
 
-How we measured: a navigation's time runs from the click to the first DOM change that shows the page's heading, read with `performance.now()` in the page. "Mobile" is a 150 ms round trip, 1.6 Mbps down, and a 4× slower CPU. The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the React Router JavaScript does not. CI runs the benchmark on each push and writes the tables to the job summary.
+How we measured:
+
+- **Core Web Vitals** come from `PerformanceObserver` in the page, as Chrome reports them: TTFB from the navigation entry, FCP, LCP up to the first input, CLS as the largest session window, and TBT as the time over 50 ms of each long task that ends after FCP. INP is the cold click's interaction, from the input to the next paint.
+- **A navigation's time** runs from the click event of a real mouse click to the first DOM change that shows the page's heading, read with `performance.now()` in the page.
+- **"Mobile"** is the Lighthouse mobile profile: a 412 × 823 viewport, a 150 ms round trip, 1.6 Mbps down, and a 4× slower CPU, applied in the browser.
+- The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the React Router JavaScript does not.
+
+CI runs the benchmark on each pull request, writes the tables to the job summary, and uploads the samples as the `bench` artifact. `pnpm run bench --check` fails when an ebi median is over its budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts).
 
 ## What is not done
 

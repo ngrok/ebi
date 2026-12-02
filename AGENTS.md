@@ -99,7 +99,7 @@ pnpm run typecheck
 pnpm run test           # vitest: unit tests and lint-rule tests
 pnpm run build          # tsdown into dist/
 pnpm run test:fixtures  # builds the site and app fixtures and checks them in Chromium; build first
-pnpm run bench          # app fixture against React Router 8: JS, navigation latency, requests; add --slow for mobile
+pnpm run bench          # app fixture against React Router 8: Core Web Vitals, JS, navigations; --slow for mobile, --check for budgets
 node dist/cli/cli.js routes test/fixtures/app/routes.ts --json  # the route manifest
 node dist/cli/cli.js explain EBI_ROUTE_NO_MODULE               # an error's cause and fix
 ```

@@ -1,10 +1,12 @@
-// Measures the app fixture against its React Router 8 twin in a real browser: JavaScript per page,
-// navigation latency cold and after a hover prefetch, and the requests that each navigation makes.
-// Run `pnpm run build` first.
+// Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
+// a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
+// requests that each navigation makes. Run `pnpm run build` first.
 //
-//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>]
+//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
 //
-// `--slow` emulates a mobile device: 150 ms round trip, 1.6 Mbps down, and a 4x slower CPU.
+// `--slow` emulates a mobile device as Lighthouse does: a 412 × 823 viewport, 150 ms round trip,
+// 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
+// `test/bench-budgets.ts`.
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
@@ -12,16 +14,22 @@ import { gzipSync } from "node:zlib";
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
+import { budgets } from "./bench-budgets.ts";
+import type { Metric } from "./bench-budgets.ts";
 import { buildFixture, serveFixture } from "./harness.ts";
+import { installVitals, readVitals } from "./vitals.ts";
+import type { Vitals } from "./vitals.ts";
 
 const { values } = parseArgs({
 	options: {
 		rounds: { type: "string", default: "5" },
 		slow: { type: "boolean", default: false },
 		json: { type: "string" },
+		check: { type: "boolean", default: false },
 	},
 });
 const rounds = Number(values.rounds);
+const profile = values.slow ? "mobile" : "desktop";
 
 type Variant = { name: string; fixture: string };
 const variants: Variant[] = [
@@ -29,7 +37,7 @@ const variants: Variant[] = [
 	{ name: "react-router 8", fixture: "app-rr8" },
 ];
 
-type Sample = {
+type Sample = Vitals & {
 	variant: string;
 	jsGzipBytes: number;
 	coldMs: number;
@@ -42,8 +50,13 @@ async function openPage(
 	browser: Browser,
 	url: string,
 ): Promise<{ page: Page; requests: string[]; scripts: Buffer[] }> {
-	const context = await browser.newContext({ viewport: { width: 1350, height: 900 } });
+	const context = await browser.newContext(
+		values.slow
+			? { viewport: { width: 412, height: 823 }, deviceScaleFactor: 1.75 }
+			: { viewport: { width: 1350, height: 900 } },
+	);
 	const page = await context.newPage();
+	await installVitals(page);
 	if (values.slow) {
 		const cdp = await context.newCDPSession(page);
 		await cdp.send("Network.emulateNetworkConditions", {
@@ -75,35 +88,46 @@ async function openPage(
 	return { page, requests, scripts };
 }
 
-/** Clicks a link and resolves with the time until the target's heading shows, from inside the page. */
+/**
+ * Clicks a link with a real mouse and resolves with the time from the click event until the target's
+ * heading is in the DOM, as the page's clock measures it.
+ */
 async function timeClick(page: Page, href: string, selector: string): Promise<number> {
-	return page.evaluate(
-		async ({ target, wanted }) =>
-			new Promise<number>((resolve) => {
-				const start = performance.now();
-				const observer = new MutationObserver(() => {
-					if (document.querySelector(wanted) != null) {
-						observer.disconnect();
-						resolve(performance.now() - start);
-					}
-				});
-				observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-				document.querySelector<HTMLAnchorElement>(`a[href="${target}"]`)?.click();
-			}),
-		{ target: href, wanted: selector },
-	);
+	await page.evaluate((wanted) => {
+		const done = new Promise<number>((resolve) => {
+			document.addEventListener(
+				"click",
+				(event) => {
+					const observer = new MutationObserver(() => {
+						if (document.querySelector(wanted) != null) {
+							observer.disconnect();
+							resolve(performance.now() - event.timeStamp);
+						}
+					});
+					observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+				},
+				{ capture: true, once: true },
+			);
+		});
+		Reflect.set(globalThis, "__ebiClick", done);
+	}, selector);
+	await page.click(`a[href="${href}"]`);
+	return page.evaluate(async () => Reflect.get(globalThis, "__ebiClick") as Promise<number>);
 }
 
 async function measure(browser: Browser, variant: Variant, url: string): Promise<Sample> {
 	const target = "/endpoints/ep_0003";
 	const done = "#endpoint";
-	// Cold: click with no hover, so nothing was prefetched.
+	// Cold: a document load, then a click with no hover, so nothing was prefetched.
 	const cold = await openPage(browser, `${url}/endpoints`);
 	const jsGzipBytes = cold.scripts.reduce((sum, body) => sum + gzipSync(body).length, 0);
+	const load = await readVitals(cold.page);
 	let start = cold.requests.length;
 	const coldMs = await timeClick(cold.page, target, done);
 	await cold.page.waitForLoadState("networkidle");
 	const coldRequests = cold.requests.length - start;
+	// The click was the page's first interaction, so its INP is that click's.
+	const { inpMs } = await readVitals(cold.page);
 	await cold.page.context().close();
 	// Prefetched: hover first, as a person does, and wait for the prefetch to settle.
 	const warm = await openPage(browser, `${url}/endpoints`);
@@ -116,6 +140,8 @@ async function measure(browser: Browser, variant: Variant, url: string): Promise
 	const prefetchedRequests = warm.requests.length - start;
 	await warm.page.context().close();
 	return {
+		...load,
+		inpMs,
 		variant: variant.name,
 		jsGzipBytes,
 		coldMs,
@@ -153,32 +179,74 @@ try {
 	}
 }
 
-const rows = variants.map((variant) => {
+type Row = Record<Metric, number> & { variant: string };
+const rows: Row[] = variants.map((variant) => {
 	const own = samples.filter((sample) => sample.variant === variant.name);
-	const pick = (key: keyof Omit<Sample, "variant">): number =>
+	const pick = (key: Exclude<keyof Sample, "variant">): number =>
 		median(own.map((sample) => sample[key]));
 	return {
 		variant: variant.name,
 		jsGzipKB: Math.round(pick("jsGzipBytes") / 102.4) / 10,
+		ttfbMs: Math.round(pick("ttfbMs")),
+		fcpMs: Math.round(pick("fcpMs")),
+		lcpMs: Math.round(pick("lcpMs")),
+		cls: Math.round(pick("cls") * 1000) / 1000,
+		tbtMs: Math.round(pick("tbtMs")),
+		inpMs: Math.round(pick("inpMs")),
 		coldMs: Math.round(pick("coldMs")),
 		coldRequests: pick("coldRequests"),
 		prefetchedMs: Math.round(pick("prefetchedMs")),
 		prefetchedRequests: pick("prefetchedRequests"),
 	};
 });
+
+const columns: { metric: Metric; label: string; unit: string }[] = [
+	{ metric: "ttfbMs", label: "TTFB", unit: " ms" },
+	{ metric: "fcpMs", label: "FCP", unit: " ms" },
+	{ metric: "lcpMs", label: "LCP", unit: " ms" },
+	{ metric: "cls", label: "CLS", unit: "" },
+	{ metric: "tbtMs", label: "TBT", unit: " ms" },
+	{ metric: "inpMs", label: "INP", unit: " ms" },
+	{ metric: "jsGzipKB", label: "JS (gzip)", unit: " KB" },
+	{ metric: "coldMs", label: "Cold nav", unit: " ms" },
+	{ metric: "coldRequests", label: "Requests", unit: "" },
+	{ metric: "prefetchedMs", label: "Prefetched nav", unit: " ms" },
+	{ metric: "prefetchedRequests", label: "Requests", unit: "" },
+];
+const budget = budgets[profile];
+const ebiRow = rows[0];
+const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
+function tableRow(cells: string[]): string {
+	return `| ${cells.join(" | ")} |`;
+}
 process.stdout.write(
 	[
-		`App fixture, ${values.slow ? "mobile (slow)" : "desktop"}, median of ${rounds} rounds`,
+		`### App fixture, ${values.slow ? "mobile (slow)" : "desktop"}, median of ${rounds} rounds`,
 		"",
-		"| Variant | JS (gzip) | Cold nav | Requests | Prefetched nav | Requests |",
-		"| --- | ---: | ---: | ---: | ---: | ---: |",
-		...rows.map(
-			(row) =>
-				`| ${row.variant} | ${row.jsGzipKB} KB | ${row.coldMs} ms | ${row.coldRequests} | ${row.prefetchedMs} ms | ${row.prefetchedRequests} |`,
+		"Document load of `/endpoints` (Core Web Vitals), then a click to `/endpoints/ep_0003`.",
+		"",
+		tableRow(["Variant", ...columns.map((column) => column.label)]),
+		tableRow(["---", ...columns.map(() => "---:")]),
+		...rows.map((row) =>
+			tableRow([row.variant, ...columns.map(({ metric, unit }) => `${row[metric]}${unit}`)]),
 		),
+		tableRow([
+			"ebi budget",
+			...columns.map(({ metric, unit }) => {
+				const mark = misses.some((miss) => miss.metric === metric) ? " ❌" : "";
+				return `${budget[metric]}${unit}${mark}`;
+			}),
+		]),
+		"",
+		misses.length === 0
+			? "ebi is within each budget."
+			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
 	].join("\n"),
 );
 if (values.json != null) {
-	writeFileSync(values.json, JSON.stringify({ slow: values.slow, rounds, rows, samples }, null, 2));
+	writeFileSync(values.json, JSON.stringify({ profile, rounds, rows, samples }, null, 2));
+}
+if (values.check && misses.length > 0) {
+	process.exitCode = 1;
 }
