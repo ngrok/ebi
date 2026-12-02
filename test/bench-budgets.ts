@@ -19,30 +19,32 @@ export type Metric =
 	| "prefetchedRequests";
 
 export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
+	// CI medians: TTFB 3, FCP 32, LCP 316, TBT 0, INP 16, cold 36, prefetched 17.
 	desktop: {
-		ttfbMs: 50,
-		fcpMs: 300,
+		ttfbMs: 25,
+		fcpMs: 100,
 		lcpMs: 400,
 		cls: 0.01,
-		tbtMs: 50,
-		inpMs: 100,
+		tbtMs: 30,
+		inpMs: 50,
 		jsGzipKB: 90,
-		coldMs: 100,
+		coldMs: 60,
 		coldRequests: 2,
-		prefetchedMs: 20,
+		prefetchedMs: 30,
 		prefetchedRequests: 0,
 	},
+	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
 	mobile: {
-		ttfbMs: 250,
-		fcpMs: 1500,
-		lcpMs: 2000,
+		ttfbMs: 200,
+		fcpMs: 300,
+		lcpMs: 350,
 		cls: 0.01,
-		tbtMs: 300,
-		inpMs: 300,
+		tbtMs: 80,
+		inpMs: 80,
 		jsGzipKB: 90,
-		coldMs: 400,
+		coldMs: 250,
 		coldRequests: 2,
-		prefetchedMs: 60,
+		prefetchedMs: 40,
 		prefetchedRequests: 0,
 	},
 };
