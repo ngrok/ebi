@@ -186,6 +186,29 @@ describe("app", () => {
 		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
 	});
 
+	it("a partial prerender shows its hole without React's 300 ms reveal hold", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			new MutationObserver((_records, observer) => {
+				const list = document.querySelector("ul");
+				if (list != null && list.closest("[hidden]") == null) {
+					Reflect.set(globalThis, "__shownAt", performance.now());
+					observer.disconnect();
+				}
+			}).observe(document, { childList: true, subtree: true });
+		});
+		await page.goto(`${base("app")}/endpoints`, { waitUntil: "networkidle" });
+		const { shownAt, paintedAt } = await page.evaluate(() => ({
+			shownAt: Reflect.get(globalThis, "__shownAt") as number,
+			paintedAt: performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? 0,
+		}));
+
+		// The hole's data takes 50 ms. React's hold would show it 300 ms or more after the shell's paint.
+		expect(shownAt - paintedAt).toBeLessThan(200);
+
+		await page.close();
+	});
+
 	it("the first load makes no API request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 
