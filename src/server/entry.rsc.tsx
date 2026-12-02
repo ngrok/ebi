@@ -390,11 +390,15 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	const html = await ssr();
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
 	let thrown: unknown;
+	let thrownAt: number | undefined;
 	try {
 		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
 			allReady: true,
-			onRenderError: (error) => {
-				thrown ??= error;
+			onRenderError: (error, depth) => {
+				if (thrown == null) {
+					thrown = error;
+					thrownAt = depth;
+				}
 			},
 		});
 		if (thrown == null) {
@@ -411,16 +415,17 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		// The error page itself failed: nothing is left to render it.
 		throw thrown;
 	}
-	// Why the leaf: a server component threw while it rendered, and the leaf's nearest boundary is the
-	// closest the server can tell. The page renders again with that boundary in place of the leaf.
+	// A component threw while it rendered. The server renderer has no error boundaries, so the page
+	// renders again with the error on the segment that threw, and its nearest boundary in its place.
 	const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
-	const leaf = payload.segments.at(-1);
-	if (leaf == null) {
+	const depth = thrownAt ?? payload.segments.length - 1;
+	const segment = payload.segments[depth];
+	if (segment == null) {
 		throw thrown;
 	}
 	return renderDocument({
 		...payload,
-		segments: [...payload.segments.slice(0, -1), { ...leaf, element: null, error }],
+		segments: payload.segments.with(depth, { ...segment, element: null, error }),
 		queries: null,
 	});
 }

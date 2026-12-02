@@ -31,3 +31,7 @@ export function DocsBoundary(): ReactNode {
 export function OwnBoundary(): ReactNode {
 	return <p id="own-error">{describe(useRouteError())}</p>;
 }
+
+export function ShakyBoundary(): ReactNode {
+	return <p id="shaky-error">{describe(useRouteError())}</p>;
+}

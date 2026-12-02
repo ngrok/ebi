@@ -148,6 +148,8 @@ export async function loader({ params }) {
 - With no `ErrorBoundary` on the page, ebi renders its own error page.
 - `redirect()` from a loader or an action, thrown or returned, redirects a document load and a client navigation.
 - The server renders the boundary and sends the status, so error pages work with no JavaScript.
+- A partially prerendered page sends its 200 with the shell, before its holes render. If a hole fails, the boundary renders in place, and the status stays 200.
+- Each page that shows a route error gets `<meta name="robots" content="noindex">`, so a search engine does not index it, also when its status is 200.
 
 The boundary of a root layout that renders `<html>` must render `<html>` too, because it renders in place of the layout.
 

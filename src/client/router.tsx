@@ -430,6 +430,13 @@ function SegmentAt({ depth }: { depth: number }): ReactNode {
 	);
 }
 
+/**
+ * The frame of each segment in a component stack. Why: the server renderer has no error boundaries, so
+ * the server counts these frames in an error's component stack to find the segment that threw. React
+ * writes a frame with the function's own name, so a minified name still matches.
+ */
+export const SEGMENT_FRAME = `at ${SegmentAt.name} (`;
+
 /** Renders the child segment of the current layout. */
 export function Outlet(): ReactNode {
 	return <SegmentAt depth={useContext(OutletContext).depth} />;

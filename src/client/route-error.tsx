@@ -60,6 +60,20 @@ function fromThrown(error: unknown): unknown {
 	return decoded == null ? error : toRouteError(decoded);
 }
 
+/**
+ * Gives a route error to the boundary under it. Why the robots tag: an error page must not reach a
+ * search index, even when its status went out as 200 before a streamed hole failed. React moves the
+ * tag into the document head.
+ */
+function WithRouteError({ value, children }: { value: unknown; children: ReactNode }): ReactNode {
+	return (
+		<RouteErrorContext value={value}>
+			<meta name="robots" content="noindex" />
+			{children}
+		</RouteErrorContext>
+	);
+}
+
 /** Where a payload's route error renders: the error, and the depth of the nearest boundary (-1: none). */
 export type ErrorPlan = { error: RouteErrorValue; depth: number };
 
@@ -84,9 +98,9 @@ export function RenderBoundary({
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 	const Boundary = boundary as ComponentType;
 	return (
-		<RouteErrorContext value={toRouteError(error)}>
+		<WithRouteError value={toRouteError(error)}>
 			<Boundary />
-		</RouteErrorContext>
+		</WithRouteError>
 	);
 }
 
@@ -124,9 +138,9 @@ export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> 
 		}
 		const Fallback = this.props.fallback ?? DefaultErrorPage;
 		return (
-			<RouteErrorContext value={error.value}>
+			<WithRouteError value={error.value}>
 				<Fallback />
-			</RouteErrorContext>
+			</WithRouteError>
 		);
 	}
 }
@@ -157,8 +171,8 @@ export function DefaultErrorPage(): ReactNode {
 /** Renders the default error page for a route error of the payload. */
 export function RenderDefault({ error }: { error: RouteErrorValue }): ReactNode {
 	return (
-		<RouteErrorContext value={toRouteError(error)}>
+		<WithRouteError value={toRouteError(error)}>
 			<DefaultErrorPage />
-		</RouteErrorContext>
+		</WithRouteError>
 	);
 }

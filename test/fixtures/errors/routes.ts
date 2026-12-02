@@ -11,6 +11,9 @@ export default [
 			route("old", "/docs/old", { server: () => import("./app/old.tsx") }),
 			route("client", "/docs/client", { client: () => import("./app/client.tsx") }),
 		]),
+		layout("shaky", { server: () => import("./app/shaky.tsx") }, [
+			route("shaky-page", "/shaky", { server: () => import("./app/shaky-page.tsx") }),
+		]),
 		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
 			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),
 		]),

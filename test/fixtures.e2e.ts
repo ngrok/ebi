@@ -276,6 +276,13 @@ describe("errors", () => {
 		};
 	}
 
+	it("a page with no error has no robots tag", async () => {
+		const { status, html } = await load("/docs");
+
+		expect(status).toBe(200);
+		expect(html).not.toContain('name="robots"');
+	});
+
 	it("a loader's notFound() sends a 404 with the nearest boundary", async () => {
 		const { status, html } = await load("/docs/missing");
 
@@ -283,6 +290,7 @@ describe("errors", () => {
 		expect(html).toMatch(/id="docs-error">404 Not Found/u);
 		// The root layout stays; the docs boundary renders in place of the docs layout.
 		expect(html).toContain("<nav>");
+		expect(html).toMatch(/<head>.*<meta name="robots" content="noindex"\/>.*<\/head>/u);
 	});
 
 	it("a loader error sends a 500 and hides its message in production", async () => {
@@ -308,11 +316,30 @@ describe("errors", () => {
 		expect(html).toMatch(/id="docs-error">404 Not Found/u);
 	});
 
+	it("a layout component's error renders the layout's boundary, not the page's", async () => {
+		const { status, html } = await load("/shaky");
+
+		expect(status).toBe(500);
+		expect(html).toMatch(/id="shaky-error">/u);
+		expect(html).not.toMatch(/id="own-error"/u);
+	});
+
+	it("a client navigation to a failing layout renders the layout's boundary", async () => {
+		const { page } = await openPage("errors", "/docs");
+		await coldClick(page, "/shaky");
+		await page.waitForSelector("#shaky-error");
+
+		await expect(page.locator("#own-error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
 	it("a URL with no route sends a 404 with the root boundary", async () => {
 		const { status, html } = await load("/nope");
 
 		expect(status).toBe(404);
 		expect(html).toMatch(/id="root-error">404 Not Found/u);
+		expect(html).toContain('<meta name="robots" content="noindex"/>');
 	});
 
 	it("a redirect from a page or a layout loader redirects the document", async () => {

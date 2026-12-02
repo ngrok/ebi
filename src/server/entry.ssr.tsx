@@ -7,7 +7,7 @@ import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 import { injectRSCPayload } from "rsc-html-stream/server";
 
-import { CLIENT_RENDER_DIGEST, Router } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { decodeErrorDigest } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
 
@@ -58,26 +58,36 @@ function holdOpen(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array
 	);
 }
 
+/** The depth of the deepest segment in a component stack, or `undefined` when it has none. */
+function segmentDepth(componentStack: string | null | undefined): number | undefined {
+	const count =
+		componentStack?.split("\n").filter((line) => line.includes(SEGMENT_FRAME)).length ?? 0;
+	return count === 0 ? undefined : count - 1;
+}
+
 /**
  * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw, other
- * than the planned client-render handoff.
+ * than the planned client-render handoff, with the depth of the segment that threw it.
  */
 export async function renderHtml(
 	flight: ReadableStream<Uint8Array>,
 	{
 		allReady = false,
 		onRenderError,
-	}: { allReady?: boolean; onRenderError?: (error: unknown) => void } = {},
+	}: {
+		allReady?: boolean;
+		onRenderError?: (error: unknown, depth: number | undefined) => void;
+	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
 	const html = await renderToReadableStream(root(forHtml), {
 		bootstrapScriptContent: bootstrapScriptContent(),
 		// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
-		onError(error) {
+		onError(error, info) {
 			const digest = onError(error);
 			if (digest !== CLIENT_RENDER_DIGEST) {
-				onRenderError?.(error);
+				onRenderError?.(error, segmentDepth(info.componentStack));
 			}
 			return digest;
 		},
