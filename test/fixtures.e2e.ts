@@ -93,6 +93,13 @@ describe("site", () => {
 		await expect(response.text()).resolves.toMatch(/<h1>Home<\/h1>/u);
 	});
 
+	it("a prerender reads the values in the app's .env files", async () => {
+		const response = await fetch(`${base("site")}/thanks`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
+	});
+
 	it("a partial prerender sends the shell, then fills the hole for the request", async () => {
 		const response = await fetch(`${base("site")}/pricing`, { headers: { "x-region": "eu" } });
 
