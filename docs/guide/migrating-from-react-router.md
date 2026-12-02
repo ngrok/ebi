@@ -1,0 +1,42 @@
+# Migrating from React Router 8
+
+ebi keeps the React Router route-module shape: a default component, `loader`, `action`, and `meta`. Most route files move with no edit. The router entry points and `routes.ts` change.
+
+## What maps one to one
+
+| React Router 8                                                                                                | ebi                                                            |
+| ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `route("/path", "./file.tsx")`                                                                                | `route("id", "/path", { server: () => import("./file") })`     |
+| `layout("./file.tsx", [...])`                                                                                 | `layout("id", { server: () => import("./file") }, [...])`      |
+| `index("./file.tsx")`                                                                                         | `route("id", "/parent", { ... })`, with the parent's full path |
+| `prefix("/p", [...])`                                                                                         | Write the full path in each child route                        |
+| `loader`, `action`, `meta`                                                                                    | The same exports, on a server route                            |
+| `handle.prefetch` (our `@pkg/query-prefetch` contract)                                                        | `prefetch` on the route                                        |
+| `<Outlet />`                                                                                                  | `Outlet` from `@ngrok/ebi/client`                              |
+| `useLoaderData`, `useActionData`, `useNavigation`, `useNavigate`, `useLocation`, `useSearchParams`, `NavLink` | The same names from `@ngrok/ebi/client`                        |
+| `redirect`                                                                                                    | `redirect` from `@ngrok/ebi/server`                            |
+| `<Link prefetch="intent">`                                                                                    | A plain `<a href>`: every link prefetches on intent            |
+| `<Form method="post">`                                                                                        | A plain `<form method="post">`                                 |
+
+## The compat module
+
+The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, or the hooks above builds with no edit. So you can move one app at a time while shared packages still serve React Router apps.
+
+These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, `useMatches`, `useRouteLoaderData`, `useRouteError`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself.
+
+## Step by step
+
+1. Install ebi and replace `@react-router/dev`'s plugin with `ebi({ routes: "./app/routes.ts" })` in `vite.config.ts`. Delete `react-router.config.ts`.
+2. Rewrite `app/routes.ts` with `layout` and `route`. Give each route an id. Choose `server` for a route with a `loader` or an `action`, and `client` for a route that loads its data with TanStack Query.
+3. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`.
+4. Move each `handle.prefetch` to the route's `prefetch`. Remove the `IntentPrefetchListener`: the router prefetches on intent.
+5. Mark the interactive components of server routes with `"use client"`.
+6. Run `ebi routes` to check the table, then `vite build`. Each error has a code: run `ebi explain <code>` for its fix.
+7. Serve with app-server and `ebiAdapter()`, as in [Deployment](./deployment.md).
+
+## What changes in behavior
+
+- A server route sends no route code to the browser. A component that uses state or effects must be in a `"use client"` module.
+- `clientLoader` and `clientAction` do not exist. A client route loads data with TanStack Query.
+- A prefetched navigation makes no request. React Router makes one for each navigation.
+- Error boundaries and not-found pages are not done yet. A URL with no route fails with `EBI_NOT_FOUND`.

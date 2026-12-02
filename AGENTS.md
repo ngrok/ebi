@@ -27,7 +27,7 @@ Read the files for your task before the first edit. Work is incomplete until you
 - **`src/server` (rsc and ssr entries, the prerender):** apply [stream, don't buffer](./docs/principles/stream-dont-buffer.md). Also run `pnpm run build` and `pnpm run test:fixtures`.
 - **`src/vite`:** apply [stay close to Vite](./docs/principles/stay-close-to-vite.md) and [one pipeline for development and production](./docs/principles/one-pipeline.md).
 - **An error:** add its code, cause, and fix to `src/core/errors.ts`. Throw `EbiError`. A code never changes its meaning. Apply [agent first](./docs/principles/agent-first.md).
-- **An export, an option, or a default:** update the README section that documents it. Apply [experience first](./docs/principles/experience-first.md).
+- **An export, an option, or a default:** update the README section and the [guide](./docs/guide/README.md) page that document it. `test/docs.test.ts` fails when a doc imports a name that the package does not export, or names a code that the catalog does not have. Apply [experience first](./docs/principles/experience-first.md).
 - **A custom lint rule:** `scripts/oxlint-rules/`, one file for each rule, with tests in `scripts/oxlint-plugin-ebi.test.ts`.
 - **A performance change or claim:** apply [explain the number](./docs/principles/explain-the-number.md) and [redesign before you cache](./docs/principles/redesign-before-you-cache.md). Run `pnpm run bench`, with and without `--slow`.
 - **Comments, JSDoc, changesets, commits, PR descriptions, and repo markdown:** load the [`simplified-technical-english`](./.claude/skills/simplified-technical-english/SKILL.md) skill.

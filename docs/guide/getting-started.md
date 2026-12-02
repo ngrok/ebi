@@ -1,0 +1,83 @@
+# Getting started
+
+## Install
+
+ebi needs Node.js 26 and Vite 8.
+
+```sh
+pnpm add -E @ngrok/ebi @vitejs/plugin-rsc react react-dom vite
+pnpm add -E @tanstack/react-query # only for client routes with queries
+```
+
+## Configure Vite
+
+```ts
+// vite.config.ts
+import { ebi } from "@ngrok/ebi/vite";
+import { defineConfig } from "vite";
+
+export default defineConfig({ plugins: [ebi({ routes: "./app/routes.ts" })] });
+```
+
+`ebi()` adds plugin-rsc, so do not add it again. `outDir` is `build` unless you set it.
+
+## Declare the routes
+
+`app/routes.ts` is the route table. Each entry is a `layout` or a `route`.
+
+```ts
+// app/routes.ts
+import { layout, route } from "@ngrok/ebi";
+
+export default [
+	layout("root", { server: () => import("./root") }, [
+		route("home", "/", { server: () => import("./home"), prerender: true }),
+	]),
+];
+```
+
+## Write the root layout and the first page
+
+The root layout renders the whole document. `Outlet` is where the child route goes.
+
+```tsx
+// app/root.tsx
+import { Outlet } from "@ngrok/ebi/client";
+
+export default function Root() {
+	return (
+		<html lang="en">
+			<head>
+				<meta charSet="utf-8" />
+				<title>My app</title>
+			</head>
+			<body>
+				<Outlet />
+			</body>
+		</html>
+	);
+}
+```
+
+```tsx
+// app/home.tsx
+export default function Home() {
+	return <h1>Hello from ebi</h1>;
+}
+```
+
+`home` is a server route. Its code stays on the server, and the browser gets only the HTML and the RSC payload.
+
+## Run it
+
+```sh
+pnpm exec vite dev     # development
+pnpm exec vite build   # production build into build/
+```
+
+To add the next page, run `pnpm exec ebi add route about /about`. It adds the route to `routes.ts` and writes `app/about.tsx`.
+
+## Next
+
+- [Routing](./routing.md): server routes, client routes, and layouts.
+- [Deployment](./deployment.md): serve the build.

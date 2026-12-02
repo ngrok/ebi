@@ -8,6 +8,8 @@ A React Server Components framework on [Vite](https://vite.dev) for marketing si
 - **Loaders and actions:** a server route has a `loader` and an `action`. A form works with no JavaScript, and with JavaScript it submits in place.
 - **Near-zero client JavaScript:** a server route sends no route code to the browser. A client route sends only its own code.
 
+**[Read the guide](./docs/guide/README.md)**: getting started, routing, data and TanStack Query, actions and forms, deployment, migrating from React Router 8, and the tools for agents.
+
 > Status: `0.x`, a prototype. The API can change in each minor release. See [What is not done](#what-is-not-done).
 
 ## Install
