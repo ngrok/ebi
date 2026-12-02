@@ -181,8 +181,8 @@ jobs:
         env:
           NODE_ENV: production
         run: |
-          pnpm run bench -- --rounds 5 >> "$GITHUB_STEP_SUMMARY"
-          pnpm run bench -- --rounds 5 --slow >> "$GITHUB_STEP_SUMMARY"
+          pnpm run bench --rounds 5 >> "$GITHUB_STEP_SUMMARY"
+          pnpm run bench --rounds 5 --slow >> "$GITHUB_STEP_SUMMARY"
 
   vibe-check:
     name: vibe-check
