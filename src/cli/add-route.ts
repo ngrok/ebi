@@ -16,10 +16,28 @@ function stringArgument(call: ESTree.CallExpression, index: number): string | un
 		: undefined;
 }
 
+function isNodeOf<Type extends ESTree.Node["type"]>(
+	value: unknown,
+	type: Type,
+): value is Extract<ESTree.Node, { type: Type }> {
+	return typeof value === "object" && value != null && "type" in value && value.type === type;
+}
+
+/** The array literal of an expression, through `as const` and `satisfies`, or `undefined`. */
+function arrayOf(expression: unknown): ESTree.ArrayExpression | undefined {
+	let inner = expression;
+	while (typeof inner === "object" && inner != null && "expression" in inner) {
+		inner = inner.expression;
+	}
+	return isNodeOf(inner, "ArrayExpression") ? inner : undefined;
+}
+
 /** The array that holds the new route: the children of `parent`, the first layout, or the default export. */
 function targetArray(program: ESTree.Program, parent: string | undefined): ESTree.ArrayExpression {
 	const layouts: ESTree.ArrayExpression[] = [];
-	let exported: ESTree.ArrayExpression | undefined;
+	// Why the names: a typed routes file declares `const routes = [...] as const` and exports the name.
+	const arrays = new Map<string, ESTree.ArrayExpression | undefined>();
+	let exported: unknown;
 	new Visitor({
 		CallExpression(call) {
 			const children = call.arguments[2];
@@ -32,22 +50,19 @@ function targetArray(program: ESTree.Program, parent: string | undefined): ESTre
 				layouts.push(children);
 			}
 		},
-		ExportDefaultDeclaration(declaration) {
-			let inner: unknown = declaration.declaration;
-			while (typeof inner === "object" && inner != null && "expression" in inner) {
-				inner = inner.expression;
-			}
-			if (
-				typeof inner === "object" &&
-				inner != null &&
-				"type" in inner &&
-				inner.type === "ArrayExpression"
-			) {
-				exported = inner as ESTree.ArrayExpression; // oxlint-disable-line typescript/no-unsafe-type-assertion -- the `type` check above narrows it
+		VariableDeclarator(declarator) {
+			if (declarator.id.type === "Identifier") {
+				arrays.set(declarator.id.name, arrayOf(declarator.init));
 			}
 		},
+		ExportDefaultDeclaration(declaration) {
+			exported = declaration.declaration;
+		},
 	}).visit(program);
-	const target = layouts[0] ?? (parent == null ? exported : undefined);
+	const exportedArray = isNodeOf(exported, "Identifier")
+		? arrays.get(exported.name)
+		: arrayOf(exported);
+	const target = layouts[0] ?? (parent == null ? exportedArray : undefined);
 	if (target == null) {
 		throw new EbiError({
 			code: "EBI_CLI_NO_LAYOUT",

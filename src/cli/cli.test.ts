@@ -156,6 +156,24 @@ describe("ebi add route", () => {
 		expect(readFileSync(path.join(directory, "app/b.tsx"), "utf8")).not.toContain("loader");
 	});
 
+	it("adds a route to a typed routes file that exports a name, with no layout", async () => {
+		const { file } = routesFixture(`const routes = [
+	route("home", "/", { server: () => import("./app/home.tsx") }),
+] as const;
+export default routes;
+`);
+		const { code } = await run(["add", "route", "about", "/about", "--routes", file]);
+
+		expect(code).toBe(0);
+
+		const manifest = await run(["routes", file, "--json"]);
+
+		expect((JSON.parse(manifest.out) as { id: string }[]).map((item) => item.id)).toStrictEqual([
+			"home",
+			"about",
+		]);
+	});
+
 	it("refuses a duplicate id and leaves routes.ts as it was", async () => {
 		const { file } = routesFixture(
 			`export default [route("home", "/", { server: () => import("./home.tsx") })];\n`,
