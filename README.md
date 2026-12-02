@@ -85,6 +85,9 @@ async function Region() {
 
 - `ebi routes [file] [--json]` prints the route manifest.
 - `ebi explain <code> [--json]` prints the cause and the fix of an error. Each framework error is an `EbiError` with a stable `code` and a `fix`.
+- `ebi match <url> [--json]` prints the segments that render a URL, with their cache keys and params.
+- `ebi add route <id> <path> [--client] [--parent <layout>] [--module <file>]` adds a route to `routes.ts` and writes its module. The edit keeps the file's comments and format. A server route is the default.
+- Each command reads `app/routes.ts`. Pass `--routes <file>` for another file.
 - [AGENTS.md](./AGENTS.md) is the guide for agents that work on this repo.
 
 ## Benchmarks

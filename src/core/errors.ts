@@ -47,6 +47,18 @@ export const errors = {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",
 	},
+	EBI_CLI_NO_LAYOUT: {
+		cause: "`ebi add route` found no place in `routes.ts` for the new route.",
+		fix: "Pass `--parent <id>` with the id of a layout in `routes.ts`, or make the file `export default [...]`. `ebi routes` lists each layout.",
+	},
+	EBI_CLI_ROUTES_PARSE: {
+		cause: "`ebi add route` could not parse `routes.ts`.",
+		fix: "Fix the syntax error in `routes.ts`, then run the command again.",
+	},
+	EBI_CLI_MODULE_EXISTS: {
+		cause: "`ebi add route` would overwrite a file that exists.",
+		fix: "Pass `--module <path>` with a new file, or choose another route id.",
+	},
 } as const satisfies Record<string, { cause: string; fix: string }>;
 
 export type ErrorCode = keyof typeof errors;
