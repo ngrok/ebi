@@ -149,7 +149,7 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 					fs.mkdirSync(path.dirname(preloadFile), { recursive: true });
 					fs.writeFileSync(preloadFile, JSON.stringify(preloads));
 					builder.config.logger.info(
-						`[ebi] chunk preloads: ${Object.keys(preloads).join(", ") || "none"}`,
+						`[ebi] chunk preloads: ${Object.keys(preloads.routes).join(", ") || "none"}`,
 					);
 					builder.config.logger.info(`[ebi] ppr shells: ${Object.keys(ppr).join(", ") || "none"}`);
 				},

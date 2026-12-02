@@ -30,6 +30,7 @@ import type {
 	NavPayload,
 	Params,
 	Payload,
+	PreloadMap,
 	QueryEntry,
 	QueryOptionsLike,
 	RouteDef,
@@ -202,7 +203,7 @@ async function track(
 // ---------- chunk preload ----------
 
 /** Route id to the client chunks that its segments import. The build writes it; dev has none. */
-let preloads: Record<string, readonly string[] | undefined> = {};
+let preloads: PreloadMap = { chunks: [], routes: {} };
 const preloaded = new Set<string>();
 
 // Why after `load`: the map serves later navigations, so it must not compete with the first page.
@@ -227,8 +228,9 @@ if (isBrowser && import.meta.env.PROD) {
 /** Starts the client chunks of each segment, so they load beside the segment fetch, not after it. */
 function preloadChunks(matches: readonly Match[]): void {
 	for (const match of matches) {
-		for (const href of preloads[match.route.id] ?? []) {
-			if (!preloaded.has(href)) {
+		for (const index of preloads.routes[match.route.id] ?? []) {
+			const href = preloads.chunks[index];
+			if (href != null && !preloaded.has(href)) {
 				preloaded.add(href);
 				const link = document.createElement("link");
 				link.rel = "modulepreload";

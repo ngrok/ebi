@@ -33,12 +33,33 @@ describe("segmentPreloads", () => {
 			},
 		);
 
-		expect(preloads).toStrictEqual({ about: ["/assets/chart.js", "/assets/d3.js"] });
+		expect(preloads).toStrictEqual({
+			chunks: ["/assets/chart.js", "/assets/d3.js"],
+			routes: { about: [0, 1] },
+		});
 	});
 
 	it("keeps a chunk that only a client reference needs", () => {
 		expect(
 			segmentPreloads([{ routeId: "about", data: payload('1:I["aa11",[],"Clock",1]\n') }], assets),
-		).toStrictEqual({ about: ["/assets/clock.js"] });
+		).toStrictEqual({ chunks: ["/assets/clock.js"], routes: { about: [0] } });
+	});
+
+	it("writes a chunk that several routes share once", () => {
+		const row = payload('1:I["bb22",[],"Chart",1]\n');
+		const extra = payload('1:I["aa11",[],"Clock",1]\n2:I["bb22",[],"Chart",1]\n');
+
+		expect(
+			segmentPreloads(
+				[
+					{ routeId: "a", data: row },
+					{ routeId: "b", data: extra },
+				],
+				assets,
+			),
+		).toStrictEqual({
+			chunks: ["/assets/chart.js", "/assets/d3.js", "/assets/clock.js"],
+			routes: { a: [0, 1], b: [2, 0, 1] },
+		});
 	});
 });
