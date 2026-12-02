@@ -11,6 +11,7 @@ import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
+import { dropRouteImports } from "./route-imports.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
 setErrorCatalog(errors);
@@ -141,14 +142,6 @@ function appImporter(
 }
 /** The window event that the routes module sends in development after the routes file changes. */
 const ROUTES_EVENT = "ebi:routes";
-
-/**
- * Why a text rewrite of the routes file: in each build, the route modules of the other side must not
- * reach the bundle. The rsc build keeps `server` imports and drops `client` imports; the ssr and
- * client builds do the opposite. `true` keeps the fact that the route has that module.
- */
-const CLIENT_IMPORT = /client:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
-const SERVER_IMPORT = /server:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
 
 /** The server environments and their entries, which the dev server loads before the first request. */
 const serverEntries = [
@@ -371,9 +364,10 @@ export function ebi({
 				if (id !== routesFile) {
 					return null;
 				}
-				return this.environment.name === "rsc"
-					? code.replaceAll(CLIENT_IMPORT, "client: true")
-					: code.replaceAll(SERVER_IMPORT, "server: true");
+				return dropRouteImports(code, {
+					drop: this.environment.name === "rsc" ? "client" : "server",
+					filename: id,
+				});
 			},
 			renderChunk(code, chunk) {
 				if (!code.includes(PPR)) {

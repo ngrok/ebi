@@ -103,6 +103,8 @@
     "eslint/capitalized-comments": "off", // a comment can start with a code name, such as `fetch`
     "import/exports-last": "off", // each export stays next to the code that it exports
     "import/group-exports": "off",
+    // Why: oxfmt writes the case of each number literal, and it lowercases hex digits; the two tools must not disagree.
+    "unicorn/number-literal-case": "off",
     "unicorn/numeric-separators-style": "off", // `1_000` groups a four-digit number on purpose
     "eslint/no-undefined": "off", // the code passes `undefined` to say "no value", as in Hono's `header(name, undefined)`
     "unicorn/no-null": "off", // Web APIs take `null`, as in `new Response(null)`
