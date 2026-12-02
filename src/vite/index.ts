@@ -5,7 +5,10 @@ import { pathToFileURL } from "node:url";
 import rsc from "@vitejs/plugin-rsc";
 import type { Plugin } from "vite";
 
+import { PRELOAD_FILE } from "../core/routes.js";
 import type { build } from "../server/entry.rsc.js";
+import { segmentPreloads } from "./preload.js";
+import type { AssetsManifest } from "./preload.js";
 
 /**
  * The file of one of the package's modules. Why the extension check: the tests run this file from
@@ -130,6 +133,24 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						builder.config.logger.info(`[ebi] ${file.log}`);
 					}
 					fs.writeFileSync(sidecar, `export default ${JSON.stringify(ppr)}\n`);
+					// oxlint-disable-next-line typescript/no-unsafe-assignment -- plugin-rsc writes this file; `AssetsManifest` names the fields read.
+					const assets: { default: AssetsManifest } = await import(
+						pathToFileURL(path.join(root, "server", "__vite_rsc_assets_manifest.js")).href
+					);
+					const preloads = segmentPreloads(
+						files.flatMap((file) =>
+							file.routeId == null || typeof file.data === "string"
+								? []
+								: [{ routeId: file.routeId, data: file.data }],
+						),
+						assets.default,
+					);
+					const preloadFile = path.join(root, "client", PRELOAD_FILE);
+					fs.mkdirSync(path.dirname(preloadFile), { recursive: true });
+					fs.writeFileSync(preloadFile, JSON.stringify(preloads));
+					builder.config.logger.info(
+						`[ebi] chunk preloads: ${Object.keys(preloads).join(", ") || "none"}`,
+					);
 					builder.config.logger.info(`[ebi] ppr shells: ${Object.keys(ppr).join(", ") || "none"}`);
 				},
 			},

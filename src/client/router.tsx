@@ -18,7 +18,13 @@ import routes from "virtual:ebi/routes";
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
-import { matchRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import {
+	matchRoutes,
+	PRELOAD_FILE,
+	SEGMENT_PARTIAL,
+	segmentFile,
+	walkRoutes,
+} from "../core/routes.js";
 import type {
 	Match,
 	NavPayload,
@@ -193,6 +199,46 @@ async function track(
 	return settled;
 }
 
+// ---------- chunk preload ----------
+
+/** Route id to the client chunks that its segments import. The build writes it; dev has none. */
+let preloads: Record<string, readonly string[] | undefined> = {};
+const preloaded = new Set<string>();
+
+// Why after `load`: the map serves later navigations, so it must not compete with the first page.
+if (isBrowser && import.meta.env.PROD) {
+	const fetchPreloads = async (): Promise<void> => {
+		const response = await fetch(PRELOAD_FILE, { priority: "low" });
+		if (response.ok) {
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build writes this file from `segmentPreloads`.
+			preloads = (await response.json()) as typeof preloads;
+		}
+	};
+	const start = (): void => {
+		fetchPreloads().catch(ignore);
+	};
+	if (document.readyState === "complete") {
+		start();
+	} else {
+		addEventListener("load", start, { once: true });
+	}
+}
+
+/** Starts the client chunks of each segment, so they load beside the segment fetch, not after it. */
+function preloadChunks(matches: readonly Match[]): void {
+	for (const match of matches) {
+		for (const href of preloads[match.route.id] ?? []) {
+			if (!preloaded.has(href)) {
+				preloaded.add(href);
+				const link = document.createElement("link");
+				link.rel = "modulepreload";
+				link.href = href;
+				document.head.append(link);
+			}
+		}
+	}
+}
+
 /** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
 async function load(path: string): Promise<string | undefined> {
 	const matches = matchRoutes(routes, path);
@@ -223,6 +269,9 @@ async function load(path: string): Promise<string | undefined> {
 	}
 	if (dynamicKeys.length > 0) {
 		fetches.push(track(dynamicKeys, fetchDynamic(path, dynamicKeys)));
+	}
+	if (fetches.length > 0) {
+		preloadChunks(matches);
 	}
 	await Promise.all(modules);
 	const redirects = await Promise.all(fetches);

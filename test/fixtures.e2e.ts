@@ -139,6 +139,28 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a cold navigation loads the page's client chunks beside its segment, not after it", async () => {
+		const { page, requests } = await openPage("site", "/");
+		let beforeSegment: string[] = [];
+		// Hold the segment, and read which requests started while it was still on the way.
+		await page.route("**/_ebi/s/about*", async (route) => {
+			await page.waitForTimeout(300);
+			beforeSegment = [...requests];
+			await route.continue();
+		});
+		const start = requests.length;
+		await coldClick(page, "/about");
+		await page.waitForSelector("#clock");
+
+		const chunks = (list: string[]): string[] =>
+			list.slice(start).filter((path) => path.startsWith("/assets/") && path.endsWith(".js"));
+
+		expect(chunks(requests).length).toBeGreaterThan(0);
+		expect(chunks(beforeSegment)).toStrictEqual(chunks(requests));
+
+		await page.close();
+	});
+
 	it("a cold navigation to a partial prerender fetches its shell and its hole", async () => {
 		const { page, requests } = await openPage("site", "/");
 		const during = await requestsDuring(requests, async () => {

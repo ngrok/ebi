@@ -244,6 +244,9 @@ export const SEGMENT_FULL = 70;
 /** The first byte of a segment file whose holes are still open (`P`): the client fetches them on use. */
 export const SEGMENT_PARTIAL = 80;
 
+/** The URL of the map from route id to the client chunks that its segments import. */
+export const PRELOAD_FILE = "/_ebi/preload.json";
+
 /** The URL of a prerendered segment payload. */
 export function segmentFile(key: string): string {
 	return `/_ebi/s/${encodeURIComponent(key).replaceAll("%", "~")}.rsc`;
