@@ -129,6 +129,15 @@ async function Region() {
 - `ebi match <url> [--json]` prints the segments that render a URL, with their cache keys and params.
 - `ebi add route <id> <path> [--client] [--parent <layout>] [--module <file>]` adds a route to `routes.ts` and writes its module. The edit keeps the file's comments and format. A server route is the default.
 - Each command reads `app/routes.ts`. Pass `--routes <file>` for another file.
+- `ebi mcp` serves the same commands as [MCP](https://modelcontextprotocol.io) tools on stdio: `routes`, `match`, `explain`, `errors`, `add_route`, and `build`. `build` runs `vite build` and returns each `EBI_` code in the output with its fix, and the gzip size of the client JavaScript. Run it from the app root:
+
+  ```sh
+  claude mcp add ebi -- npx ebi mcp   # Claude Code
+  amp mcp add ebi -- npx ebi mcp      # Amp
+  ```
+
+  Other clients take `{ "command": "npx", "args": ["ebi", "mcp"] }`.
+
 - [AGENTS.md](./AGENTS.md) is the guide for agents that work on this repo.
 
 ## Benchmarks
