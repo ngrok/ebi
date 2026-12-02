@@ -39,6 +39,10 @@ export const errors = {
 		cause: "A router hook ran outside the ebi router.",
 		fix: "Call router hooks only in components that render inside a route. The ebi entries render the router for you.",
 	},
+	EBI_APP_SERVER_MODULE: {
+		cause: "The app-server adapter got a server module with no `fetch` handler.",
+		fix: "Add the `ebi` Vite plugin before `appServer({ framework: ebiAdapter() })`. The plugin serves `virtual:ebi/app-server`.",
+	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",

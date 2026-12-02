@@ -17,8 +17,14 @@ beforeAll(async () => {
 	// share module state must not overlap.
 	await buildFixture("site");
 	await buildFixture("app");
-	const [site, app] = await Promise.all([serveFixture("site"), serveFixture("app")]);
+	await buildFixture("site-app-server");
+	const [site, app, onAppServer] = await Promise.all([
+		serveFixture("site"),
+		serveFixture("app"),
+		serveFixture("site-app-server"),
+	]);
 	servers.site = site;
+	servers["site-app-server"] = onAppServer;
 	servers.app = app;
 	browser = await chromium.launch(
 		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
@@ -32,7 +38,9 @@ afterAll(async () => {
 	}
 });
 
-function base(name: "site" | "app"): string {
+type Fixture = "site" | "app" | "site-app-server";
+
+function base(name: Fixture): string {
 	const server = servers[name];
 	if (server == null) {
 		throw new Error(`the ${name} fixture is not served`);
@@ -41,10 +49,7 @@ function base(name: "site" | "app"): string {
 }
 
 /** A fresh page and a list of the paths that it requests from the fixture's origin. */
-async function openPage(
-	name: "site" | "app",
-	path: string,
-): Promise<{ page: Page; requests: string[] }> {
+async function openPage(name: Fixture, path: string): Promise<{ page: Page; requests: string[] }> {
 	const page = await browser.newPage();
 	const requests: string[] = [];
 	page.on("request", (request) => {
@@ -227,6 +232,51 @@ describe("app", () => {
 		await page.waitForSelector("#slow:text('late data')");
 
 		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+});
+
+describe("site on app-server", () => {
+	it("serves a static page from the client build, as brotli", async () => {
+		const response = await fetch(`${base("site-app-server")}/about`, {
+			headers: { "accept-encoding": "br" },
+		});
+
+		expect(response.headers.get("content-encoding")).toBe("br");
+		expect(response.headers.get("cache-control")).toContain("public");
+		await expect(response.text()).resolves.toMatch(/<h1>About<\/h1>/u);
+	});
+
+	it("streams a partial prerender through the pipeline", async () => {
+		const response = await fetch(`${base("site-app-server")}/pricing`, {
+			headers: { "x-region": "eu" },
+		});
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		await expect(response.text()).resolves.toMatch(/Prices for (?:<!-- -->)?eu/u);
+	});
+
+	it("runs a no-JS form action", async () => {
+		const valid = await fetch(`${base("site-app-server")}/contact`, {
+			method: "POST",
+			body: new URLSearchParams({ email: "a@example.com" }),
+			redirect: "manual",
+		});
+
+		expect(valid.status).toBe(303);
+		expect(valid.headers.get("location")).toBe("/thanks");
+	});
+
+	it("makes no request on a prefetched navigation", async () => {
+		const { page, requests } = await openPage("site-app-server", "/");
+		await hover(page, "/about");
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+		});
+
+		expect(during).toStrictEqual([]);
 
 		await page.close();
 	});

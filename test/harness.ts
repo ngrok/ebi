@@ -126,11 +126,43 @@ export async function listen(name: string, port = 0): Promise<string> {
 
 export type Served = { url: string; close: () => void };
 
+/** Starts the server entry that `@ngrok/app-server` built, on a free port, and resolves with its URL. */
+async function serveWithAppServer(name: string): Promise<Served> {
+	const entry = join(fixturesDirectory, name, "build", "server", "ssr", "app-server.js");
+	const child = spawn(process.execPath, [entry], {
+		env: { ...process.env, PORT: "0", NODE_ENV: "production" },
+		stdio: ["ignore", "pipe", "inherit"],
+	});
+	const url = await new Promise<string>((resolve, reject) => {
+		let buffered = "";
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			buffered += chunk;
+			const listening = /"app_server\.urls":\["(?<url>[^"]+)"/u.exec(buffered)?.groups?.url;
+			if (listening != null) {
+				resolve(listening.replace(/\/$/u, "").replace("localhost", "127.0.0.1"));
+			}
+		});
+		child.once("exit", (code) => {
+			reject(new Error(`the ${name} app-server exited with ${String(code)}`));
+		});
+	});
+	return {
+		url,
+		close: () => {
+			child.kill();
+		},
+	};
+}
+
 /**
  * Serves a built fixture in a child process. Why a process for each: plugin-rsc keeps its module
  * loader on `globalThis`, so two server builds in one process would load each other's modules.
  */
 export async function serveFixture(name: string): Promise<Served> {
+	if (existsSync(join(fixturesDirectory, name, "build", "server", "ssr", "app-server.js"))) {
+		return serveWithAppServer(name);
+	}
 	const child = spawn(process.execPath, [join(import.meta.dirname, "serve.ts"), name], {
 		stdio: ["ignore", "pipe", "inherit"],
 	});

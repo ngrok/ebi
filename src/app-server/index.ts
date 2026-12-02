@@ -1,0 +1,48 @@
+// The run side of the ebi adapter for `@ngrok/app-server`. The server entry that app-server
+// generates calls `runtime` with the module `virtual:ebi/app-server`.
+import type { FrameworkRuntime, Mode } from "@ngrok/app-server";
+
+import { EbiError } from "../core/errors.js";
+
+/** What `virtual:ebi/app-server` exports. */
+type EbiServerModule = {
+	default: { fetch: (request: Request) => Promise<Response> };
+	/** The pages with a static HTML file in the client build. `undefined` in development. */
+	prerenderedPaths?: readonly string[];
+};
+
+function isEbiServerModule(value: unknown): value is EbiServerModule {
+	if (typeof value !== "object" || value == null || !("default" in value)) {
+		return false;
+	}
+	const entry: unknown = value.default;
+	return (
+		typeof entry === "object" &&
+		entry != null &&
+		"fetch" in entry &&
+		typeof entry.fetch === "function"
+	);
+}
+
+/**
+ * Makes the framework runtime of an ebi app for `@ngrok/app-server`.
+ *
+ * @example
+ * const framework = runtime(await import("virtual:ebi/app-server"), { mode: "production" });
+ */
+export function runtime(serverModule: unknown, _options: { mode: Mode }): FrameworkRuntime {
+	if (!isEbiServerModule(serverModule)) {
+		throw new EbiError({ code: "EBI_APP_SERVER_MODULE", detail: "virtual:ebi/app-server" });
+	}
+	const { fetch } = serverModule.default;
+	return {
+		name: "ebi",
+		fetch: async (request) => fetch(request),
+		// Why: navigation payloads and actions are per user, so they get `Cache-Control: private`.
+		isDataRequest: (pathname) => pathname.startsWith("/_ebi/rsc"),
+		contentTypes: { ".rsc": "text/x-component" },
+		...(serverModule.prerenderedPaths != null && {
+			prerenderedPaths: serverModule.prerenderedPaths,
+		}),
+	};
+}

@@ -326,6 +326,18 @@ async function handler(request: Request): Promise<Response> {
 	return scope.run({ request }, async () => handle(request, url));
 }
 
+/**
+ * The pages with a static HTML file in the client build: each prerendered page with no params and
+ * no dynamic hole. A page with a hole has a PPR shell, which the handler serves.
+ */
+export async function prerenderedPaths(): Promise<string[]> {
+	const shells = await pprManifest();
+	return staticPaths(routes).filter((path) => {
+		const leaf = matchRoutes(routes, path)?.at(-1);
+		return leaf != null && !Object.hasOwn(shells, leaf.route.id);
+	});
+}
+
 /** The server entry that plugin-rsc and app-server call. */
 const server = { fetch: handler };
 export default server;
