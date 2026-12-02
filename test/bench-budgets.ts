@@ -30,7 +30,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		jsGzipKB: 90,
 		coldMs: 60,
 		coldRequests: 2,
-		prefetchedMs: 30,
+		prefetchedMs: 15,
 		prefetchedRequests: 0,
 	},
 	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
@@ -44,7 +44,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		jsGzipKB: 90,
 		coldMs: 250,
 		coldRequests: 2,
-		prefetchedMs: 40,
+		prefetchedMs: 30,
 		prefetchedRequests: 0,
 	},
 };

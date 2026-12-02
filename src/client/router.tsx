@@ -57,7 +57,7 @@ type ReadablePromise<T> = Promise<T> & {
 	value?: T;
 	reason?: unknown;
 };
-const clientModules = new Map<string, Promise<ClientModule>>();
+const clientModules = new Map<string, ReadablePromise<ClientModule>>();
 
 // oxlint-disable-next-line typescript/promise-function-async -- `use()` needs the same promise on each call, and an async function would wrap it in a new one.
 function loadClient(id: string): Promise<ClientModule> {
@@ -286,22 +286,36 @@ function searchOrNull(route: RouteDef, query: string): unknown {
 	}
 }
 
-function prefetchQueries(path: string, client: QueryClient): void {
+/** Starts the route's declared queries. Returns whether each one already had data. */
+function prefetchQueries(path: string, client: QueryClient): boolean {
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
+	const keys: QueryOptionsLike["queryKey"][] = [];
 	for (const match of matchRoutes(routes, path) ?? []) {
 		const search = searchOrNull(match.route, query);
-		// Invalid search params: the page itself reports them, so the prefetch skips the route.
+		// Invalid search params: the page itself reports them, so the prefetch skips the route, and
+		// the navigation is not ready.
 		if (search == null) {
-			break;
+			return false;
 		}
 		match.route.prefetch?.({
 			params: match.params,
 			search,
 			prefetch: (options) => {
+				keys.push(options.queryKey);
 				warm(client, options);
 			},
 		});
 	}
+	// Why `dataUpdatedAt`: `null` is valid query data, so the data itself cannot say whether it is there.
+	return keys.every((key) => (client.getQueryState(key)?.dataUpdatedAt ?? 0) > 0);
+}
+
+/** Whether each client route module of the path has loaded, so rendering it does not suspend. */
+function modulesLoaded(pathname: string): boolean {
+	return (matchRoutes(routes, pathname) ?? []).every(
+		(match) =>
+			match.route.client == null || clientModules.get(match.route.id)?.status === "fulfilled",
+	);
 }
 
 // ---------- router ----------
@@ -449,8 +463,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
-			prefetchQueries(path, client);
+			const queriesCached = prefetchQueries(path, client);
 			let view = viewFromCache(path);
+			let ready = false;
 			if (view == null || view.stale) {
 				setNavigation({ state: "loading", location: path });
 				let redirectTo: string | undefined;
@@ -471,6 +486,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					return;
 				}
 			} else {
+				ready = queriesCached && view.partial.length === 0 && modulesLoaded(path);
 				// Client route modules: a prefetch loaded them, else the transition waits for them.
 				void load(path).catch(ignore);
 			}
@@ -478,10 +494,18 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				history[replace ? "replaceState" : "pushState"](null, "", target.href);
 			}
 			const committed = view;
-			startTransition(() => {
+			const commit = (): void => {
 				setNavigation({ state: "idle" });
 				setState({ url: path, segments: committed.segments, leaf: committed.leaf });
-			});
+			};
+			// Why a plain update when the page is ready: in a click, React renders it at once, so the next
+			// paint shows the page. A transition waits for a Scheduler task, which Chrome runs after that
+			// paint. A page that can still suspend keeps the transition, so the old page stays up.
+			if (ready) {
+				commit();
+			} else {
+				startTransition(commit);
+			}
 			if (!pop) {
 				globalThis.scrollTo(0, 0);
 			}
