@@ -159,6 +159,19 @@
       }
     },
     {
+      // Why: a local `location` in the router once hid `window.location`, and navigation broke. Browser
+      // code may not shadow a browser global. The allowed names are common words that the client never
+      // reads as globals.
+      "files": ["src/client/**", "src/compat/**"],
+      "env": { "browser": true },
+      "rules": {
+        "eslint/no-shadow": [
+          "error",
+          { "builtinGlobals": true, "allow": ["event", "name", "navigation", "status"] }
+        ]
+      }
+    },
+    {
       // Why: oxlint passes AST nodes to a rule untyped, and loads a plugin by its default export.
       "files": ["scripts/oxlint-plugin-ebi.js", "scripts/oxlint-rules/**"],
       "rules": {
