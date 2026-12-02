@@ -62,6 +62,19 @@ Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server
 - CSS: Vite swaps the stylesheet.
 - The routes file: the router swaps its route table, then fetches the page's server segments again.
 
+An error opens Vite's error overlay. For an `EbiError`, the overlay shows the code, the cause, the fix, and the `ebi explain` command. A request that fails with no route boundary gets a 500 page that states the error as text, so an agent that fetches the URL reads it too. After the next save, the page reloads or renders again by itself.
+
+The dev server loads React's server code as soon as it listens, so the first page that you open is fast. `pnpm run bench:dev` measures the dev server on the dev fixture:
+
+| Measure                                                           |   Time |
+| ----------------------------------------------------------------- | -----: |
+| Page opened 2 s after the server starts, from the click           | 123 ms |
+| Page opened at once, from the start (warm dependency cache)       | 873 ms |
+| Update after a save: server page, server layout, client component |  31 ms |
+| Update after a save: CSS                                          |  12 ms |
+
+How we measured: medians of 5 rounds, Chromium on one Linux machine. An update runs from the file write to the DOM change that the page sees.
+
 ## Typed links and search params
 
 Register the route table once, and each link, param, and search param is checked against it. No code generation: the route table is the source.
@@ -91,7 +104,7 @@ const { tab } = useSearch<"/endpoints/:endpointId">();
 ```
 
 - A path that no page has, a missing or misspelled param, and a wrong search param type fail the type check.
-- `search` on a route takes any [Standard Schema](https://standardschema.dev) (zod, valibot, arktype). `prefetch`, `loader`, and `useSearch` get its output. Invalid params throw `EBI_SEARCH_INVALID`.
+- `search` on a route takes any [Standard Schema](https://standardschema.dev) (zod, valibot, arktype). `prefetch`, `loader`, and `useSearch` get its output. Invalid params send a 400 to the nearest `ErrorBoundary` (`EBI_SEARCH_INVALID`).
 - A page with a `search` schema caches one payload for each query; other pages ignore the query.
 
 ## Serve with `@ngrok/app-server`

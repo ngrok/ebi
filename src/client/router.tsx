@@ -734,6 +734,18 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, [navigate]);
 
+	const plan = errorPlan(state.segments, boundaryOf);
+	const routeError = plan?.error;
+	// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
+	// `EbiError`. The boundary still renders under it, as it does in production.
+	useEffect(() => {
+		if (import.meta.env.DEV && routeError?.kind === "error") {
+			void import("./dev-overlay.js").then(async ({ showDevOverlay }) =>
+				showDevOverlay(routeError),
+			);
+		}
+	}, [routeError]);
+
 	const api = useMemo<RouterApi>(
 		() => ({
 			url: new URL(state.url, "http://ebi.local"),
@@ -755,7 +767,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 						segments: state.segments,
 						depth: 0,
 						queries: state.queries,
-						plan: errorPlan(state.segments, boundaryOf),
+						plan,
 					}}
 				>
 					<SegmentAt depth={0} />

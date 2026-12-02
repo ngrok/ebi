@@ -106,3 +106,24 @@ export class EbiError extends Error {
 export function isErrorCode(value: string): value is ErrorCode {
 	return Object.hasOwn(errors, value);
 }
+
+/**
+ * An error message laid out for the dev error overlay. A message from an `EbiError` gets its fix on
+ * its own line and the command that explains the code.
+ *
+ * @example
+ * overlayMessage("EBI_NOT_FOUND: No route matches the URL. Fix: Add a route.");
+ * // => "EBI_NOT_FOUND: No route matches the URL.\n\nFix: Add a route.\n\nRun `ebi explain EBI_NOT_FOUND` for more."
+ */
+export function overlayMessage(message: string): string {
+	const code = /^(?<code>EBI_[A-Z_]+):/u.exec(message)?.groups?.code;
+	if (code == null || !isErrorCode(code)) {
+		return message;
+	}
+	const [cause = message, fix] = message.split(" Fix: ");
+	return [
+		cause,
+		...(fix == null ? [] : [`Fix: ${fix}`]),
+		`Run \`ebi explain ${code}\` for more.`,
+	].join("\n\n");
+}

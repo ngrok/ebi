@@ -68,7 +68,8 @@
     "test:fixtures": "vitest run --config vitest.fixtures.config.ts",
     "test:watch": "vitest watch",
     "typecheck": "tsc --noEmit",
-    "bench": "node ./test/bench.ts"
+    "bench": "node ./test/bench.ts",
+    "bench:dev": "node ./test/bench-dev.ts"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^6.3.1",
