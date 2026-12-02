@@ -53,6 +53,38 @@ export default [
 
 Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/index.js` exports `{ fetch }`.
 
+## Typed links and search params
+
+Register the route table once, and each link, param, and search param is checked against it. No code generation: the route table is the source.
+
+```ts
+// app/routes.ts
+const routes = [/* … */] as const;
+export default routes;
+
+declare module "@ngrok/ebi" {
+	interface Register {
+		routes: typeof routes;
+	}
+}
+```
+
+```tsx
+import { href } from "@ngrok/ebi";
+import { Link, useParams, useSearch } from "@ngrok/ebi/client";
+
+href("/endpoints/:endpointId", { params: { endpointId: "ep_1" }, search: { tab: "logs" } });
+<Link to="/endpoints/:endpointId" params={{ endpointId }}>
+	Open
+</Link>; // a plain <a>, fine in a server component
+const { endpointId } = useParams<"/endpoints/:endpointId">();
+const { tab } = useSearch<"/endpoints/:endpointId">();
+```
+
+- A path that no page has, a missing or misspelled param, and a wrong search param type fail the type check.
+- `search` on a route takes any [Standard Schema](https://standardschema.dev) (zod, valibot, arktype). `prefetch`, `loader`, and `useSearch` get its output. Invalid params throw `EBI_SEARCH_INVALID`.
+- A page with a `search` schema caches one payload for each query; other pages ignore the query.
+
 ## Serve with `@ngrok/app-server`
 
 ebi is a framework adapter of [`@ngrok/app-server`](https://github.com/ngrok/app-server), next to React Router and TanStack Start. app-server adds compression, the security headers, logs, health checks, and the `node` and `vercel` hosts.
@@ -105,7 +137,6 @@ How we measured: a navigation's time runs from the click to the first DOM change
 - A dev server with HMR is not tested yet. `vite dev` serves pages, but the fixtures check only the production build.
 - Error boundaries and not-found pages.
 - Cache invalidation after a mutation: a `revalidate` by key.
-- Typed routes, `href`, and search params.
 - A CSP nonce and an auth check that also protects prerendered segments.
 - A deploy test on the `vercel()` host. The fixtures check the `node` host only.
 - Routes with no React Server Components: today each route goes through the RSC render.

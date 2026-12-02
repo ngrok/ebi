@@ -43,6 +43,18 @@ export const errors = {
 		cause: "The app-server adapter got a server module with no `fetch` handler.",
 		fix: "Add the `ebi` Vite plugin before `appServer({ framework: ebiAdapter() })`. The plugin serves `virtual:ebi/app-server`.",
 	},
+	EBI_HREF_PARAM_MISSING: {
+		cause: "`href()` got no value for a param of the path pattern.",
+		fix: 'Pass each param of the pattern in `params`, such as `href("/endpoints/:id", { params: { id } })`.',
+	},
+	EBI_SEARCH_ASYNC: {
+		cause: "A route's `search` schema validates asynchronously.",
+		fix: "Use a schema that validates at once. The router reads search params on each render, so it cannot wait.",
+	},
+	EBI_SEARCH_INVALID: {
+		cause: "The URL's search params do not match the route's `search` schema.",
+		fix: "Give each search param a default in the schema, or link with `href()`, which checks the params against the schema.",
+	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",

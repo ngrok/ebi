@@ -1,11 +1,13 @@
 import { layout, route } from "../../../dist/core/index.js";
 import { endpointQueries } from "./app/queries.ts";
+import { regionSearch } from "./app/search.ts";
 
 export default [
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		layout("shell", { server: () => import("./app/shell.tsx") }, [
 			route("endpoints", "/endpoints", {
 				client: () => import("./app/endpoints.tsx"),
+				search: regionSearch,
 				prefetch: ({ prefetch }) => {
 					prefetch(endpointQueries.list());
 				},

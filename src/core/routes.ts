@@ -1,5 +1,7 @@
 // Route definitions and URL matching. This module runs in the rsc, ssr, and client environments and in
 // the CLI, so it imports nothing at run time.
+import type { PathParams, SearchRecord } from "./href.js";
+import type { InferOutput, StandardSchemaV1 } from "./standard-schema.js";
 //
 // Why `server: true` exists: in the ssr and client builds the Vite plugin rewrites
 // `server: () => import(...)` to `server: true`, so server-only route code never reaches those bundles.
@@ -14,16 +16,20 @@ export type QueryOptionsLike = {
 
 export type Params = Record<string, string>;
 
-/** What a route's `prefetch` declares: the queries that its page mounts first. */
-export type PrefetchFn = (args: {
-	params: Params;
+/** What a route's `prefetch` gets: the page's params and search params, and the function to declare a query. */
+export type PrefetchArgs<RouteParams = Params, Search = unknown> = {
+	params: RouteParams;
+	search: Search;
 	prefetch: (options: QueryOptionsLike) => void;
-}) => void;
+};
+
+/** What a route's `prefetch` declares: the queries that its page mounts first. */
+export type PrefetchFn = (args: PrefetchArgs) => void;
 
 export type ServerRouteModule = {
 	default: unknown;
 	/** Runs on the server before the component. At build time for a prerendered route. */
-	loader?: (args: { params: Params; request: Request; url: URL }) => unknown;
+	loader?: (args: { params: Params; search: unknown; request: Request; url: URL }) => unknown;
 	/** Handles a POST to the route, with or without client JavaScript. Return a `Response` to redirect. */
 	action?: (args: { params: Params; request: Request; url: URL; formData: FormData }) => unknown;
 	meta?: (args: {
@@ -47,16 +53,52 @@ export type RouteDef = {
 	server?: (() => Promise<ServerRouteModule>) | true;
 	/** A client route: the browser renders it, so a navigation to it needs no server payload. */
 	client?: (() => Promise<ClientRouteModule>) | true;
-	/** The queries to warm on intent and to stream into the document on the first load. */
-	prefetch?: PrefetchFn;
+	/**
+	 * The queries to warm on intent and to stream into the document on the first load.
+	 * Why a method: each route types its own params, and a method's parameter is bivariant, so a
+	 * typed route still fits `RouteDef`.
+	 */
+	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance above is the point.
+	prefetch?(args: PrefetchArgs): void;
+	/** A Standard Schema (zod, valibot, …) for the page's search params. Pages only. */
+	search?: StandardSchemaV1;
 	/** Prerender at build time. A page with dynamic holes gets a partial prerender (PPR) shell. */
 	prerender?: boolean;
 	/** The server's time budget for streamed queries on a document load. After it, the client resumes them. */
 	queryTimeoutMs?: number;
-	children?: RouteDef[];
+	children?: readonly RouteDef[];
 };
 
-type RouteOptions = Omit<RouteDef, "id" | "path" | "children">;
+/** The search params that a page reads: its schema's output, else a `SearchRecord`. */
+type SearchOf<Schema> = Schema extends StandardSchemaV1 ? InferOutput<Schema> : SearchRecord;
+
+type CommonOptions = Pick<RouteDef, "server" | "client" | "prerender" | "queryTimeoutMs">;
+
+/** The options of `route()`, typed by the page's path and search schema. */
+export type RouteOptions<Path extends string, Schema> = CommonOptions & {
+	search?: Schema;
+	prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
+};
+
+/** The options of `layout()`. A layout has no params and no search schema of its own. */
+export type LayoutOptions = CommonOptions & {
+	prefetch?: (args: PrefetchArgs<Record<string, never>, SearchRecord>) => void;
+};
+
+/** A page, with its id, path, and search schema in its type, for typed links. */
+export type PageRoute<Id extends string, Path extends string, Schema> = RouteDef & {
+	readonly id: Id;
+	readonly path: Path;
+	readonly search?: Schema;
+	readonly children?: undefined;
+};
+
+/** A layout, with its children in its type, for typed links. */
+export type LayoutRoute<Id extends string, Children extends readonly RouteDef[]> = RouteDef & {
+	readonly id: Id;
+	readonly path?: undefined;
+	readonly children: Children;
+};
 
 /**
  * A layout: a segment that wraps its children and that a navigation between them keeps.
@@ -64,7 +106,11 @@ type RouteOptions = Omit<RouteDef, "id" | "path" | "children">;
  * @example
  * layout("root", { server: () => import("./root") }, [route("home", "/", { server: () => import("./home") })]);
  */
-export function layout(id: string, options: RouteOptions, children: RouteDef[]): RouteDef {
+export function layout<const Id extends string, const Children extends readonly RouteDef[]>(
+	id: Id,
+	options: LayoutOptions,
+	children: Children,
+): LayoutRoute<Id, Children> {
 	return { id, ...options, children };
 }
 
@@ -74,8 +120,13 @@ export function layout(id: string, options: RouteOptions, children: RouteDef[]):
  * @example
  * route("endpoint", "/endpoints/:endpointId", { client: () => import("./endpoint"), prefetch: endpointQueries.detail });
  */
-export function route(id: string, path: string, options: RouteOptions): RouteDef {
-	return { id, path, ...options };
+export function route<
+	const Id extends string,
+	const Path extends string,
+	Schema extends StandardSchemaV1 | undefined = undefined,
+>(id: Id, path: Path, options: RouteOptions<Path, Schema>): PageRoute<Id, Path, Schema> {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the generic options keep the page's types; `RouteDef` widens them at run time only.
+	return { id, path, ...options } as PageRoute<Id, Path, Schema>;
 }
 
 export type Match = {
@@ -117,34 +168,50 @@ export function matchPath(pattern: string, pathname: string): Params | undefined
 	return params;
 }
 
-/**
- * The chain of segments (each layout, then the page) that renders a pathname, or `undefined`.
- *
- * @example
- * matchRoutes(routes, "/endpoints/ep_1")?.map((match) => match.key); // => ["root", "shell", "endpoint@/endpoints/ep_1"]
- */
-export function matchRoutes(
+function findChain(
 	routes: readonly RouteDef[],
 	pathname: string,
-	parents: readonly RouteDef[] = [],
-): Match[] | undefined {
+	parents: readonly RouteDef[],
+): { chain: RouteDef[]; params: Params } | undefined {
 	for (const candidate of routes) {
 		if (candidate.children != null) {
-			const matches = matchRoutes(candidate.children, pathname, [...parents, candidate]);
-			if (matches != null) {
-				return matches;
+			const found = findChain(candidate.children, pathname, [...parents, candidate]);
+			if (found != null) {
+				return found;
 			}
 		} else if (candidate.path != null) {
 			const params = matchPath(candidate.path, pathname);
 			if (params != null) {
-				return [
-					...parents.map((parent) => ({ route: parent, params: {}, key: parent.id })),
-					{ route: candidate, params, key: `${candidate.id}@${pathname}` },
-				];
+				return { chain: [...parents, candidate], params };
 			}
 		}
 	}
 	return undefined;
+}
+
+/**
+ * The chain of segments (each layout, then the page) that renders a path, or `undefined`. The path
+ * may have a query string. A page with a `search` schema keys its segment by the query too, so each
+ * query gets its own payload; other pages ignore it.
+ *
+ * @example
+ * matchRoutes(routes, "/endpoints/ep_1")?.map((match) => match.key); // => ["root", "shell", "endpoint@/endpoints/ep_1"]
+ */
+export function matchRoutes(routes: readonly RouteDef[], path: string): Match[] | undefined {
+	const [pathname = "", query = ""] = path.split("#", 1)[0]?.split("?", 2) ?? [];
+	const found = findChain(routes, pathname, []);
+	if (found == null) {
+		return undefined;
+	}
+	const page = found.chain.at(-1);
+	const sorted = new URLSearchParams(query);
+	sorted.sort();
+	const search = page?.search != null && sorted.size > 0 ? `?${sorted.toString()}` : "";
+	return found.chain.map((item) =>
+		item === page
+			? { route: item, params: found.params, key: `${item.id}@${pathname}${search}` }
+			: { route: item, params: {}, key: item.id },
+	);
 }
 
 /**

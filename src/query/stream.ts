@@ -50,15 +50,18 @@ export async function runWithBudget({
 export async function routeQueries({
 	prefetch,
 	params,
+	search,
 	budgetMs,
 }: {
 	prefetch: PrefetchFn;
 	params: Params;
+	search: unknown;
 	budgetMs: number;
 }): Promise<QueryEntry[]> {
 	const declared: QueryOptionsLike[] = [];
 	prefetch({
 		params,
+		search,
 		prefetch: (options) => {
 			declared.push(options);
 		},

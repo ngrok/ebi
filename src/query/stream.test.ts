@@ -50,6 +50,7 @@ describe("routeQueries", () => {
 	it("starts each declared query together, with the route's params", async () => {
 		const started: string[] = [];
 		const entries = await routeQueries({
+			search: {},
 			params: { id: "7" },
 			budgetMs: 1000,
 			prefetch: ({ params, prefetch }) => {

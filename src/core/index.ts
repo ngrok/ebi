@@ -1,5 +1,22 @@
 export {
 	//,
+	href,
+	searchRecord,
+	searchString,
+} from "./href.js";
+export type {
+	HrefOptions,
+	PathParams,
+	Register,
+	RouteId,
+	RoutePath,
+	SearchInput,
+	SearchOutput,
+	SearchRecord,
+} from "./href.js";
+export type { StandardSchemaV1 } from "./standard-schema.js";
+export {
+	//,
 	errors,
 	isErrorCode,
 	EbiError,
@@ -21,6 +38,9 @@ export {
 } from "./routes.js";
 export type {
 	ClientRouteModule,
+	LayoutRoute,
+	PageRoute,
+	PrefetchArgs,
 	Match,
 	MetaDescriptor,
 	NavPayload,

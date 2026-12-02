@@ -1,3 +1,5 @@
+export { Link } from "./link.js";
+export type { LinkProps } from "./link.js";
 export {
 	NavLink,
 	Outlet,
@@ -6,6 +8,8 @@ export {
 	useLocation,
 	useNavigate,
 	useNavigation,
+	useParams,
 	usePrefetch,
+	useSearch,
 	useSearchParams,
 } from "./router.js";

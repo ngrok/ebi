@@ -23,6 +23,7 @@ import type {
 	QueryEntry,
 	Segment,
 } from "../core/routes.js";
+import { routeSearch } from "../core/href.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { neverResolves, scope } from "./request.js";
@@ -107,7 +108,12 @@ async function renderSegment({
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
 	const module = await route.server();
-	const loaderData = await module.loader?.({ params, request, url });
+	const loaderData = await module.loader?.({
+		params,
+		search: routeSearch(route, url.search),
+		request,
+		url,
+	});
 	if (loaderData instanceof Response) {
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw loaderData;
@@ -139,17 +145,21 @@ async function renderSegment({
 // oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
 function serverQueries(
 	leaf: Match,
-	{ prerendering }: { prerendering: boolean },
+	{ prerendering, search }: { prerendering: boolean; search: string },
 ): Promise<QueryEntry[]> | null {
-	if (leaf.route.prefetch == null) {
+	const { route } = leaf;
+	if (route.prefetch == null) {
 		return null;
 	}
 	if (prerendering) {
 		return neverResolves();
 	}
 	return routeQueries({
-		prefetch: leaf.route.prefetch,
+		prefetch: (args) => {
+			route.prefetch?.(args);
+		},
 		params: leaf.params,
+		search: routeSearch(leaf.route, search),
 		budgetMs: leaf.route.queryTimeoutMs ?? QUERY_BUDGET_MS,
 	});
 }
@@ -181,7 +191,7 @@ async function documentPayload({
 			),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
-		queries: serverQueries(leaf, { prerendering }),
+		queries: serverQueries(leaf, { prerendering, search: url.search }),
 		url: url.pathname + url.search,
 	};
 }
@@ -205,7 +215,7 @@ function redirectTarget(value: unknown): string | null {
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
 	const target = new URL(url.searchParams.get("path") ?? "/", url);
-	const matches = matchRoutes(routes, target.pathname);
+	const matches = matchRoutes(routes, target.pathname + target.search);
 	if (matches == null) {
 		return new Response("Not Found", { status: 404 });
 	}
@@ -256,7 +266,7 @@ async function handle(request: Request, url: URL): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
 		return navigationPayload(request, url);
 	}
-	const matches = matchRoutes(routes, url.pathname);
+	const matches = matchRoutes(routes, url.pathname + url.search);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } });

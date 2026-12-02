@@ -16,6 +16,8 @@ import type { ComponentProps, ComponentType, ReactNode } from "react";
 import routes from "virtual:ebi/routes";
 
 import { EbiError } from "../core/errors.js";
+import { routeSearch, searchRecord } from "../core/href.js";
+import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { matchRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
 import type {
 	Match,
@@ -24,6 +26,7 @@ import type {
 	Payload,
 	QueryEntry,
 	QueryOptionsLike,
+	RouteDef,
 	Segment,
 } from "../core/routes.js";
 
@@ -154,12 +157,9 @@ async function fetchStatic(key: string): Promise<boolean> {
 }
 
 /** Fetches the segments the client lacks in one request. Returns a redirect target, if any. */
-async function fetchDynamic(
-	pathname: string,
-	keys: readonly string[],
-): Promise<string | undefined> {
+async function fetchDynamic(path: string, keys: readonly string[]): Promise<string | undefined> {
 	const query = keys.map((key) => encodeURIComponent(key)).join(",");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(pathname)}&keys=${query}`;
+	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
 	const payload = await decoder.fetchPayload(
 		fetch(url, { headers: { accept: "text/x-component" } }),
 	);
@@ -173,8 +173,8 @@ async function fetchDynamic(
 }
 
 /** A prerendered segment from its static file, else from the server. */
-async function fetchSegment(pathname: string, key: string): Promise<string | undefined> {
-	return (await fetchStatic(key)) ? undefined : fetchDynamic(pathname, [key]);
+async function fetchSegment(path: string, key: string): Promise<string | undefined> {
+	return (await fetchStatic(key)) ? undefined : fetchDynamic(path, [key]);
 }
 
 /** Records running work for its keys, so a click joins a hover's request instead of starting one. */
@@ -193,16 +193,17 @@ async function track(
 	return settled;
 }
 
-/** Fills the cache for a pathname. Intent prefetch and navigation share it. Returns a redirect target, if any. */
-async function load(pathname: string): Promise<string | undefined> {
-	const matches = matchRoutes(routes, pathname);
+/** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
+async function load(path: string): Promise<string | undefined> {
+	const matches = matchRoutes(routes, path);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return undefined;
 	}
 	// A prerendered page's layouts have static files; so does the page itself when it has no params.
 	const hasFile = (match: Match): boolean =>
-		leaf.route.prerender === true && (match !== leaf || Object.keys(leaf.params).length === 0);
+		leaf.route.prerender === true &&
+		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
 	const fetches: Promise<string | undefined>[] = [];
 	const dynamicKeys: string[] = [];
@@ -215,13 +216,13 @@ async function load(pathname: string): Promise<string | undefined> {
 		} else if (isFresh(cache.get(match.key))) {
 			// Cached: nothing to fetch.
 		} else if (hasFile(match)) {
-			fetches.push(track([match.key], fetchSegment(pathname, match.key)));
+			fetches.push(track([match.key], fetchSegment(path, match.key)));
 		} else {
 			dynamicKeys.push(match.key);
 		}
 	}
 	if (dynamicKeys.length > 0) {
-		fetches.push(track(dynamicKeys, fetchDynamic(pathname, dynamicKeys)));
+		fetches.push(track(dynamicKeys, fetchDynamic(path, dynamicKeys)));
 	}
 	await Promise.all(modules);
 	const redirects = await Promise.all(fetches);
@@ -237,9 +238,9 @@ type View = {
 	stale: boolean;
 };
 
-/** The page for a pathname from the cache alone, or `undefined` when a segment is missing. */
-function viewFromCache(pathname: string): View | undefined {
-	const matches = matchRoutes(routes, pathname);
+/** The page for a path from the cache alone, or `undefined` when a segment is missing. */
+function viewFromCache(path: string): View | undefined {
+	const matches = matchRoutes(routes, path);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return undefined;
@@ -277,10 +278,25 @@ function warm(client: QueryClient, options: QueryOptionsLike): void {
 	void client.query(options).catch(ignore);
 }
 
-function prefetchQueries(pathname: string, client: QueryClient): void {
-	for (const match of matchRoutes(routes, pathname) ?? []) {
+function searchOrNull(route: RouteDef, query: string): unknown {
+	try {
+		return routeSearch(route, query);
+	} catch {
+		return null;
+	}
+}
+
+function prefetchQueries(path: string, client: QueryClient): void {
+	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
+	for (const match of matchRoutes(routes, path) ?? []) {
+		const search = searchOrNull(match.route, query);
+		// Invalid search params: the page itself reports them, so the prefetch skips the route.
+		if (search == null) {
+			break;
+		}
 		match.route.prefetch?.({
 			params: match.params,
+			search,
 			prefetch: (options) => {
 				warm(client, options);
 			},
@@ -304,6 +320,8 @@ type State = {
 };
 type RouterApi = {
 	url: URL;
+	/** The page route and its params. */
+	leaf: Payload["leaf"];
 	navigation: Navigation;
 	navigate: (to: string, options?: NavigateOptions) => void;
 	prefetch: (to: string) => void;
@@ -431,13 +449,13 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
-			prefetchQueries(target.pathname, client);
-			let view = viewFromCache(target.pathname);
+			prefetchQueries(path, client);
+			let view = viewFromCache(path);
 			if (view == null || view.stale) {
 				setNavigation({ state: "loading", location: path });
 				let redirectTo: string | undefined;
 				try {
-					redirectTo = await load(target.pathname);
+					redirectTo = await load(path);
 				} catch {
 					// The payload failed: a document load still works, and shows the server's error page.
 					location.assign(target.href);
@@ -447,14 +465,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					await navigate(redirectTo, { replace: true });
 					return;
 				}
-				view = viewFromCache(target.pathname);
+				view = viewFromCache(path);
 				if (view == null) {
 					location.assign(target.href);
 					return;
 				}
 			} else {
 				// Client route modules: a prefetch loaded them, else the transition waits for them.
-				void load(target.pathname).catch(ignore);
+				void load(path).catch(ignore);
 			}
 			if (!pop) {
 				history[replace ? "replaceState" : "pushState"](null, "", target.href);
@@ -469,8 +487,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			// A partial (PPR) segment rendered at once from its static shell; now fill its holes.
 			if (committed.partial.length > 0) {
-				await fetchDynamic(target.pathname, committed.partial);
-				const filled = viewFromCache(target.pathname);
+				await fetchDynamic(path, committed.partial);
+				const filled = viewFromCache(path);
 				if (filled != null) {
 					startTransition(() => {
 						setState((current) =>
@@ -486,8 +504,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	const prefetch = useCallback(
 		(to: string): void => {
 			const target = new URL(to, location.href);
-			prefetchQueries(target.pathname, client);
-			void load(target.pathname).catch(ignore);
+			const path = target.pathname + target.search;
+			prefetchQueries(path, client);
+			void load(path).catch(ignore);
 		},
 		[client],
 	);
@@ -591,6 +610,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	const api = useMemo<RouterApi>(
 		() => ({
 			url: new URL(state.url, "http://ebi.local"),
+			leaf: state.leaf,
 			navigation,
 			navigate: (to, options) => {
 				void navigate(to, options);
@@ -651,6 +671,37 @@ export function useSearchParams(): [
 			navigate(`${url.pathname}?${new URLSearchParams(next).toString()}`);
 		},
 	];
+}
+
+/**
+ * The params of the current page. Name its path pattern to type them.
+ *
+ * @example
+ * const { endpointId } = useParams<"/endpoints/:endpointId">();
+ */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the page; the type comes from the route table.
+export function useParams<Path extends RoutePath = RoutePath>(): PathParams<Path> {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the router matched the page by this pattern, so it has these params.
+	return useRouter().leaf.params as PathParams<Path>;
+}
+
+/**
+ * The search params of the current page, validated by the page's `search` schema. Name its path
+ * pattern to type them.
+ *
+ * @example
+ * const { tab } = useSearch<"/endpoints/:endpointId">();
+ */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the page; the type comes from its schema.
+export function useSearch<Path extends RoutePath = RoutePath>(): SearchOutput<Path> {
+	const { url, leaf } = useRouter();
+	const page = routesById.get(leaf.id);
+	const search = url.search;
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `routeSearch` validated the params with this page's schema.
+	return useMemo(
+		() => (page == null ? searchRecord(search) : routeSearch(page, search)),
+		[page, search],
+	) as SearchOutput<Path>;
 }
 
 export function useNavigation(): Navigation {
