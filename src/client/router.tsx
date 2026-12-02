@@ -13,7 +13,7 @@ import {
 	useState,
 } from "react";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
-import routes from "virtual:ebi/routes";
+import routes, { segmentDirectory } from "virtual:ebi/routes";
 
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
@@ -156,7 +156,7 @@ function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
 }
 
 async function fetchStatic(key: string): Promise<boolean> {
-	const response = await fetch(segmentFile(key));
+	const response = await fetch(segmentFile(key, { directory: segmentDirectory }));
 	if (!response.ok) {
 		return false;
 	}

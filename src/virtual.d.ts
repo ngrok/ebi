@@ -4,6 +4,8 @@ declare module "virtual:ebi/routes" {
 	export default routes;
 	/** An optional handler for `/api/*` requests, exported from the app's routes file. */
 	export const api: ((request: Request) => Promise<Response | null>) | undefined;
+	/** The URL directory of this build's segment files, such as `/assets/ebi/1a2b3c4d/`. */
+	export const segmentDirectory: string;
 }
 
 declare module "virtual:ebi/ppr-manifest" {

@@ -66,10 +66,12 @@ describe("staticPaths", () => {
 
 describe("segmentFile", () => {
 	it("gives each key a different file name with no reserved URL character", () => {
-		const one = segmentFile("endpoint@/endpoints/a");
+		const directory = "/assets/ebi/build/";
+		const one = segmentFile("endpoint@/endpoints/a", { directory });
 
-		expect(one).not.toBe(segmentFile("endpoint@/endpoints/b"));
-		expect(one.slice("/_ebi/s/".length)).not.toMatch(/[/?#%@]/u);
+		expect(one).not.toBe(segmentFile("endpoint@/endpoints/b", { directory }));
+		expect(one.startsWith(directory)).toBe(true);
+		expect(one.slice(directory.length)).not.toMatch(/[/?#%@]/u);
 	});
 });
 
