@@ -184,6 +184,7 @@ test/fixtures/.dev-work
 # The copy of the errors fixture that `test/fixtures.e2e.ts` builds with a failing prerender
 test/fixtures/.prerender-fail
 test/fixtures/.dev-bench
+test/fixtures/*/.vercel
 
 # Amp orb portal metadata
 .amp/portals/*
