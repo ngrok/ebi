@@ -17,6 +17,7 @@ function packageFile(name: string): string {
 }
 
 const ROUTES = "virtual:ebi/routes";
+const APP_SERVER = "virtual:ebi/app-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
 
@@ -64,8 +65,8 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				return !(log.code === "MODULE_LEVEL_DIRECTIVE" && log.message.includes('"use client"'));
 			},
 			resolveId(id) {
-				if (id === ROUTES) {
-					return `\0${ROUTES}`;
+				if (id === ROUTES || id === APP_SERVER) {
+					return `\0${id}`;
 				}
 				if (id === PPR) {
 					// The build writes the manifest after the bundle, so the bundle imports it as a sidecar file.
@@ -81,6 +82,15 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						"export default app.default;",
 						// Why `Reflect.get`: a member read of a missing export makes the bundler warn.
 						`export const api = Reflect.get(app, "api");`,
+					].join("\n");
+				}
+				if (id === `\0${APP_SERVER}`) {
+					// Why `loadModule` for each request: app-server's entry runs in the ssr environment, and
+					// the handler in the rsc environment. In development, each call gets the module after HMR.
+					return [
+						`const rsc = () => import.meta.viteRsc.loadModule("rsc", "index");`,
+						"export default { fetch: async (request) => (await rsc()).default.fetch(request) };",
+						"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 					].join("\n");
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;

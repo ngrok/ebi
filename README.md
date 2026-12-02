@@ -53,6 +53,23 @@ export default [
 
 Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/index.js` exports `{ fetch }`.
 
+## Serve with `@ngrok/app-server`
+
+ebi is a framework adapter of [`@ngrok/app-server`](https://github.com/ngrok/app-server), next to React Router and TanStack Start. app-server adds compression, the security headers, logs, health checks, and the `node` and `vercel` hosts.
+
+```ts
+// vite.config.ts
+import { ebiAdapter } from "@ngrok/ebi/app-server/vite";
+import { ebi } from "@ngrok/ebi/vite";
+import { appServer } from "@ngrok/app-server/vite";
+
+export default defineConfig({
+	plugins: [ebi({ routes: "./app/routes.ts" }), appServer({ framework: ebiAdapter() })],
+});
+```
+
+`node build/server/ssr/app-server.js` starts the server. Static pages and segment files (`/_ebi/s/*.rsc`) are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. With `appServer({ host: vercel() })`, the same build deploys to Vercel.
+
 ## Dynamic holes
 
 ```tsx
@@ -89,7 +106,9 @@ How we measured: a navigation's time runs from the click to the first DOM change
 - Error boundaries and not-found pages.
 - Cache invalidation after a mutation: a `revalidate` by key.
 - Typed routes, `href`, and search params.
-- A CSP nonce and an auth check that also protects prerendered segments. An `@ngrok/app-server` adapter.
+- A CSP nonce and an auth check that also protects prerendered segments.
+- A deploy test on the `vercel()` host. The fixtures check the `node` host only.
+- Routes with no React Server Components: today each route goes through the RSC render.
 
 ## License
 

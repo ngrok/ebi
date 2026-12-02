@@ -9,6 +9,7 @@ export default defineConfig({
 	deps: {
 		neverBundle: [
 			//,
+			"@ngrok/app-server",
 			"@tanstack/react-query",
 			"@vitejs/plugin-rsc",
 			"react",
