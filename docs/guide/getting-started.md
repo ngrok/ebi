@@ -89,4 +89,5 @@ To add the next page, run `pnpm exec ebi add route about /about`. It adds the ro
 ## Next
 
 - [Routing](./routing.md): server routes, client routes, and layouts.
+- [Mantle](./mantle.md): ngrok's design system in the root layout.
 - [Deployment](./deployment.md): serve the build.
