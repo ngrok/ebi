@@ -176,21 +176,33 @@ async function Region() {
 
 ## Benchmarks
 
-`pnpm run bench` builds the app fixture and its React Router 8 twin (the same pages, with loaders and `prefetch="intent"`) and measures them in Chromium. Each round loads `/endpoints` as a document, reads its Core Web Vitals, and then clicks a link to `/endpoints/ep_0003`, once cold and once after a hover. Medians of 5 rounds, Chromium 157 on one Linux machine:
+`pnpm run bench` builds the app fixture and three twins with the same pages, and measures them in Chromium:
 
-| Profile | Variant        |   TTFB |    FCP |    LCP | CLS |   TBT |   INP | JS (gzip) | Cold navigation | Prefetched navigation | Requests (prefetched) |
-| ------- | -------------- | -----: | -----: | -----: | --: | ----: | ----: | --------: | --------------: | --------------------: | --------------------: |
-| Desktop | ebi            |   5 ms |  28 ms | 324 ms |   0 |  0 ms |  8 ms |   89.2 KB |           40 ms |                 16 ms |                     0 |
-| Desktop | React Router 8 |  57 ms |  84 ms |  84 ms |   0 |  0 ms | 16 ms |  109.6 KB |           48 ms |                 46 ms |                     1 |
-| Mobile  | ebi            | 152 ms | 228 ms | 228 ms |   0 | 61 ms | 40 ms |   89.2 KB |          200 ms |                 33 ms |                     0 |
-| Mobile  | React Router 8 | 152 ms | 248 ms | 248 ms |   0 | 43 ms | 56 ms |  109.6 KB |          235 ms |                217 ms |                     1 |
+- **React Router 8:** loaders and `prefetch="intent"`.
+- **TanStack Start:** loaders that call server functions, and `defaultPreload: "intent"`.
+- **Next.js 16:** Cache Components and Partial Prefetching. The list and the detail are per-request data in a `Suspense` hole, and links keep the default prefetch, which loads each route's shell when the link is in the viewport.
+
+Each round loads `/endpoints` as a document, reads its Core Web Vitals, and then clicks a link to `/endpoints/ep_0003`, once cold and once after a hover. Medians of 5 rounds, Chromium 157 on one Linux machine:
+
+| Profile | Variant        |   TTFB |    FCP |    LCP | CLS |    TBT |   INP | JS (gzip) | Cold navigation | Prefetched navigation | Requests (prefetched) |
+| ------- | -------------- | -----: | -----: | -----: | --: | -----: | ----: | --------: | --------------: | --------------------: | --------------------: |
+| Desktop | ebi            |   5 ms |  28 ms |  72 ms |   0 |   0 ms | 16 ms |   90.2 KB |           39 ms |                 16 ms |                     0 |
+| Desktop | React Router 8 |  57 ms |  80 ms |  80 ms |   0 |   0 ms | 16 ms |  109.6 KB |           48 ms |                 47 ms |                     1 |
+| Desktop | TanStack Start |  56 ms |  80 ms |  80 ms |   0 |   0 ms | 16 ms |  108.4 KB |           49 ms |                  8 ms |                     0 |
+| Desktop | Next.js 16     |   5 ms |  24 ms | 324 ms |   0 |   0 ms | 16 ms |  135.2 KB |          319 ms |                320 ms |                     1 |
+| Mobile  | ebi            | 151 ms | 228 ms | 228 ms |   0 |  59 ms | 32 ms |   90.2 KB |          200 ms |                 30 ms |                     0 |
+| Mobile  | React Router 8 | 151 ms | 220 ms | 220 ms |   0 |  37 ms | 48 ms |  109.6 KB |          230 ms |                216 ms |                     1 |
+| Mobile  | TanStack Start | 151 ms | 220 ms | 220 ms |   0 |  66 ms | 48 ms |  108.4 KB |          232 ms |                 39 ms |                     0 |
+| Mobile  | Next.js 16     | 151 ms | 212 ms | 520 ms |   0 | 151 ms | 32 ms |  135.2 KB |          215 ms |                213 ms |                     1 |
 
 How we measured:
 
 - **Core Web Vitals** come from `PerformanceObserver` in the page, as Chrome reports them: TTFB from the navigation entry, FCP, LCP up to the first input, CLS as the largest session window, and TBT as the time over 50 ms of each long task that ends after FCP. INP is the cold click's interaction, from the input to the next paint.
 - **A navigation's time** runs from the click event of a real mouse click to the first DOM change that shows the page's heading, read with `performance.now()` in the page.
 - **"Mobile"** is the Lighthouse mobile profile: a 412 × 823 viewport, a 150 ms round trip, 1.6 Mbps down, and a 4× slower CPU, applied in the browser.
-- The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the React Router JavaScript does not.
+- The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the other variants' JavaScript does not.
+- Next.js prefetches the detail route's shell for each link in the viewport, so its cold click is not cold. On desktop, its navigation shows the hole's fallback at about 20 ms and the page at about 320 ms, because React shows content no sooner than 300 ms after a fallback. The same hold sets its LCP: its FCP is the fallback, and the list shows 300 ms later.
+- Every variant sends its responses with no HTTP compression, and in every variant the `Endpoints` heading renders with the list's data.
 
 CI runs the benchmark on each pull request, writes the tables to the job summary, and uploads the samples as the `bench` artifact. `pnpm run bench --check` fails when an ebi median is over its budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts).
 

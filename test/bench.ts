@@ -35,6 +35,8 @@ type Variant = { name: string; fixture: string };
 const variants: Variant[] = [
 	{ name: "ebi", fixture: "app" },
 	{ name: "react-router 8", fixture: "app-rr8" },
+	{ name: "tanstack start", fixture: "app-start" },
+	{ name: "next.js 16", fixture: "app-next" },
 ];
 
 type Sample = Vitals & {
