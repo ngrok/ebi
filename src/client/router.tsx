@@ -18,7 +18,7 @@ import routes, { segmentDirectory } from "virtual:ebi/routes";
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
-import { matchRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
 import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
 import type {
@@ -35,8 +35,9 @@ import type {
 function indexRoutes(): Map<string, RouteDef> {
 	return new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
 }
-// Why `let`: in development, an edit to the routes file swaps the table, and the router indexes it again.
+// Why `let`: in development, an edit to the routes file swaps the table, and the router indexes and compiles it again.
 let routesById = indexRoutes();
+let findMatches = compileRoutes(routes);
 const isBrowser = typeof document !== "undefined";
 function ignore(): null {
 	return null;
@@ -240,7 +241,7 @@ async function track(
 
 /** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
 async function load(path: string): Promise<string | undefined> {
-	const matches = matchRoutes(routes, path);
+	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return undefined;
@@ -285,7 +286,7 @@ type View = {
 
 /** The page for a path from the cache alone, or `undefined` when a segment is missing. */
 function viewFromCache(path: string): View | undefined {
-	const matches = matchRoutes(routes, path);
+	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return undefined;
@@ -333,7 +334,7 @@ function searchOrNull(route: RouteDef, query: string): unknown {
 
 function prefetchQueries(path: string, client: QueryClient): void {
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
-	for (const match of matchRoutes(routes, path) ?? []) {
+	for (const match of findMatches(path) ?? []) {
 		const search = searchOrNull(match.route, query);
 		// Invalid search params: the page itself reports them, so the prefetch skips the route.
 		if (search == null) {
@@ -752,6 +753,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		const swapRoutes = (): void => {
 			routesById = indexRoutes();
+			findMatches = compileRoutes(routes);
 			clientModules.clear();
 			refresh();
 		};

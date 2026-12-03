@@ -1,6 +1,6 @@
 # Redesign before you cache
 
-Make the slow path fast before you add a cache. Add a cache only when a benchmark shows that it beats the best design with no cache. Then give it a size limit, and derive its key from each input of the result.
+A cache is a smell: it says that the design does slow work too often. First remove the need for it: do the work at build time or at module scope, make the slow path fast, or give the result an owner that keeps it only as long as it is used. Add a cache only when a benchmark shows that it beats the best design with no cache. Then give it a size limit, and derive its key from each input of the result.
 
 **Why:** A cache does work of its own: it computes a key, finds the entry, checks that the entry is still valid, and holds memory in the browser or in each server process. That work can cost more than a design that is fast with no cache. A stale entry shows the wrong data. A key that does not hold each input of the result can show the data of one visitor to a different visitor. So a cache is a risk to correctness and to security, not only a speedup.
 
@@ -16,11 +16,14 @@ Make the slow path fast before you add a cache. Add a cache only when a benchmar
 - A server-side cache that keeps per-visitor data across requests.
 - A prerendered shell that holds data that changes with the visitor.
 - A cache with no benchmark of the same path with no cache.
+- A cache whose only job is to hide a slow lookup, such as a memo of route matches. Make the lookup fast instead.
+- A time to live that copies another one, such as a client freshness time and an HTTP `max-age` for the same payload.
 
 **In this repo:**
 
-- The client segment cache in `src/client` keeps the segments of recent navigations, with a size limit. It is correct only because `src/core` derives each segment key from the route and each input of its payload. See [derive, don't sync](./derive-dont-sync.md).
+- Route matching has no cache. `compileRoutes` builds a static lookup one time, so a match costs less than a lookup in a memo would. `test/micro/routes.bench.ts` measures it.
+- The client segment cache in `src/client` keeps the segments of recent navigations. It is correct only because `src/core` derives each segment key from the route and each input of its payload. See [derive, don't sync](./derive-dont-sync.md). It has no size limit yet, so it is under review: each segment is to get an owner (the mounted view, a history entry, or a prefetch that the click takes) in place of a global cache.
 - `src/query` lets TanStack Query own the data cache, so the framework keeps no second cache of query data.
 - The static shell on the CDN holds only what each visitor gets. The dynamic holes stream per request.
 
-**Enforced by:** review.
+**Enforced by:** review, and the budgets of `pnpm run bench:micro` for each hot path that a cache would otherwise hide.

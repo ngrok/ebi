@@ -22,8 +22,8 @@ Do each piece of work once, at the earliest point that has its input: the build,
 
 **In this repo:**
 
-- The Vite plugin in `src/vite` compiles the route definitions at build time, so `src/core` matches a URL with no parse of a pattern for each request.
+- `compileRoutes` in `src/core` compiles the route table one time, at module scope: a static path is one `Map` lookup, and a path with params tries only the patterns with its segment count and first segment. It walks the path by index, with no split, and decodes only a path with a `%`. The server and the client router each keep one compiled matcher.
 - `src/client` starts the intent prefetch from one delegated listener, and only after the 65 ms dwell, so a pointer that crosses a page of links starts no work.
 - `src/server` starts each loader and each prefetch query of a route together, and it does not wait for one to start the next.
 
-**Enforced by:** `ebi/prefer-url-parse`, which finds `URL.canParse(x)` then `new URL(x)` in one function. Review for the rest, with a benchmark for each claim of a speedup.
+**Enforced by:** `ebi/prefer-url-parse`, which finds `URL.canParse(x)` then `new URL(x)` in one function. `pnpm run bench:micro --check` in CI, which fails when a hot path in `test/micro/*.bench.ts` costs more than its budget. Each budget is a ratio to a control in the same run, so it holds on a slow runner. Add a case for each new hot path. Review for the rest, with a benchmark for each claim of a speedup.
