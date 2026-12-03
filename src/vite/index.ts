@@ -8,6 +8,7 @@ import { isRunnableDevEnvironment, loadEnv } from "vite";
 import type { Plugin } from "vite";
 
 import { EbiError } from "../core/errors.js";
+import { assertAllowedOrigins } from "../core/origin.js";
 import type { build } from "../server/entry.rsc.js";
 
 /**
@@ -47,7 +48,20 @@ const serverEntries = [
  * @example
  * plugins: [ebi({ routes: "./app/routes.ts" })]
  */
-export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: string }): Plugin[] {
+export function ebi({
+	routes,
+	outDir = "build",
+	allowedActionOrigins = [],
+}: {
+	routes: string;
+	outDir?: string;
+	/**
+	 * `Origin` hosts besides the request's own that may run an action, such as `example.com` or
+	 * `*.previews.example.com` (one label). Use it behind a proxy that changes the host.
+	 */
+	allowedActionOrigins?: readonly string[];
+}): Plugin[] {
+	assertAllowedOrigins(allowedActionOrigins);
 	let routesFile = "";
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
@@ -149,6 +163,7 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						// Why `Reflect.get`: a member read of a missing export makes the bundler warn.
 						`export const api = Reflect.get(app, "api");`,
 						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
+						`export const allowedActionOrigins = ${JSON.stringify(allowedActionOrigins)};`,
 					];
 					if (this.environment.name !== "client" || this.environment.mode !== "dev") {
 						return [...lines, "export default app.default;"].join("\n");

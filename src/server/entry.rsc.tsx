@@ -3,7 +3,7 @@ import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
-import routes, { api, segmentDirectory } from "virtual:ebi/routes";
+import routes, { allowedActionOrigins, api, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, overlayMessage } from "../core/errors.js";
@@ -32,6 +32,7 @@ import type {
 	Segment,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
+import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { isPrerendering, neverResolves, scope } from "./request.js";
@@ -371,6 +372,19 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	}
 }
 
+/** The 403 for an action `POST` from another origin, or `null` when the origin may run it. */
+function foreignOrigin(request: Request, url: URL): Response | null {
+	const origin = request.headers.get("origin");
+	if (isAllowedOrigin({ origin, url, allowed: allowedActionOrigins })) {
+		return null;
+	}
+	const error = new EbiError({ code: "EBI_ACTION_ORIGIN", detail: `origin ${origin ?? "none"}` });
+	return new Response(error.message, {
+		status: 403,
+		headers: { "content-type": "text/plain;charset=utf-8", "cache-control": "no-store" },
+	});
+}
+
 async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
 		return navigationPayload(request, url);
@@ -383,6 +397,11 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 
 	let actionData: unknown;
 	if (request.method === "POST") {
+		// Why before the action: a form on another site can POST here with the visitor's cookies (CSRF).
+		const refused = foreignOrigin(request, url);
+		if (refused != null) {
+			return refused;
+		}
 		try {
 			actionData = await runAction(request, url, leaf);
 		} catch (error) {

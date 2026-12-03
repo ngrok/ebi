@@ -162,6 +162,21 @@ export default createServer({
 
 The adapter reads the nonce from app-server's request context. On another host, give it to the handler: `fetch(request, { nonce })`. A nonce that is not base64 throws `EBI_CSP_NONCE`.
 
+## Actions and cross-site requests
+
+A `POST` runs an action only when its `Origin` is the request's origin: the same scheme, host, and port. Each browser sends `Origin` on a form submit, with or without JavaScript, so another site cannot submit a form of the app with the visitor's cookies (CSRF). Any other `POST` gets a 403 with `EBI_ACTION_ORIGIN`, and the action does not run. It is React Router's `allowedActionOrigins` rule, and it fails closed as frontend's `assertSameOriginBrowserRequest` does.
+
+Behind a proxy, the server sees the proxy's request. Set app-server's `trustForwardedProto` when the proxy ends TLS, and list the public hosts when it changes the host:
+
+```ts
+ebi({ routes: "./app/routes.ts", allowedActionOrigins: ["example.com", "*.previews.example.com"] });
+```
+
+A `*.` entry matches one label. An entry matches the host in any spelling, such as an IDN or its punycode.
+
+- A page with `Referrer-Policy: no-referrer` makes the browser send `Origin: null` on a form submit with no JavaScript, and ebi refuses it. Use app-server's default, `strict-origin-when-cross-origin`, or another policy that sends the origin.
+- Keep the auth check in each action: the origin check stops cross-site forms, not a visitor with no session.
+
 ## Errors, not-found pages, and redirects
 
 A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when the route's loader or component throws, or when a child with no boundary of its own throws. These are the rules of React Router.

@@ -60,6 +60,14 @@ export const errors = {
 			"`build.assetsDir` is `rsc` or a directory in it, where ebi puts the rsc build of the server.",
 		fix: "Use another `build.assetsDir`, such as the default `assets`.",
 	},
+	EBI_ACTION_ORIGIN_ENTRY: {
+		cause: "An entry of `allowedActionOrigins` is not a host.",
+		fix: 'Give a host with an optional port, with no scheme or path, such as `"example.com"`, `"example.com:8443"`, or `"*.previews.example.com"`.',
+	},
+	EBI_ACTION_ORIGIN: {
+		cause: "A POST to an action came with no `Origin`, or from an origin that is not the app's.",
+		fix: 'Submit the form from a page of the app. Behind a proxy that changes the host, add the public host to `ebi({ allowedActionOrigins })`, such as `["example.com", "*.previews.example.com"]`.',
+	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",
