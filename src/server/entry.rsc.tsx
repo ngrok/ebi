@@ -16,7 +16,7 @@ import {
 } from "../core/route-error.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
-	matchRoutes,
+	compileRoutes,
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
@@ -58,6 +58,9 @@ export type PprManifest = Record<
 	string,
 	{ prelude: string; postponed: string; placeholder: string } | null
 >;
+
+/** The compiled route table. Each request matches with it and parses no pattern. */
+const findMatches = compileRoutes(routes);
 
 let manifest: Promise<PprManifest> | undefined;
 async function pprManifest(): Promise<PprManifest> {
@@ -350,7 +353,7 @@ function redirectPayload(value: unknown): Response | null {
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
 	const target = new URL(url.searchParams.get("path") ?? "/", url);
-	const matches = matchRoutes(routes, target.pathname + target.search);
+	const matches = findMatches(target.pathname + target.search);
 	if (matches == null) {
 		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
 	}
@@ -414,7 +417,7 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	if (url.pathname === "/_ebi/rsc") {
 		return navigationPayload(request, url);
 	}
-	const matches = matchRoutes(routes, url.pathname + url.search);
+	const matches = findMatches(url.pathname + url.search);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return notFoundDocument({ url, request });
@@ -642,7 +645,7 @@ function devErrorDocument(error: unknown, nonce: string | undefined): Response {
 export async function prerenderedPaths(): Promise<string[]> {
 	const shells = await pprManifest();
 	return staticPaths(routes).filter((path) => {
-		const leaf = matchRoutes(routes, path)?.at(-1);
+		const leaf = findMatches(path)?.at(-1);
 		return leaf != null && !Object.hasOwn(shells, leaf.route.id);
 	});
 }
@@ -729,7 +732,7 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 			.map((route) => route.path?.replaceAll(/:[^/]+/gu, PARAM_MARKER) ?? ""),
 	];
 	for (const path of paths) {
-		const matches = matchRoutes(routes, path);
+		const matches = findMatches(path);
 		const leaf = matches?.at(-1);
 		if (matches == null || leaf == null) {
 			throw new EbiError({ code: "EBI_NOT_FOUND", detail: path });
