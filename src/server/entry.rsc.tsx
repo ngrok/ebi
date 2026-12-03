@@ -46,7 +46,14 @@ async function ssr(): Promise<Ssr> {
 	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
 }
 
-export type PprManifest = Record<string, { prelude: string; postponed: string }>;
+/**
+ * `placeholder` stands in for the nonce in `prelude`: each request puts its own nonce there. `null`
+ * for a page with holes and no shell: each request renders it.
+ */
+export type PprManifest = Record<
+	string,
+	{ prelude: string; postponed: string; placeholder: string } | null
+>;
 
 let manifest: Promise<PprManifest> | undefined;
 async function pprManifest(): Promise<PprManifest> {
@@ -364,7 +371,7 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	}
 }
 
-async function handle(request: Request, url: URL): Promise<Response> {
+async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
 		return navigationPayload(request, url);
 	}
@@ -414,9 +421,12 @@ async function handle(request: Request, url: URL): Promise<Response> {
 		if (shell != null) {
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(html.stitch(shell.prelude, html.resumeHtml(flight, postponed)), {
-				headers: { ...htmlHeaders, "x-ebi": "ppr" },
-			});
+			return new Response(
+				html.stitch(shell, html.resumeHtml(flight, { postponed, nonce }), { nonce }),
+				{
+					headers: { ...htmlHeaders, "x-ebi": "ppr" },
+				},
+			);
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -440,6 +450,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	try {
 		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
 			allReady: true,
+			nonce: scope.getStore()?.nonce,
 			onRenderError: (error, depth) => {
 				if (thrown == null) {
 					thrown = error;
@@ -512,7 +523,11 @@ async function notFoundDocument({
 	}
 }
 
-async function handler(request: Request): Promise<Response> {
+/** `context.nonce` is the CSP nonce of the document, from the host, such as app-server's request context. */
+async function handler(
+	request: Request,
+	context: { nonce?: string | undefined } = {},
+): Promise<Response> {
 	const url = new URL(request.url);
 	if (api != null && url.pathname.startsWith("/api/")) {
 		const response = await api(request);
@@ -520,15 +535,20 @@ async function handler(request: Request): Promise<Response> {
 			return response;
 		}
 	}
+	const { nonce } = context;
+	// Why: the nonce goes into HTML attributes as it is.
+	if (nonce != null && !/^[\w+/-]+={0,2}$/u.test(nonce)) {
+		throw new EbiError({ code: "EBI_CSP_NONCE" });
+	}
 	try {
-		return await scope.run({ request }, async () => handle(request, url));
+		return await scope.run({ request, nonce }, async () => handle(request, url, nonce));
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			throw error;
 		}
 		// oxlint-disable-next-line no-console -- in development, the terminal shows the error with its stack.
 		console.error(error);
-		return devErrorDocument(error);
+		return devErrorDocument(error, nonce);
 	}
 }
 
@@ -537,7 +557,7 @@ async function handler(request: Request): Promise<Response> {
  * for a person with no JavaScript and for an agent that reads the response. The script opens Vite's
  * error overlay, and reloads the page after the next server edit.
  */
-function devErrorDocument(error: unknown): Response {
+function devErrorDocument(error: unknown, nonce: string | undefined): Response {
 	const message = overlayMessage(error instanceof Error ? error.message : String(error));
 	const details = {
 		message,
@@ -552,7 +572,7 @@ function devErrorDocument(error: unknown): Response {
 		`document.body.append(new ErrorOverlay(${json}));`,
 		'createHotContext("/@ebi/error").on("rsc:update", () => location.reload());',
 	].join("\n");
-	const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Server error</title></head><body><pre id="ebi-error">${text}</pre><script type="module">${script}</script></body></html>`;
+	const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Server error</title></head><body><pre id="ebi-error">${text}</pre><script type="module"${nonce == null ? "" : ` nonce="${nonce}"`}>${script}</script></body></html>`;
 	return new Response(html, { status: 500, headers: htmlHeaders });
 }
 
@@ -581,14 +601,17 @@ const FLIGHT_CUTOFF_MS = 250;
 async function prerenderPayload({
 	render,
 	request,
+	nonce,
 }: {
 	render: () => Promise<unknown>;
 	request: Request;
+	nonce: string;
 }): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
 		dynamicReached: false,
+		nonce,
 		onDynamic: () => {
 			clearTimeout(quiet);
 			quiet = setTimeout(() => {
@@ -645,13 +668,31 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 		const url = new URL(path, "http://ebi.local");
 		const request = new Request(url);
 		const isParam = path.includes(PARAM_MARKER);
+		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
+		// each request's nonce. The build makes it after the content exists.
+		const placeholder = crypto.randomUUID();
 		const flight = await prerenderPayload({
 			render: async () => documentPayload({ url, request, matches, leaf, prerendering: true }),
 			request,
+			nonce: placeholder,
 		});
-		const page = await html.prerenderHtml({ flight: flight.bytes, partial: flight.partial });
-		if (page.postponed != null) {
-			ppr[leaf.route.id] = { prelude: page.prelude, postponed: JSON.stringify(page.postponed) };
+		const page = await html.prerenderHtml({
+			flight: flight.bytes,
+			partial: flight.partial,
+			placeholder,
+		});
+		if (page == null) {
+			ppr[leaf.route.id] = null;
+			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+			console.warn(
+				`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
+			);
+		} else if (page.postponed != null) {
+			ppr[leaf.route.id] = {
+				prelude: page.prelude,
+				postponed: JSON.stringify(page.postponed),
+				placeholder,
+			};
 		} else if (!isParam) {
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
@@ -669,6 +710,7 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 			const out = await prerenderPayload({
 				render: async () => renderSegment({ match, url, request }),
 				request,
+				nonce: placeholder,
 			});
 			const data = new Uint8Array(out.bytes.length + 1);
 			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;

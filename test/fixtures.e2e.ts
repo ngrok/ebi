@@ -499,6 +499,70 @@ describe("errors", () => {
 });
 
 describe("site on app-server", () => {
+	it("each script of a rendered or PPR page carries the request's nonce", async () => {
+		for (const path of ["/pricing", "/gallery", "/contact"]) {
+			const response = await fetch(`${base("site-app-server")}${path}`);
+			const nonce = /'nonce-(?<value>[^']+)'/u.exec(
+				response.headers.get("content-security-policy") ?? "",
+			)?.groups?.value;
+			const tags = (await response.text()).match(/<script[^>]*>/gu) ?? [];
+			const trusted = (tag: string): boolean => tag.includes(`nonce="${nonce ?? ""}"`);
+			// Why not the raw one: a script from raw HTML must not get the nonce. The Flight data holds
+			// it again, with escaped quotes.
+			const isRaw = (tag: string): boolean => /\bid=\\*"raw\\*"/u.test(tag);
+
+			expect(nonce).toBeDefined();
+			expect(tags.length).toBeGreaterThan(0);
+
+			expect(tags.filter((tag) => !isRaw(tag) && !trusted(tag))).toStrictEqual([]);
+
+			expect(tags.filter((tag) => isRaw(tag) && trusted(tag))).toStrictEqual([]);
+		}
+	});
+
+	it("the CSP blocks only an untrusted script, on each kind of page and after a navigation", async () => {
+		const ran: Record<string, string> = {};
+		const themes: Record<string, string | undefined> = {};
+		for (const path of ["/", "/pricing", "/contact"]) {
+			const page = await browser.newPage();
+			const violations: string[] = [];
+			await page.exposeFunction("reportViolation", (detail: string) => {
+				violations.push(detail);
+			});
+			await page.addInitScript(() => {
+				document.addEventListener("securitypolicyviolation", (event) => {
+					// oxlint-disable-next-line typescript/no-unsafe-call -- the test exposes this function above.
+					Reflect.get(
+						globalThis,
+						"reportViolation",
+					)(`${event.violatedDirective} ${event.blockedURI}`);
+				});
+			});
+			await page.goto(base("site-app-server") + path, { waitUntil: "networkidle" });
+			ran[path] = await page.evaluate(
+				() =>
+					`${String(Reflect.get(globalThis, "trustedRan"))} ${String(Reflect.get(globalThis, "rawRan"))}`,
+			);
+			themes[path] = await page.evaluate(() => document.documentElement.dataset.theme);
+			await hover(page, "/about");
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+
+			// Why one on /pricing: its raw-HTML script must stay blocked.
+			expect({ path, violations: violations.length }).toStrictEqual({
+				path,
+				violations: path === "/pricing" ? 1 : 0,
+			});
+
+			await page.close();
+		}
+
+		// The script with `nonce()` ran on the PPR page; the one from raw HTML did not.
+		expect(ran["/pricing"]).toBe("true undefined");
+		// The root layout's theme script, as mantle's, ran on a static, a PPR, and a rendered page.
+		expect(themes).toStrictEqual({ "/": "light", "/pricing": "light", "/contact": "light" });
+	});
+
 	it("serves a static page from the client build, as brotli", async () => {
 		const response = await fetch(`${base("site-app-server")}/about`, {
 			headers: { "accept-encoding": "br" },

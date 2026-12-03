@@ -139,6 +139,29 @@ appServer({ framework: ebiAdapter(), host: vercel({ cdnPages: true }) });
 
 A prerendered route is public. Its segment files are assets, so a `beforeStatic` check of app-server does not run for them, also with `cdnPages: false`. Do not prerender a route that needs a session.
 
+### A Content Security Policy
+
+Set `contentSecurityPolicy` in app-server's `server.ts`. ebi gives each document the trust that app-server's policy expects:
+
+```ts
+// server.ts
+import { createServer, defaultPlugins } from "@ngrok/app-server";
+
+export default createServer({
+	plugins: defaultPlugins({
+		contentSecurityPolicy: {
+			policy: ({ scriptSrc }) => `script-src ${scriptSrc}; object-src 'none'; base-uri 'none'`,
+		},
+	}),
+});
+```
+
+- **A rendered page** and **a PPR page:** each inline script that ebi or React writes, the Flight payload included, gets the request's nonce. A PPR shell goes out with each request's own nonce, not a nonce of the build. When React writes a reveal script into a shell, such as for an image in a `ViewTransition`, the build keeps no shell for the page, and each request renders it. A script in raw HTML, such as CMS content in `dangerouslySetInnerHTML`, gets no nonce, so the CSP blocks it.
+- **A static page:** app-server trusts its inline scripts by their hashes. The page has no nonce, because each visitor reads the same file.
+- **Your own inline script** in a server component, such as a theme script: give it `nonce()` from `@ngrok/ebi/server`. It is `undefined` with no CSP. In a PPR shell each request fills it in, and a static page drops it. `nonce()` matches the document only: after a client navigation, React does not run a script that it adds, and a `<style nonce={nonce()}>` has the nonce of another request, so the CSP blocks it. Put such a style in a stylesheet.
+
+The adapter reads the nonce from app-server's request context. On another host, give it to the handler: `fetch(request, { nonce })`. A nonce that is not base64 throws `EBI_CSP_NONCE`.
+
 ## Errors, not-found pages, and redirects
 
 A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when the route's loader or component throws, or when a child with no boundary of its own throws. These are the rules of React Router.
@@ -246,7 +269,7 @@ CI runs the benchmark on each pull request, writes the tables to the job summary
 ## What is not done
 
 - Cache invalidation after a mutation: a `revalidate` by key.
-- A CSP nonce and an auth check that also protects prerendered segments.
+- An auth check that also protects prerendered segments.
 - Routes with no React Server Components: today each route goes through the RSC render.
 
 ## License

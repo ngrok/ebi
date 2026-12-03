@@ -3,8 +3,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 type Scope = {
 	request: Request;
+	/** The CSP nonce of the document, from the host. */
+	nonce?: string | undefined;
 	/** Set while a build-time prerender runs. */
-	prerender?: { dynamicReached: boolean; onDynamic: () => void };
+	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */
+	prerender?: { dynamicReached: boolean; nonce: string; onDynamic: () => void };
 };
 
 export const scope = new AsyncLocalStorage<Scope>();
@@ -35,6 +38,20 @@ export function request(): Request {
 		throw new Error("request() outside a request");
 	}
 	return s.request;
+}
+
+/**
+ * The CSP nonce of the document, for an inline script that a server component renders, such as a
+ * theme script. `undefined` when the host sends no nonce. In a prerender it is a placeholder: each
+ * request of a PPR shell fills in its own nonce, and a static page drops it, because app-server
+ * trusts the inline scripts of a static page by their hashes.
+ *
+ * @example
+ * <script nonce={nonce()}>{themeScript}</script>
+ */
+export function nonce(): string | undefined {
+	const s = scope.getStore();
+	return s?.prerender == null ? s?.nonce : s.prerender.nonce;
 }
 
 export function isPrerendering(): boolean {
