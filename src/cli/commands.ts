@@ -11,26 +11,28 @@ import { addRouteToSource, routeModuleSource } from "./add-route.js";
 import type { RouteKind } from "./add-route.js";
 
 /**
- * Loads a routes file through Vite, so TypeScript and the app's aliases work. Route modules are not loaded.
- * Why the config load: `runnerImport` reads no config file, so it would miss `resolve.alias`.
+ * Loads a routes file through Vite, so TypeScript works. Route modules are not loaded. The app's
+ * Vite config is not read, so an import in the routes file cannot use an alias from it.
  */
 export async function loadRoutes(file: string): Promise<RouteDef[]> {
-	const { loadConfigFromFile, runnerImport } = await import("vite");
-	const loaded = await loadConfigFromFile(
-		{ command: "serve", mode: "development" },
-		undefined,
-		process.cwd(),
-		"silent",
-	);
-	const { module } = await runnerImport<{ default: RouteDef[] }>(path.resolve(file), {
-		resolve: { alias: loaded?.config.resolve?.alias ?? [] },
-	});
-	validateRoutes(module.default);
-	return module.default;
+	const { runnerImport } = await import("vite");
+	// Why: `runnerImport` sets `NODE_ENV`, and a later `vite build` in this process tree would read it.
+	const nodeEnv = process.env.NODE_ENV;
+	try {
+		const { module } = await runnerImport<{ default: RouteDef[] }>(path.resolve(file));
+		validateRoutes(module.default);
+		return module.default;
+	} finally {
+		if (nodeEnv == null) {
+			delete process.env.NODE_ENV;
+		} else {
+			process.env.NODE_ENV = nodeEnv;
+		}
+	}
 }
 
-/** A route id that is safe as a file name, such as `endpoint` or `docs-page`. */
-const ROUTE_ID = /^[A-Za-z][\w-]*$/u;
+/** A route id that is safe as a file name, such as `endpoint`, `docs-page`, or `404`. */
+export const ROUTE_ID = /^[\w-]+$/u;
 
 /** The directory of the route modules: the one of the first `import("...")` in the file, else `.`. */
 function moduleDirectory(source: string): string {

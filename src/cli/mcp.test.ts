@@ -112,6 +112,7 @@ describe("ebi mcp input and envelopes", () => {
 			{ id: "sales", path: "sales", routes: file },
 			{ id: "sales", path: "/sales", kind: "edge", routes: file },
 			{ id: "../escape", path: "/sales", routes: file },
+			{ id: "sales", path: "/sales", kind: null, routes: file },
 		]) {
 			await expect(call("add_route", input)).resolves.toMatchObject({ isError: true });
 		}
@@ -145,6 +146,23 @@ export default [route("regions", "/regions", { server: () => import("./r.tsx"), 
 		).resolves.toMatchObject({ id: 4, error: { code: -32602 } });
 		await expect(call("explain", { code: "EBI_UNKNOWN" })).resolves.toMatchObject({
 			isError: true,
+		});
+	});
+
+	it("refuses arguments that are not an object, and a bad request id", async () => {
+		await expect(
+			handle({
+				jsonrpc: "2.0",
+				id: 5,
+				method: "tools/call",
+				params: { name: "errors", arguments: [] },
+			}),
+		).resolves.toMatchObject({ id: 5, error: { code: -32602 } });
+		await expect(handle({ jsonrpc: "2.0", id: false, method: "ping" })).resolves.toMatchObject({
+			error: { code: -32600 },
+		});
+		await expect(handle({ jsonrpc: "2.0", id: 1.5, method: "ping" })).resolves.toMatchObject({
+			error: { code: -32600 },
 		});
 	});
 

@@ -4,4 +4,4 @@
 
 Add `ebi mcp`, an MCP server on stdio. Its tools are `routes`, `match`, `explain`, `errors`, `add_route`, and `build`. `build` runs `vite build` and returns each `EBI_` error code in the output with its fix, and the gzip size of the client JavaScript.
 
-`ebi add route` now refuses an id that is not a plain name with `EBI_CLI_INVALID_ROUTE`. `ebi match` keys a page with a `search` schema by its query, as the router does, and each command reads the app's `resolve.alias` from its Vite config.
+`ebi add route` now refuses an id that is not a plain name, or a path with no leading `/`, with `EBI_CLI_INVALID_ROUTE`, and quotes a param such as `:item-id` in the module it writes. `ebi match` keys a page with a `search` schema by its query, as the router does.

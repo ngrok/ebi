@@ -128,7 +128,7 @@ async function Region() {
 - `ebi explain <code> [--json]` prints the cause and the fix of an error. Each framework error is an `EbiError` with a stable `code` and a `fix`.
 - `ebi match <url> [--json]` prints the segments that render a URL, with their cache keys and params.
 - `ebi add route <id> <path> [--client] [--parent <layout>] [--module <file>]` adds a route to `routes.ts` and writes its module. The edit keeps the file's comments and format. A server route is the default.
-- Each command reads `app/routes.ts`. Pass `--routes <file>` for another file.
+- Each command reads `app/routes.ts`. Pass `--routes <file>` for another file. The CLI does not read `vite.config.ts`, so an import in the routes file cannot use an alias from it.
 - `ebi mcp` serves the same commands as [MCP](https://modelcontextprotocol.io) tools on stdio: `routes`, `match`, `explain`, `errors`, `add_route`, and `build`. `build` runs `vite build` and returns each `EBI_` code in the output with its fix, and the gzip size of the client JavaScript. Run it from the app root:
 
   ```sh

@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { parseSync } from "vite";
 import { describe, expect, it } from "vitest";
 
 import { main } from "./cli.js";
@@ -172,6 +173,20 @@ export default routes;
 			"home",
 			"about",
 		]);
+	});
+
+	it("writes a module that parses for a numeric id and a hyphenated param", async () => {
+		const { directory, file } = routesFixture(
+			`export default [route("home", "/", { server: () => import("./app/home.tsx") })];\n`,
+		);
+		const { code } = await run(["add", "route", "404", "/items/:item-id", "--routes", file]);
+
+		expect(code).toBe(0);
+
+		const source = readFileSync(path.join(directory, "app/404.tsx"), "utf8");
+
+		expect(parseSync("404.tsx", source).errors).toStrictEqual([]);
+		expect(source).toContain('loaderData.params["item-id"]');
 	});
 
 	it("refuses a duplicate id and leaves routes.ts as it was", async () => {
