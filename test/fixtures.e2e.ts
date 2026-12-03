@@ -23,15 +23,18 @@ beforeAll(async () => {
 	await buildFixture("site-app-server");
 	await buildFixture("errors");
 	await buildFixture("site-vercel");
-	const [site, app, onAppServer, errors, onVercel] = await Promise.all([
+	await buildFixture("mantle");
+	const [site, app, onAppServer, errors, onVercel, mantle] = await Promise.all([
 		serveFixture("site"),
 		serveFixture("app"),
 		serveFixture("site-app-server"),
 		serveFixture("errors"),
 		serveFixture("site-vercel"),
+		serveFixture("mantle"),
 	]);
 	servers.site = site;
 	servers.errors = errors;
+	servers.mantle = mantle;
 	servers["site-app-server"] = onAppServer;
 	servers["site-vercel"] = onVercel;
 	servers.app = app;
@@ -47,7 +50,7 @@ afterAll(async () => {
 	}
 });
 
-type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel";
+type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel" | "mantle";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -804,5 +807,191 @@ describe("site on Vercel", () => {
 		expect(response.headers.get("x-vercel-test")).toBe("function");
 		expect(response.status).toBe(303);
 		expect(response.headers.get("location")).toBe("/thanks");
+	});
+});
+
+describe("mantle", () => {
+	const darkCookie = "mantle-ui-theme=dark";
+
+	/**
+	 * A page with the dark theme cookie, and the errors and warnings that it logs. Why warnings too:
+	 * React reports a hydration mismatch as a console error or a page error, and mantle warns in
+	 * the console.
+	 */
+	async function openDark(path: string): Promise<{ page: Page; logged: string[] }> {
+		const context = await browser.newContext();
+		await context.addCookies([{ name: "mantle-ui-theme", value: "dark", url: base("mantle") }]);
+		const page = await context.newPage();
+		const logged: string[] = [];
+		page.on("pageerror", (error) => logged.push(error.message));
+		page.on("console", (message) => {
+			if (message.type() === "error" || message.type() === "warning") {
+				logged.push(message.text());
+			}
+		});
+		// Why at the body: the theme script in the head has run, and the browser has not painted yet.
+		await page.addInitScript(() => {
+			new MutationObserver((_records, observer) => {
+				if (document.body == null) {
+					return;
+				}
+				observer.disconnect();
+				Reflect.set(globalThis, "__firstPaint", {
+					theme: document.documentElement.dataset.appliedTheme,
+					background: getComputedStyle(document.body).backgroundColor,
+				});
+			}).observe(document, { childList: true, subtree: true });
+		});
+		await page.goto(base("mantle") + path, { waitUntil: "networkidle" });
+		return { page, logged };
+	}
+
+	async function firstPaint(page: Page): Promise<{ theme: string; background: string }> {
+		return page.evaluate(
+			() => Reflect.get(globalThis, "__firstPaint") as { theme: string; background: string },
+		);
+	}
+
+	it("the server renders the theme of the request's cookie", async () => {
+		const response = await fetch(`${base("mantle")}/account`, {
+			headers: { cookie: `session=secret; ${darkCookie}` },
+		});
+		const html = await response.text();
+		const root = /<html[^>]*>/u.exec(html)?.[0] ?? "";
+
+		expect(root).toContain('data-applied-theme="dark"');
+		expect(root).toMatch(/class="[^"]*\bdark\b/u);
+		// The loader sends only the theme cookie to the browser.
+		expect(html).not.toContain("secret");
+
+		const { page, logged } = await openDark("/account");
+
+		await expect(firstPaint(page)).resolves.toMatchObject({ theme: "dark" });
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+	});
+
+	it("a prerendered page paints the cookie's theme before first paint", async () => {
+		const response = await fetch(`${base("mantle")}/`);
+
+		// The build has no cookie, so the static HTML is light, and the theme script must fix it.
+		expect(response.headers.get("x-static")).toBe("1");
+		await expect(response.text()).resolves.toContain('data-applied-theme="light"');
+
+		const light = await browser.newPage();
+		await light.goto(`${base("mantle")}/`, { waitUntil: "networkidle" });
+		const lightBackground = await light.evaluate(
+			() => getComputedStyle(document.body).backgroundColor,
+		);
+		await light.close();
+
+		const { page, logged } = await openDark("/");
+		const darkBackground = await page.evaluate(
+			() => getComputedStyle(document.body).backgroundColor,
+		);
+
+		expect(darkBackground).not.toBe(lightBackground);
+		await expect(firstPaint(page)).resolves.toStrictEqual({
+			theme: "dark",
+			background: darkBackground,
+		});
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+	});
+
+	it("mantle.css styles the components, and Tailwind styles the app", async () => {
+		const { page } = await openPage("mantle", "/");
+		const styles = await page.evaluate(() => {
+			const style = (selector: string) => {
+				const element = document.querySelector(selector);
+				return element == null ? null : getComputedStyle(element);
+			};
+			return {
+				button: style("#primary")?.backgroundColor,
+				buttonRadius: style("#primary")?.borderTopLeftRadius,
+				icon: style("#icon")?.width,
+				navDisplay: style("nav")?.display,
+				navGap: style("nav")?.columnGap,
+				title: style("#title")?.fontSize,
+			};
+		});
+
+		expect(styles.button).not.toMatch(/^(?:transparent|rgba\(0, 0, 0, 0\))$/u);
+		expect(styles.buttonRadius).not.toBe("0px");
+		expect(styles.icon).not.toBe("auto");
+		expect(styles).toMatchObject({ navDisplay: "flex", navGap: "16px", title: "24px" });
+
+		await page.close();
+	});
+
+	it("a forced-theme page is a static file that paints dark with any cookie", async () => {
+		const response = await fetch(`${base("mantle")}/brand`, {
+			headers: { cookie: "mantle-ui-theme=light" },
+		});
+		const root = /<html[^>]*>/u.exec(await response.text())?.[0] ?? "";
+
+		expect(response.headers.get("x-static")).toBe("1");
+		expect(root).toContain('data-applied-theme="dark"');
+
+		const context = await browser.newContext();
+		await context.addCookies([{ name: "mantle-ui-theme", value: "light", url: base("mantle") }]);
+		const page = await context.newPage();
+		const logged: string[] = [];
+		page.on("pageerror", (error) => logged.push(error.message));
+		page.on("console", (message) => {
+			if (message.type() === "error" || message.type() === "warning") {
+				logged.push(message.text());
+			}
+		});
+		await page.goto(`${base("mantle")}/brand`, { waitUntil: "networkidle" });
+
+		await expect(
+			page.evaluate(() => [
+				document.documentElement.dataset.appliedTheme,
+				document.documentElement.classList.contains("dark"),
+			]),
+		).resolves.toStrictEqual(["dark", true]);
+		expect(logged).toStrictEqual([]);
+
+		await context.close();
+	});
+
+	it("contexts reach a client island, and the theme survives a client navigation", async () => {
+		const { page, logged } = await openDark("/");
+		const documents: string[] = [];
+		page.on("request", (request) => {
+			if (request.resourceType() === "document") {
+				documents.push(request.url());
+			}
+		});
+
+		await page.hover("#tooltip-trigger");
+
+		await expect(page.getByRole("tooltip").textContent()).resolves.toBe("The theme is dark");
+
+		await page.click("#theme-light");
+		await page.waitForFunction(() => document.documentElement.dataset.appliedTheme === "light");
+		const cookies = await page.context().cookies();
+
+		expect(cookies.find((cookie) => cookie.name === "mantle-ui-theme")?.value).toBe("light");
+
+		await hover(page, "/account");
+		await page.click('a[href="/account"]');
+		await page.waitForSelector("#title:text('Account')");
+
+		// The island's context and `<html>` both keep the theme.
+		await expect(
+			page.evaluate(() => [
+				document.querySelector("#theme")?.textContent,
+				document.documentElement.dataset.appliedTheme,
+				document.documentElement.classList.contains("light"),
+			]),
+		).resolves.toStrictEqual(["light", "light", true]);
+		expect(documents).toStrictEqual([]);
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
 	});
 });
