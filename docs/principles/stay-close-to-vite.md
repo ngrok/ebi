@@ -14,6 +14,6 @@ When the framework's dev server does a job that `vite dev` also does, do it as V
 - A Vite plugin from the ecosystem that works with `vite dev` and fails with the framework.
 - A difference from `vite dev` that has no reason in a comment or in the README.
 
-**In this repo:** `src/vite` is a Vite plugin, and it adds `@vitejs/plugin-rsc`. The app runs `vite dev` and `vite build`, so Vite reads the config, prints the URLs, and owns HMR. The plugin adds only what the framework owns: the route manifest, the environments, and the build-time prerender.
+**In this repo:** `src/vite` is a Vite plugin, and it adds `@vitejs/plugin-rsc`. The app runs `app-server start`, which runs Vite in middleware mode inside `@ngrok/app-server`, and `vite build`. So Vite reads the config and owns HMR, and `app-server start` prints the URLs as `vite dev` does. The plugin adds only what the framework owns: the route manifest, the environments, and the build-time prerender.
 
 **Enforced by:** review.

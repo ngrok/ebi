@@ -1,31 +1,27 @@
-// End-to-end checks of `vite dev` in a real browser: each kind of edit updates the page in place, and
+// End-to-end checks of `app-server start` in a real browser: each kind of edit updates the page in place, and
 // client state and the TanStack Query cache survive it. The checks edit a copy of the `dev` fixture.
 // Run `pnpm run build`, then `pnpm run test:fixtures`.
-import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 import { createServer } from "vite";
-import type { ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { fixturesDirectory } from "./harness.ts";
-
-// Why: the fixture config sets `production` for the builds. A dev server runs React's development build.
-process.env.NODE_ENV = "development";
+import { fixturesDirectory, startDev } from "./harness.ts";
+import type { DevServer } from "./harness.ts";
 
 const root = join(fixturesDirectory, ".dev-work");
-let server: ViteDevServer;
+let server: DevServer;
 let browser: Browser;
 let base = "";
 
 beforeAll(async () => {
 	rmSync(root, { recursive: true, force: true });
 	cpSync(join(fixturesDirectory, "dev"), root, { recursive: true });
-	server = await createServer({ root, server: { port: 0, host: "127.0.0.1" } });
-	await server.listen();
-	base = server.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
+	server = await startDev(root);
+	base = server.url;
 	browser = await chromium.launch(
 		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 	);
@@ -81,23 +77,15 @@ async function overlay(page: Page): Promise<string> {
 }
 
 /**
- * Waits until the server restarts and answers. Why the HTTP server and not the URL: a restart makes
- * a new one, and it can listen on the same port again or on another one.
+ * Loads `path` in `page` until `ready` is true. Why: a Vite restart keeps the HTTP server of
+ * `app-server start`, so only the page tells that the new config applies.
  */
-async function restarted(): Promise<void> {
-	const before = server.httpServer;
-
+async function loadUntil(page: Page, path: string, ready: () => Promise<boolean>): Promise<void> {
 	await expect
 		.poll(
 			async () => {
-				base = server.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
-				return (
-					server.httpServer !== before &&
-					(await fetch(base).then(
-						(response) => response.ok,
-						() => false,
-					))
-				);
+				await page.goto(base + path, { waitUntil: "networkidle" }).catch(() => null);
+				return ready();
 			},
 			{ timeout: 20_000 },
 		)
@@ -108,7 +96,42 @@ async function text(page: Page, selector: string): Promise<string | null> {
 	return page.locator(selector).textContent();
 }
 
-describe("vite dev", () => {
+describe("app-server start", () => {
+	it("a document's scripts carry the nonce of its CSP header, and the page runs", async () => {
+		const response = await fetch(base);
+		const nonce = /'nonce-(?<value>[^']+)'/u.exec(
+			response.headers.get("content-security-policy") ?? "",
+		)?.groups?.value;
+		const scripts = [...(await response.text()).matchAll(/<script\b[^>]*>/gu)].map(([tag]) => tag);
+
+		expect(nonce).toBeDefined();
+		expect(scripts.length).toBeGreaterThan(0);
+		expect(scripts.filter((tag) => !tag.includes(`nonce="${nonce ?? ""}"`))).toStrictEqual([]);
+
+		const page = await browser.newPage();
+		const blocked: string[] = [];
+		page.on("console", (message) => {
+			if (message.text().includes("Content Security Policy")) {
+				blocked.push(message.text());
+			}
+		});
+		await page.goto(base, { waitUntil: "networkidle" });
+		await page.click("#page-counter");
+
+		await expect(text(page, "#page-counter")).resolves.toBe("count 1");
+		expect(blocked).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("plain `vite dev` stops with EBI_DEV_NEEDS_APP_SERVER, which names the command and the plugin", async () => {
+		const failed = createServer({ root, logLevel: "silent", server: { port: 0, watch: null } });
+
+		await expect(failed).rejects.toThrow(
+			/^EBI_DEV_NEEDS_APP_SERVER: [^]*`appServer\(\{ framework: ebiAdapter\(\) \}\)`[^]*`app-server start`/u,
+		);
+	});
+
 	it("an edit to a server page renders in place and keeps client state", async () => {
 		const { page } = await openPage("/");
 		edit("app/home.tsx", "home v1", "home v2");
@@ -302,10 +325,17 @@ describe("vite dev", () => {
 			'import { options } from "./board-options.ts";\n\nexport default [',
 		);
 		edit("vite.config.js", ", query: true", "");
-		await restarted();
 
 		const page = await browser.newPage();
-		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+		await loadUntil(
+			page,
+			"/board",
+			// Why the code and not any overlay: a request during the restart can fail with another error.
+			async () =>
+				(await page.locator("vite-error-overlay .message-body").allTextContents()).some((message) =>
+					message.includes("EBI_QUERY_OFF"),
+				),
+		);
 
 		await expect(overlay(page)).resolves.toMatch(
 			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
@@ -316,9 +346,8 @@ describe("vite dev", () => {
 		// imports, and watch them.
 		await page.close();
 		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
-		await restarted();
 		const next = await browser.newPage();
-		await next.goto(`${base}/board`, { waitUntil: "networkidle" });
+		await loadUntil(next, "/board", async () => (await next.locator("#hits").count()) > 0);
 
 		await expect.poll(async () => text(next, "#hits")).toMatch(/^hits \d+$/u);
 
@@ -326,49 +355,49 @@ describe("vite dev", () => {
 	}, 60_000);
 });
 
-describe("vite dev warm-up", () => {
+describe("app-server start warm-up", () => {
 	it("a module that fails while the server warms up loads again on the first request", async () => {
 		const warmRoot = join(fixturesDirectory, ".dev-warm");
 		rmSync(warmRoot, { recursive: true, force: true });
 		cpSync(join(fixturesDirectory, "dev"), warmRoot, { recursive: true });
 		// The routes module fails once on the server, as a module whose database is not up yet does.
+		// Why a file: the server runs in another process, so it tells the test through the disk.
+		const marker = join(warmRoot, "fail-once");
+		writeFileSync(marker, "");
 		const routesFile = join(warmRoot, "routes.ts");
 		writeFileSync(
 			routesFile,
 			`${readFileSync(routesFile, "utf8")}
-if (globalThis.process?.env.EBI_FAIL_ONCE === "1") {
-	delete process.env.EBI_FAIL_ONCE;
-	throw new Error("not ready yet");
+if (globalThis.process != null) {
+	const fs = await import("node:fs");
+	if (fs.existsSync(${JSON.stringify(marker)})) {
+		fs.rmSync(${JSON.stringify(marker)});
+		throw new Error("not ready yet");
+	}
 }
 `,
 		);
-		process.env.EBI_FAIL_ONCE = "1";
-		const warm = await createServer({ root: warmRoot, server: { port: 0, host: "127.0.0.1" } });
+		const warm = await startDev(warmRoot);
 		try {
-			await warm.listen();
-
-			await expect.poll(() => process.env.EBI_FAIL_ONCE, { timeout: 10_000 }).toBeUndefined();
+			await expect.poll(() => existsSync(marker), { timeout: 10_000 }).toBe(false);
 
 			const page = await browser.newPage();
-			const response = await page.goto(warm.resolvedUrls?.local[0] ?? "", {
-				waitUntil: "networkidle",
-			});
+			const response = await page.goto(warm.url, { waitUntil: "networkidle" });
 
 			expect(response?.status()).toBe(200);
 			await expect(text(page, "#server-text")).resolves.toBe("home v1");
 
 			await page.close();
 		} finally {
-			delete process.env.EBI_FAIL_ONCE;
 			await warm.close();
 			rmSync(warmRoot, { recursive: true, force: true });
 		}
 	});
 });
 
-describe("vite dev with mantle", () => {
+describe("app-server start with mantle", () => {
 	const mantleRoot = join(fixturesDirectory, ".dev-mantle");
-	let mantle: ViteDevServer | undefined;
+	let mantle: DevServer | undefined;
 	let mantleBase = "";
 
 	beforeAll(async () => {
@@ -421,9 +450,22 @@ export function IconIsland() {
 				// prop as a lazy reference, and mantle's Button rejects it. That is a separate issue.
 				.replace('icon={<Globe id="icon" />}', ""),
 		);
-		mantle = await createServer({ root: mantleRoot, server: { port: 0, host: "127.0.0.1" } });
-		await mantle.listen();
-		mantleBase = mantle.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
+		// Why here and not in the fixture: the fixture's build checks serve it with the test server.
+		const configFile = join(mantleRoot, "vite.config.js");
+		writeFileSync(
+			configFile,
+			readFileSync(configFile, "utf8")
+				.replace(
+					'import { ebi } from "../../../dist/vite/index.js";',
+					'import { appServer } from "@ngrok/app-server/vite";\n\nimport { ebiAdapter } from "../../../dist/app-server/vite.js";\nimport { ebi } from "../../../dist/vite/index.js";',
+				)
+				.replace(
+					'ebi({ routes: "./routes.ts" }),',
+					'ebi({ routes: "./routes.ts" }), appServer({ framework: ebiAdapter() }),',
+				),
+		);
+		mantle = await startDev(mantleRoot);
+		mantleBase = mantle.url;
 	});
 
 	afterAll(async () => {

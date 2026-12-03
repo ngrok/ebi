@@ -89,8 +89,8 @@ export default function Home() {
 ## Run it
 
 ```sh
-pnpm exec vite dev     # development
-pnpm exec vite build   # production build into build/
+pnpm exec app-server start   # development: Vite inside @ngrok/app-server
+pnpm exec vite build         # production build into build/
 ```
 
 To add the next page, run `pnpm exec ebi add route about /about`. It adds the route to `routes.ts` and writes `app/about.tsx`.

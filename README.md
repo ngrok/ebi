@@ -53,11 +53,11 @@ export default [
 - `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
-Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
+Run `app-server start` in development and `vite build` for production. `app-server start` runs Vite inside the `@ngrok/app-server` pipeline, so development gets the same headers, CSP, and plugins as production. Plain `vite dev` stops with `EBI_DEV_NEEDS_APP_SERVER`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
 
 ## Develop
 
-`vite dev` updates the page in place after each save. The page keeps its client state and its TanStack Query cache:
+`app-server start` updates the page in place after each save. The page keeps its client state and its TanStack Query cache:
 
 - A server component, a server layout, or a loader: the router fetches the page's server segments again and renders them in place.
 - A client component or a client route: React Fast Refresh swaps the component and keeps its state.

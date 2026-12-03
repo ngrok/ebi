@@ -54,6 +54,8 @@ function isOwnFile(id: string): boolean {
 
 const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
+/** The plugin that `app-server start` adds to the Vite config. */
+const APP_SERVER_START = "@ngrok/app-server:http-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
 const QUERY = "virtual:ebi/query";
@@ -314,6 +316,11 @@ export function ebi({
 			// opens is fast. Why clear the cache after an error: the module runner keeps a failed module, so
 			// a passing failure, such as a database that is not up yet, would fail each request.
 			configureServer(server) {
+				// Why: plugin-rsc's own request handler is off, so that app-server's pipeline sends each page
+				// to the ebi adapter. Under `vite dev`, no server would answer a page.
+				if (!server.config.plugins.some((plugin) => plugin.name === APP_SERVER_START)) {
+					throw new EbiError({ code: "EBI_DEV_NEEDS_APP_SERVER" });
+				}
 				// Why a restart: the first route `prefetch`, or the removal of the last one, changes which
 				// module `virtual:ebi/query` is, and each environment has already loaded it. Why each event
 				// and the real path: an editor can save by a delete and a new file, and a file can be a
@@ -535,6 +542,9 @@ export function ebi({
 			},
 		},
 		...rsc({
+			// Why off: in development, plugin-rsc's handler sits in Vite's middleware, so it answers each
+			// page before app-server's pipeline reaches the ebi adapter. The page then lacks the CSP nonce.
+			serverHandler: false,
 			entries: {
 				client: packageFile("client/entry.browser"),
 				rsc: packageFile(serverEntries[0][1]),

@@ -2,13 +2,15 @@
 // file of the client build when one matches, as a CDN does, and else calls the app's handler. A
 // Next.js baseline runs on `next start` instead.
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { connect, createServer as createTcpServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createBuilder } from "vite";
 
@@ -170,6 +172,75 @@ async function serveWithAppServer(name: string): Promise<Served> {
 		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
+		},
+	};
+}
+
+/** A dev server of `app-server start`: its URL and a function that stops it. */
+export type DevServer = { url: string; close: () => Promise<void> };
+
+const appServerCli = join(
+	fileURLToPath(new URL(".", import.meta.resolve("@ngrok/app-server"))),
+	"cli.js",
+);
+
+/** A TCP port that no server uses now. */
+async function freePort(): Promise<number> {
+	const probe = createTcpServer();
+	await new Promise<void>((resolve) => {
+		probe.listen(0, "127.0.0.1", resolve);
+	});
+	const { port } = probe.address() as AddressInfo;
+	await new Promise((resolve) => {
+		probe.close(resolve);
+	});
+	return port;
+}
+
+/** Whether a TCP connection to `port` opens. */
+async function accepts(port: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const socket = connect(port, "127.0.0.1");
+		socket.once("connect", () => {
+			socket.destroy();
+			resolve(true);
+		});
+		socket.once("error", () => {
+			resolve(false);
+		});
+	});
+}
+
+/**
+ * Runs `app-server start` in `root`, as an app's `dev` script does, and resolves once the server
+ * accepts connections. Why a port from the test: the fixtures log only warnings, so the CLI prints
+ * no URL.
+ */
+export async function startDev(root: string, env: Record<string, string> = {}): Promise<DevServer> {
+	const port = await freePort();
+	const child = spawn(process.execPath, [appServerCli, "start"], {
+		cwd: root,
+		env: { ...process.env, NODE_ENV: "development", PORT: String(port), HOST: "127.0.0.1", ...env },
+		// Why no stdout: it has an access-log line for each request.
+		stdio: ["ignore", "ignore", "inherit"],
+	});
+	const running = (): boolean => child.exitCode == null && child.signalCode == null;
+	while (!(await accepts(port))) {
+		if (!running()) {
+			throw new Error(`app-server start in ${root} exited with ${String(child.exitCode)}`);
+		}
+		await new Promise((resolve) => {
+			setTimeout(resolve, 5);
+		});
+	}
+	return {
+		url: `http://127.0.0.1:${port}`,
+		close: async () => {
+			if (running()) {
+				const exited = once(child, "exit");
+				child.kill("SIGTERM");
+				await exited;
+			}
 		},
 	};
 }
