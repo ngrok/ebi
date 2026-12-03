@@ -535,10 +535,23 @@ function boundaryOf(segment: Segment): unknown {
 	return Reflect.get(loading, "status") === "rejected" ? undefined : use(loading).ErrorBoundary;
 }
 
+function createQueryClient(): QueryClient {
+	return new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } });
+}
+
+/**
+ * The browser's one Query client: the document owns it. Why not `useState`: a query that suspends
+ * with no `Suspense` boundary above it suspends the root, so React drops the root's state and
+ * renders it again. A client in that state would be new on each retry, and each new client would
+ * start the query again, in a loop. The server makes a client for each request instead, because a
+ * client shared between requests would give one visitor's data to another.
+ */
+let browserQueryClient: QueryClient | undefined;
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
-	const [client] = useState(
-		() => new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } }),
+	const [client] = useState(() =>
+		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
 	);
 	const [state, setState] = useState<State>(() => {
 		if (isBrowser) {

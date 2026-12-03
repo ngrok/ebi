@@ -208,6 +208,31 @@ describe("site", () => {
 });
 
 describe("app", () => {
+	it("a suspending client route with no Suspense boundary runs its query once", async () => {
+		const { page } = await openPage("app", "/live");
+		await page.waitForSelector("#live:text('live data')");
+		await page.waitForTimeout(500);
+		const onLoad = await page.evaluate(() => Reflect.get(globalThis, "liveCalls") as number);
+
+		await page.goto(`${base("app")}/usage`);
+		// Why a new link: the fixture's nav has none to `/live`, and the router handles any same-origin link.
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/live";
+			document.body.append(link);
+		});
+		await coldClick(page, "/live");
+		await page.waitForSelector("#live:text('live data')");
+		await page.waitForTimeout(500);
+		const afterNavigation = await page.evaluate(
+			() => Reflect.get(globalThis, "liveCalls") as number,
+		);
+
+		expect([onLoad, afterNavigation]).toStrictEqual([1, 1]);
+
+		await page.close();
+	});
+
 	it("the document carries the page's query data", async () => {
 		const response = await fetch(`${base("app")}/endpoints`);
 

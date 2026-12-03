@@ -4,6 +4,8 @@ import { regionSearch } from "./app/search.ts";
 
 export default [
 	layout("root", { server: () => import("./app/root.tsx") }, [
+		// Why outside `shell`: the root has no Suspense boundary, and this page must not need one.
+		route("live", "/live", { client: () => import("./app/live.tsx") }),
 		layout("shell", { server: () => import("./app/shell.tsx") }, [
 			route("endpoints", "/endpoints", {
 				client: () => import("./app/endpoints.tsx"),
