@@ -62,3 +62,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
  * document twice: the Flight payload, then the HTML from it.
  */
 export const serverCpuVsBest = 1.6;
+
+/**
+ * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of
+ * three chunks. Why: Vite's preload helper starts the whole chain at once. Without it, each chunk
+ * waits for the one before it, and the mobile click took 657 ms in place of 198 ms.
+ */
+export const chainBudgetMs: Record<"desktop" | "mobile", number> = { desktop: 60, mobile: 300 };
