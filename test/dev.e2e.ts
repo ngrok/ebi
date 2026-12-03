@@ -375,22 +375,6 @@ describe("vite dev with mantle", () => {
 			recursive: true,
 			filter: (source) => !source.endsWith("/build") && !source.includes("node_modules"),
 		});
-		// The app's own dependencies, which the `ebi` plugin scans for client packages. Without this
-		// file, the scan reads ebi's root `package.json`.
-		writeFileSync(
-			join(mantleRoot, "package.json"),
-			JSON.stringify({
-				name: "ebi-dev-mantle",
-				private: true,
-				type: "module",
-				dependencies: {
-					"@ngrok/mantle": "*",
-					"@phosphor-icons/react": "*",
-					react: "*",
-					"react-dom": "*",
-				},
-			}),
-		);
 		// A client island that imports mantle's DataTable, whose dependencies include a CommonJS module.
 		writeFileSync(
 			join(mantleRoot, "app/table-island.tsx"),

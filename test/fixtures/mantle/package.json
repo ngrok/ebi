@@ -1,0 +1,13 @@
+{
+  "name": "ebi-fixture-mantle",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ngrok/mantle": "*",
+    "@ngrok/mantle-vite-plugins": "*",
+    "@phosphor-icons/react": "*",
+    "@tailwindcss/vite": "*",
+    "react": "*",
+    "react-dom": "*"
+  }
+}

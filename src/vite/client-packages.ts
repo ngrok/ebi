@@ -17,10 +17,6 @@ const BARE_IMPORT =
 	/(?:\bfrom|\bimport)\s*["'](?<specifier>(?:@[\w.-]+\/)?\w[\w.-]*(?:\/[\w.@/-]*)?)["']/gu;
 /** Packages that plugin-react and plugin-rsc put in the prebundle already. */
 const PREBUNDLED = new Set(["react", "react-dom"]);
-const CACHE_FILE = "node_modules/.vite/ebi-client-packages.json";
-
-/** The bare imports of each client package, or `null` for another package, by directory and version. */
-type ScanCache = Record<string, string[] | null>;
 
 /** The directory of a package as Node resolves it from a directory, or `undefined`. */
 function packageDirectory(name: string, from: string): string | undefined {
@@ -100,7 +96,7 @@ function scanPackage(directory: string): string[] | null {
 type ClientPackage = { name: string; directory: string; imports: string[] };
 
 /** A dependency with a `"use client"` file, with the bare imports of its files, or `undefined`. */
-function clientPackage(name: string, root: string, cache: ScanCache): ClientPackage | undefined {
+function clientPackage(name: string, root: string): ClientPackage | undefined {
 	const directory = packageDirectory(name, root);
 	if (directory == null || PREBUNDLED.has(name)) {
 		return undefined;
@@ -110,19 +106,13 @@ function clientPackage(name: string, root: string, cache: ScanCache): ClientPack
 	if (!dependencyNames(manifest, ["dependencies", "peerDependencies"]).includes("react")) {
 		return undefined;
 	}
-	// Why no cache for a linked package, such as a workspace one: its files change, not its version.
-	const installed = directory.includes(`${path.sep}node_modules${path.sep}`);
-	const key = `${directory}@${String(field(manifest, "version"))}`;
-	const imports = installed && Object.hasOwn(cache, key) ? cache[key] : scanPackage(directory);
-	if (installed) {
-		cache[key] = imports ?? null;
-	}
+	const imports = scanPackage(directory);
 	return imports == null ? undefined : { name, directory, imports };
 }
 
 /**
  * Finds each dependency of the app that has a `"use client"` file, and returns the client
- * `optimizeDeps` lists for them. It keeps each package's result in the app's Vite cache directory.
+ * `optimizeDeps` lists for them. It runs once when the dev server starts.
  *
  * @example
  * clientPackageOptimizeDeps("/app"); // => { exclude: ["@ngrok/mantle"], include: ["@ngrok/mantle > uqr", …] }
@@ -135,17 +125,12 @@ export function clientPackageOptimizeDeps(root: string): { exclude: string[]; in
 		}
 		appDirectory = path.dirname(appDirectory);
 	}
-	const cacheFile = path.join(appDirectory, CACHE_FILE);
-	const cached: unknown = fs.existsSync(cacheFile) ? readJson(cacheFile) : {};
-	const cache: ScanCache = typeof cached === "object" && cached != null ? { ...cached } : {};
 	const found = dependencyNames(readJson(path.join(appDirectory, "package.json")), [
 		"dependencies",
 		"devDependencies",
 	])
-		.map((name) => clientPackage(name, root, cache))
+		.map((name) => clientPackage(name, root))
 		.filter((candidate) => candidate != null);
-	fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-	fs.writeFileSync(cacheFile, JSON.stringify(cache));
 	const excluded = new Set(found.map(({ name }) => name));
 	const include = found.flatMap(({ name, directory, imports }) =>
 		imports
