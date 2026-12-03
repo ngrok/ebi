@@ -145,7 +145,8 @@ jobs:
         run: pnpm run test:fixtures
 
   # Measures the app fixture against its React Router 8 twin, on desktop and on a throttled
-  # mobile profile, and writes the tables to the job summary.
+  # mobile profile: Core Web Vitals, JavaScript, and navigations. Writes the tables to the job
+  # summary and the samples to an artifact. Fails when ebi misses a budget in test/bench-budgets.ts.
   bench:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -180,9 +181,23 @@ jobs:
       - name: Benchmark 📊
         env:
           NODE_ENV: production
+        # Why `set +e` and one status: the second profile runs and reports even when the first misses
+        # a budget.
         run: |
-          pnpm run bench --rounds 5 >> "$GITHUB_STEP_SUMMARY"
-          pnpm run bench --rounds 5 --slow >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          pnpm --silent run bench --rounds 5 --check --json bench-desktop.json >> "$GITHUB_STEP_SUMMARY"
+          desktop=$?
+          pnpm --silent run bench --rounds 5 --slow --check --json bench-mobile.json >> "$GITHUB_STEP_SUMMARY"
+          mobile=$?
+          exit $((desktop || mobile))
+
+      - name: Upload bench samples 📤
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bench
+          path: bench-*.json
+          if-no-files-found: ignore
 
   vibe-check:
     name: vibe-check

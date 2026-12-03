@@ -1,0 +1,50 @@
+// The most that ebi may measure on each metric of `test/bench.ts`. `pnpm run bench --check` fails
+// when the median of a run is over a budget, so a change that makes ebi slower or larger fails CI.
+//
+// Each timing budget is the median on a GitHub Actions `ubuntu-latest` runner plus a margin for the
+// spread between runs. Counts and bytes have a small margin or none. When a change makes ebi faster,
+// lower its budget in the same pull request, so that the gain stays.
+
+export type Metric =
+	| "ttfbMs"
+	| "fcpMs"
+	| "lcpMs"
+	| "cls"
+	| "tbtMs"
+	| "inpMs"
+	| "jsGzipKB"
+	| "coldMs"
+	| "coldRequests"
+	| "prefetchedMs"
+	| "prefetchedRequests";
+
+export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
+	// CI medians: TTFB 3, FCP 32, LCP 316, TBT 0, INP 16, cold 36, prefetched 17.
+	desktop: {
+		ttfbMs: 25,
+		fcpMs: 100,
+		lcpMs: 400,
+		cls: 0.01,
+		tbtMs: 30,
+		inpMs: 50,
+		jsGzipKB: 90,
+		coldMs: 60,
+		coldRequests: 2,
+		prefetchedMs: 30,
+		prefetchedRequests: 0,
+	},
+	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
+	mobile: {
+		ttfbMs: 200,
+		fcpMs: 300,
+		lcpMs: 350,
+		cls: 0.01,
+		tbtMs: 80,
+		inpMs: 80,
+		jsGzipKB: 90,
+		coldMs: 250,
+		coldRequests: 2,
+		prefetchedMs: 40,
+		prefetchedRequests: 0,
+	},
+};
