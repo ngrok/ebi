@@ -9,10 +9,10 @@ import { prerender } from "react-dom/static.edge";
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
-import { resourcePattern } from "../core/routes.js";
+import { resourcePattern, staticListFile } from "../core/routes.js";
 import type { Payload } from "../core/routes.js";
 import { injectFlight } from "./inject-flight.js";
-import routes from "virtual:ebi/routes";
+import routes, { segmentDirectory } from "virtual:ebi/routes";
 
 import { bootMarker, markBoot, probeRender } from "./probe.js";
 import type { BootMode } from "./probe.js";
@@ -190,24 +190,15 @@ const RESOURCES_META =
 		: `<meta name="ebi-resources" content="${RESOURCES.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">`;
 
 /**
- * The pages with a static HTML file, for the browser runtime: it fetches one of them from the host,
- * and each other page from the payload endpoint, which auth already treats as data. Why set by the
- * rsc handler: only the build's PPR manifest tells a static page from a shell. `""` in development,
+ * Where the browser runtime finds the list of pages with a static HTML file: it fetches one of them
+ * from the host, and each other page from the payload endpoint, which auth already treats as data.
+ * Why a file and not the list: the list grows with the site, and each document would carry it. The
+ * file is in the build's own directory, so the browser caches it as immutable. `""` in development,
  * where each page boots the React router.
  */
-let staticMeta = "";
-
-/** The head tag that lists the static pages, or `""` for none. */
-export function staticPathsMeta(paths: readonly string[]): string {
-	return paths.length === 0
-		? ""
-		: `<meta name="ebi-static" content="${paths.join(" ").replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">`;
-}
-
-/** Sets the static pages that each page's head lists. */
-export function setStaticPaths(paths: readonly string[]): void {
-	staticMeta = staticPathsMeta(paths);
-}
+const STATIC_META = import.meta.env.DEV
+	? ""
+	: `<meta name="ebi-static" content="${staticListFile(segmentDirectory)}">`;
 
 /**
  * The head for a boot mode that is known when the head goes out. A page that boots at load keeps
@@ -223,7 +214,7 @@ function withHead(html: string, mode: BootMode): string {
 		mode === 3
 			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(3)}`
 			: html.slice(0, end).replaceAll(MODULE_PRELOAD, "");
-	return head + RESOURCES_META + staticMeta + html.slice(end);
+	return head + RESOURCES_META + STATIC_META + html.slice(end);
 }
 
 /** An inline script with no attribute, or only an `id`, and its text. */

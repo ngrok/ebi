@@ -1046,7 +1046,9 @@ describe("auth on app-server", () => {
 
 	it("with no React, a prefetch neither keeps nor follows a 401 or a redirect, and the click loads the document", async () => {
 		for (const session of ["ended", "moved"] as const) {
-			const { page, requests } = await openWatched("/", { boot: false });
+			const { page, requests: all } = await openWatched("/", { boot: false });
+			// Why without assets: the runtime fetches the list of static pages, a build file, on intent.
+			const requests = (): string[] => all().filter((request) => !request.includes(" /assets/"));
 			await setSession(page, session);
 			// Why the response, not `prefetch`: the runtime drops a 401 unread, so it never finishes.
 			const answered = page.waitForResponse((response) => response.url().endsWith(contactDocument));

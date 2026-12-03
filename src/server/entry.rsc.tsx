@@ -21,6 +21,7 @@ import {
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
 	segmentFile,
+	staticListFile,
 	staticPaths,
 	walkRoutes,
 } from "../core/routes.js";
@@ -38,14 +39,7 @@ import type {
 import { routeSearch } from "../core/href.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
-import type {
-	prerenderHtml,
-	renderHtml,
-	resumeHtml,
-	setStaticPaths,
-	staticPathsMeta,
-	stitch,
-} from "./entry.ssr.js";
+import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { isPrerendering, neverResolves, scope } from "./request.js";
 
 setErrorCatalog(errors);
@@ -55,19 +49,9 @@ type Ssr = {
 	prerenderHtml: typeof prerenderHtml;
 	resumeHtml: typeof resumeHtml;
 	stitch: typeof stitch;
-	setStaticPaths: typeof setStaticPaths;
-	staticPathsMeta: typeof staticPathsMeta;
 };
-let staticsSet: Promise<void> | undefined;
 async function ssr(): Promise<Ssr> {
-	const module = await import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
-	if (!import.meta.env.DEV) {
-		staticsSet ??= (async () => {
-			module.setStaticPaths(await prerenderedPaths());
-		})();
-		await staticsSet;
-	}
-	return module;
+	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
 }
 
 /**
@@ -865,35 +849,6 @@ async function resourceFile({
 	return { path, data, log: `resource ${path} ${data.length} B` };
 }
 
-/** Stands in for the static pages in each prerendered head, until the build knows them. */
-const STATIC_PLACEHOLDER = "__ebi_static__";
-
-/** Puts the list of static pages in place of the placeholder, in each page and PPR shell. */
-function listStatics({
-	html,
-	statics,
-	files,
-	ppr,
-}: {
-	html: Ssr;
-	statics: readonly string[];
-	files: BuildFile[];
-	ppr: PprManifest;
-}): void {
-	const unlisted = html.staticPathsMeta([STATIC_PLACEHOLDER]);
-	const listed = (text: string): string => text.replace(unlisted, html.staticPathsMeta(statics));
-	for (const file of files) {
-		if (typeof file.data === "string") {
-			file.data = listed(file.data);
-		}
-	}
-	for (const shell of Object.values(ppr)) {
-		if (shell != null) {
-			shell.prelude = listed(shell.prelude);
-		}
-	}
-}
-
 /** The marker that stands in for each param of a prerendered route with params. */
 const PARAM_MARKER = "__ebi__";
 
@@ -920,8 +875,6 @@ export async function build(): Promise<{
 		}
 	}
 	const html = await ssr();
-	// Why a placeholder: a page lists the static pages, which are known only after each prerender.
-	html.setStaticPaths([STATIC_PLACEHOLDER]);
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	const paths = [
 		...staticPaths(routes).filter((path) => findMatches(path)?.at(-1)?.route.kind !== "resource"),
@@ -1005,7 +958,11 @@ export async function build(): Promise<{
 			});
 		}
 	}
-	listStatics({ html, statics, files, ppr });
+	files.push({
+		path: staticListFile(segmentDirectory),
+		data: statics.join("\n"),
+		log: `static list ${statics.length} pages`,
+	});
 	return { files, ppr, prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null) };
 }
 

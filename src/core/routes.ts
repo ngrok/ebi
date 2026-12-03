@@ -582,6 +582,17 @@ export function segmentFile(key: string, { directory }: { directory: string }): 
 }
 
 /**
+ * The URL of the build's list of static pages in `directory`, one path for each line. Why `.txt`: a
+ * segment file always ends in `.rsc`, so the two never share a name.
+ *
+ * @example
+ * staticListFile("/assets/ebi/1a2b3c4d/"); // => "/assets/ebi/1a2b3c4d/static.txt"
+ */
+export function staticListFile(directory: string): string {
+	return `${directory}static.txt`;
+}
+
+/**
  * One segment of a document or a navigation payload. `element` is a React node. `boundary` is the
  * route's `ErrorBoundary`, a client component. `error` is set when the route's loader failed. `data`
  * is the server route's loader data, so `useMatches` and `useRouteLoaderData` can read it. `handle`

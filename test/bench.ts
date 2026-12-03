@@ -8,14 +8,15 @@
 // `--slow` emulates a mobile device as Lighthouse does: a 412 × 823 viewport, 150 ms round trip,
 // 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
 // `test/bench-budgets.ts`.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { globSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
-import { budgets, serverCpuVsBest } from "./bench-budgets.ts";
+import { budgets, largeSiteDocumentGzipKB, serverCpuVsBest } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
 import { buildFixture, serveFixture } from "./harness.ts";
 import type { Served } from "./harness.ts";
@@ -269,6 +270,23 @@ try {
 	}
 }
 
+/**
+ * The gzip bytes of a document on a site of 500 static pages, and of the list of static pages that the
+ * runtime fetches once for each build. Why: a list in each document would grow with the site.
+ */
+await buildFixture("large-site");
+const largeSite = join(import.meta.dirname, "fixtures", "large-site", "build", "client");
+const documentBytes = median(
+	globSync("blog/*/index.html", { cwd: largeSite }).map(
+		(file) => gzipSync(readFileSync(join(largeSite, file))).length,
+	),
+);
+const listBytes = gzipSync(
+	readFileSync(join(largeSite, globSync("assets/ebi/*/static.txt", { cwd: largeSite })[0] ?? "")),
+).length;
+const documentKB = Math.round(documentBytes / 102.4) / 10;
+const documentMiss = documentKB > largeSiteDocumentGzipKB;
+
 type Row = Record<Metric, number> & { variant: string };
 const rows: Row[] = variants.map((variant) => {
 	const own = samples.filter((sample) => sample.variant === variant.name);
@@ -358,11 +376,33 @@ process.stdout.write(
 					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of the best other variant; the budget is ${String(serverCpuVsBest)}×${cpuMiss ? " ❌" : ""}.`,
 					"",
 				]),
+		"### Large static site, 500 prerendered pages",
+		"",
+		tableRow(["Variant", "Document (gzip, median)", "Static page list (gzip, once per build)"]),
+		tableRow(["---", "---:", "---:"]),
+		tableRow([
+			"ebi",
+			`${String(documentKB)} KB`,
+			`${String(Math.round(listBytes / 102.4) / 10)} KB`,
+		]),
+		tableRow([
+			"ebi budget",
+			`${String(largeSiteDocumentGzipKB)} KB${documentMiss ? " ❌" : ""}`,
+			"",
+		]),
+		"",
 	].join("\n"),
 );
 if (values.json != null) {
-	writeFileSync(values.json, JSON.stringify({ profile, rounds, rows, servers, samples }, null, 2));
+	writeFileSync(
+		values.json,
+		JSON.stringify(
+			{ profile, rounds, rows, servers, samples, largeSite: { documentBytes, listBytes } },
+			null,
+			2,
+		),
+	);
 }
-if (values.check && (misses.length > 0 || cpuMiss)) {
+if (values.check && (misses.length > 0 || cpuMiss || documentMiss)) {
 	process.exitCode = 1;
 }

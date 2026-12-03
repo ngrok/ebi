@@ -60,3 +60,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
  * document twice: the Flight payload, then the HTML from it.
  */
 export const serverCpuVsBest = 1.6;
+
+/**
+ * The most gzip KB that a document of the large static site fixture may weigh. Why 1.2: a page is
+ * 0.9 KB, and the head points to the build's list of static pages instead of holding it. The list of
+ * 500 pages would add 4.4 KB to each document.
+ */
+export const largeSiteDocumentGzipKB = 1.2;

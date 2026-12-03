@@ -92,6 +92,30 @@ function isResource(pathname: string): boolean {
 }
 
 /**
+ * The build's list of static pages, once it arrives. The server writes its URL in the head. The file
+ * name has the build's id, so the HTTP cache serves it after the first page.
+ */
+let statics: Set<string> | undefined;
+let loadingStatics = false;
+function loadStatics(): void {
+	const url = document.querySelector<HTMLMetaElement>('meta[name="ebi-static"]')?.content;
+	if (url == null || loadingStatics) {
+		return;
+	}
+	loadingStatics = true;
+	// Why no redirect: auth can redirect each request to a login page, which a fetch in the
+	// background must not reach. A redirect is not `ok`, so the list stays empty.
+	void (async () => {
+		try {
+			const response = await fetch(url, { redirect: "manual" });
+			statics = new Set(response.ok ? (await response.text()).split("\n") : []);
+		} catch {
+			// The endpoint serves each page until a later page load gets the list.
+		}
+	})();
+}
+
+/**
  * Where the runtime fetches a page. A static page comes from the host, as a CDN serves it. Each other
  * page comes from the payload endpoint, which auth middleware already answers as data. Why not the
  * page's own URL: middleware that tells a document from an asset by `Sec-Fetch-Dest` sees a fetch as
@@ -99,8 +123,9 @@ function isResource(pathname: string): boolean {
  */
 function pageSource(href: string): string {
 	const { pathname, search } = new URL(href);
-	const statics = document.querySelector<HTMLMetaElement>('meta[name="ebi-static"]')?.content;
-	return search === "" && statics?.split(" ").includes(pathname) === true
+	// Why the endpoint before the list arrives, with no wait: it renders a static page too, so it is
+	// never wrong, and a wait would add a round trip to the click.
+	return search === "" && statics?.has(pathname) === true
 		? pathname
 		: `/_ebi/rsc?path=${encodeURIComponent(pathname + search)}&document`;
 }
@@ -359,6 +384,9 @@ async function pop(): Promise<void> {
 let intent: ReturnType<typeof setTimeout> | undefined;
 function arm(event: Event): void {
 	const anchor = booted ? null : linkOf(event);
+	if (anchor != null) {
+		loadStatics();
+	}
 	if (anchor == null || handoff?.href === anchor.href) {
 		return;
 	}
@@ -373,6 +401,16 @@ function arm(event: Event): void {
 	);
 }
 
+// Why after load too: a click with no hover or focus first, such as from a screen reader, then finds
+// the list. Why not at idle: a slow CPU can reach idle only as the first click starts. Why the state
+// check: the runtime can run after the load event.
+if (document.readyState === "complete") {
+	setTimeout(loadStatics, 0);
+} else {
+	addEventListener("load", () => {
+		setTimeout(loadStatics, 0);
+	});
+}
 addEventListener("mouseover", arm, { passive: true });
 addEventListener("touchstart", arm, { passive: true });
 addEventListener("focusin", arm);
