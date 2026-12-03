@@ -6,7 +6,7 @@ import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
-import type { Browser, Page } from "playwright";
+import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { buildFixture, fixturesDirectory, serveFixture } from "./harness.ts";
@@ -76,11 +76,20 @@ async function openPage(name: Fixture, path: string): Promise<{ page: Page; requ
 
 /** Hovers a link as a person does, and waits until its prefetch settles. */
 async function hover(page: Page, href: string): Promise<void> {
+	const started: Promise<unknown>[] = [];
+	const track = (request: Request): void => {
+		started.push(request.response().then(async (response) => response?.finished()));
+	};
+	page.on("request", track);
 	await page.hover(`a[href="${href}"]`);
-	await page.waitForLoadState("networkidle");
-	// Why a second wait: the prefetch starts after the hover intent delay, which `networkidle` can miss.
-	await page.waitForTimeout(150);
-	await page.waitForLoadState("networkidle");
+	// Why a timer in the page: the router's 65 ms intent timer runs on the page's clock, and a busy CI runner slows that clock.
+	await page.evaluate(async () => {
+		await new Promise((resolve) => {
+			setTimeout(resolve, 100);
+		});
+	});
+	page.off("request", track);
+	await Promise.all(started);
 }
 
 /** Clicks a link with no hover first, so the router has no prefetch to reuse. */
