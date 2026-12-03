@@ -4,26 +4,27 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 
 ## What maps one to one
 
-| React Router 8                                                                                                | ebi                                                                                             |
-| ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `route("/path", "./file.tsx")`                                                                                | `route("id", "/path", { server: () => import("./file") })`                                      |
-| `layout("./file.tsx", [...])`                                                                                 | `layout("id", { server: () => import("./file") }, [...])`                                       |
-| `index("./file.tsx")`                                                                                         | `route("id", "/parent", { ... })`, with the parent's full path                                  |
-| `prefix("/p", [...])`                                                                                         | Write the full path in each child route                                                         |
-| `loader`, `action`, `meta`                                                                                    | The same exports, on a server route                                                             |
-| `handle.prefetch` (our `@pkg/query-prefetch` contract)                                                        | `prefetch` on the route                                                                         |
-| `<Outlet />`                                                                                                  | `Outlet` from `@ngrok/ebi/client`                                                               |
-| `useLoaderData`, `useActionData`, `useNavigation`, `useNavigate`, `useLocation`, `useSearchParams`, `NavLink` | The same names from `@ngrok/ebi/client`                                                         |
-| `redirect`                                                                                                    | `redirect` from `@ngrok/ebi/server`                                                             |
-| `<Link prefetch="intent">`                                                                                    | A plain `<a href>`, or a typed `Link` from `@ngrok/ebi/client`: every link prefetches on intent |
-| `href()` from the route typegen                                                                               | `href()` from `@ngrok/ebi`, typed from the registered route table with no codegen               |
-| `<Form method="post">`                                                                                        | A plain `<form method="post">`                                                                  |
+| React Router 8                                                                                                | ebi                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `route("/path", "./file.tsx")`                                                                                | `route("id", "/path", { server: () => import("./file") })`                                                     |
+| `layout("./file.tsx", [...])`                                                                                 | `layout("id", { server: () => import("./file") }, [...])`                                                      |
+| `index("./file.tsx")`                                                                                         | `route("id", "/parent", { ... })`, with the parent's full path                                                 |
+| `prefix("/p", [...])`                                                                                         | Write the full path in each child route                                                                        |
+| `loader`, `action`, `meta`                                                                                    | The same exports, on a server route                                                                            |
+| `handle.prefetch` (our `@pkg/query-prefetch` contract)                                                        | `prefetch` on the route                                                                                        |
+| `<Outlet />`                                                                                                  | `Outlet` from `@ngrok/ebi/client`                                                                              |
+| `useLoaderData`, `useActionData`, `useNavigation`, `useNavigate`, `useLocation`, `useSearchParams`, `NavLink` | The same names from `@ngrok/ebi/client`                                                                        |
+| `redirect`                                                                                                    | `redirect` from `@ngrok/ebi/server`                                                                            |
+| `ErrorBoundary`, `useRouteError`, `isRouteErrorResponse`                                                      | The same names; the hooks come from `@ngrok/ebi/client`, and `notFound()` from `@ngrok/ebi/server` sends a 404 |
+| `<Link prefetch="intent">`                                                                                    | A plain `<a href>`, or a typed `Link` from `@ngrok/ebi/client`: every link prefetches on intent                |
+| `href()` from the route typegen                                                                               | `href()` from `@ngrok/ebi`, typed from the registered route table with no codegen                              |
+| `<Form method="post">`                                                                                        | A plain `<form method="post">`                                                                                 |
 
 ## The compat module
 
 The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, or the hooks above builds with no edit. So you can move one app at a time while shared packages still serve React Router apps.
 
-These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, `useMatches`, `useRouteLoaderData`, `useRouteError`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself.
+These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, `useMatches`, `useRouteLoaderData`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself.
 
 ## Step by step
 
@@ -40,4 +41,4 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestora
 - A server route sends no route code to the browser. A component that uses state or effects must be in a `"use client"` module.
 - `clientLoader` and `clientAction` do not exist. A client route loads data with TanStack Query.
 - A prefetched navigation makes no request. React Router makes one for each navigation.
-- Error boundaries and not-found pages are not done yet. A URL with no route fails with `EBI_NOT_FOUND`.
+- A URL with no route sends a 404 and renders the outer layout's `ErrorBoundary`. See [Routing](./routing.md#errors-and-not-found-pages).

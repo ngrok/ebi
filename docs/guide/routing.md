@@ -100,6 +100,43 @@ const { region } = useSearch<"/endpoints">();
 - A page with a `search` schema caches one payload for each query string. Other pages ignore the query, so a filter change does not reload them.
 - With no `Register`, `href` and `Link` take any string.
 
+## Errors and not-found pages
+
+A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when its loader or component throws, or when a child with no boundary of its own throws.
+
+```tsx
+// app/error-boundary.tsx
+"use client";
+import { isRouteErrorResponse, useRouteError } from "@ngrok/ebi/client";
+
+export function ErrorBoundary() {
+	const error = useRouteError();
+	return isRouteErrorResponse(error) ? (
+		<h1>
+			{error.status} {error.statusText}
+		</h1>
+	) : (
+		<h1>Something went wrong</h1>
+	);
+}
+```
+
+```tsx
+// app/endpoint.tsx, a server route
+import { notFound } from "@ngrok/ebi/server";
+export { ErrorBoundary } from "./error-boundary";
+
+export async function loader({ params }) {
+	return (await getEndpoint(params.endpointId)) ?? notFound();
+}
+```
+
+- `notFound()` sends a 404. A thrown `Response` sends its own status. A `search` schema that rejects the query sends a 400 with the issues in `error.data`. Each other error sends a 500, with the message hidden in production.
+- A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page.
+- The server renders the boundary and sends the status, so error pages work with no JavaScript.
+- A root layout's boundary renders in place of the layout, so it must render `<html>` too.
+- A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200.
+
 ## Prerendering
 
 `prerender: true` renders the page at build time.
