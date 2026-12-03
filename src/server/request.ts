@@ -7,6 +7,8 @@ type Scope = {
 	request: Request;
 	/** The CSP nonce of the document, from the host. */
 	nonce?: string | undefined;
+	/** The status and headers that loaders and actions set with `data()`, for the response. */
+	response?: { headers: Headers; status?: number };
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */
 	prerender?: {
 		dynamicReached: boolean;
@@ -68,6 +70,39 @@ export function request(): Request {
 export function nonce(): string | undefined {
 	const s = scope.getStore();
 	return s?.prerender == null ? s?.nonce : s.prerender.nonce;
+}
+
+/**
+ * Adds a status and headers to the current response. Each `Set-Cookie` is kept; for another header,
+ * the last call wins, so a page's loader overrides its layout's. A prerender has no response to
+ * add them to, so it throws `EBI_PRERENDER_HEADERS`.
+ */
+export function addResponseInit(
+	init: { status?: number; headers?: HeadersInit },
+	detail: string,
+): void {
+	const s = scope.getStore();
+	const headers = new Headers(init.headers);
+	if (s?.prerender != null) {
+		if ([...headers.keys()].length > 0) {
+			throw new EbiError({ code: "EBI_PRERENDER_HEADERS", detail });
+		}
+		return;
+	}
+	if (s?.response == null) {
+		return;
+	}
+	for (const [name, value] of headers) {
+		if (name !== "set-cookie") {
+			s.response.headers.set(name, value);
+		}
+	}
+	for (const cookie of headers.getSetCookie()) {
+		s.response.headers.append("set-cookie", cookie);
+	}
+	if (init.status != null) {
+		s.response.status = init.status;
+	}
 }
 
 export function isPrerendering(): boolean {

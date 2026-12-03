@@ -316,6 +316,68 @@ describe("app", () => {
 		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
 	});
 
+	it("a resumed PPR shell sends the Set-Cookie of its loaders", async () => {
+		const signedIn = await fetch(`${base("app")}/endpoints`, {
+			headers: { cookie: "session=abc" },
+		});
+		const signedOut = await fetch(`${base("app")}/endpoints`);
+
+		expect(signedIn.headers.get("x-ebi")).toBe("ppr");
+		expect(signedIn.headers.getSetCookie()).toStrictEqual(["session=abcx; Path=/; HttpOnly"]);
+		expect(signedIn.headers.get("cache-control")).toBe("private, no-store");
+		expect(signedOut.headers.get("x-ebi")).toBe("ppr");
+		expect(signedOut.headers.getSetCookie()).toStrictEqual([]);
+	});
+
+	it("a document keeps the Set-Cookie of each loader, layout first", async () => {
+		const response = await fetch(`${base("app")}/usage`, { headers: { cookie: "session=abc" } });
+
+		expect(response.status).toBe(200);
+		expect(response.headers.getSetCookie()).toStrictEqual([
+			"session=abcx; Path=/; HttpOnly",
+			"seen=usage; Path=/",
+		]);
+	});
+
+	it("a navigation payload sends loader cookies and is not cached", async () => {
+		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage`, {
+			headers: { cookie: "session=abc" },
+		});
+
+		expect(response.headers.get("content-type")).toContain("text/x-component");
+		expect(response.headers.getSetCookie()).toStrictEqual([
+			"session=abcx; Path=/; HttpOnly",
+			"seen=usage; Path=/",
+		]);
+		expect(response.headers.get("cache-control")).toBe("private, no-store");
+	});
+
+	it("a redirect in a navigation payload keeps its Set-Cookie", async () => {
+		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage%3Fleave`);
+
+		await expect(response.text()).resolves.toContain("/endpoints");
+		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
+	});
+
+	it("a prerendered route's loader that sets headers stops the build", async () => {
+		const root = join(fixturesDirectory, ".headers-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "app"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const shellFile = join(root, "app", "shell.tsx");
+		writeFileSync(
+			shellFile,
+			readFileSync(shellFile, "utf8").replace("return session == null", "return false"),
+		);
+		try {
+			await expect(buildFixture(".headers-fail")).rejects.toThrow("EBI_PRERENDER_HEADERS");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a partial prerender shows its hole without React's 300 ms reveal hold", async () => {
 		const page = await browser.newPage();
 		await page.addInitScript(() => {

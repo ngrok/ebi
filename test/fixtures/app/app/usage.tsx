@@ -1,7 +1,19 @@
 import type { ReactNode } from "react";
 
-export async function loader({ request }: { request: Request }): Promise<{ agent: string }> {
-	return { agent: request.headers.get("user-agent") ?? "unknown" };
+import { data } from "../../../../dist/server/index.js";
+
+export async function loader({ request }: { request: Request }): Promise<unknown> {
+	if (new URL(request.url).searchParams.has("leave")) {
+		// oxlint-disable-next-line typescript/only-throw-error -- a thrown redirect, as in React Router.
+		throw new Response(null, {
+			status: 302,
+			headers: { location: "/endpoints", "set-cookie": "left=usage; Path=/" },
+		});
+	}
+	return data(
+		{ agent: request.headers.get("user-agent") ?? "unknown" },
+		{ headers: { "Set-Cookie": "seen=usage; Path=/" } },
+	);
 }
 
 export default function Usage({ loaderData }: { loaderData: { agent: string } }): ReactNode {

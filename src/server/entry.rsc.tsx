@@ -39,7 +39,8 @@ import { routeSearch } from "../core/href.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
-import { isPrerendering, neverResolves, scope } from "./request.js";
+import { addResponseInit, isPrerendering, neverResolves, scope } from "./request.js";
+import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
 
@@ -200,6 +201,10 @@ async function renderSegment({
 		}
 		return failed(error);
 	}
+	if (isData(loaderData)) {
+		addResponseInit(loaderData.init, `route \`${route.id}\``);
+		loaderData = loaderData.data;
+	}
 	if (loaderData instanceof Response) {
 		if (!isRedirect(loaderData)) {
 			return failed(loaderData);
@@ -333,6 +338,35 @@ function flightResponse(payload: NavPayload): Response {
 }
 
 /**
+ * Adds the status and headers that loaders and actions set with `data()` to a response. A response
+ * that sets a cookie must not be cached, so it gets `Cache-Control: private, no-store`.
+ */
+function withResponseInit(
+	response: Response,
+	init: { headers: Headers; status?: number },
+): Response {
+	const cookies = init.headers.getSetCookie();
+	if ([...init.headers.keys()].length === 0 && init.status == null) {
+		return response;
+	}
+	const headers = new Headers(response.headers);
+	for (const [name, value] of init.headers) {
+		if (name !== "set-cookie") {
+			headers.set(name, value);
+		}
+	}
+	for (const cookie of cookies) {
+		headers.append("set-cookie", cookie);
+	}
+	if (cookies.length > 0) {
+		headers.set("cache-control", "private, no-store");
+	}
+	// Why only over a 200: an error, a redirect, or a 404 keeps its own status.
+	const status = response.status === 200 && init.status != null ? init.status : response.status;
+	return new Response(response.body, { status, statusText: response.statusText, headers });
+}
+
+/**
  * An action's or loader's own `Response`, with `private, no-store` when it sets no cache header.
  * Why: it answers one visitor, such as a redirect after login.
  */
@@ -409,7 +443,12 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	// Why a clone: the action may read the body itself, as React Router's actions do.
 	const formData = await request.clone().formData();
 	try {
-		return await module.action({ params: leaf.params, request, formData, url });
+		const result = await module.action({ params: leaf.params, request, formData, url });
+		if (isData(result)) {
+			addResponseInit(result.init, `route \`${leaf.route.id}\``);
+			return result.data;
+		}
+		return result;
 	} catch (error) {
 		if (!(error instanceof Response)) {
 			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows the error as action data.
@@ -671,7 +710,8 @@ async function handler(
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
 	try {
-		return await scope.run({ request, nonce }, async () => {
+		const collected = { headers: new Headers() };
+		const response = await scope.run({ request, nonce, response: collected }, async () => {
 			try {
 				return await handle(request, url, nonce);
 			} catch (error) {
@@ -684,6 +724,7 @@ async function handler(
 				return redirect ?? privateResponse(error);
 			}
 		});
+		return withResponseInit(response, collected);
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			throw error;
