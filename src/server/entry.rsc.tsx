@@ -393,7 +393,8 @@ async function prerenderPayload({
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
-export type BuildFile = { path: string; data: Uint8Array | string; log: string };
+/** A file that the build writes. A segment file names its route, for the chunk preload map. */
+export type BuildFile = { path: string; data: Uint8Array | string; log: string; routeId?: string };
 
 /** The marker that stands in for each param of a prerendered route with params. */
 const PARAM_MARKER = "__ebi__";
@@ -456,6 +457,7 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 			files.push({
 				path: segmentFile(match.key),
 				data,
+				routeId: match.route.id,
 				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
 			});
 		}
