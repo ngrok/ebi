@@ -599,6 +599,99 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("an instant navigation keeps an input in a boundary that has not hydrated", async () => {
+		const page = await browser.newPage();
+		// The note suspends until the test opens this gate, so its boundary stays dehydrated.
+		await page.addInitScript(() => {
+			Reflect.set(
+				globalThis,
+				"ebiNoteGate",
+				new Promise((resolve) => {
+					Reflect.set(globalThis, "ebiOpenNote", resolve);
+				}),
+			);
+		});
+		await page.goto(`${base("app")}/hydrate/one`);
+		await page.fill("#note", "kept");
+		await hover(page, "/hydrate/two");
+		await page.click('a[href="/hydrate/two"]');
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiOpenNote") as () => void)();
+		});
+		await page.waitForSelector("#hydrate-page:text('Page two')");
+		await page.waitForSelector("label:text('/hydrate/two')");
+
+		await expect(page.inputValue("#note")).resolves.toBe("kept");
+
+		await page.close();
+	});
+
+	it("an instant navigation keeps the old page while a lazy child of the new page loads", async () => {
+		const { page } = await openPage("app", "/hydrate/one");
+		await page.evaluate(() => {
+			const gate = new Promise((resolve) => {
+				Reflect.set(globalThis, "ebiOpen", () => {
+					resolve({ default: () => null });
+				});
+			});
+			Reflect.set(globalThis, "ebiGate", gate);
+		});
+		await hover(page, "/hydrate/lazy");
+		await page.click('a[href="/hydrate/lazy"]');
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+
+		await expect(page.locator("#hydrate-loading").isVisible()).resolves.toBe(false);
+		await expect(page.locator("#hydrate-page").isVisible()).resolves.toBe(true);
+
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiOpen") as () => void)();
+		});
+		await page.locator("#lazy-page").waitFor({ state: "visible" });
+		await page.close();
+	});
+
+	it("an instant navigation leaves focus where a transition leaves it", async () => {
+		const focusAfter = async (prefetched: boolean): Promise<string> => {
+			const { page } = await openPage("app", "/endpoints");
+			if (prefetched) {
+				await hover(page, "/hydrate/one");
+				await page.click('a[href="/hydrate/one"]');
+			} else {
+				await page.focus('a[href="/hydrate/one"]');
+				await coldClick(page, "/hydrate/one");
+			}
+			await page.locator("#hydrate-page").waitFor({ state: "visible" });
+			const focused = await page.evaluate(() => document.activeElement?.tagName ?? "none");
+			await page.close();
+			return focused;
+		};
+
+		await expect(focusAfter(true)).resolves.toBe(await focusAfter(false));
+	});
+
+	it("a prefetched navigation shows only the new page, with its URL and handle", async () => {
+		const { page } = await openPage("app", "/endpoints");
+		await page.evaluate(() => {
+			document
+				.querySelector("nav")
+				?.insertAdjacentHTML("beforeend", '<a href="/crumbs/client">Client crumbs</a>');
+		});
+		await hover(page, "/crumbs/client");
+		await page.click('a[href="/crumbs/client"]');
+		await page.locator("text=Client crumb").first().waitFor({ state: "visible" });
+
+		expect(new URL(page.url()).pathname).toBe("/crumbs/client");
+		await expect(page.locator("#endpoints").count()).resolves.toBe(0);
+		// Why not zero hidden pages: the pointer now rests on a link of the new page, a new intent.
+		await expect(page.locator("#crumbs").count()).resolves.toBe(1);
+
+		await page.close();
+	});
+
 	it("filters by a search param on a client navigation, with no request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 		await hover(page, "/endpoints?region=eu");

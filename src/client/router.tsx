@@ -4,6 +4,7 @@
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
 import { QueryClient, QueryClientProvider } from "virtual:ebi/query";
 import {
+	Activity,
 	createContext,
 	startTransition,
 	use,
@@ -206,6 +207,74 @@ type Loaded = Segment[] | Redirect;
  */
 const shells = new WeakSet<Segment>();
 
+/**
+ * The page that the last intent asked to render hidden, so its click only shows it. Why only intent:
+ * a hidden render costs as much as the page's own render, and a `useSuspenseQuery` in it starts its fetch.
+ */
+let hiddenPath: string | null = null;
+/** The router's hook that renders a prefetched page hidden. `null` drops the hidden page. */
+let renderHidden: ((path: string | null, segments?: Segment[]) => void) | undefined;
+/** True once each server-rendered element has hydrated. It stays true: later content renders on the client. */
+let hydrated = false;
+/** The comment that starts a server-rendered Suspense or Activity boundary, in each state. */
+const BOUNDARY_STARTS = new Set(["$", "$?", "$!", "&"]);
+
+/**
+ * True when no Suspense boundary on the page waits to hydrate. Why: an urgent update that changes a
+ * context above a dehydrated boundary makes React drop its server HTML and render it again, and an
+ * input in it loses its value. React puts its fiber key on each element that it hydrates, so the
+ * check reads the first element in each boundary. Why only boundaries: an element that a browser
+ * extension adds must not turn off the instant path. It fails safe: with no key, the click keeps
+ * its transition.
+ */
+function isHydrated(): boolean {
+	if (hydrated) {
+		return true;
+	}
+	const fiberKey = Object.keys(document.body).find((key) => key.startsWith("__reactFiber$"));
+	if (fiberKey == null) {
+		return false;
+	}
+	const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT);
+	for (let node = walker.nextNode(); node != null; node = walker.nextNode()) {
+		if (BOUNDARY_STARTS.has(node.nodeValue ?? "")) {
+			let next = node.nextSibling;
+			while (next != null && !(next instanceof Element)) {
+				next = next.nextSibling;
+			}
+			if (next != null && !(fiberKey in next)) {
+				return false;
+			}
+		}
+	}
+	hydrated = true;
+	return true;
+}
+
+/** The page that the router renders hidden, and the token that its commit puts in the DOM. */
+let hiddenView: { segments: Segment[]; token: string } | null = null;
+let hiddenTokens = 0;
+
+/**
+ * The hidden page, when a navigation can show it in the click's own task: React committed all of it
+ * (its token is in the DOM), and it has the same segments. Why the token: a hidden render that
+ * suspends, such as on a lazy child or a query, commits nothing, and a render that waits for a
+ * server boundary to hydrate does not commit either. Then the navigation keeps its transition.
+ */
+function readyHidden(next: readonly Segment[]): Segment[] | undefined {
+	const view = hiddenView;
+	if (
+		view == null ||
+		!isHydrated() ||
+		view.segments.length !== next.length ||
+		view.segments.some((segment, index) => segment.key !== next[index]?.key) ||
+		document.querySelector(`template[data-ebi-hidden="${view.token}"]`) == null
+	) {
+		return undefined;
+	}
+	return view.segments;
+}
+
 /** The one prefetched page. A new intent replaces it, a click takes it, and it expires. */
 let handoff: {
 	path: string;
@@ -221,6 +290,10 @@ let handoff: {
 const HANDOFF_MS = 30_000;
 
 function dropHandoff(): void {
+	if (handoff != null && hiddenPath === handoff.path) {
+		hiddenPath = null;
+		renderHidden?.(null);
+	}
 	handoff?.abort.abort();
 	clearTimeout(handoff?.timer);
 	handoff = null;
@@ -491,6 +564,9 @@ function startHandoff(path: string): void {
 		// the click asks the server again. A click that already took the request still gets its answer.
 		if (Array.isArray(loaded)) {
 			held.done = loaded;
+			if (handoff === held && hiddenPath === path) {
+				renderHidden?.(path, loaded);
+			}
 		} else if (handoff === held) {
 			dropHandoff();
 		}
@@ -666,13 +742,52 @@ type RouterApi = {
 	prefetch: (to: string) => void;
 };
 
-const OutletContext = createContext<{
+/** A prefetched page, rendered hidden at the outlet where it leaves the page on screen. */
+type HiddenView = {
+	path: string;
+	segments: Segment[];
+	leaf: Payload["leaf"];
+	/** The first segment that differs from the page on screen. */
+	depth: number;
+	api: RouterApi;
+	/** Marks the hidden render in the DOM once React commits all of it. */
+	token: string;
+};
+
+type OutletValue = {
 	segments: Segment[];
 	depth: number;
 	queries?: Payload["queries"];
 	/** Where the payload's route error renders, if it has one. */
 	plan?: ErrorPlan | undefined;
-}>({ segments: [], depth: 0 });
+	hidden?: HiddenView | null;
+};
+const OutletContext = createContext<OutletValue>({ segments: [], depth: 0 });
+
+/** The React key of a segment: a layout keeps its state when only its params change, a page does not. */
+function segmentKey(segments: readonly Segment[], depth: number): string | undefined {
+	const segment = segments[depth];
+	return depth === segments.length - 1 ? segment?.key : segment?.id;
+}
+
+/**
+ * The depth where a hidden page can render: the first segment whose key differs from the page on
+ * screen, below the same layouts. `undefined` when the root differs or a segment has an error.
+ */
+function hiddenDepth(current: readonly Segment[], next: readonly Segment[]): number | undefined {
+	if (next.some((segment) => segment.error != null)) {
+		return undefined;
+	}
+	for (let depth = 0; depth < next.length; depth++) {
+		if (segmentKey(current, depth) !== segmentKey(next, depth)) {
+			return depth > 0 ? depth : undefined;
+		}
+		if (current[depth]?.key !== next[depth]?.key) {
+			return undefined;
+		}
+	}
+	return undefined;
+}
 
 /** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
 export const CLIENT_RENDER_DIGEST = "ebi-client-render";
@@ -700,6 +815,7 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
 const segmentComponents = {
 	EbiSegment({ depth }: { depth: number }): ReactNode {
 		const outlet = useContext(OutletContext);
+		const router = useContext(RouterContext);
 		const segment = outlet.segments[depth];
 		if (segment == null) {
 			return null;
@@ -721,22 +837,57 @@ const segmentComponents = {
 				throw CLIENT_RENDER;
 			}
 		}
-		const content = (
-			<OutletContext
-				key={isLeaf ? segment.key : segment.id}
-				value={{ ...outlet, depth: depth + 1 }}
-			>
-				{
-					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
-					segment.element as ReactNode
-				}
-			</OutletContext>
-		);
-		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
-		if (segment.boundary == null && depth > 0) {
-			return content;
-		}
-		return (
+		const { hidden } = outlet;
+		// Why an `Activity` for each segment: the hidden page renders in one at its depth, and a click
+		// shows that same one, so React keeps what it rendered. The key matches the page's own.
+		return [
+			<Activity key={segmentKey(outlet.segments, depth)} mode="visible">
+				<SegmentContent outlet={outlet} depth={depth} api={router} />
+				{/* Why: the hidden page has two children here, and a click must keep its first. */}
+				{null}
+			</Activity>,
+			hidden?.depth === depth ? (
+				<Activity key={segmentKey(hidden.segments, depth)} mode="hidden">
+					<SegmentContent
+						outlet={{ segments: hidden.segments, depth }}
+						depth={depth}
+						api={hidden.api}
+					/>
+					<template data-ebi-hidden={hidden.token} />
+				</Activity>
+			) : null,
+		];
+	},
+};
+
+/** One segment's element, with its route's error boundary, under the router of its page. */
+function SegmentContent({
+	outlet,
+	depth,
+	api,
+}: {
+	outlet: OutletValue;
+	depth: number;
+	api: RouterApi | null;
+}): ReactNode {
+	const segment = outlet.segments[depth];
+	if (segment == null) {
+		return null;
+	}
+	const isLeaf = depth === outlet.segments.length - 1;
+	const content = (
+		<OutletContext key={isLeaf ? segment.key : segment.id} value={{ ...outlet, depth: depth + 1 }}>
+			{
+				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+				segment.element as ReactNode
+			}
+		</OutletContext>
+	);
+	// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
+	const bounded =
+		segment.boundary == null && depth > 0 ? (
+			content
+		) : (
 			<RouteErrorBoundary
 				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 				fallback={segment.boundary as ComponentType | undefined}
@@ -746,8 +897,8 @@ const segmentComponents = {
 				{content}
 			</RouteErrorBoundary>
 		);
-	},
-};
+	return <RouterContext value={api}>{bounded}</RouterContext>;
+}
 // oxlint-disable-next-line typescript/unbound-method -- the method reads no `this`; the object only names it.
 const SegmentAt = segmentComponents.EbiSegment;
 
@@ -851,6 +1002,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	});
 	const [navigation, setNavigation] = useState<Navigation>({ state: "idle" });
+	const [hidden, setHidden] = useState<Pick<
+		HiddenView,
+		"path" | "segments" | "leaf" | "token"
+	> | null>(null);
 
 	const navigate = useCallback(
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
@@ -881,7 +1036,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					return;
 				}
 			} else {
-				// The navigation needs no request, so the prefetch ends.
+				// The navigation needs no request, so the prefetch ends. Its hidden page goes on screen below.
+				hiddenPath = null;
 				dropHandoff();
 			}
 			if (loaded == null) {
@@ -897,16 +1053,29 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			pendingHref = null;
 			moveEntry({ pop, replace, href: target.href });
-			const committed = loaded;
+			const ready = readyHidden(loaded);
+			const committed = ready ?? loaded;
 			shown = committed;
-			startTransition(() => {
+			hiddenView = null;
+			const commit = (): void => {
 				setNavigation({ state: "idle" });
+				// The hidden page that a click shows stays in state: the router reuses its router object.
+				if (ready == null) {
+					setHidden(null);
+				}
 				setState({
 					url: path,
 					segments: committed,
 					leaf: { id: leaf.route.id, params: leaf.params },
 				});
-			});
+			};
+			// Why not a transition: React renders a transition after the browser's next frame. The hidden
+			// page already rendered in full, so this update shows it in the click's own task.
+			if (ready == null) {
+				startTransition(commit);
+			} else {
+				commit();
+			}
 			if (!pop) {
 				globalThis.scrollTo(0, 0);
 			}
@@ -957,6 +1126,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				clearTimeout(pending.timer);
 			}
 			const timer = setTimeout(() => {
+				const target = new URL(anchor.href);
+				hiddenPath = target.pathname + target.search;
 				prefetch(anchor.href);
 			}, INTENT_MS);
 			pending = { anchor, timer };
@@ -1130,6 +1301,32 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, [navigate]);
 
+	useEffect(() => {
+		renderHidden = (path, segments) => {
+			if (path == null || segments == null) {
+				hiddenView = null;
+				startTransition(() => {
+					setHidden(null);
+				});
+				return;
+			}
+			const leaf = findMatches(path)?.at(-1);
+			if (leaf == null) {
+				return;
+			}
+			const token = String(++hiddenTokens);
+			hiddenView = { segments, token };
+			// Why a transition: the hidden render waits for each server boundary on its way to hydrate, so
+			// an urgent update never replaces a boundary that has not hydrated.
+			startTransition(() => {
+				setHidden({ path, segments, leaf: { id: leaf.route.id, params: leaf.params }, token });
+			});
+		};
+		return () => {
+			renderHidden = undefined;
+		};
+	}, []);
+
 	const plan = errorPlan(state.segments, boundaryOf);
 	const routeError = plan?.error;
 	// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
@@ -1154,20 +1351,64 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}),
 		[url],
 	);
-	const api = useMemo<RouterApi>(
-		() => ({
-			url,
-			location: routerLocation,
-			segments: state.segments,
-			leaf: state.leaf,
-			navigation,
+	const hiddenAt = hidden == null ? undefined : hiddenDepth(state.segments, hidden.segments);
+	const hiddenApi = useMemo<RouterApi | null>(() => {
+		if (hidden == null) {
+			return null;
+		}
+		const next = new URL(hidden.path, "http://ebi.local");
+		return {
+			url: next,
+			location: {
+				pathname: next.pathname,
+				search: next.search,
+				hash: "",
+				state: null,
+				key: next.pathname + next.search,
+			},
+			segments: hidden.segments,
+			leaf: hidden.leaf,
+			navigation: { state: "idle" },
 			navigate: (to, options) => {
 				void navigate(to, options);
 			},
 			prefetch,
-		}),
-		[url, routerLocation, state.segments, state.leaf, navigation, navigate, prefetch],
+		};
+	}, [hidden, navigate, prefetch]);
+	// Why the hidden page's own object after a click shows it: its hooks rendered with it, so they
+	// do not render again in the click's task.
+	const api = useMemo<RouterApi>(
+		() =>
+			hiddenApi != null && hidden?.segments === state.segments && navigation.state === "idle"
+				? hiddenApi
+				: {
+						url,
+						location: routerLocation,
+						segments: state.segments,
+						leaf: state.leaf,
+						navigation,
+						navigate: (to, options) => {
+							void navigate(to, options);
+						},
+						prefetch,
+					},
+		[
+			hiddenApi,
+			hidden,
+			url,
+			routerLocation,
+			state.segments,
+			state.leaf,
+			navigation,
+			navigate,
+			prefetch,
+		],
 	);
+
+	const hiddenOutlet =
+		hidden == null || hiddenAt == null || hiddenApi == null
+			? null
+			: { ...hidden, depth: hiddenAt, api: hiddenApi };
 
 	return (
 		<RouterContext value={api}>
@@ -1178,6 +1419,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 						depth: 0,
 						queries: state.queries,
 						plan,
+						hidden: hiddenOutlet,
 					}}
 				>
 					<SegmentAt depth={0} />
