@@ -6,25 +6,27 @@ ebi is built for an agent to use with no guess. Each framework error has a stabl
 
 Run each command from the app root. Each reads `app/routes.ts`, or `--routes <file>`.
 
-| Command                                                    | Prints                                                                            |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `ebi routes [--json]`                                      | Each route: id, path, kind, params, parent, `prerender`, and `prefetch`.          |
-| `ebi match <url> [--json]`                                 | The segments that render a URL, with their cache keys and params.                 |
-| `ebi add route <id> <path> [--client] [--parent <layout>]` | Adds a route to `routes.ts` and writes its module. A server route is the default. |
-| `ebi explain <code> [--json]`                              | The cause and the fix of an error code.                                           |
-| `ebi errors [--json]`                                      | The whole error catalog.                                                          |
-| `ebi mcp`                                                  | Serves the commands as MCP tools on stdio.                                        |
+| Command                                                    | Prints                                                                                                                         |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `ebi routes [--json]`                                      | Each route: id, path, kind, params, parent, `prerender`, and `prefetch`.                                                       |
+| `ebi match <url> [--json]`                                 | The segments that render a URL, with their cache keys and params.                                                              |
+| `ebi add route <id> <path> [--client] [--parent <layout>]` | Adds a route to `routes.ts` and writes its module. A server route is the default. The id is a plain name, such as `docs-page`. |
+| `ebi explain <code> [--json]`                              | The cause and the fix of an error code.                                                                                        |
+| `ebi errors [--json]`                                      | The whole error catalog.                                                                                                       |
+| `ebi mcp`                                                  | Serves the commands as MCP tools on stdio.                                                                                     |
 
 ## The MCP server
 
 `ebi mcp` serves the tools `routes`, `match`, `explain`, `errors`, `add_route`, and `build`. `build` runs `vite build`, and returns each `EBI_` code in the output with its fix, the gzip size of the client JavaScript, and the end of the log.
 
 ```sh
-claude mcp add ebi -- npx ebi mcp   # Claude Code
-amp mcp add ebi -- npx ebi mcp      # Amp
+claude mcp add --scope project ebi -- npx @ngrok/ebi mcp   # Claude Code
+amp mcp add --workspace ebi -- npx @ngrok/ebi mcp          # Amp
 ```
 
-Other clients take `{ "command": "npx", "args": ["ebi", "mcp"] }`, run in the app root.
+Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the app's workspace settings. Name the scoped package: `npx ebi` outside the app finds an unrelated package.
+
+A failed build, an unknown code, and a bad argument come back as tool errors (`isError`). Route modules and Vite plugins that log write to stderr, so the protocol stream stays clean.
 
 ## Errors
 
