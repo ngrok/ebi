@@ -2,7 +2,7 @@
 
 `vite build` writes two directories:
 
-- `build/client`: static files. This includes each prerendered page, each segment payload (`/_ebi/s/*.rsc`), and the hashed JavaScript and CSS. A CDN can serve all of them.
+- `build/client`: static files. This includes each prerendered page, each segment payload (`<build.assetsDir>/ebi/<build ID>/*.rsc`), and the hashed JavaScript and CSS. A CDN can serve all of them. Segment files are immutable, and a prerendered route is public: do not prerender a route that needs a session.
 - `build/server`: the server. `build/server/index.js` exports `{ fetch }`, a standard `(Request) => Response` handler.
 
 A prefetched navigation reads segment files from `build/client`, so it reaches no server when a CDN serves them.
