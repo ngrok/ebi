@@ -502,9 +502,12 @@ function initialTtl({
  * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
  */
 function boundaryOf(segment: Segment): unknown {
-	return segment.error != null && routesById.get(segment.id)?.client != null
-		? use(loadClient(segment.id)).ErrorBoundary
-		: segment.boundary;
+	if (segment.error == null || routesById.get(segment.id)?.client == null) {
+		return segment.boundary;
+	}
+	const loading = loadClient(segment.id);
+	// Why: a module that failed to load must not throw above every boundary. A parent boundary renders.
+	return Reflect.get(loading, "status") === "rejected" ? undefined : use(loading).ErrorBoundary;
 }
 
 /** The router root. The ssr and browser entries render it with the document's payload. */

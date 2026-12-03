@@ -167,7 +167,7 @@ export function DefaultErrorPage(): ReactNode {
 		? `${error.status} ${error.statusText}`
 		: "Unexpected Application Error";
 	const detail =
-		error instanceof Error && import.meta.env.DEV ? (error.stack ?? error.message) : null;
+		error instanceof Error && import.meta.env.DEV ? error.stack || error.message : null;
 	return (
 		<html lang="en">
 			<head>

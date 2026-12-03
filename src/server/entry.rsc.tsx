@@ -149,11 +149,13 @@ async function renderSegment({
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
 		const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
-		if (error.kind === "error") {
-			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows only a generic message.
-			console.error(thrown);
-		}
-		return { id: route.id, key, element: null, boundary, error };
+		return {
+			id: route.id,
+			key,
+			element: null,
+			boundary,
+			error: error.kind === "error" ? { ...error, digest: logServerError(thrown) } : error,
+		};
 	};
 	let loaderData: unknown;
 	try {
@@ -270,20 +272,24 @@ const htmlHeaders = {
 };
 
 /**
- * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode. Logs each
- * other error with an id in its digest, which the error page shows. Why log here: an `onError`
- * replaces React's own log, and in production the SSR render sees only a generic copy of the error.
+ * Logs a server error with a new id, and returns the id. The id goes in the error's `digest`, which
+ * `useRouteError()` returns, so a log line can be found from a report of the page.
+ */
+function logServerError(error: unknown): string {
+	const id = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
+	// oxlint-disable-next-line no-console -- the server has no other error sink yet.
+	console.error(`[ebi] ${id}`, error);
+	return id;
+}
+
+/**
+ * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode, and logs
+ * each other error. Why log here: an `onError` replaces React's own log, and in production the SSR
+ * render sees only a generic copy of the error.
  */
 const flightOptions = {
 	onError(error: unknown): string {
-		const digest = errorDigest(error);
-		if (digest != null) {
-			return digest;
-		}
-		const id = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
-		// oxlint-disable-next-line no-console -- the server has no other error sink yet.
-		console.error(`[ebi] ${id}`, error);
-		return id;
+		return errorDigest(error) ?? logServerError(error);
 	},
 };
 
