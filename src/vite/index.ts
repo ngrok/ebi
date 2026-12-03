@@ -229,6 +229,10 @@ export function ebi({
 					}
 				});
 				void check();
+				// Why again: a save before the watcher is ready sends no event.
+				server.watcher.once("ready", () => {
+					void check();
+				});
 				server.httpServer?.once("listening", () => {
 					for (const [name, entry] of serverEntries) {
 						const environment = server.environments[name];

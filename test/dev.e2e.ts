@@ -286,7 +286,7 @@ describe("vite dev", () => {
 		await page.close();
 	});
 
-	// Why last: it restarts the server twice.
+	// Why a longer timeout: it restarts the server twice.
 	it("with Query off, a TanStack Query import shows EBI_QUERY_OFF, and a route `prefetch` turns Query on", async () => {
 		// With no `query` option, Query is on only when a route declares `prefetch`, and none does.
 		edit("vite.config.js", ", query: true", "");
@@ -315,7 +315,7 @@ describe("vite dev", () => {
 		await expect.poll(async () => text(page, "#hits")).toMatch(/^hits \d+$/u);
 
 		await page.close();
-	});
+	}, 60_000);
 });
 
 describe("vite dev warm-up", () => {
