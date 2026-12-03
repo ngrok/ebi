@@ -89,6 +89,10 @@ export const errors = {
 		cause: "A prerendered route's loader threw or returned an error at build time.",
 		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",
 	},
+	EBI_CSP_NONCE: {
+		cause: "The host gave the handler a CSP nonce that is not base64.",
+		fix: "Make the nonce from random bytes in base64, as app-server's `contentSecurityPolicy()` does. ebi writes it into HTML attributes.",
+	},
 } as const satisfies Record<string, { cause: string; fix: string }>;
 
 export type ErrorCode = keyof typeof errors;

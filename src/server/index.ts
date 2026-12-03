@@ -2,6 +2,7 @@ export {
 	//,
 	dynamic,
 	isPrerendering,
+	nonce,
 	notFound,
 	redirect,
 	request,

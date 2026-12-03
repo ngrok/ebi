@@ -9,6 +9,6 @@ declare module "virtual:ebi/routes" {
 }
 
 declare module "virtual:ebi/ppr-manifest" {
-	const manifest: Record<string, { prelude: string; postponed: string }>;
+	const manifest: import("./server/entry.rsc.js").PprManifest;
 	export default manifest;
 }

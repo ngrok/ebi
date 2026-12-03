@@ -171,7 +171,7 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 					// the handler in the rsc environment. In development, each call gets the module after HMR.
 					return [
 						`const rsc = () => import.meta.viteRsc.loadModule("rsc", "index");`,
-						"export default { fetch: async (request) => (await rsc()).default.fetch(request) };",
+						"export default { fetch: async (request, context) => (await rsc()).default.fetch(request, context) };",
 						"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 					].join("\n");
 				}
