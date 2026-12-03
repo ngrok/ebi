@@ -120,7 +120,7 @@ export class EbiError extends Error {
 		const where = detail == null ? "" : ` (${detail})`;
 		super(
 			entry == null
-				? `${code}${where}. Run \`ebi explain ${code}\` for the cause and the fix.`
+				? `${code}${where}${explainHint(code)}`
 				: `${code}: ${entry.cause}${where} Fix: ${entry.fix}`,
 		);
 		this.name = "EbiError";
@@ -134,30 +134,43 @@ export function isErrorCode(value: string): value is ErrorCode {
 	return Object.hasOwn(errors, value);
 }
 
+/** How a browser `EbiError` message ends: it has no catalog, so it names the command instead. */
+function explainHint(code: ErrorCode): string {
+	return `. Run \`ebi explain ${code}\` for the cause and the fix.`;
+}
+
 /**
- * An error message laid out for the dev error overlay. A message from an `EbiError` gets its fix on
- * its own line and the command that explains the code. A browser `EbiError`, which has no cause or
- * fix in its message, gets them from the catalog.
+ * An error message laid out for the dev error overlay. An `EbiError` message, from the server or
+ * from the browser, gets the code's cause, its fix on its own line, and the command that explains
+ * the code. Any other message stays as it is.
  *
  * @example
- * overlayMessage("EBI_NOT_FOUND: No route matches the URL. Fix: Add a route.");
- * // => "EBI_NOT_FOUND: No route matches the URL.\n\nFix: Add a route.\n\nRun `ebi explain EBI_NOT_FOUND` for more."
+ * overlayMessage("EBI_NOT_FOUND (/nope). Run `ebi explain EBI_NOT_FOUND` for the cause and the fix.");
+ * // => "EBI_NOT_FOUND: No route matches the URL. (/nope)\n\nFix: Add a route for the path …\n\nRun `ebi explain EBI_NOT_FOUND` for more."
  */
 export function overlayMessage(message: string): string {
-	const code = /^(?<code>EBI_[A-Z_]+)\b/u.exec(message)?.groups?.code;
+	const code = /^EBI_[A-Z_]+/u.exec(message)?.[0];
 	if (code == null || !isErrorCode(code)) {
 		return message;
 	}
 	const { cause, fix } = errors[code];
-	// A browser `EbiError` carries only its code and detail, so the overlay adds the catalog's text.
-	const detail = /^EBI_[A-Z_]+ \((?<detail>.*)\)\. Run `ebi explain/su.exec(message)?.groups
-		?.detail;
-	const [first = message, given] = message.includes(" Fix: ")
-		? message.split(" Fix: ")
-		: [`${code}: ${cause}${detail == null ? "" : ` (${detail})`}`, fix];
-	return [
-		first,
-		...(given == null ? [] : [`Fix: ${given}`]),
-		`Run \`ebi explain ${code}\` for more.`,
-	].join("\n\n");
+	// Why a match on both ends: a detail can hold any text, such as ` Fix: ` or `).`.
+	for (const [head, tail] of [
+		[`${code}: ${cause}`, ` Fix: ${fix}`],
+		[code, explainHint(code)],
+	] as const) {
+		if (
+			message.length >= head.length + tail.length &&
+			message.startsWith(head) &&
+			message.endsWith(tail)
+		) {
+			const where = message.slice(head.length, message.length - tail.length);
+			return [
+				`${code}: ${cause}${where}`,
+				`Fix: ${fix}`,
+				`Run \`ebi explain ${code}\` for more.`,
+			].join("\n\n");
+		}
+	}
+	return message;
 }

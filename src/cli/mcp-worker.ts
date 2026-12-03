@@ -112,7 +112,7 @@ export async function answerJob(job: Job): Promise<JobResult> {
 		return {
 			error:
 				error instanceof EbiError
-					? { code: error.code, message: error.message, fix: errors[error.code].fix }
+					? { code: error.code, message: error.message, fix: error.fix ?? errors[error.code].fix }
 					: { message: String(error) },
 		};
 	}
