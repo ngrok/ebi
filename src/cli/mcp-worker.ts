@@ -6,10 +6,13 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 
-import { EbiError } from "../core/errors.js";
+import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { routeManifest } from "../core/manifest.js";
 import { addRoute, loadRoutes, matchUrl } from "./commands.js";
 import type { RouteKind } from "./add-route.js";
+
+// Why: this process does not run `cli.ts`, and an agent reads the cause and the fix in each error.
+setErrorCatalog(errors);
 
 export type Job =
 	| { op: "routes"; routes: string }
@@ -109,7 +112,7 @@ export async function answerJob(job: Job): Promise<JobResult> {
 		return {
 			error:
 				error instanceof EbiError
-					? { code: error.code, message: error.message, fix: error.fix }
+					? { code: error.code, message: error.message, fix: errors[error.code].fix }
 					: { message: String(error) },
 		};
 	}

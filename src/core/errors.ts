@@ -88,22 +88,44 @@ export const errors = {
 
 export type ErrorCode = keyof typeof errors;
 
+type Catalog = Record<ErrorCode, { cause: string; fix: string }>;
+
 /**
- * An error from the framework, with a stable `code` and the fix for it.
+ * The catalog that gives each `EbiError` its cause and fix. Why not a plain import: the browser
+ * bundle must not carry every code's text. The server entries and the CLI processes set it;
+ * the browser's dev overlay looks codes up itself.
+ */
+let catalog: Catalog | undefined;
+
+/** Gives each `EbiError` from now on the cause and the fix of its code in its message. */
+export function setErrorCatalog(next: Catalog): void {
+	catalog = next;
+}
+
+/**
+ * An error from the framework, with a stable `code`. Where the catalog is set (the server, the CLI,
+ * and the build), the message carries the code's cause and fix. In the browser it carries the code
+ * and the command that explains it.
  *
  * @example
  * throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: "route `home`" });
  */
 export class EbiError extends Error {
 	public readonly code: ErrorCode;
-	public readonly fix: string;
+	/** The fix for the code. `undefined` in the browser, which does not load the catalog. */
+	public readonly fix: string | undefined;
 
 	public constructor({ code, detail }: { code: ErrorCode; detail?: string }) {
-		const entry = errors[code];
-		super(`${code}: ${entry.cause}${detail == null ? "" : ` (${detail})`} Fix: ${entry.fix}`);
+		const entry = catalog?.[code];
+		const where = detail == null ? "" : ` (${detail})`;
+		super(
+			entry == null
+				? `${code}${where}. Run \`ebi explain ${code}\` for the cause and the fix.`
+				: `${code}: ${entry.cause}${where} Fix: ${entry.fix}`,
+		);
 		this.name = "EbiError";
 		this.code = code;
-		this.fix = entry.fix;
+		this.fix = entry?.fix;
 	}
 }
 
@@ -114,21 +136,28 @@ export function isErrorCode(value: string): value is ErrorCode {
 
 /**
  * An error message laid out for the dev error overlay. A message from an `EbiError` gets its fix on
- * its own line and the command that explains the code.
+ * its own line and the command that explains the code. A browser `EbiError`, which has no cause or
+ * fix in its message, gets them from the catalog.
  *
  * @example
  * overlayMessage("EBI_NOT_FOUND: No route matches the URL. Fix: Add a route.");
  * // => "EBI_NOT_FOUND: No route matches the URL.\n\nFix: Add a route.\n\nRun `ebi explain EBI_NOT_FOUND` for more."
  */
 export function overlayMessage(message: string): string {
-	const code = /^(?<code>EBI_[A-Z_]+):/u.exec(message)?.groups?.code;
+	const code = /^(?<code>EBI_[A-Z_]+)\b/u.exec(message)?.groups?.code;
 	if (code == null || !isErrorCode(code)) {
 		return message;
 	}
-	const [cause = message, fix] = message.split(" Fix: ");
+	const { cause, fix } = errors[code];
+	// A browser `EbiError` carries only its code and detail, so the overlay adds the catalog's text.
+	const detail = /^EBI_[A-Z_]+ \((?<detail>.*)\)\. Run `ebi explain/su.exec(message)?.groups
+		?.detail;
+	const [first = message, given] = message.includes(" Fix: ")
+		? message.split(" Fix: ")
+		: [`${code}: ${cause}${detail == null ? "" : ` (${detail})`}`, fix];
 	return [
-		cause,
-		...(fix == null ? [] : [`Fix: ${fix}`]),
+		first,
+		...(given == null ? [] : [`Fix: ${given}`]),
 		`Run \`ebi explain ${code}\` for more.`,
 	].join("\n\n");
 }

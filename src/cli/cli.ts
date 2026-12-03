@@ -3,10 +3,12 @@
 
 import { parseArgs } from "node:util";
 
-import { errors, isErrorCode, EbiError } from "../core/errors.js";
+import { errors, isErrorCode, EbiError, setErrorCatalog } from "../core/errors.js";
 import { routeManifest } from "../core/manifest.js";
 import type { ManifestRoute } from "../core/manifest.js";
 import { addRoute, loadRoutes, matchUrl } from "./commands.js";
+
+setErrorCatalog(errors);
 
 const usage = `Usage: ebi <command> [options]
 

@@ -8,8 +8,12 @@ import { prerender } from "react-dom/static.edge";
 import { injectRSCPayload } from "rsc-html-stream/server";
 
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
+import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
+
+// Why: the router renders here too, and a server error message carries the cause and the fix.
+setErrorCatalog(errors);
 
 function bootstrapScriptContent(): string {
 	return `import(${JSON.stringify(getClientEntryUrl())})`;
