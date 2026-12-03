@@ -831,6 +831,118 @@ describe("site on app-server", () => {
 	});
 });
 
+describe("auth on app-server", () => {
+	const login = "https://login.example.test/";
+	const payloadOf = (path: string): RegExp =>
+		new RegExp(`^/_ebi/rsc\\?path=${encodeURIComponent(path)}&`, "u");
+
+	/** Runs `action`, and waits until the browser asks for the login page as a document. */
+	async function untilLogin(page: Page, action: () => Promise<void>): Promise<void> {
+		// Why not `waitForURL`: the login host does not exist, so its page fails to load.
+		const asked = page.waitForRequest(
+			(request) => request.url() === login && request.isNavigationRequest(),
+		);
+		await action();
+		await asked;
+	}
+
+	/** Ends the session, so the fixture's auth answers as ngrok's dashboard does. */
+	async function endSession(page: Page): Promise<void> {
+		await page
+			.context()
+			.addCookies([{ name: "session", value: "ended", url: base("site-app-server") }]);
+	}
+
+	/** Adds a link to a path that the fixture's pages do not link to. */
+	async function addLink(page: Page, href: string): Promise<void> {
+		await page.evaluate((target) => {
+			const anchor = document.createElement("a");
+			anchor.href = target;
+			anchor.textContent = target;
+			document.body.prepend(anchor);
+		}, href);
+	}
+
+	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
+		const { page, requests } = await openPage("site-app-server", "/");
+		await endSession(page);
+		const prefetched = await requestsDuring(requests, async () => {
+			await hover(page, "/contact");
+		});
+
+		// The prefetch neither loads the document nor keeps the 401: the click asks again.
+		expect(prefetched).toStrictEqual([expect.stringMatching(payloadOf("/contact"))]);
+		expect(page.url()).toBe(`${base("site-app-server")}/`);
+
+		const clicked = await requestsDuring(requests, async () => {
+			await untilLogin(page, async () => {
+				await page.click('a[href="/contact"]');
+			});
+		});
+
+		expect(clicked).toStrictEqual([expect.stringMatching(payloadOf("/contact")), "/contact"]);
+
+		await page.close();
+	});
+
+	it("loads the document of a page whose action gets a 401", async () => {
+		const { page, requests } = await openPage("site-app-server", "/contact");
+		await endSession(page);
+		const during = await requestsDuring(requests, async () => {
+			await page.fill('input[name="email"]', "a@example.com");
+			await untilLogin(page, async () => {
+				await page.click('button[type="submit"]');
+			});
+		});
+
+		// The POST, then the document; the action does not run again.
+		expect(during).toStrictEqual(["/contact", "/contact"]);
+
+		await page.close();
+	});
+
+	it("sends a loader's redirect to another origin to the document, and a prefetch does not follow it", async () => {
+		const { page, requests } = await openPage("site-app-server", "/");
+		await addLink(page, "/sign-in");
+		const prefetched = await requestsDuring(requests, async () => {
+			await hover(page, "/sign-in");
+		});
+
+		expect(prefetched).toStrictEqual([expect.stringMatching(payloadOf("/sign-in"))]);
+		expect(page.url()).toBe(`${base("site-app-server")}/`);
+
+		const clicked = await requestsDuring(requests, async () => {
+			await untilLogin(page, async () => {
+				await page.click('a[href="/sign-in"]');
+			});
+		});
+
+		expect(clicked).toStrictEqual([expect.stringMatching(payloadOf("/sign-in"))]);
+
+		await page.close();
+	});
+
+	it("sends an action's redirect to another origin to the document", async () => {
+		const { page, requests } = await openPage("site-app-server", "/");
+		await page.evaluate(() => {
+			const form = document.createElement("form");
+			form.method = "post";
+			form.action = "/sign-in";
+			form.innerHTML = '<button type="submit">Sign in</button>';
+			document.body.prepend(form);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await untilLogin(page, async () => {
+				await page.click("text=Sign in");
+			});
+		});
+
+		expect(during).toStrictEqual(["/sign-in"]);
+
+		await page.close();
+	});
+});
+
 describe("site on Vercel", () => {
 	it("the CDN serves each static page, and the function serves no page in the build", async () => {
 		const response = await fetch(`${base("site-vercel")}/about`);

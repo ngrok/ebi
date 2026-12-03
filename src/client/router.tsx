@@ -56,6 +56,31 @@ export function setDecoder(next: Decoder): void {
 	decoder = next;
 }
 
+/**
+ * The server sent no payload, such as the 401 of auth middleware or a redirect. A document load gets
+ * the answer that the server gives a browser, such as its login page.
+ */
+class NoPayloadError extends Error {
+	public readonly status: number;
+
+	public constructor(status: number) {
+		super(`ebi: expected an RSC payload, got status ${status}`);
+		this.name = "NoPayloadError";
+		this.status = status;
+	}
+}
+
+/** The payload of a navigation or action request. */
+async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
+	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
+	// opaque answer (status 0) causes a document load, which follows it.
+	const response = await fetch(url, { ...init, redirect: "manual" });
+	if (response.headers.get("content-type")?.startsWith("text/x-component") !== true) {
+		throw new NoPayloadError(response.status);
+	}
+	return decoder.fetchPayload(Promise.resolve(response));
+}
+
 // ---------- route modules ----------
 
 type ClientModule = {
@@ -192,9 +217,7 @@ async function fetchDynamic(path: string, keys: readonly string[]): Promise<stri
 	const query = keys.map((key) => encodeURIComponent(key)).join(",");
 	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
 	const sentAt = generation;
-	const payload = await decoder.fetchPayload(
-		fetch(url, { headers: { accept: "text/x-component" } }),
-	);
+	const payload = await fetchPayload(url, { headers: { accept: "text/x-component" } });
 	if (payload.redirect != null) {
 		if (payload.reload === true) {
 			location.assign(payload.redirect);
@@ -572,6 +595,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	const navigate = useCallback(
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
+			// Another origin, such as the login page of a redirect: the router has no routes for it.
+			if (target.origin !== location.origin) {
+				location.assign(target.href);
+				return;
+			}
 			const path = target.pathname + target.search;
 			if (isResource(path)) {
 				if (replace) {
@@ -691,9 +719,22 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
-			const payload = await decoder.fetchPayload(
-				fetch(action, { method: "POST", body, headers: { "x-ebi": "action" } }),
-			);
+			let payload: NavPayload;
+			try {
+				payload = await fetchPayload(action, {
+					method: "POST",
+					body,
+					headers: { "x-ebi": "action" },
+				});
+			} catch (error) {
+				// The session ended, or auth middleware redirects: a document load of the page shows the
+				// server's answer, such as its login page. The action did not run, so nothing runs twice.
+				if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
+					location.assign(location.href);
+					return;
+				}
+				throw error;
+			}
 			if (payload.redirect != null) {
 				setNavigation({ state: "idle" });
 				if (payload.reload === true) {

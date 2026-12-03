@@ -171,6 +171,8 @@ The build renders each prerendered page and segment with no visitor, and everyon
 - Do not prerender a private route. Its segment files are public, and no check on the page stops a request for them.
 - To keep a whole section from visitors with no session, such as an app shell at `/app`, add the check as a `beforeStatic` plugin of app-server ([Protect pages](https://github.com/ngrok/app-server#protect-pages)). It then runs before each static page and each request to ebi. Check `/_ebi/rsc` too: the client router loads the section's segments there. Resolve its target as ebi does, `new URL(url.searchParams.get("path") ?? "/", url).pathname`, and collapse repeated slashes before you test the prefix. The check in each loader stays the guard that counts. On Vercel, `cdnPages` keeps such a page in the function, because the check refuses the build's anonymous request.
 
+When a session ends while a page is open, answer as frontend's dashboard does: a redirect to the login page for a document, and a 401 with `no-store` for a navigation payload or an action that the router sends. The router then loads the page as a document, so the browser follows the redirect. A prefetch keeps no 401 or redirect, and follows neither. A redirect to another origin, from a loader or an action, also gets a document load with `location.assign()`.
+
 Segment files are public, immutable files under the assets directory, as each JavaScript chunk is. Every other response has a cache header that no shared cache keeps:
 
 | Response                                           | `Cache-Control`                                    |
