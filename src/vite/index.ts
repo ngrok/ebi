@@ -63,11 +63,13 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				const define =
 					command === "build" ? { "process.env.NODE_ENV": JSON.stringify("production") } : {};
 				// Why: the server build runs with no install, as on the Vercel function, and app-server copies
-				// only the external packages of the ssr build. So the rsc build bundles each package too,
-				// unless the app sets its own rule.
+				// only the external packages of the ssr build. So the rsc build bundles each package, unless
+				// the app sets `noExternal`. A package in the rsc `external` list, such as one that reads a
+				// file next to its own module, goes into the ssr list too, so app-server copies it.
 				const rscResolve = userConfig.environments?.rsc?.resolve;
 				const bundleAll =
-					command === "build" && rscResolve?.noExternal == null && rscResolve?.external == null;
+					command === "build" && rscResolve?.noExternal == null && rscResolve?.external !== true;
+				const rscExternal = Array.isArray(rscResolve?.external) ? rscResolve.external : [];
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
 					environments: {
@@ -79,7 +81,13 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 							...(bundleAll && { resolve: { noExternal: true } }),
 							build: { outDir: `${outDir}/server/rsc` },
 						},
-						ssr: { define, build: { outDir: `${outDir}/server` } },
+						ssr: {
+							define,
+							...(rscExternal.length > 0 && { resolve: { external: rscExternal } }),
+							// Why `assets`: an ssr chunk in `server/rsc/` would go when plugin-rsc puts the rsc
+							// build there, as with `build.assetsDir: "rsc"`.
+							build: { outDir: `${outDir}/server`, assetsDir: "assets" },
+						},
 					},
 				};
 			},

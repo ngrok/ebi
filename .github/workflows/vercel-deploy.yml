@@ -3,6 +3,8 @@ name: Vercel Deploy Check
 # Deploys the `site-vercel` fixture to a real Vercel project and checks it. It runs only when the
 # repo has the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID`, and `VERCEL_PROJECT_ID`; else it skips.
 # The fixture checks in Vibe Check run the same build on a local copy of Vercel's routing.
+# Leave Root Directory unset in the Vercel project: the deploy step runs in the fixture's directory,
+# and the CLI would add the setting to it.
 on:
   push:
     branches:

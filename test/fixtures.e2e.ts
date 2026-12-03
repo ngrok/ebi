@@ -597,26 +597,25 @@ describe("site on Vercel", () => {
 	});
 
 	it("the function streams a partial prerender: the shell arrives before the hole", async () => {
+		const hole = /Prices for (?:<!-- -->)?eu/u;
 		const response = await fetch(`${base("site-vercel")}/pricing`, {
-			headers: { "x-region": "eu" },
+			headers: { "x-region": "eu", "x-hole-delay": "500" },
 		});
 		const reader = response.body?.getReader();
 		const decoder = new TextDecoder();
 		let body = "";
-		let atShell: string | undefined;
+		let shellAt: number | undefined;
+		let holeAt: number | undefined;
 		for (let read = await reader?.read(); read != null && !read.done; read = await reader?.read()) {
 			body += decoder.decode(read.value, { stream: true });
-			if (atShell == null && body.includes("Loading prices")) {
-				atShell = body;
-			}
+			shellAt ??= body.includes("Loading prices") ? performance.now() : undefined;
+			holeAt ??= hole.test(body) ? performance.now() : undefined;
 		}
 
 		expect(response.headers.get("x-vercel-test")).toBe("function");
 		expect(response.headers.get("x-ebi")).toBe("ppr");
-		// What the client held when the shell arrived: the fallback, and not yet the hole.
-		expect(atShell).toBeDefined();
-		expect(atShell).not.toMatch(/Prices for (?:<!-- -->)?eu/u);
-		expect(body).toMatch(/Prices for (?:<!-- -->)?eu/u);
+		// Why a time: a buffered response gives the shell and the hole at once, in any split of chunks.
+		expect((holeAt ?? 0) - (shellAt ?? Infinity)).toBeGreaterThan(400);
 	});
 
 	it("the function renders a page that imports a package, with no node_modules beside it", async () => {

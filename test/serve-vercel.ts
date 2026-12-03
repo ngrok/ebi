@@ -6,7 +6,7 @@
 //
 // It covers the route fields that `@ngrok/app-server`'s `vercel()` writes: `src`, `dest`,
 // `methods`, `headers`, `continue`, and the `filesystem` and `hit` phases. It does not compress.
-import { cpSync, existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -32,6 +32,14 @@ const [name = "site-vercel"] = process.argv.slice(2);
 // Why a copy outside the repo: Node would find a package that the deploy lacks in the repo's own
 // `node_modules`, and the function would pass here and fail on Vercel.
 const output = mkdtempSync(join(tmpdir(), "ebi-vercel-"));
+process.on("exit", () => {
+	rmSync(output, { recursive: true, force: true });
+});
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+	process.on(signal, () => {
+		process.exit(0);
+	});
+}
 cpSync(join(fixturesDirectory, name, ".vercel", "output"), output, { recursive: true });
 const staticDirectory = join(output, "static");
 const functionDirectory = join(output, "functions", "index.func");
@@ -45,7 +53,12 @@ if (conditional != null) {
 }
 const vcConfig = JSON.parse(readFileSync(join(functionDirectory, ".vc-config.json"), "utf8")) as {
 	handler: string;
+	supportsResponseStreaming?: boolean;
 };
+// Why refuse: this copy always streams, and Vercel buffers a function that does not ask to stream.
+if (vcConfig.supportsResponseStreaming !== true) {
+	throw new Error("serve-vercel needs `supportsResponseStreaming: true` in `.vc-config.json`");
+}
 
 // Why the working directory: Vercel runs the function in its own directory.
 process.chdir(functionDirectory);

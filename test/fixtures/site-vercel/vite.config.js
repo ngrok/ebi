@@ -9,6 +9,8 @@ import { ebi } from "../../../dist/vite/index.js";
 
 export default {
 	logLevel: "warn",
+	// Why: the routes are the site fixture's, and so are their `.env` files.
+	envDir: "../site",
 	plugins: [
 		ebi({ routes: "../site/routes.ts" }),
 		appServer({ framework: ebiAdapter(), host: vercel({ cdnPages: true }) }),

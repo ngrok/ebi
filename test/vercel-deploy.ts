@@ -53,7 +53,10 @@ check("static page cache", page.headers.get("cache-control"), "public, max-age=0
 check("static page body", (await page.text()).includes("<h1>About</h1>"), true);
 
 const segmentName = "about~40~2Fabout.rsc";
-const segment = await get(`/assets/ebi/${buildId}/${segmentName}`);
+const segment = await get(`/assets/ebi/${buildId}/${segmentName}`, {
+	headers: { "x-request-id": probeId },
+});
+check("segment from the CDN", segment.headers.get("x-request-id") !== probeId, true);
 check("segment status", segment.status, 200);
 check("segment cache", segment.headers.get("cache-control"), /immutable/u);
 check(
@@ -64,21 +67,24 @@ check(
 	true,
 );
 
-const ppr = await get("/pricing", { headers: { "x-region": "eu", "x-request-id": probeId } });
+const ppr = await get("/pricing", {
+	headers: { "x-region": "eu", "x-hole-delay": "1000", "x-request-id": probeId },
+});
 check("PPR status", ppr.status, 200);
 check("PPR from the function", ppr.headers.get("x-request-id"), probeId);
 check("PPR from the shell", ppr.headers.get("x-ebi"), "ppr");
 const hole = /Prices for (?:<!-- -->)?eu/u;
 const decoder = new TextDecoder();
 let body = "";
-let atShell: string | undefined;
+let shellAt: number | undefined;
+let holeAt: number | undefined;
 for await (const chunk of ppr.body ?? []) {
 	body += decoder.decode(chunk, { stream: true });
-	if (atShell == null && body.includes("Loading prices")) {
-		atShell = body;
-	}
+	shellAt ??= body.includes("Loading prices") ? performance.now() : undefined;
+	holeAt ??= hole.test(body) ? performance.now() : undefined;
 }
-check("PPR shell streams before its hole", atShell != null && !hole.test(atShell), true);
+// Why a time: a buffered response gives the shell and the hole at once, in any split of chunks.
+check("PPR shell streams before its hole (ms)", (holeAt ?? 0) - (shellAt ?? Infinity) > 800, true);
 check("PPR hole", hole.test(body), true);
 
 const action = await get("/contact", {
