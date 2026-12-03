@@ -19,7 +19,8 @@ export type Metric =
 	| "prefetchedRequests";
 
 export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
-	// CI medians: TTFB 3, FCP 32, LCP 316 (before the PPR reveal fix), TBT 0, INP 16, cold 36, prefetched 17.
+	// Orb medians with React on demand: TTFB 4, FCP 28, LCP 68, TBT 0, INP 16, JS 1.5 KB, cold 43
+	// with 1 request, prefetched 2.
 	desktop: {
 		ttfbMs: 25,
 		fcpMs: 100,
@@ -27,26 +28,27 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 30,
 		inpMs: 50,
-		// Why 92: error boundaries, the default error page, and the error plan add about 1.2 KB to 90.2 KB, all needed in the browser.
-		jsGzipKB: 92,
+		// Why 3: the page has no event handler, so it loads only the runtime, about 1.5 KB.
+		jsGzipKB: 3,
 		coldMs: 60,
-		coldRequests: 2,
-		prefetchedMs: 30,
+		coldRequests: 1,
+		prefetchedMs: 10,
 		prefetchedRequests: 0,
 	},
-	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
+	// Orb medians with React on demand: TTFB 151, FCP 220, LCP 220, TBT 0, INP 16, JS 1.5 KB, cold 183
+	// with 1 request, prefetched 12.
 	mobile: {
 		ttfbMs: 200,
 		fcpMs: 300,
 		lcpMs: 350,
 		cls: 0.01,
-		tbtMs: 80,
-		inpMs: 80,
-		// Why 92: error boundaries, the default error page, and the error plan add about 1.2 KB to 90.2 KB, all needed in the browser.
-		jsGzipKB: 92,
+		tbtMs: 30,
+		inpMs: 50,
+		// Why 3: the page has no event handler, so it loads only the runtime, about 1.5 KB.
+		jsGzipKB: 3,
 		coldMs: 250,
-		coldRequests: 2,
-		prefetchedMs: 40,
+		coldRequests: 1,
+		prefetchedMs: 25,
 		prefetchedRequests: 0,
 	},
 };

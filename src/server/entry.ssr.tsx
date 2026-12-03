@@ -10,6 +10,13 @@ import { injectRSCPayload } from "rsc-html-stream/server";
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
+import { bootMarker, markBoot, probeRender } from "./probe.js";
+import type { BootMode } from "./probe.js";
+
+/** A render's boot probe. Why mode 2 in development: each page boots React there, so HMR works. */
+function newProbe(): { mode: BootMode } {
+	return { mode: import.meta.env.DEV ? 2 : 0 };
+}
 
 function bootstrapScriptContent(): string {
 	return `import(${JSON.stringify(getClientEntryUrl())})`;
@@ -19,7 +26,12 @@ function root(flight: ReadableStream<Uint8Array>): ReactNode {
 	let payload: Promise<Payload> | undefined;
 	function SsrRoot(): ReactNode {
 		payload ??= createFromReadableStream<Payload>(flight);
-		return <Router initial={use(payload)} />;
+		const initial = use(payload);
+		// A page with streamed queries boots React on wake, so TanStack Query can refetch on focus.
+		if (initial.queries != null) {
+			markBoot(1);
+		}
+		return <Router initial={initial} />;
 	}
 	return <SsrRoot />;
 }
@@ -89,22 +101,89 @@ export async function renderHtml(
 	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const html = await renderToReadableStream(root(forHtml), {
-		bootstrapScriptContent: bootstrapScriptContent(),
-		// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
-		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
-		onError(error, info) {
-			const digest = onError(error);
-			if (digest !== CLIENT_RENDER_DIGEST) {
-				onRenderError?.(error, segmentDepth(info.componentStack));
-			}
-			return digest;
-		},
-	});
+	const probe = newProbe();
+	const html = await probeRender(probe, async () =>
+		renderToReadableStream(root(forHtml), {
+			bootstrapScriptContent: bootstrapScriptContent(),
+			// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
+			...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
+			onError(error, info) {
+				const digest = onError(error);
+				// The browser renders a boundary that the server handed off, so the page boots at load.
+				if (digest === CLIENT_RENDER_DIGEST) {
+					probe.mode = 2;
+				}
+				if (digest !== CLIENT_RENDER_DIGEST) {
+					onRenderError?.(error, segmentDepth(info.componentStack));
+				}
+				return digest;
+			},
+		}),
+	);
 	if (allReady) {
 		await html.allReady;
 	}
-	return html.pipeThrough(injectRSCPayload(forBrowser));
+	return html.pipeThrough(withBoot(probe)).pipeThrough(injectRSCPayload(forBrowser));
+}
+
+/** Matches each `modulepreload` link that plugin-rsc puts in the head for client code. */
+const MODULE_PRELOAD = /<link rel="modulepreload"[^>]*>/gu;
+
+/**
+ * Removes the head's module preloads, and writes the boot marker after the document. Why remove the
+ * preloads: they fetch React and the router on every page, and a page that never boots React needs
+ * neither. The browser runtime imports them only when the page boots.
+ */
+function withBoot(
+	probe: { mode: BootMode },
+	{ head = true }: { head?: boolean } = {},
+): TransformStream<Uint8Array, Uint8Array> {
+	const decoder = new TextDecoder();
+	const encoder = new TextEncoder();
+	let inHead = head;
+	let held = "";
+	return new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			if (!inHead) {
+				controller.enqueue(chunk);
+				return;
+			}
+			held += decoder.decode(chunk, { stream: true });
+			const end = held.indexOf("</head>");
+			if (end === -1) {
+				return;
+			}
+			inHead = false;
+			controller.enqueue(encoder.encode(withHead(held, probe.mode)));
+			held = "";
+		},
+		flush(controller) {
+			if (held !== "") {
+				controller.enqueue(encoder.encode(withHead(held, probe.mode)));
+			}
+			controller.enqueue(encoder.encode(bootMarker(probe.mode)));
+		},
+	});
+}
+
+/** The boot chunk's URL. The Vite plugin writes it in the build. */
+const BOOT_URL = "__EBI_BOOT__";
+
+/**
+ * The head for a boot mode that is known when the head goes out. A page that boots at load keeps
+ * its preloads, gets the boot chunk's, and says so in the head, so the runtime boots at once. Each
+ * other page loads none of them.
+ */
+function withHead(html: string, mode: BootMode): string {
+	const end = html.indexOf("</head>");
+	if (end === -1) {
+		return html;
+	}
+	const head =
+		mode === 2
+			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(2)}`
+			: html.slice(0, end).replaceAll(MODULE_PRELOAD, "");
+	return head + html.slice(end);
 }
 
 /** How long the HTML prerender waits for a partial page before it cuts off the open holes. */
@@ -141,15 +220,18 @@ export async function prerenderHtml({
 	partial: boolean;
 }): Promise<{ prelude: string; postponed: PostponedState | null }> {
 	const controller = new AbortController();
-	const pending = prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
-		bootstrapScriptContent: bootstrapScriptContent(),
-		signal: controller.signal,
-		onError(error) {
-			if (!controller.signal.aborted) {
-				onError(error);
-			}
-		},
-	});
+	const probe = newProbe();
+	const pending = probeRender(probe, async () =>
+		prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
+			bootstrapScriptContent: bootstrapScriptContent(),
+			signal: controller.signal,
+			onError(error) {
+				if (!controller.signal.aborted) {
+					onError(error);
+				}
+			},
+		}),
+	);
 	if (partial) {
 		setTimeout(() => {
 			controller.abort(new Error("ebi: html cutoff"));
@@ -158,10 +240,17 @@ export async function prerenderHtml({
 	const result = await pending;
 	if (result.postponed != null) {
 		const prelude = await new Response(result.prelude).text();
-		return { prelude: withoutPaintMark(prelude), postponed: result.postponed };
+		// Why the marker in the prelude: the shell's own parts count too, and the runtime takes the
+		// highest marker of the document.
+		return {
+			prelude: withHead(withoutPaintMark(prelude), probe.mode) + bootMarker(probe.mode),
+			postponed: result.postponed,
+		};
 	}
 	// A static page carries its own Flight data for hydration.
-	const withData = result.prelude.pipeThrough(injectRSCPayload(bytesStream(flight)));
+	const withData = result.prelude
+		.pipeThrough(withBoot(probe))
+		.pipeThrough(injectRSCPayload(bytesStream(flight)));
 	return { prelude: await new Response(withData).text(), postponed: null };
 }
 
@@ -170,8 +259,22 @@ export async function resumeHtml(
 	postponed: PostponedState,
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const resumed = await resume(root(forHtml), postponed, { onError });
-	return resumed.pipeThrough(injectRSCPayload(forBrowser));
+	const probe = newProbe();
+	const resumed = await probeRender(probe, async () =>
+		resume(root(forHtml), postponed, {
+			onError(error) {
+				const digest = onError(error);
+				if (digest === CLIENT_RENDER_DIGEST) {
+					probe.mode = 2;
+				}
+				return digest;
+			},
+		}),
+	);
+	// Why no head: the prelude already went out with its head.
+	return resumed
+		.pipeThrough(withBoot(probe, { head: false }))
+		.pipeThrough(injectRSCPayload(forBrowser));
 }
 
 /** The prelude goes out at once; the resumed holes follow on the same response. */

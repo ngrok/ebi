@@ -159,10 +159,8 @@ describe("site", () => {
 			await page.waitForSelector("#region:text('Prices for')");
 		});
 
-		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing",
-			"/_ebi/s/pricing~40~2Fpricing.rsc",
-		]);
+		// One request: the page's HTML, with its holes filled. The page boots no React.
+		expect(during).toStrictEqual(["/pricing"]);
 
 		await page.close();
 	});
@@ -185,6 +183,24 @@ describe("site", () => {
 });
 
 describe("app", () => {
+	it("a page with no event handler loads one script and no React, until the tab wakes", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		const scripts = (): string[] => requests.filter((path) => path.endsWith(".js"));
+
+		expect(scripts()).toHaveLength(1);
+
+		// The page's query refetches on focus, so focus boots React.
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForLoadState("networkidle");
+
+		expect(scripts().some((path) => path.includes("/boot-"))).toBe(true);
+		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("the document carries the page's query data", async () => {
 		const response = await fetch(`${base("app")}/endpoints`);
 
@@ -282,7 +298,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/usage"]);
 
 		await page.close();
 	});
@@ -449,9 +465,7 @@ describe("errors", () => {
 			await page.waitForSelector("#docs-error:text('404 Not Found')");
 		});
 
-		expect(during).toStrictEqual([
-			"/_ebi/rsc?path=%2Fdocs%2Fmissing&keys=missing%40%2Fdocs%2Fmissing",
-		]);
+		expect(during).toStrictEqual(["/docs/missing"]);
 
 		await coldClick(page, "/docs");
 		await page.waitForSelector("#index");

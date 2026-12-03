@@ -400,7 +400,10 @@ async function handle(request: Request, url: URL): Promise<Response> {
 
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
 	const shell =
-		request.method === "GET" && !url.searchParams.has("__noppr")
+		// Why not for the browser runtime's swap: it shows the page at once, so it wants no holes.
+		request.method === "GET" &&
+		!url.searchParams.has("__noppr") &&
+		request.headers.get("x-ebi") !== "document"
 			? (await pprManifest())[leaf.route.id]
 			: undefined;
 	try {
