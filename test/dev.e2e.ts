@@ -424,7 +424,8 @@ export function TableIsland() {
 			join(mantleRoot, "app/icon-island.tsx"),
 			`"use client";
 import { Alert } from "@ngrok/mantle/alert";
-import { IconContext } from "@phosphor-icons/react";
+// Why the deep path: the package root is 3,000 files, and Vite bundles them before the first page.
+import { IconContext } from "@phosphor-icons/react/dist/lib/context";
 
 export function IconIsland() {
 	return (

@@ -145,7 +145,16 @@ export default function Home() {
 }
 ```
 
-A client component can import from `@phosphor-icons/react`.
+A client component imports each icon from its own path, such as `@phosphor-icons/react/Globe`, and the icon context from `@phosphor-icons/react/dist/lib/context`. Mantle imports its icons the same way. Do not import from the package root in a client component: in development, Vite then bundles all 3,000 files of the package before the first page. On the mantle fixture with a cold cache, the first page took 17.5 s with the root and 4.0 s with the icon paths.
+
+```tsx
+// app/status.tsx
+"use client";
+import { Globe } from "@phosphor-icons/react/Globe";
+import { IconContext } from "@phosphor-icons/react/dist/lib/context";
+```
+
+The `dist/lib/context` path is temporary: it is an internal file of Phosphor, not a documented entry. It goes away when ebi moves to `@ngrok/mantle-icons`.
 
 ## For agents
 
