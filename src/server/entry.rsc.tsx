@@ -49,8 +49,31 @@ type Ssr = {
 	resumeHtml: typeof resumeHtml;
 	stitch: typeof stitch;
 };
-async function ssr(): Promise<Ssr> {
+/**
+ * The import of each module loader. A repeat `import()` resolves the module again in Node's loader:
+ * about 9% of the server CPU for a request. Dev imports each time, so a changed module reloads.
+ */
+const imports = new Map<() => Promise<unknown>, Promise<unknown>>();
+async function importOnce<T>(load: () => Promise<T>): Promise<T> {
+	if (import.meta.env.DEV) {
+		return load();
+	}
+	let module = imports.get(load);
+	if (module == null) {
+		module = load();
+		imports.set(load, module);
+		// A failed import tries again on the next request.
+		module.catch(() => imports.delete(load));
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map holds the result of `load`.
+	return (await module) as T;
+}
+
+async function loadSsr(): Promise<Ssr> {
 	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+}
+async function ssr(): Promise<Ssr> {
+	return importOnce(loadSsr);
 }
 
 /**
@@ -166,7 +189,7 @@ async function renderSegment({
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
-	const module = await route.server();
+	const module = await importOnce(route.server);
 	checkServerModule(route, module);
 	const boundary = module.ErrorBoundary;
 	/** The segment for a loader error. It logs a server error, and it fails a build. */
@@ -402,7 +425,8 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 
 /** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
-	const module = typeof leaf.route.server === "function" ? await leaf.route.server() : undefined;
+	const module =
+		typeof leaf.route.server === "function" ? await importOnce(leaf.route.server) : undefined;
 	if (module?.action == null) {
 		throw new EbiError({ code: "EBI_ACTION_MISSING", detail: `route \`${leaf.route.id}\`` });
 	}
@@ -444,7 +468,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${match.route.id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `resource()` types its module; the table widens it.
-	const module = (await match.route.server()) as unknown as ResourceModule;
+	const module = (await importOnce(match.route.server)) as unknown as ResourceModule;
 	const isLoader = LOADER_METHODS.has(request.method);
 	const run = isLoader ? module.loader : module.action;
 	if (run == null) {
@@ -839,7 +863,7 @@ export async function build(): Promise<{
 	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
 	for (const route of walkRoutes(routes)) {
 		if (typeof route.server === "function") {
-			checkServerModule(route, await route.server());
+			checkServerModule(route, await importOnce(route.server));
 		}
 	}
 	const html = await ssr();
