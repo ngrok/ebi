@@ -6,7 +6,7 @@ import type { PostponedState } from "react-dom/static";
 import routes, { api, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
-import { EbiError, overlayMessage } from "../core/errors.js";
+import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/errors.js";
 import {
 	errorDigest,
 	isRedirect,
@@ -35,6 +35,8 @@ import { routeSearch } from "../core/href.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { isPrerendering, neverResolves, scope } from "./request.js";
+
+setErrorCatalog(errors);
 
 type Ssr = {
 	renderHtml: typeof renderHtml;

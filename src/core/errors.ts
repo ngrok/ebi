@@ -97,22 +97,44 @@ export const errors = {
 
 export type ErrorCode = keyof typeof errors;
 
+type Catalog = Record<ErrorCode, { cause: string; fix: string }>;
+
 /**
- * An error from the framework, with a stable `code` and the fix for it.
+ * The catalog that gives each `EbiError` its cause and fix. Why not a plain import: the browser
+ * bundle must not carry every code's text. The server entries and the CLI processes set it;
+ * the browser's dev overlay looks codes up itself.
+ */
+let catalog: Catalog | undefined;
+
+/** Gives each `EbiError` from now on the cause and the fix of its code in its message. */
+export function setErrorCatalog(next: Catalog): void {
+	catalog = next;
+}
+
+/**
+ * An error from the framework, with a stable `code`. Where the catalog is set (the server, the CLI,
+ * and the build), the message carries the code's cause and fix. In the browser it carries the code
+ * and the command that explains it.
  *
  * @example
  * throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: "route `home`" });
  */
 export class EbiError extends Error {
 	public readonly code: ErrorCode;
-	public readonly fix: string;
+	/** The fix for the code. `undefined` in the browser, which does not load the catalog. */
+	public readonly fix: string | undefined;
 
 	public constructor({ code, detail }: { code: ErrorCode; detail?: string }) {
-		const entry = errors[code];
-		super(`${code}: ${entry.cause}${detail == null ? "" : ` (${detail})`} Fix: ${entry.fix}`);
+		const entry = catalog?.[code];
+		const where = detail == null ? "" : ` (${detail})`;
+		super(
+			entry == null
+				? `${code}${where}${explainHint(code)}`
+				: `${code}: ${entry.cause}${where} Fix: ${entry.fix}`,
+		);
 		this.name = "EbiError";
 		this.code = code;
-		this.fix = entry.fix;
+		this.fix = entry?.fix;
 	}
 }
 
@@ -121,23 +143,43 @@ export function isErrorCode(value: string): value is ErrorCode {
 	return Object.hasOwn(errors, value);
 }
 
+/** How a browser `EbiError` message ends: it has no catalog, so it names the command instead. */
+function explainHint(code: ErrorCode): string {
+	return `. Run \`ebi explain ${code}\` for the cause and the fix.`;
+}
+
 /**
- * An error message laid out for the dev error overlay. A message from an `EbiError` gets its fix on
- * its own line and the command that explains the code.
+ * An error message laid out for the dev error overlay. An `EbiError` message, from the server or
+ * from the browser, gets the code's cause, its fix on its own line, and the command that explains
+ * the code. Any other message stays as it is.
  *
  * @example
- * overlayMessage("EBI_NOT_FOUND: No route matches the URL. Fix: Add a route.");
- * // => "EBI_NOT_FOUND: No route matches the URL.\n\nFix: Add a route.\n\nRun `ebi explain EBI_NOT_FOUND` for more."
+ * overlayMessage("EBI_NOT_FOUND (/nope). Run `ebi explain EBI_NOT_FOUND` for the cause and the fix.");
+ * // => "EBI_NOT_FOUND: No route matches the URL. (/nope)\n\nFix: Add a route for the path …\n\nRun `ebi explain EBI_NOT_FOUND` for more."
  */
 export function overlayMessage(message: string): string {
-	const code = /^(?<code>EBI_[A-Z_]+):/u.exec(message)?.groups?.code;
+	const code = /^EBI_[A-Z_]+/u.exec(message)?.[0];
 	if (code == null || !isErrorCode(code)) {
 		return message;
 	}
-	const [cause = message, fix] = message.split(" Fix: ");
-	return [
-		cause,
-		...(fix == null ? [] : [`Fix: ${fix}`]),
-		`Run \`ebi explain ${code}\` for more.`,
-	].join("\n\n");
+	const { cause, fix } = errors[code];
+	// Why a match on both ends: a detail can hold any text, such as ` Fix: ` or `).`.
+	for (const [head, tail] of [
+		[`${code}: ${cause}`, ` Fix: ${fix}`],
+		[code, explainHint(code)],
+	] as const) {
+		if (
+			message.length >= head.length + tail.length &&
+			message.startsWith(head) &&
+			message.endsWith(tail)
+		) {
+			const where = message.slice(head.length, message.length - tail.length);
+			return [
+				`${code}: ${cause}${where}`,
+				`Fix: ${fix}`,
+				`Run \`ebi explain ${code}\` for more.`,
+			].join("\n\n");
+		}
+	}
+	return message;
 }

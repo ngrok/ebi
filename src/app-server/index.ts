@@ -2,7 +2,9 @@
 // generates calls `runtime` with the module `virtual:ebi/app-server`.
 import type { FrameworkRuntime, Mode } from "@ngrok/app-server";
 
-import { EbiError } from "../core/errors.js";
+import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
+
+setErrorCatalog(errors);
 
 /** What `virtual:ebi/app-server` exports. */
 type EbiServerModule = {
