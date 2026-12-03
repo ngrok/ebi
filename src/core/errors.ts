@@ -68,6 +68,10 @@ export const errors = {
 		cause: "A POST to an action came with no `Origin`, or from an origin that is not the app's.",
 		fix: 'Submit the form from a page of the app. Behind a proxy that changes the host, add the public host to `ebi({ allowedActionOrigins })`, such as `["example.com", "*.previews.example.com"]`.',
 	},
+	EBI_REQUEST_AT_BUILD: {
+		cause: "A server component called `request()` while the build prerendered its page.",
+		fix: "In a loader, use its `url` argument. Read the session in a component after `await dynamic()`, in a `<Suspense>` hole that each request renders. Or do not prerender the route.",
+	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",

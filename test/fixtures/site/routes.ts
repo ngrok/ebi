@@ -7,6 +7,7 @@ export default [
 		route("pricing", "/pricing", { server: () => import("./app/pricing.tsx"), prerender: true }),
 		route("gallery", "/gallery", { server: () => import("./app/gallery.tsx"), prerender: true }),
 		route("contact", "/contact", { server: () => import("./app/contact.tsx") }),
+		route("gone", "/gone", { server: () => import("./app/gone.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 	]),
 ];

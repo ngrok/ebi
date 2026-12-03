@@ -1,13 +1,19 @@
 // Request-scoped state for server components (rsc environment only).
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { EbiError } from "../core/errors.js";
+
 type Scope = {
 	request: Request;
 	/** The CSP nonce of the document, from the host. */
 	nonce?: string | undefined;
-	/** Set while a build-time prerender runs. */
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */
-	prerender?: { dynamicReached: boolean; nonce: string; onDynamic: () => void };
+	prerender?: {
+		dynamicReached: boolean;
+		nonce: string;
+		failure?: EbiError | undefined;
+		onDynamic: () => void;
+	};
 };
 
 export const scope = new AsyncLocalStorage<Scope>();
@@ -31,11 +37,21 @@ export async function dynamic(): Promise<void> {
 	return undefined;
 }
 
-/** The current request. Call it after `await dynamic()`. */
+/**
+ * The current request. Call it after `await dynamic()`. In a prerender it throws
+ * `EBI_REQUEST_AT_BUILD`, and the build fails. Why: the build has no visitor, and a page that read
+ * its cookies there would put one answer for every visitor into a static file.
+ */
 export function request(): Request {
 	const s = scope.getStore();
 	if (!s) {
 		throw new Error("request() outside a request");
+	}
+	if (s.prerender != null) {
+		// Why record it: the build fails even when the app catches the error.
+		const error = new EbiError({ code: "EBI_REQUEST_AT_BUILD" });
+		s.prerender.failure ??= error;
+		throw error;
 	}
 	return s.request;
 }

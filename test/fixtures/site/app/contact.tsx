@@ -8,7 +8,10 @@ export async function action({ formData }: { formData: FormData }): Promise<unkn
 	if (typeof email !== "string" || !email.includes("@")) {
 		return { error: "Enter an email address." };
 	}
-	return redirect("/thanks", 303);
+	const response = redirect("/thanks", 303);
+	// Why: the fixture checks that a redirect keeps its cookie, as after a login.
+	response.headers.append("set-cookie", "subscribed=1; Path=/");
+	return response;
 }
 
 export default function Contact({ actionData }: { actionData?: { error?: string } }): ReactNode {

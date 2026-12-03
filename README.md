@@ -162,6 +162,29 @@ export default createServer({
 
 The adapter reads the nonce from app-server's request context. On another host, give it to the handler: `fetch(request, { nonce })`. A nonce that is not base64 throws `EBI_CSP_NONCE`.
 
+## Auth and caches
+
+The build renders each prerendered page and segment with no visitor, and everyone can read what it writes. So private data stays out of the build:
+
+- `request()` throws `EBI_REQUEST_AT_BUILD` in a prerender, and the build fails, also when the app catches the error. In a loader, use the `url` argument. Read the session in a component after `await dynamic()`, in a hole that each request renders. Or do not prerender the route.
+- Check the session in each `loader`, `action`, and hole that reads private data, as in React Router. A loader of a prerendered route runs at build with an empty request.
+- Do not prerender a private route. Its segment files are public, and no check on the page stops a request for them.
+- To keep a whole section from visitors with no session, such as an app shell at `/app`, add the check as a `beforeStatic` plugin of app-server ([Protect pages](https://github.com/ngrok/app-server#protect-pages)). It then runs before each static page and each request to ebi. Check `/_ebi/rsc` too: the client router loads the section's segments there. Resolve its target as ebi does, `new URL(url.searchParams.get("path") ?? "/", url).pathname`, and collapse repeated slashes before you test the prefix. The check in each loader stays the guard that counts. On Vercel, `cdnPages` keeps such a page in the function, because the check refuses the build's anonymous request.
+
+Segment files are public, immutable files under the assets directory, as each JavaScript chunk is. Every other response has a cache header that no shared cache keeps:
+
+| Response                                           | `Cache-Control`                                    |
+| -------------------------------------------------- | -------------------------------------------------- |
+| Static page                                        | `public, max-age=0, must-revalidate` (app-server)  |
+| Segment file                                       | `public, max-age=31536000, immutable` (app-server) |
+| PPR, rendered, error, or 404 page                  | `private, no-store`                                |
+| Navigation payload (`/_ebi/rsc`) and action answer | `private, no-store`                                |
+| 405                                                | `no-store`                                         |
+
+A `Response` that an action returns and a redirect from a loader get `private, no-store` when they have no `Cache-Control`. A redirect to the client router keeps its `Set-Cookie` headers. A loader's other `Response` renders the route's `ErrorBoundary` with its status. A route under `/api/` sets its own cache header.
+
+The router keeps navigation payloads in memory, so the browser's HTTP cache needs none of them. `no-store` does not clear that memory: after a logout, go to the next page with a full document load, such as a redirect from a form with no JavaScript or `location.assign()`. The browser can also restore an earlier page from its back/forward cache with no request. On a page that shows private data, reload when a `pageshow` event has `persisted: true`.
+
 ## Actions and cross-site requests
 
 A `POST` runs an action only when its `Origin` is the request's origin: the same scheme, host, and port. Each browser sends `Origin` on a form submit, with or without JavaScript, so another site cannot submit a form of the app with the visitor's cookies (CSRF). Any other `POST` gets a 403 with `EBI_ACTION_ORIGIN`, and the action does not run. It is React Router's `allowedActionOrigins` rule, and it fails closed as frontend's `assertSameOriginBrowserRequest` does.
@@ -284,7 +307,6 @@ CI runs the benchmark on each pull request, writes the tables to the job summary
 ## What is not done
 
 - Cache invalidation after a mutation: a `revalidate` by key.
-- An auth check that also protects prerendered segments.
 - Routes with no React Server Components: today each route goes through the RSC render.
 
 ## License

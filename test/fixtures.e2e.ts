@@ -584,6 +584,76 @@ describe("site on app-server", () => {
 		await expect(response.text()).resolves.toMatch(/Prices for (?:<!-- -->)?eu/u);
 	});
 
+	it("sends a cache header for each kind of response that no shared cache can keep", async () => {
+		const at = base("site-app-server");
+		const cacheControl = async (path: string, init?: RequestInit): Promise<string | null> =>
+			(await fetch(`${at}${path}`, { redirect: "manual", ...init })).headers.get("cache-control");
+
+		expect({
+			staticPage: await cacheControl("/about"),
+			pprPage: await cacheControl("/pricing"),
+			renderedPage: await cacheControl("/contact"),
+			navigationPayload: await cacheControl("/_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact"),
+			actionPayload: await cacheControl("/contact", {
+				method: "POST",
+				headers: { origin: at, "x-ebi": "action" },
+				body: new URLSearchParams({ email: "nobody" }),
+			}),
+			actionRedirect: await cacheControl("/contact", {
+				method: "POST",
+				headers: { origin: at },
+				body: new URLSearchParams({ email: "a@example.com" }),
+			}),
+			notFound: await cacheControl("/no-such-page"),
+		}).toStrictEqual({
+			staticPage: "public, max-age=0, must-revalidate",
+			pprPage: "private, no-store",
+			renderedPage: "private, no-store",
+			navigationPayload: "private, no-store",
+			actionPayload: "private, no-store",
+			actionRedirect: "private, no-store",
+			notFound: "private, no-store",
+		});
+	});
+
+	it("an action's redirect keeps its cookie, with and without JavaScript", async () => {
+		const at = base("site-app-server");
+		const cookies = async (headers: Record<string, string>): Promise<string[]> =>
+			(
+				await fetch(`${at}/contact`, {
+					method: "POST",
+					headers: { origin: at, ...headers },
+					body: new URLSearchParams({ email: "a@example.com" }),
+					redirect: "manual",
+				})
+			).headers.getSetCookie();
+
+		expect({
+			native: await cookies({}),
+			enhanced: await cookies({ "x-ebi": "action" }),
+		}).toStrictEqual({
+			native: ["subscribed=1; Path=/"],
+			enhanced: ["subscribed=1; Path=/"],
+		});
+	});
+
+	it("renders a loader's thrown Response as a route error, privately, on a document and a navigation", async () => {
+		const at = base("site-app-server");
+		const answer = async (path: string): Promise<string> => {
+			const response = await fetch(`${at}${path}`);
+			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+		};
+
+		expect({
+			document: await answer("/gone"),
+			navigation: await answer("/_ebi/rsc?path=%2Fgone&keys=gone%40%2Fgone"),
+		}).toStrictEqual({
+			document: "410 private, no-store",
+			// The navigation answer carries the error segment, which the router renders.
+			navigation: "200 private, no-store",
+		});
+	});
+
 	it("refuses an action from another site or with no origin, before it runs", async () => {
 		for (const headers of [{ origin: "https://evil.example" }, { origin: "null" }, {}]) {
 			const response = await fetch(`${base("site-app-server")}/contact`, {
