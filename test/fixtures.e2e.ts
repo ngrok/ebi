@@ -1084,6 +1084,19 @@ describe("auth on app-server", () => {
 		await page.close();
 	});
 
+	it("lets the browser send a form whose submit button asks for a GET", async () => {
+		const { page, requests } = await openWatched("/");
+		await addForm(page, "/contact");
+		await page.$eval("form button", (button) => {
+			button.setAttribute("formmethod", "get");
+		});
+		await Promise.all([page.waitForURL(/\/contact\?/u), page.click("text=Post it")]);
+
+		expect(requests()[0]).toBe("GET /contact?email=a%40example.com document");
+
+		await page.close();
+	});
+
 	it("sends an action's redirect to another origin to the document", async () => {
 		const { page, requests } = await openWatched("/");
 		await addForm(page, "/sign-in");

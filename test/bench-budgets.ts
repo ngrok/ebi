@@ -29,8 +29,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		inpMs: 50,
 		// Why 91.5: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
 		// route matcher adds 0.7 KB. The matcher makes each match 100 to 200 times faster on a table of
-		// 200 pages, and a navigation matches up to four times.
-		jsGzipKB: 91.5,
+		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
+		// (#43), so a 401 or a login redirect loads the document instead of failing in place.
+		jsGzipKB: 92,
 		coldMs: 60,
 		coldRequests: 2,
 		prefetchedMs: 30,
@@ -46,8 +47,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		inpMs: 80,
 		// Why 91.5: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
 		// route matcher adds 0.7 KB. The matcher makes each match 100 to 200 times faster on a table of
-		// 200 pages, and a navigation matches up to four times.
-		jsGzipKB: 91.5,
+		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
+		// (#43), so a 401 or a login redirect loads the document instead of failing in place.
+		jsGzipKB: 92,
 		coldMs: 250,
 		coldRequests: 2,
 		prefetchedMs: 40,

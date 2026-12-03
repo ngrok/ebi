@@ -322,13 +322,33 @@ function loadDocument(href: string): void {
 		throw new Error(`ebi: refused a navigation to a ${target.protocol} URL`);
 	}
 	// Why: with only a new fragment, the browser does not load the page.
-	if (target.pathname === location.pathname && target.search === location.search) {
+	if (
+		target.origin === location.origin &&
+		target.pathname === location.pathname &&
+		target.search === location.search
+	) {
 		target.hash = "";
 	}
 	// Why: an older navigation must not replace this document load.
 	latestNavigation += 1;
 	pendingHref = null;
 	location.assign(target.href);
+}
+
+/** Where and how a form submits: a submit button's `formaction` and `formmethod` win over the form's. */
+function formTarget(
+	form: HTMLFormElement,
+	submitter: HTMLElement | null,
+): { action: URL; method: string } {
+	const button =
+		submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement
+			? submitter
+			: null;
+	// Why the properties: they resolve the URL against the document's base, as the browser does.
+	return {
+		action: new URL(button?.hasAttribute("formaction") === true ? button.formAction : form.action),
+		method: (button?.formMethod || form.method).toLowerCase(),
+	};
 }
 
 type View = {
@@ -622,7 +642,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
 			// Another origin, such as the login page of a redirect: the router has no routes for it.
-			if (target.origin !== location.origin) {
+			// Why the scheme too: a `blob:` URL can have this origin, and `loadDocument` refuses it.
+			if (target.origin !== location.origin || !target.protocol.startsWith("http")) {
 				loadDocument(target.href);
 				return;
 			}
@@ -772,6 +793,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
+			const sentAt = latestNavigation;
 			let payload: NavPayload;
 			try {
 				payload = await fetchPayload(action, {
@@ -784,7 +806,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// of the form's target gets the server's answer. Why not send the form again: a redirect
 				// does not show that the action did not run.
 				if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
-					loadDocument(action.href);
+					// Why idle: a document answer such as a 204 leaves this page in place.
+					setNavigation({ state: "idle" });
+					// Why the check: the visitor went to another page during the POST.
+					if (sentAt === latestNavigation) {
+						loadDocument(action.href);
+					}
 					return;
 				}
 				throw error;
@@ -808,20 +835,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 		const onSubmit = (event: SubmitEvent): void => {
 			const form = event.target;
-			if (
-				event.defaultPrevented ||
-				!(form instanceof HTMLFormElement) ||
-				form.method.toLowerCase() !== "post"
-			) {
+			if (event.defaultPrevented || !(form instanceof HTMLFormElement)) {
 				return;
 			}
 			const { submitter } = event;
-			const action = new URL(
-				submitter?.hasAttribute("formaction") === true
-					? (submitter.getAttribute("formaction") ?? "")
-					: form.action,
-				location.href,
-			);
+			const { action, method } = formTarget(form, submitter);
+			if (method !== "post") {
+				return;
+			}
 			// Why not a resource route: it answers the browser itself, such as with a 303 after a write.
 			if (action.origin !== location.origin || isResource(action.pathname + action.search)) {
 				return;
@@ -1142,10 +1163,10 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 				})
 				.catch((error: unknown) => {
 					setState({ state: "idle", formAction });
-					// The session ended: a document load of the page gets the server's answer, such as a
-					// redirect to its login page.
+					// The session ended: a document load of the action's target gets the server's answer,
+					// such as a redirect to its login page.
 					if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
-						loadDocument(location.href);
+						loadDocument(action.href);
 						return;
 					}
 					reportError(error);
@@ -1168,7 +1189,9 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							event.preventDefault();
 							const element = event.currentTarget;
 							const { submitter } = event.nativeEvent;
-							submit(new FormData(element, submitter), { action: element.action });
+							submit(new FormData(element, submitter), {
+								action: formTarget(element, submitter).action.href,
+							});
 						}}
 					/>
 				);
