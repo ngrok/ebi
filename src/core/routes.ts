@@ -42,11 +42,13 @@ export type ServerRouteModule = {
 	}) => readonly MetaDescriptor[];
 	/** Renders in place of the route when its loader or component throws. A `"use client"` component. */
 	ErrorBoundary?: unknown;
+	/** Route data that `useMatches()` reads in the browser, such as a breadcrumb. From a `"use client"` module. */
+	handle?: unknown;
 };
 
 export type MetaDescriptor = Record<string, unknown>;
 
-export type ClientRouteModule = { default: unknown; ErrorBoundary?: unknown };
+export type ClientRouteModule = { default: unknown; ErrorBoundary?: unknown; handle?: unknown };
 
 export type RouteDef = {
 	id: string;
@@ -282,7 +284,8 @@ export function segmentFile(key: string, { directory }: { directory: string }): 
 /**
  * One segment of a document or a navigation payload. `element` is a React node. `boundary` is the
  * route's `ErrorBoundary`, a client component. `error` is set when the route's loader failed. `data`
- * is the server route's loader data, so `useMatches` and `useRouteLoaderData` can read it.
+ * is the server route's loader data, so `useMatches` and `useRouteLoaderData` can read it. `handle`
+ * is the server route's `handle` export, a client reference that `useMatches` reads in the browser.
  */
 export type Segment = {
 	id: string;
@@ -291,6 +294,7 @@ export type Segment = {
 	boundary?: unknown;
 	error?: RouteErrorValue;
 	data?: unknown;
+	handle?: unknown;
 };
 
 export type QueryEntry =

@@ -56,7 +56,11 @@ export function setDecoder(next: Decoder): void {
 
 // ---------- route modules ----------
 
-type ClientModule = { default: ComponentType<{ params: Params }>; ErrorBoundary?: ComponentType };
+type ClientModule = {
+	default: ComponentType<{ params: Params }>;
+	ErrorBoundary?: ComponentType;
+	handle?: unknown;
+};
 /** A promise with the fields React reads, so `use()` of a settled promise does not suspend. */
 type ReadablePromise<T> = Promise<T> & {
 	status?: "fulfilled" | "rejected";
@@ -938,7 +942,10 @@ export type UIMatch = {
 	handle: unknown;
 };
 
-/** Each segment of the current page, outermost first, with its loader data. */
+/**
+ * Each segment of the current page, outermost first, with its loader data and `handle`. A server
+ * route's `handle` comes in the payload as a client reference; a client route's comes from its module.
+ */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useRouter();
 	return segments.map((segment) => ({
@@ -947,7 +954,10 @@ export function useMatches(): UIMatch[] {
 		params: leaf.params,
 		data: segment.data,
 		loaderData: segment.data,
-		handle: undefined,
+		handle:
+			typeof routesById.get(segment.id)?.client === "function"
+				? use(loadClient(segment.id)).handle
+				: segment.handle,
 	}));
 }
 

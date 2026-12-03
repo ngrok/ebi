@@ -295,6 +295,21 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("useMatches reads each route's handle on the first load and after a navigation", async () => {
+		const { page } = await openPage("app", "/crumbs");
+
+		// A server route's handle comes in the payload as a client reference.
+		await expect(page.locator("#crumbs").textContent()).resolves.toBe("Server crumb");
+
+		await page.click('a[href="/crumbs/client"]');
+		await page.waitForSelector("#crumbs:text('Client crumb')");
+
+		// A client route's handle comes from its module; the server route's is gone.
+		await expect(page.locator("#crumbs").textContent()).resolves.toBe("Client crumb");
+
+		await page.close();
+	});
+
 	it("a cold navigation to a server route makes one request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 		const during = await requestsDuring(requests, async () => {
@@ -354,6 +369,26 @@ describe("errors", () => {
 		);
 		try {
 			await expect(buildFixture(".prerender-fail")).rejects.toThrow("EBI_PRERENDER_ROUTE_ERROR");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("a server route's handle that is not a client reference stops the build", async () => {
+		const root = join(fixturesDirectory, ".handle-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "app"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		// Why the usage route: it is not prerendered, so only the build's route check can catch it.
+		const usageFile = join(root, "app", "usage.tsx");
+		writeFileSync(
+			usageFile,
+			`${readFileSync(usageFile, "utf8")}\nexport const handle = { crumb: (): string => "Usage" };\n`,
+		);
+		try {
+			await expect(buildFixture(".handle-fail")).rejects.toThrow("EBI_HANDLE_NOT_CLIENT");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
