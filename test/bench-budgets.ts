@@ -50,3 +50,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		prefetchedRequests: 0,
 	},
 };
+
+/**
+ * The most server CPU per `/endpoints` request that ebi may use, as a share of the variant that uses
+ * the least, in the same desktop run. Why a ratio: the time per request changes with the runner's CPU.
+ * Why 1.6: ebi measured 1.04 ms against TanStack Start's 0.76 ms (1.37×), because it renders each
+ * document twice: the Flight payload, then the HTML from it.
+ */
+export const serverCpuVsBest = 1.6;
