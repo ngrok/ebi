@@ -39,5 +39,9 @@ export default createServer({
 			policy: ({ scriptSrc }) => `script-src ${scriptSrc}; object-src 'none'; base-uri 'none'`,
 		},
 		beforeStatic: [auth],
+		// Why: the log tells a prefetch from a visit. The browser runtime sends `Purpose: prefetch`.
+		accessLog: {
+			attributes: ({ context }) => ({ "http.purpose": context.req.header("purpose") ?? null }),
+		},
 	}),
 });

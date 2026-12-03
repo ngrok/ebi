@@ -10,8 +10,18 @@ const INTENT_MS = 65;
 
 let booting: Promise<unknown> | undefined;
 let booted = false;
-/** The one prefetched page. A new intent replaces it, and the click that reads it takes it. */
-let handoff: { href: string; page: Promise<Page | null> } | undefined;
+/** The most pages that the page on screen prefetches, and the most bytes that idle prefetch reads in one page load. */
+const AHEAD_MAX = 10;
+const IDLE_BYTES = 50_000;
+
+/**
+ * The pages that the page on screen prefetched, by href. The click that reads one takes it, and a
+ * navigation aborts and drops the rest. Why not a cache: each prefetch belongs to the page that
+ * made it, so no page outlives the visit that wanted it.
+ */
+const ahead = new Map<string, { page: Promise<Page | null>; abort: AbortController }>();
+/** The bytes that idle prefetch read since the document loaded. */
+let idleBytes = 0;
 let navigating = false;
 
 /** The page's boot mode: the highest marker in the document. Exported for tests. */
@@ -71,18 +81,19 @@ function start(): void {
 
 function linkOf(event: Event): HTMLAnchorElement | null {
 	const anchor = event.target instanceof Element ? event.target.closest("a") : null;
-	if (
-		anchor == null ||
+	return anchor != null && navigable(anchor) ? anchor : null;
+}
+
+/** Whether the runtime navigates to the link itself: same origin, no target, not a resource. */
+function navigable(anchor: HTMLAnchorElement): boolean {
+	return !(
 		anchor.href === "" ||
 		anchor.target !== "" ||
 		anchor.hasAttribute("download") ||
 		anchor.dataset.reload != null ||
 		new URL(anchor.href).origin !== location.origin ||
 		isResource(new URL(anchor.href).pathname)
-	) {
-		return null;
-	}
-	return anchor;
+	);
 }
 
 /** Whether a pathname is a resource route's, which answers the browser itself. The server writes the pattern. */
@@ -109,6 +120,7 @@ function loadStatics(): void {
 		try {
 			const response = await fetch(url, { redirect: "manual" });
 			statics = new Set(response.ok ? (await response.text()).split("\n") : []);
+			prefetchWhenIdle();
 		} catch {
 			// The endpoint serves each page until a later page load gets the list.
 		}
@@ -134,11 +146,16 @@ function pageSource(href: string): string {
 type Page = { document: Document; url: string; csp: string | null };
 
 // oxlint-disable-next-line typescript/promise-function-async -- the handoff keeps this exact promise.
-function fetchPage(href: string): Promise<Page | null> {
+function fetchPage(href: string, signal?: AbortSignal): Promise<Page | null> {
 	// Why any other status: a 404 or 500 page is a page too. Why no redirect and no 401 or 403: auth
 	// answers so, and a prefetch must not follow it to a login page or keep it. A document load
-	// follows it, as the router does. Why no custom header: auth must see what a page load sends.
-	return fetch(pageSource(href), { headers: { accept: "text/html" }, redirect: "manual" }).then(
+	// follows it, as the router does. Why `Purpose`: a server can tell a prefetch from a visit, and
+	// ngrok's auth answers a prefetch with a 401. A script cannot send `Sec-Purpose`.
+	const headers: Record<string, string> = { accept: "text/html" };
+	if (signal != null) {
+		headers.purpose = "prefetch";
+	}
+	return fetch(pageSource(href), { headers, redirect: "manual", signal: signal ?? null }).then(
 		async (response) =>
 			response.type !== "opaqueredirect" &&
 			response.status !== 401 &&
@@ -152,6 +169,101 @@ function fetchPage(href: string): Promise<Page | null> {
 				: null,
 		() => null,
 	);
+}
+
+/** Starts a prefetch of `href` that the page on screen owns. The oldest prefetch goes when the set is full. */
+function prefetch(href: string): void {
+	if (ahead.has(href)) {
+		return;
+	}
+	for (const [old, { abort }] of ahead) {
+		if (ahead.size < AHEAD_MAX) {
+			break;
+		}
+		abort.abort();
+		ahead.delete(old);
+	}
+	const abort = new AbortController();
+	ahead.set(href, { page: fetchPage(href, abort.signal), abort });
+}
+
+/** Takes the prefetch of `href`, if any, and aborts and drops each other one. */
+function takeAhead(href: string): Promise<Page | null> | undefined {
+	const kept = ahead.get(href);
+	for (const [other, { abort }] of ahead) {
+		if (other !== href) {
+			abort.abort();
+		}
+	}
+	ahead.clear();
+	return kept?.page;
+}
+
+/** Whether the visitor or the network asks for fewer bytes: Save-Data, 2G, or `prefers-reduced-data`. */
+function savesData(): boolean {
+	const connection: unknown = Reflect.get(navigator, "connection");
+	const saveData = connection != null && Reflect.get(connection, "saveData") === true;
+	const type: unknown = connection == null ? undefined : Reflect.get(connection, "effectiveType");
+	return (
+		saveData ||
+		type === "2g" ||
+		type === "slow-2g" ||
+		matchMedia("(prefers-reduced-data: reduce)").matches
+	);
+}
+
+/**
+ * Prefetches the static pages that the viewport links to, in page order, two at a time, until the set
+ * is full or the page load has read `IDLE_BYTES`. Why only static pages: the host serves each as a
+ * file, so idle prefetch runs no loader and calls no API. Why the viewport now: a link that left
+ * the viewport before idle is a link that the visitor scrolled past.
+ */
+function prefetchVisible(): void {
+	if (booted || document.hidden || savesData() || statics == null) {
+		return;
+	}
+	const hrefs = new Set<string>();
+	for (const anchor of document.querySelectorAll<HTMLAnchorElement>("a[href]")) {
+		const box = anchor.getBoundingClientRect();
+		const { pathname, search } = new URL(anchor.href);
+		if (
+			box.bottom > 0 &&
+			box.top < innerHeight &&
+			box.width > 0 &&
+			search === "" &&
+			statics.has(pathname) &&
+			pathname !== location.pathname &&
+			navigable(anchor)
+		) {
+			hrefs.add(anchor.href);
+		}
+	}
+	const queue = [...hrefs].filter((href) => !ahead.has(href)).slice(0, AHEAD_MAX - ahead.size);
+	const next = async (): Promise<void> => {
+		const href = queue.shift();
+		if (href == null || document.hidden || idleBytes >= IDLE_BYTES) {
+			return;
+		}
+		prefetch(href);
+		const page = await ahead.get(href)?.page;
+		idleBytes += page?.document.documentElement.outerHTML.length ?? 0;
+		await next();
+	};
+	void next();
+	void next();
+}
+
+/**
+ * Runs `prefetchVisible` when the browser is idle, once for each document load. Why not after a swap:
+ * the byte budget is for one page load, and hover and press still prefetch on a swapped page. Why the
+ * fallback: Safari has no `requestIdleCallback`.
+ */
+function prefetchWhenIdle(): void {
+	if (typeof requestIdleCallback === "function") {
+		requestIdleCallback(prefetchVisible);
+	} else {
+		setTimeout(prefetchVisible, 200);
+	}
 }
 
 /**
@@ -328,8 +440,7 @@ function show({
 }
 
 async function go(href: string): Promise<void> {
-	const pending = handoff?.href === href ? handoff.page : fetchPage(href);
-	handoff = undefined;
+	const pending = takeAhead(href) ?? fetchPage(href);
 	navigating = true;
 	const page = await pending;
 	navigating = false;
@@ -387,7 +498,7 @@ function arm(event: Event): void {
 	if (anchor != null) {
 		loadStatics();
 	}
-	if (anchor == null || handoff?.href === anchor.href) {
+	if (anchor == null || ahead.has(anchor.href)) {
 		return;
 	}
 	clearTimeout(intent);
@@ -395,11 +506,53 @@ function arm(event: Event): void {
 	// Why no wait on touch and keyboard focus: no pointer rests, and the click follows at once.
 	intent = setTimeout(
 		() => {
-			handoff = { href, page: fetchPage(href) };
+			prefetch(href);
 		},
 		event.type === "mouseover" ? INTENT_MS : 0,
 	);
 }
+
+/**
+ * A press of a mouse or pen on a link starts its fetch, about 100 ms before the click. Why not touch:
+ * a touch press starts each scroll, and `touchstart` already arms. The click commits, as before; a
+ * press that ends in no click (a drag, a cancel) aborts the fetch.
+ */
+let pressed: string | undefined;
+addEventListener(
+	"pointerdown",
+	(event) => {
+		const anchor = booted || event.pointerType === "touch" ? null : linkOf(event);
+		if (
+			anchor == null ||
+			event.button !== 0 ||
+			event.metaKey ||
+			event.ctrlKey ||
+			event.shiftKey ||
+			event.altKey ||
+			ahead.has(anchor.href)
+		) {
+			return;
+		}
+		clearTimeout(intent);
+		prefetch(anchor.href);
+		pressed = anchor.href;
+	},
+	{ passive: true },
+);
+function unpress(): void {
+	const href = pressed;
+	pressed = undefined;
+	if (href != null) {
+		ahead.get(href)?.abort.abort();
+		ahead.delete(href);
+	}
+}
+addEventListener("pointercancel", unpress);
+addEventListener("dragstart", unpress);
+addEventListener("pointerup", () => {
+	// Why a timer: the click comes after `pointerup` in the same input, and takes the fetch first.
+	setTimeout(unpress, 0);
+});
 
 // Why after load too: a click with no hover or focus first, such as from a screen reader, then finds
 // the list. Why not at idle: a slow CPU can reach idle only as the first click starts. Why the state
@@ -436,6 +589,7 @@ addEventListener("click", (event) => {
 	}
 	event.preventDefault();
 	clearTimeout(intent);
+	pressed = undefined;
 	void go(anchor.href);
 });
 addEventListener("popstate", () => {

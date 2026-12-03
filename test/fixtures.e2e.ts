@@ -853,6 +853,86 @@ describe("site on app-server", () => {
 		expect(valid.headers.get("location")).toBe("/thanks");
 	});
 
+	it("with no React, idle prefetches the static pages in view, marks them as prefetches, and the click makes no request", async () => {
+		const page = await browser.newPage();
+		const sent: Request[] = [];
+		const requests: string[] = [];
+		page.on("request", (request) => {
+			sent.push(request);
+			const url = new URL(request.url());
+			requests.push(url.pathname + url.search);
+		});
+		await page.goto(`${base("site-app-server")}/`);
+		await page.waitForFunction(
+			() =>
+				(performance.getEntriesByType("resource") as PerformanceResourceTiming[]).filter(
+					(entry) => /\/(?:about|dark)$/u.test(entry.name) && entry.responseEnd > 0,
+				).length === 2,
+		);
+		const idle = sent
+			.filter((request) => !request.isNavigationRequest())
+			.map((request) => `${new URL(request.url()).pathname} ${request.headers().purpose ?? ""}`)
+			.filter((line) => !line.includes("/assets/"))
+			.toSorted();
+
+		// The static pages in view, and no page that a server renders (`/pricing`, `/contact`).
+		expect(idle).toStrictEqual(["/about prefetch", "/dark prefetch"]);
+
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/about");
+			await page.waitForSelector("h1:text('About')");
+		});
+		await page.close();
+
+		const log = servers["site-app-server"]?.output?.() ?? "";
+
+		expect(during).toStrictEqual([]);
+		expect(log).toMatch(
+			/"http\.purpose":"prefetch"[^\n]*"\/about"|"\/about"[^\n]*"http\.purpose":"prefetch"/u,
+		);
+	});
+
+	it("with no React and Save-Data, idle prefetches nothing", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			Object.defineProperty(navigator, "connection", { value: { saveData: true } });
+		});
+		const pages: string[] = [];
+		page.on("request", (request) => {
+			const { pathname } = new URL(request.url());
+			if (!pathname.startsWith("/assets/")) {
+				pages.push(pathname);
+			}
+		});
+		await page.goto(`${base("site-app-server")}/`, { waitUntil: "networkidle" });
+		await page.waitForTimeout(500);
+		await page.close();
+
+		expect(pages).toStrictEqual(["/"]);
+	});
+
+	it("with no React, a press on a link with no click stays on the page", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			Object.defineProperty(navigator, "connection", { value: { saveData: true } });
+		});
+		await page.goto(`${base("site-app-server")}/`, { waitUntil: "networkidle" });
+		const started = page.waitForRequest((request) => request.url().includes("path=%2Fcontact&"));
+		const box = await page.locator('a[href="/contact"]').boundingBox();
+		await page.mouse.move((box?.x ?? 0) + 2, (box?.y ?? 0) + 2);
+		await page.mouse.down();
+		await started;
+		// Why a move off the link: the release is not on it, so no click follows.
+		await page.mouse.move(5, 400);
+		await page.mouse.up();
+		await page.waitForTimeout(300);
+
+		expect(new URL(page.url()).pathname).toBe("/");
+		await expect(page.textContent("h1")).resolves.toBe("Home");
+
+		await page.close();
+	});
+
 	it("makes no request on a prefetched navigation", async () => {
 		const { page, requests } = await openPage("site-app-server", "/");
 		await hover(page, "/about");
