@@ -14,10 +14,22 @@ export async function action({ formData }: { formData: FormData }): Promise<unkn
 	return response;
 }
 
-export default function Contact({ actionData }: { actionData?: { error?: string } }): ReactNode {
+/** Whether the visitor sent the form: the action's cookie, so back after a submit shows new data. */
+export function loader({ request }: { request: Request }): { subscribed: boolean } {
+	return { subscribed: request.headers.get("cookie")?.includes("subscribed=1") === true };
+}
+
+export default function Contact({
+	loaderData,
+	actionData,
+}: {
+	loaderData: ReturnType<typeof loader>;
+	actionData?: { error?: string };
+}): ReactNode {
 	return (
 		<>
 			<h1>Contact</h1>
+			<p id="subscribed">{loaderData.subscribed ? "subscribed" : "not subscribed"}</p>
 			{/* Why a package: the Vercel check runs the server build with no `node_modules` beside it, so a package that the rsc build leaves external fails there. */}
 			{isbot("Googlebot/2.1") ? <p id="crawlers">Crawlers welcome</p> : null}
 			<form method="post">

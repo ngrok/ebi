@@ -22,7 +22,7 @@ A cache is a smell: it says that the design does slow work too often. First remo
 **In this repo:**
 
 - Route matching has no cache. `compileRoutes` builds a static lookup one time, so a match costs less than a lookup in a memo would. `test/micro/routes.bench.ts` measures it.
-- The client segment cache in `src/client` keeps the segments of recent navigations. It is correct only because `src/core` derives each segment key from the route and each input of its payload. See [derive, don't sync](./derive-dont-sync.md). It has no size limit yet, so it is under review: each segment is to get an owner (the mounted view, a history entry, or a prefetch that the click takes) in place of a global cache.
+- The client router in `src/client` has no segment cache. Each segment has one owner: the view on screen keeps its layouts, each of the last 20 history entries keeps the page it left, and the one prefetch gives its page to the click that follows it. An action drops the kept pages and the prefetch. Layout reuse is correct only because `src/core` derives each segment key from the route and each input of its payload. See [derive, don't sync](./derive-dont-sync.md).
 - `src/query` lets TanStack Query own the data cache, so the framework keeps no second cache of query data.
 - The static shell on the CDN holds only what each visitor gets. The dynamic holes stream per request.
 

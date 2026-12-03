@@ -1,8 +1,8 @@
 "use client";
-// The client router: a segment cache, intent prefetch, TanStack Query seeding, and form submits.
+// The client router: segment owners, intent prefetch, TanStack Query seeding, and form submits.
 // It also renders on the server (ssr environment) for the first HTML.
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
-import { QueryClient, QueryClientProvider, useQueryClient } from "virtual:ebi/query";
+import { QueryClient, QueryClientProvider } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
@@ -13,7 +13,7 @@ import {
 	useMemo,
 	useState,
 } from "react";
-import type { ComponentProps, ComponentType, ReactNode } from "react";
+import type { ComponentProps, ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
 import routes, { segmentDirectory } from "virtual:ebi/routes";
 
 import { EbiError } from "../core/errors.js";
@@ -176,12 +176,83 @@ export function useActionData<T = unknown>(): T | undefined {
 	return useContext(DataContext).actionData as T | undefined;
 }
 
-// ---------- segment cache ----------
+// ---------- segment owners ----------
+//
+// Why no cache: each segment has one owner. The page on screen keeps its layouts, each history entry
+// keeps the page it left, and a prefetch hands its page to the click that follows it. A prerendered
+// segment file is immutable, so the browser's HTTP cache is the only cache for it.
 
-type CacheEntry = { segment: Segment; partial: boolean; at: number; ttl: number };
-const cache = new Map<string, CacheEntry>();
-/** Running work for each segment key, with the path that started it. */
-const inflight = new Map<string, { path: string; work: Promise<Redirect | undefined> }>();
+/** The segments on screen. A navigation reuses their layouts by key. */
+let shown: Segment[] = [];
+
+/** The page that each history entry left, by entry. Back and forward show it with no request. */
+const keptPages = new Map<number, Segment[]>();
+/** Why a cap: it bounds memory in a long session, as the browser bounds its back-forward cache. */
+const ENTRIES_MAX = 20;
+/** The history entry on screen. */
+let currentEntry = 0;
+/** The id of the next history entry. Why the clock: an entry from an earlier document load must not match. */
+let nextEntry = Date.now();
+
+/** A page that `fetchView` loaded: its segments, and the keys of shells whose holes need a fetch. */
+/** A loader's redirect. `document`: load the target as a document, as `redirectDocument` asks. */
+type Redirect = { to: string; document: boolean };
+
+type Loaded = Segment[] | Redirect;
+
+/**
+ * Segments from a partial (PPR) static file whose holes are still pending. Why a set on the segment:
+ * a page that the visitor leaves before its fill lands keeps its shells, and back fills them.
+ */
+const shells = new WeakSet<Segment>();
+
+/** The one prefetched page. A new intent replaces it, a click takes it, and it expires. */
+let handoff: {
+	path: string;
+	work: Promise<Loaded | undefined>;
+	abort: AbortController;
+	done?: Loaded | undefined;
+	timer: ReturnType<typeof setTimeout>;
+} | null = null;
+/**
+ * Why: a hover that a click follows minutes later must not show the data of that hover. The limit
+ * bounds how stale the one prefetched page can be.
+ */
+const HANDOFF_MS = 30_000;
+
+function dropHandoff(): void {
+	handoff?.abort.abort();
+	clearTimeout(handoff?.timer);
+	handoff = null;
+}
+
+/**
+ * The request of the navigation that waits for one. Why: a newer navigation aborts it, so a click
+ * that the visitor replaced does not use the network.
+ */
+let navigationAbort: AbortController | undefined;
+
+/**
+ * Ends the prefetch at a navigation. A prefetch of the same path goes to the navigation with its
+ * request, so a new intent cannot abort the request that the navigation waits for.
+ */
+function takeHandoff(path: string): NonNullable<typeof handoff> | undefined {
+	const held = handoff;
+	if (held?.path !== path) {
+		dropHandoff();
+		return undefined;
+	}
+	clearTimeout(held.timer);
+	handoff = null;
+	return held;
+}
+
+/** The page that a navigation waits for: the prefetch that it took, else a new fetch. */
+async function waitFor(path: string): Promise<Loaded | undefined> {
+	const taken = takeHandoff(path);
+	navigationAbort = taken?.abort ?? new AbortController();
+	return taken?.work ?? fetchView(path, navigationAbort.signal);
+}
 
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
@@ -189,132 +260,6 @@ let latestNavigation = 0;
 let pendingHref: string | null = null;
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
 let leaving = false;
-/** The number of dev updates so far. A response to a request from before the last update is dropped. */
-let generation = 0;
-const DYNAMIC_TTL = 30_000;
-
-function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
-	return entry != null && Date.now() - entry.at < entry.ttl;
-}
-
-async function fetchStatic(key: string): Promise<boolean> {
-	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
-	const response = await fetch(segmentFile(key, { directory: segmentDirectory }), {
-		redirect: "manual",
-	});
-	if (!response.ok) {
-		return false;
-	}
-	const bytes = new Uint8Array(await response.arrayBuffer());
-	const partial = bytes[0] === SEGMENT_PARTIAL;
-	// Why no close for a partial segment: its holes must stay pending, so each shows its fallback until
-	// the dynamic payload replaces the segment. A closed stream would reject them as an error.
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(bytes.subarray(1));
-			if (!partial) {
-				controller.close();
-			}
-		},
-	});
-	const segment = await decoder.readSegment(stream);
-	cache.set(key, { segment, partial, at: Date.now(), ttl: Infinity });
-	return true;
-}
-
-/** A loader's redirect. `document`: load the target as a document, as `redirectDocument` asks. */
-type Redirect = { to: string; document: boolean };
-
-/** Fetches the segments the client lacks in one request. Returns a redirect, if any. */
-async function fetchDynamic(path: string, keys: readonly string[]): Promise<Redirect | undefined> {
-	const query = keys.map((key) => encodeURIComponent(key)).join(",");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
-	const sentAt = generation;
-	const payload = await fetchPayload(url, { headers: { accept: "text/x-component" } });
-	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
-	if (payload.redirect != null) {
-		return { to: payload.redirect, document: payload.reload === true };
-	}
-	// The old code's output: it must not replace the output of a request after the update.
-	if (sentAt !== generation) {
-		return undefined;
-	}
-	for (const segment of payload.segments) {
-		// A segment with a route error is not cached: the next visit tries again.
-		const ttl = segment.error == null ? DYNAMIC_TTL : 0;
-		cache.set(segment.key, { segment, partial: false, at: Date.now(), ttl });
-	}
-	return undefined;
-}
-
-/** A prerendered segment from its static file, else from the server. */
-async function fetchSegment(path: string, key: string): Promise<Redirect | undefined> {
-	return (await fetchStatic(key)) ? undefined : fetchDynamic(path, [key]);
-}
-
-/** Records running work for its keys, so a click joins a hover's request instead of starting one. */
-async function track(
-	path: string,
-	keys: readonly string[],
-	work: Promise<Redirect | undefined>,
-): Promise<Redirect | undefined> {
-	const settled = work.finally(() => {
-		for (const key of keys) {
-			// Why the check: after a dev update, a newer request can hold the key.
-			if (inflight.get(key)?.work === settled) {
-				inflight.delete(key);
-			}
-		}
-	});
-	for (const key of keys) {
-		inflight.set(key, { path, work: settled });
-	}
-	return settled;
-}
-
-/** Whether a path is a resource route, which the browser loads as a document. */
-function isResource(path: string): boolean {
-	return findMatches(path)?.at(-1)?.route.kind === "resource";
-}
-
-/** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
-async function load(path: string): Promise<Redirect | undefined> {
-	const matches = findMatches(path);
-	const leaf = matches?.at(-1);
-	// A resource has no segment to cache, so a prefetch of it does nothing.
-	if (matches == null || leaf == null || leaf.route.kind === "resource") {
-		return undefined;
-	}
-	// A prerendered page's layouts have static files; so does the page itself when it has no params.
-	const hasFile = (match: Match): boolean =>
-		leaf.route.prerender === true &&
-		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
-	const modules: Promise<ClientModule>[] = [];
-	const fetches: Promise<Redirect | undefined>[] = [];
-	const dynamicKeys: string[] = [];
-	for (const match of matches) {
-		// Why only the same path's request: another page's request for a shared layout can end in
-		// that page's redirect or error, and then gives this page no segment.
-		const running = inflight.get(match.key);
-		if (match.route.client != null) {
-			modules.push(loadClient(match.route.id));
-		} else if (running?.path === path) {
-			fetches.push(running.work);
-		} else if (isFresh(cache.get(match.key))) {
-			// Cached: nothing to fetch.
-		} else if (hasFile(match)) {
-			fetches.push(track(path, [match.key], fetchSegment(path, match.key)));
-		} else {
-			dynamicKeys.push(match.key);
-		}
-	}
-	if (dynamicKeys.length > 0) {
-		fetches.push(track(path, dynamicKeys, fetchDynamic(path, dynamicKeys)));
-	}
-	await Promise.all(modules);
-	const redirects = await Promise.all(fetches);
-	return redirects.find((target) => target != null);
-}
 
 /** Loads a URL as a document, such as a login page, and ends the pending client navigation. */
 function loadDocument(href: string): void {
@@ -331,13 +276,43 @@ function loadDocument(href: string): void {
 	) {
 		target.hash = "";
 	}
-	// Why: an older navigation must not replace this document load.
+	// Why: an older navigation must not replace this document load, or keep its request open.
 	latestNavigation += 1;
+	navigationAbort?.abort();
 	pendingHref = null;
 	// Why: the page stays until the next one answers, and an intent timer, such as from the click's
 	// focus, must not fetch again in that time.
 	leaving = true;
 	location.assign(target.href);
+}
+
+/**
+ * The route chain of a URL that the router renders. Else the browser loads the URL as a document,
+ * and the result is `undefined`.
+ */
+function routerMatches(
+	target: URL,
+	{ replace }: { replace: boolean },
+): readonly Match[] | undefined {
+	// Another origin, such as the login page of a redirect: the router has no routes for it.
+	// Why the scheme too: a `blob:` URL can have this origin, and `loadDocument` refuses it.
+	if (target.origin !== location.origin || !target.protocol.startsWith("http")) {
+		loadDocument(target.href);
+		return undefined;
+	}
+	const matches = findMatches(target.pathname + target.search);
+	// No route, or a resource route. Why no `loadDocument`: a download keeps the document, so the
+	// navigation on its way must go on.
+	if (matches == null || matches.at(-1)?.route.kind === "resource") {
+		location[replace ? "replace" : "assign"](target.href);
+		return undefined;
+	}
+	return matches;
+}
+
+/** Whether a path is a resource route, which answers the browser itself. */
+function isResource(path: string): boolean {
+	return findMatches(path)?.at(-1)?.route.kind === "resource";
 }
 
 /** Where and how a form submits: a submit button's `formaction` and `formmethod` win over the form's. */
@@ -355,49 +330,246 @@ function formTarget(
 		method: (button?.formMethod || form.method).toLowerCase(),
 	};
 }
+/** The number of dev updates so far. A response to a request from before the last update is dropped. */
+let generation = 0;
 
-type View = {
-	segments: Segment[];
-	leaf: Payload["leaf"];
-	/** Keys of segments shown from a static shell whose holes still need a fetch. */
-	partial: string[];
-	/** A segment is past its time to live. */
-	stale: boolean;
-};
+async function fetchStatic(key: string, signal: AbortSignal | undefined): Promise<Segment | null> {
+	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
+	const response = await fetch(segmentFile(key, { directory: segmentDirectory }), {
+		redirect: "manual",
+		signal: signal ?? null,
+	});
+	if (!response.ok) {
+		return null;
+	}
+	const bytes = new Uint8Array(await response.arrayBuffer());
+	const partial = bytes[0] === SEGMENT_PARTIAL;
+	// Why no close for a partial segment: its holes must stay pending, so each shows its fallback until
+	// the dynamic payload replaces the segment. A closed stream would reject them as an error.
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(bytes.subarray(1));
+			if (!partial) {
+				controller.close();
+			}
+		},
+	});
+	const segment = await decoder.readSegment(stream);
+	if (partial) {
+		shells.add(segment);
+	}
+	return segment;
+}
 
-/** The page for a path from the cache alone, or `undefined` when a segment is missing. */
-function viewFromCache(path: string): View | undefined {
+/** Fetches segments in one request. Returns the segments, or a redirect. */
+async function fetchDynamic(
+	path: string,
+	keys: readonly string[],
+	signal?: AbortSignal,
+): Promise<Loaded> {
+	const query = keys.map((key) => encodeURIComponent(key)).join(",");
+	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
+	const sentAt = generation;
+	const payload = await fetchPayload(url, {
+		headers: { accept: "text/x-component" },
+		signal: signal ?? null,
+	});
+	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
+	if (payload.redirect != null) {
+		return { to: payload.redirect, document: payload.reload === true };
+	}
+	// The old code's output: it must not replace the output of a request after the update.
+	if (sentAt !== generation) {
+		return new Promise<never>(() => {
+			// The refresh after the update renders the page.
+		});
+	}
+	return payload.segments;
+}
+
+/** A client route's segment: the browser renders it from its module, with no payload. */
+function clientSegment(match: Match): Segment {
+	return {
+		id: match.route.id,
+		key: match.key,
+		element: <ClientRoute id={match.route.id} params={match.params} />,
+	};
+}
+
+/**
+ * A segment that needs no fetch: a client route's segment, or a layout on screen. Why only layouts:
+ * a server page's data can change, so a navigation fetches it.
+ */
+function reuse(match: Match, leaf: Match | undefined): Segment | undefined {
+	if (match.route.client != null) {
+		return clientSegment(match);
+	}
+	return match === leaf
+		? undefined
+		: shown.find((segment) => segment.key === match.key && segment.error == null);
+}
+
+/** The page for a path when it needs no fetch, else `undefined`. */
+function viewNow(matches: readonly Match[]): Segment[] | undefined {
+	const segments = matches.map((match) => reuse(match, matches.at(-1)));
+	return segments.every((segment) => segment != null) ? segments : undefined;
+}
+
+/**
+ * Loads the page for a path: the layouts on screen, a static file for each prerendered segment, and
+ * one request for the rest. Starts the page's client modules too.
+ */
+async function fetchView(path: string, signal?: AbortSignal): Promise<Loaded | undefined> {
 	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
-	if (matches == null || leaf == null) {
+	// A resource has no segment, so a prefetch of it does nothing.
+	if (matches == null || leaf == null || leaf.route.kind === "resource") {
 		return undefined;
 	}
-	const view: View = {
-		segments: [],
-		leaf: { id: leaf.route.id, params: leaf.params },
-		partial: [],
-		stale: false,
-	};
+	// A prerendered page's layouts have static files; so does the page itself when it has no params.
+	const hasFile = (match: Match): boolean =>
+		leaf.route.prerender === true &&
+		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
+	const modules: Promise<ClientModule>[] = [];
+	const found = new Map<string, Segment>();
+	const files: Promise<null>[] = [];
+	const dynamicKeys: string[] = [];
 	for (const match of matches) {
-		if (match.route.client == null) {
-			const entry = cache.get(match.key);
-			if (entry == null) {
-				return undefined;
-			}
-			view.stale ||= !isFresh(entry);
-			if (entry.partial) {
-				view.partial.push(match.key);
-			}
-			view.segments.push(entry.segment);
+		const reused = reuse(match, leaf);
+		if (match.route.client != null) {
+			modules.push(loadClient(match.route.id));
+		}
+		if (reused != null) {
+			found.set(match.key, reused);
+		} else if (hasFile(match)) {
+			files.push(
+				fetchStatic(match.key, signal).then((file) => {
+					if (file == null) {
+						dynamicKeys.push(match.key);
+					} else {
+						found.set(match.key, file);
+					}
+					return null;
+				}),
+			);
 		} else {
-			view.segments.push({
-				id: match.route.id,
-				key: match.key,
-				element: <ClientRoute id={match.route.id} params={match.params} />,
-			});
+			dynamicKeys.push(match.key);
 		}
 	}
-	return view;
+	await Promise.all(files);
+	if (dynamicKeys.length > 0) {
+		const fetched = await fetchDynamic(path, dynamicKeys, signal);
+		if (!Array.isArray(fetched)) {
+			return fetched;
+		}
+		for (const segment of fetched) {
+			found.set(segment.key, segment);
+		}
+	}
+	await Promise.all(modules);
+	const segments = matches.map((match) => found.get(match.key));
+	return segments.every((segment) => segment != null) ? segments : undefined;
+}
+
+/** Starts the one prefetch. A prefetch of the page that it already holds does nothing. */
+function startHandoff(path: string): void {
+	if (handoff?.path === path) {
+		return;
+	}
+	dropHandoff();
+	const abort = new AbortController();
+	const held: NonNullable<typeof handoff> = {
+		path,
+		abort,
+		// A failed prefetch leaves the click to try again, so it ignores the error.
+		work: fetchView(path, abort.signal).catch(() => undefined),
+		// Why from the start: the limit is on the age of the data, and a fetch takes far less time.
+		timer: setTimeout(dropHandoff, HANDOFF_MS),
+	};
+	void held.work.then((loaded) => {
+		// Why drop a redirect or a failure, such as a 401: the session can change before the click, so
+		// the click asks the server again. A click that already took the request still gets its answer.
+		if (Array.isArray(loaded)) {
+			held.done = loaded;
+		} else if (handoff === held) {
+			dropHandoff();
+		}
+		return null;
+	});
+	handoff = held;
+}
+
+/** False after an action until the next navigation: the page on screen may show data from before it. */
+let shownIsCurrent = true;
+
+/**
+ * Forgets each kept page and the prefetch after an action. Why: the action changed data that they
+ * show, so back and a click must fetch again.
+ */
+function forgetPages(): void {
+	keptPages.clear();
+	dropHandoff();
+	shownIsCurrent = false;
+}
+
+/** Keeps the page on screen for its history entry. The oldest kept page goes past the cap. */
+function keepShown(): void {
+	keptPages.delete(currentEntry);
+	keptPages.set(currentEntry, shown);
+	// One page goes in per call, so one comes out.
+	if (keptPages.size > ENTRIES_MAX) {
+		keptPages.delete(keptPages.keys().next().value ?? 0);
+	}
+}
+
+/**
+ * Moves to the history entry of a committed navigation. Back and forward take the entry's kept page
+ * out, since the page is on screen again.
+ */
+function moveEntry({ pop, replace, href }: { pop: boolean; replace: boolean; href: string }): void {
+	if (replace) {
+		history.replaceState({ ebi: currentEntry }, "", href);
+		return;
+	}
+	// Why not a page with an error: back must try it again.
+	if (shownIsCurrent && !shown.some((segment) => segment.error != null)) {
+		keepShown();
+	}
+	shownIsCurrent = true;
+	if (pop) {
+		currentEntry = entryOf(history.state) ?? nextEntry++;
+		keptPages.delete(currentEntry);
+		return;
+	}
+	currentEntry = nextEntry++;
+	history.pushState({ ebi: currentEntry }, "", href);
+}
+
+/**
+ * The page for a navigation when it needs no wait: the history entry's kept page on back and
+ * forward, the layouts on screen for a client route, or a prefetch that already settled.
+ */
+function viewWithNoWait({
+	path,
+	matches,
+	pop,
+}: {
+	path: string;
+	matches: readonly Match[];
+	pop: boolean;
+}): Loaded | undefined {
+	// Why no module load here: `ClientRoute` loads its module, and the transition waits for it.
+	return (
+		(pop ? keptPages.get(entryOf(history.state) ?? -1) : undefined) ??
+		viewNow(matches) ??
+		(handoff?.path === path ? handoff.done : undefined)
+	);
+}
+
+function entryOf(state: unknown): number | undefined {
+	const value: unknown =
+		typeof state === "object" && state != null ? Reflect.get(state, "ebi") : undefined;
+	return typeof value === "number" ? value : undefined;
 }
 
 /** Starts a query without waiting for it. A failure shows in the page's own query, so the prefetch ignores it. */
@@ -445,6 +617,44 @@ type State = {
 	leaf: Payload["leaf"];
 	queries?: Payload["queries"];
 };
+/**
+ * Fills the holes of the shells that a navigation showed at once. A page that the visitor left keeps
+ * its shells. Returns the redirect to follow, if any: the holes' own, or a document load of the page
+ * when they failed, such as on a 401, so the server's answer shows.
+ */
+async function fillHoles(
+	path: string,
+	page: readonly Segment[],
+	setState: Dispatch<SetStateAction<State>>,
+): Promise<Redirect | undefined> {
+	const keys = page.filter((segment) => shells.has(segment)).map((segment) => segment.key);
+	if (keys.length === 0) {
+		return undefined;
+	}
+	let filled: Loaded;
+	try {
+		filled = await fetchDynamic(path, keys);
+	} catch {
+		return { to: path, document: true };
+	}
+	if (!Array.isArray(filled)) {
+		return filled;
+	}
+	startTransition(() => {
+		setState((current) => {
+			if (current.url !== path) {
+				return current;
+			}
+			const segments = current.segments.map(
+				(segment) => filled.find((next) => next.key === segment.key) ?? segment,
+			);
+			shown = segments;
+			return { ...current, segments };
+		});
+	});
+	return undefined;
+}
+
 type RouterApi = {
 	url: URL;
 	location: Location;
@@ -470,13 +680,9 @@ const CLIENT_RENDER = Object.assign(new Error(CLIENT_RENDER_DIGEST), {
 	digest: CLIENT_RENDER_DIGEST,
 });
 
-const seeded = new WeakSet<readonly QueryEntry[]>();
-function seed(client: QueryClient, entries: readonly QueryEntry[]): void {
-	if (seeded.has(entries)) {
-		return;
-	}
-	seeded.add(entries);
-	for (const entry of entries) {
+/** Puts the server's query results into the client, once, where the document's payload arrives. */
+function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
+	for (const entry of queries) {
 		if (entry.ok) {
 			client.setQueryData(entry.key, entry.data, { updatedAt: entry.at });
 		} else if (entry.late != null && isBrowser) {
@@ -494,7 +700,6 @@ function seed(client: QueryClient, entries: readonly QueryEntry[]): void {
 const segmentComponents = {
 	EbiSegment({ depth }: { depth: number }): ReactNode {
 		const outlet = useContext(OutletContext);
-		const client = useQueryClient();
 		const segment = outlet.segments[depth];
 		if (segment == null) {
 			return null;
@@ -515,7 +720,6 @@ const segmentComponents = {
 			if (!isBrowser && entries.some((entry) => !entry.ok && entry.late != null)) {
 				throw CLIENT_RENDER;
 			}
-			seed(client, entries);
 		}
 		const content = (
 			<OutletContext
@@ -587,22 +791,6 @@ function isPlainClick(event: MouseEvent): boolean {
 	);
 }
 
-/** How long a document segment stays fresh: a layout or a prerendered page for good, a page for a while, an error not at all. */
-function initialTtl({
-	segment,
-	prerendered,
-	isLeaf,
-}: {
-	segment: Segment;
-	prerendered: boolean;
-	isLeaf: boolean;
-}): number {
-	if (segment.error != null) {
-		return 0;
-	}
-	return prerendered || !isLeaf ? Infinity : DYNAMIC_TTL;
-}
-
 /**
  * A segment's `ErrorBoundary`. Why a client route loads its module: only the module knows its
  * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
@@ -635,17 +823,25 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
 	);
 	const [state, setState] = useState<State>(() => {
+		// Why here: the payload arrives once, and the page's queries must hold their data before the
+		// page renders. A settled promise seeds at once; else this callback runs before React's own.
+		const queries = initial.queries as ReadablePromise<readonly QueryEntry[]> | null | undefined;
+		if (queries?.status === "fulfilled" && queries.value != null) {
+			seed(client, queries.value);
+		} else {
+			void queries?.then((value) => {
+				seed(client, value);
+				return null;
+			}, ignore);
+		}
 		if (isBrowser) {
-			const leaf = initial.segments.at(-1);
-			for (const segment of initial.segments) {
-				const prerendered = routesById.get(segment.id)?.prerender === true;
-				cache.set(segment.key, {
-					segment,
-					partial: false,
-					at: Date.now(),
-					ttl: initialTtl({ segment, prerendered, isLeaf: segment === leaf }),
-				});
-			}
+			shown = initial.segments;
+			currentEntry = entryOf(history.state) ?? nextEntry++;
+			const existing: unknown = history.state;
+			history.replaceState(
+				{ ...(typeof existing === "object" ? existing : null), ebi: currentEntry },
+				"",
+			);
 		}
 		return {
 			url: initial.url,
@@ -659,30 +855,21 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	const navigate = useCallback(
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
-			// Another origin, such as the login page of a redirect: the router has no routes for it.
-			// Why the scheme too: a `blob:` URL can have this origin, and `loadDocument` refuses it.
-			if (target.origin !== location.origin || !target.protocol.startsWith("http")) {
-				loadDocument(target.href);
-				return;
-			}
 			const path = target.pathname + target.search;
-			if (isResource(path)) {
-				if (replace) {
-					location.replace(target.href);
-				} else {
-					location.assign(target.href);
-				}
+			const matches = routerMatches(target, { replace });
+			const leaf = matches?.at(-1);
+			if (matches == null || leaf == null) {
 				return;
 			}
 			const id = ++latestNavigation;
+			navigationAbort?.abort();
 			pendingHref = pop ? null : target.href;
 			prefetchQueries(path, client);
-			let view = viewFromCache(path);
-			if (view == null || view.stale) {
+			let loaded = viewWithNoWait({ path, matches, pop });
+			if (loaded == null) {
 				setNavigation({ state: "loading", location: path });
-				let redirect: Redirect | undefined;
 				try {
-					redirect = await load(path);
+					loaded = await waitFor(path);
 				} catch {
 					// The payload failed: a document load still works, and shows the server's error page.
 					if (id === latestNavigation) {
@@ -693,34 +880,39 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				if (id !== latestNavigation) {
 					return;
 				}
-				if (redirect != null) {
-					await follow(redirect);
-					return;
-				}
-				view = viewFromCache(path);
-				if (view == null) {
-					loadDocument(target.href);
-					return;
-				}
 			} else {
-				// Client route modules: a prefetch loaded them, else the transition waits for them.
-				void load(path).catch(ignore);
+				// The navigation needs no request, so the prefetch ends.
+				dropHandoff();
+			}
+			if (loaded == null) {
+				loadDocument(target.href);
+				return;
+			}
+			if (!Array.isArray(loaded)) {
+				// Why the move: on back or forward, the redirect replaces the entry that the visitor went to,
+				// so that entry must be the current one first. A push keeps its URL until the redirect commits.
+				moveEntry({ pop, replace: !pop, href: location.href });
+				await follow(loaded);
+				return;
 			}
 			pendingHref = null;
-			if (!pop) {
-				history[replace ? "replaceState" : "pushState"](null, "", target.href);
-			}
-			const committed = view;
+			moveEntry({ pop, replace, href: target.href });
+			const committed = loaded;
+			shown = committed;
 			startTransition(() => {
 				setNavigation({ state: "idle" });
-				setState({ url: path, segments: committed.segments, leaf: committed.leaf });
+				setState({
+					url: path,
+					segments: committed,
+					leaf: { id: leaf.route.id, params: leaf.params },
+				});
 			});
 			if (!pop) {
 				globalThis.scrollTo(0, 0);
 			}
-			// A partial (PPR) segment rendered at once from its static shell; now fill its holes.
-			if (committed.partial.length > 0) {
-				await fillHoles(committed.partial);
+			const hole = await fillHoles(path, committed, setState);
+			if (hole != null && id === latestNavigation) {
+				await follow(hole);
 			}
 
 			async function follow(redirect: Redirect): Promise<void> {
@@ -728,33 +920,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					loadDocument(redirect.to);
 				} else {
 					await navigate(redirect.to, { replace: true });
-				}
-			}
-
-			async function fillHoles(keys: readonly string[]): Promise<void> {
-				let redirect: Redirect | undefined;
-				try {
-					redirect = await fetchDynamic(path, keys);
-				} catch {
-					// The holes failed, such as on a 401: a document load gets the server's answer.
-					if (id === latestNavigation) {
-						loadDocument(target.href);
-					}
-					return;
-				}
-				if (redirect != null) {
-					if (id === latestNavigation) {
-						await follow(redirect);
-					}
-					return;
-				}
-				const filled = viewFromCache(path);
-				if (filled != null) {
-					startTransition(() => {
-						setState((current) =>
-							current.url === path ? { ...current, segments: filled.segments } : current,
-						);
-					});
 				}
 			}
 		},
@@ -768,13 +933,20 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
+			// The page on screen: nothing to load. A pointer that rests on its own link asks for it.
+			if (path === location.pathname + location.search) {
+				return;
+			}
 			prefetchQueries(path, client);
-			void load(path).catch(ignore);
+			// Why one path: a page that needs no fetch makes no request in `fetchView`, which also loads its modules.
+			startHandoff(path);
 		},
 		[client],
 	);
 
 	useEffect(() => {
+		// Why the anchor stays after its prefetch: one hover is one intent. Chrome sends `mouseover`
+		// again when the page changes under a resting pointer, and that is not a new intent.
 		let pending: { anchor: HTMLAnchorElement; timer: ReturnType<typeof setTimeout> } | null = null;
 		const arm = (event: Event): void => {
 			const anchor = sameOriginAnchor(event.target);
@@ -785,7 +957,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				clearTimeout(pending.timer);
 			}
 			const timer = setTimeout(() => {
-				pending = null;
 				prefetch(anchor.href);
 			}, INTENT_MS);
 			pending = { anchor, timer };
@@ -844,6 +1015,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			if (payload.redirect != null) {
+				forgetPages();
 				setNavigation({ state: "idle" });
 				if (payload.reload === true) {
 					loadDocument(payload.redirect);
@@ -852,12 +1024,16 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				await navigate(payload.redirect);
 				return;
 			}
+			forgetPages();
+			// The new leaf segment carries the action's result, so the page on screen is current again.
+			shownIsCurrent = true;
 			startTransition(() => {
 				setNavigation({ state: "idle" });
-				setState((current) => ({
-					...current,
-					segments: [...current.segments.slice(0, -1), ...payload.segments],
-				}));
+				setState((current) => {
+					const segments = [...current.segments.slice(0, -1), ...payload.segments];
+					shown = segments;
+					return { ...current, segments };
+				});
 			});
 		}
 		const onSubmit = (event: SubmitEvent): void => {
@@ -888,7 +1064,16 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 		};
 		const onPop = (): void => {
-			void navigate(location.href, { pop: true });
+			// Why: a fragment link adds an entry for the page on screen. It has no state until `onHash` gives
+			// it the page's id, and Chrome sends `popstate` for it before `hashchange`.
+			if ((entryOf(history.state) ?? currentEntry) !== currentEntry) {
+				void navigate(location.href, { pop: true });
+			}
+		};
+		const onHash = (): void => {
+			if (history.state == null) {
+				history.replaceState({ ebi: currentEntry }, "");
+			}
 		};
 		document.addEventListener("mouseover", arm, { passive: true });
 		document.addEventListener("focusin", arm);
@@ -897,6 +1082,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		document.addEventListener("click", onClick);
 		document.addEventListener("submit", onSubmit);
 		globalThis.addEventListener("popstate", onPop);
+		globalThis.addEventListener("hashchange", onHash);
 		globalThis.addEventListener("pageshow", onPageShow);
 		return () => {
 			document.removeEventListener("mouseover", arm);
@@ -906,6 +1092,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			document.removeEventListener("click", onClick);
 			document.removeEventListener("submit", onSubmit);
 			globalThis.removeEventListener("popstate", onPop);
+			globalThis.removeEventListener("hashchange", onHash);
 			globalThis.removeEventListener("pageshow", onPageShow);
 		};
 	}, [navigate, prefetch]);
@@ -919,10 +1106,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			return;
 		}
 		const refresh = (): void => {
-			// Why `inflight` too: a request that started before the edit has the old code's output.
+			// Why the prefetch too: a request that started before the edit has the old code's output. The
+			// generation drops its response, so the request itself can finish.
 			generation += 1;
-			cache.clear();
-			inflight.clear();
+			keptPages.clear();
+			clearTimeout(handoff?.timer);
+			handoff = null;
+			shown = [];
+			shownIsCurrent = false;
 			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));
 		};
 		const swapRoutes = (): void => {
@@ -1179,6 +1370,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState((current) => ({ ...current, state: "submitting", formAction }));
 			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
 				.then((payload) => {
+					forgetPages();
 					setState({ state: "idle", formAction, data: payload.actionData });
 					if (payload.redirect != null) {
 						if (payload.reload === true) {

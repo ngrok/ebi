@@ -312,6 +312,69 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("back to a partial prerender that the visitor left before its hole came fills the hole", async () => {
+		const { page } = await openPage("site", "/");
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="/contact">Contact</a>');
+		});
+		// Why the delay: the visitor must leave the page before its hole comes.
+		await page.route("**/_ebi/rsc?path=%2Fpricing*", async (route) => {
+			await page.waitForTimeout(300);
+			await route.continue();
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await coldClick(page, "/contact");
+		await page.waitForSelector("#subscribed");
+		// Why the wait: the hole comes while the visitor is away, so the page drops it.
+		await page.waitForTimeout(600);
+		await page.unroute("**/_ebi/rsc?path=%2Fpricing*");
+		await page.goBack();
+
+		await expect(
+			page.waitForSelector("#region:text('Prices for')", { timeout: 5000 }),
+		).resolves.not.toBeNull();
+
+		await page.close();
+	});
+
+	it("back and forward over a fragment link make no request", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="#end" id="end">End</a>');
+		});
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#end");
+			await page.waitForFunction(() => location.hash === "#end");
+			await page.goBack();
+			await page.waitForFunction(() => location.hash === "");
+			await page.goForward();
+			await page.waitForFunction(() => location.hash === "#end");
+			await page.waitForLoadState("networkidle");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("back after an action fetches the page again and shows the new data", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await coldClick(page, "/contact");
+		await page.waitForSelector("#subscribed:text('not subscribed')");
+		await page.fill("input[name=email]", "a@example.com");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("h1:text('Thanks')");
+		const during = await requestsDuring(requests, async () => {
+			await page.goBack();
+			await page.waitForSelector("#subscribed:text-is('subscribed')");
+		});
+
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact"]);
+
+		await page.close();
+	});
+
 	it("a form with JavaScript submits in place, then follows the redirect", async () => {
 		const { page, requests } = await openPage("site", "/contact");
 		await page.fill("input[name=email]", "nobody");
@@ -572,6 +635,55 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("a click on a link that is no longer the hovered one starts cold and shows only its page", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		await page.evaluate(() => {
+			document
+				.querySelector("nav")
+				?.insertAdjacentHTML("beforeend", '<a href="/crumbs">Crumbs</a>');
+		});
+		await hover(page, "/usage");
+		await hover(page, "/crumbs");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/usage");
+			await page.waitForSelector("#usage");
+		});
+
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+		await expect(page.locator("#crumbs").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a click keeps the prefetch that it waits for when the pointer moves to another link", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		await page.evaluate(() => {
+			document
+				.querySelector("nav")
+				?.insertAdjacentHTML("beforeend", '<a href="/crumbs">Crumbs</a>');
+			Reflect.set(globalThis, "__sameDocument", true);
+		});
+		// Why the delay: the click must take the prefetch while its request is still open.
+		await page.route("**/_ebi/rsc?path=%2Fusage*", async (route) => {
+			await page.waitForTimeout(500);
+			await route.continue();
+		});
+		await page.hover('a[href="/usage"]');
+		await page.waitForTimeout(150);
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/usage");
+			await page.hover('a[href="/crumbs"]');
+			await page.waitForSelector("#usage");
+		});
+
+		expect(during.filter((url) => url.includes("usage"))).toStrictEqual([]);
+		await expect(
+			page.evaluate(() => Reflect.get(globalThis, "__sameDocument") === true),
+		).resolves.toBe(true);
+
+		await page.close();
+	});
+
 	it("a cold navigation to a server route makes one request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 		const during = await requestsDuring(requests, async () => {
@@ -784,6 +896,8 @@ describe("errors", () => {
 		await page.waitForURL(/\/docs$/u);
 		await page.waitForSelector("#index");
 		await coldClick(page, "/legacy");
+		// Why the idle wait: `#index` is on screen before the click, so it does not mark the end.
+		await page.waitForLoadState("networkidle");
 		await page.waitForSelector("#index");
 
 		expect(new URL(page.url()).pathname).toBe("/docs");

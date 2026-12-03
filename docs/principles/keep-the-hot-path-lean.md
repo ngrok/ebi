@@ -4,7 +4,7 @@ Do each piece of work once, at the earliest point that has its input: the build,
 
 **Why:** Each request runs the route match and the render, each chunk of a Flight or HTML stream runs each transform, and each pointer move over a link can start the intent prefetch. A small cost at that point repeats many times, and it adds to the time to first byte or to the navigation that the visitor waits for. Work in the build runs one time for each deploy.
 
-**Applies to:** code. The hot path is the route match, the request scope, each stream transform, the client router, the segment cache, the prefetch listeners, each hook that a render calls, and each function that they call.
+**Applies to:** code. The hot path is the route match, the request scope, each stream transform, the client router, the segment owners, the prefetch listeners, each hook that a render calls, and each function that they call.
 
 **Signs you missed it:**
 
