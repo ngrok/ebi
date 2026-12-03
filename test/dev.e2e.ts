@@ -80,6 +80,30 @@ async function overlay(page: Page): Promise<string> {
 	return (await body.textContent()) ?? "";
 }
 
+/**
+ * Waits until the server restarts and answers. Why the HTTP server and not the URL: a restart makes
+ * a new one, and it can listen on the same port again or on another one.
+ */
+async function restarted(): Promise<void> {
+	const before = server.httpServer;
+
+	await expect
+		.poll(
+			async () => {
+				base = server.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
+				return (
+					server.httpServer !== before &&
+					(await fetch(base).then(
+						(response) => response.ok,
+						() => false,
+					))
+				);
+			},
+			{ timeout: 20_000 },
+		)
+		.toBe(true);
+}
+
 async function text(page: Page, selector: string): Promise<string | null> {
 	return page.locator(selector).textContent();
 }
@@ -261,6 +285,42 @@ describe("vite dev", () => {
 
 		await page.close();
 	});
+
+	// Why a longer timeout: it restarts the server twice.
+	it("with Query off, a TanStack Query import shows EBI_QUERY_OFF, and a route `prefetch` turns Query on", async () => {
+		// With no `query` option, Query is on only when a route declares `prefetch`, and none does. Why
+		// the options module now: the last step edits only it, so the check fails if it is not watched.
+		writeFileSync(join(root, "board-options.ts"), "export const options = {};\n");
+		edit(
+			"routes.ts",
+			'{ client: () => import("./app/board.tsx") }',
+			'{ client: () => import("./app/board.tsx"), ...options }',
+		);
+		edit(
+			"routes.ts",
+			"export default [",
+			'import { options } from "./board-options.ts";\n\nexport default [',
+		);
+		edit("vite.config.js", ", query: true", "");
+		await restarted();
+
+		const page = await browser.newPage();
+		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+
+		await expect(overlay(page)).resolves.toMatch(
+			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
+		);
+
+		// Why an edit to the options module only: the plugin must follow the routes file's imports, and
+		// watch them.
+		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
+		await restarted();
+		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+
+		await expect.poll(async () => text(page, "#hits")).toMatch(/^hits \d+$/u);
+
+		await page.close();
+	}, 60_000);
 });
 
 describe("vite dev warm-up", () => {

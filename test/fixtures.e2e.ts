@@ -2,7 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
@@ -98,6 +98,18 @@ async function requestsDuring(requests: string[], action: () => Promise<void>): 
 }
 
 describe("site", () => {
+	it("loads no TanStack Query, because no route declares `prefetch`", () => {
+		const assets = join(fixturesDirectory, "site", "build", "client", "assets");
+		const code = readdirSync(assets)
+			.filter((file) => file.endsWith(".js"))
+			.map((file) => readFileSync(join(assets, file), "utf8"))
+			.join("\n");
+
+		// The stub in place of Query carries the code, and query-core is gone: this string is in it.
+		expect(code).toContain("EBI_QUERY_OFF");
+		expect(code).not.toContain("Missing queryFn");
+	});
+
 	it("a static page comes from the client build", async () => {
 		const response = await fetch(`${base("site")}/`);
 

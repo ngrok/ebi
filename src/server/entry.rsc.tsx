@@ -827,7 +827,12 @@ const PARAM_MARKER = "__ebi__";
  * - one `.rsc` file per server segment, prefixed `F` (full) or `P` (partial, holes still open),
  * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
  */
-export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }> {
+/** `prefetch` is whether a route declares one, so the plugin can check that Query is on. */
+export async function build(): Promise<{
+	files: BuildFile[];
+	ppr: PprManifest;
+	prefetch: boolean;
+}> {
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
@@ -920,7 +925,7 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 			});
 		}
 	}
-	return { files, ppr };
+	return { files, ppr, prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null) };
 }
 
 if (import.meta.hot) {

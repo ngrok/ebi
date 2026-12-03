@@ -50,7 +50,7 @@ export default [
 - `layout(id, options, children)`: a segment that wraps its children. A navigation between the children keeps it.
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
-- `prefetch`: the queries that the page mounts first.
+- `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
 Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
