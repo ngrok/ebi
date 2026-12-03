@@ -80,6 +80,30 @@ async function overlay(page: Page): Promise<string> {
 	return (await body.textContent()) ?? "";
 }
 
+/**
+ * Waits until the server restarts and answers. Why the new URL: the server listens on port 0, so a
+ * restart picks another port.
+ */
+async function restarted(): Promise<void> {
+	const before = base;
+
+	await expect
+		.poll(
+			async () => {
+				base = server.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
+				return (
+					base !== before &&
+					(await fetch(base).then(
+						(response) => response.ok,
+						() => false,
+					))
+				);
+			},
+			{ timeout: 20_000 },
+		)
+		.toBe(true);
+}
+
 async function text(page: Page, selector: string): Promise<string | null> {
 	return page.locator(selector).textContent();
 }
@@ -258,6 +282,32 @@ describe("vite dev", () => {
 
 		await expect(kept(page)).resolves.toBe(true);
 		await expect(page.locator("vite-error-overlay").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	// Why last: it restarts the server twice.
+	it("with Query off, a TanStack Query import shows EBI_QUERY_OFF, and a route `prefetch` turns Query on", async () => {
+		// With no `query` option, Query is on only when a route declares `prefetch`, and none does.
+		edit("vite.config.js", ", query: true", "");
+		await restarted();
+
+		const page = await browser.newPage();
+		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+
+		await expect(overlay(page)).resolves.toMatch(
+			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
+		);
+
+		edit(
+			"routes.ts",
+			'{ client: () => import("./app/board.tsx") }',
+			'{ client: () => import("./app/board.tsx"), prefetch: () => undefined }',
+		);
+		await restarted();
+		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+
+		await expect.poll(async () => text(page, "#hits")).toMatch(/^hits \d+$/u);
 
 		await page.close();
 	});

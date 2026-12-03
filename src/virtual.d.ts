@@ -12,3 +12,13 @@ declare module "virtual:ebi/ppr-manifest" {
 	const manifest: import("./server/entry.rsc.js").PprManifest;
 	export default manifest;
 }
+
+/** TanStack Query when it is on, or `src/query/off.tsx` when it is off. See the `query` option of `ebi()`. */
+declare module "virtual:ebi/query" {
+	export {
+		//,
+		QueryClient,
+		QueryClientProvider,
+		useQueryClient,
+	} from "@tanstack/react-query";
+}

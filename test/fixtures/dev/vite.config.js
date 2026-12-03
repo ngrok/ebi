@@ -5,5 +5,5 @@ import { ebi } from "../../../dist/vite/index.js";
 
 export default {
 	logLevel: "warn",
-	plugins: [ebi({ routes: "./routes.ts" })],
+	plugins: [ebi({ routes: "./routes.ts", query: true })],
 };

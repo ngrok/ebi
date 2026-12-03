@@ -105,6 +105,11 @@ export const errors = {
 		cause: "`ebi add route` would overwrite a file that exists.",
 		fix: "Pass `--module <path>` with a new file, or choose another route id.",
 	},
+	EBI_QUERY_OFF: {
+		cause:
+			"App code uses TanStack Query, but ebi built the app with Query off. Query is on only when a route declares `prefetch`, or with `query: true`.",
+		fix: "Declare the page's queries with the route's `prefetch`, or pass `query: true` to the `ebi()` Vite plugin.",
+	},
 	EBI_ERROR_BOUNDARY_NOT_CLIENT: {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
 		fix: 'Move the `ErrorBoundary` into a module that starts with `"use client"`, and export it again from the route module: `export { ErrorBoundary } from "./error-boundary"`.',

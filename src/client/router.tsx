@@ -1,7 +1,8 @@
 "use client";
 // The client router: a segment cache, intent prefetch, TanStack Query seeding, and form submits.
 // It also renders on the server (ssr environment) for the first HTML.
-import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+// Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
+import { QueryClient, QueryClientProvider, useQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
