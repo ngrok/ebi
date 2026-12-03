@@ -128,7 +128,7 @@ export async function main(
 		}
 		case "mcp": {
 			// Why a lazy import: the other commands do not load the server.
-			await (await import("./mcp.js")).serveMcp();
+			await (await import("./mcp.js")).serveMcp({ routes: values.routes });
 			return 0;
 		}
 		case "errors": {

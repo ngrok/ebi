@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -96,5 +96,63 @@ describe("ebi mcp", () => {
 			isError: false,
 			body: [{ id: "home", key: "home@/", params: {} }],
 		});
+	});
+});
+
+describe("ebi mcp input and envelopes", () => {
+	it("refuses add_route with no id, a relative path, or an unknown kind, and writes nothing", async () => {
+		const directory = mkdtempSync(path.join(tmpdir(), "ebi-mcp-"));
+		const file = path.join(directory, "routes.ts");
+		const core = path.resolve(import.meta.dirname, "../core/routes.ts");
+		const source = `import { route } from ${JSON.stringify(core)};\nexport default [route("home", "/", { server: () => import("./home.tsx") })];\n`;
+		writeFileSync(file, source);
+
+		for (const input of [
+			{ path: "/sales", routes: file },
+			{ id: "sales", path: "sales", routes: file },
+			{ id: "sales", path: "/sales", kind: "edge", routes: file },
+			{ id: "../escape", path: "/sales", routes: file },
+		]) {
+			await expect(call("add_route", input)).resolves.toMatchObject({ isError: true });
+		}
+
+		expect(readFileSync(file, "utf8")).toBe(source);
+	});
+
+	it("keys a match by its query when the page has a search schema", async () => {
+		const directory = mkdtempSync(path.join(tmpdir(), "ebi-mcp-"));
+		const file = path.join(directory, "routes.ts");
+		const core = path.resolve(import.meta.dirname, "../core/routes.ts");
+		writeFileSync(
+			file,
+			`import { route } from ${JSON.stringify(core)};
+const search = { "~standard": { version: 1, vendor: "t", validate: (value) => ({ value }) } };
+export default [route("regions", "/regions", { server: () => import("./r.tsx"), search })];
+`,
+		);
+
+		await expect(call("match", { url: "/regions?zone=east", routes: file })).resolves.toStrictEqual(
+			{
+				isError: false,
+				body: [{ id: "regions", key: "regions@/regions?zone=east", params: {} }],
+			},
+		);
+	});
+
+	it("answers an unknown tool with a protocol error and an unknown code with a tool error", async () => {
+		await expect(
+			handle({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "missing" } }),
+		).resolves.toMatchObject({ id: 4, error: { code: -32602 } });
+		await expect(call("explain", { code: "EBI_UNKNOWN" })).resolves.toMatchObject({
+			isError: true,
+		});
+	});
+
+	it("refuses an envelope that is not JSON-RPC 2.0", async () => {
+		await expect(handle({ jsonrpc: "1.0", id: 7, method: "ping" })).resolves.toMatchObject({
+			id: 7,
+			error: { code: -32600 },
+		});
+		await expect(handle(null)).resolves.toMatchObject({ id: null, error: { code: -32600 } });
 	});
 });

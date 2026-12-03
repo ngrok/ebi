@@ -67,6 +67,11 @@ export const errors = {
 		cause: "`ebi add route` could not parse `routes.ts`.",
 		fix: "Fix the syntax error in `routes.ts`, then run the command again.",
 	},
+	EBI_CLI_INVALID_ROUTE: {
+		cause:
+			"`ebi add route` got an id that is not a plain name, or a path that does not start with `/`.",
+		fix: "Pass an id of letters, digits, `-`, and `_` that starts with a letter, and an absolute path such as `/endpoints/:endpointId`.",
+	},
 	EBI_CLI_MODULE_EXISTS: {
 		cause: "`ebi add route` would overwrite a file that exists.",
 		fix: "Pass `--module <path>` with a new file, or choose another route id.",

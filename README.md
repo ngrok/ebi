@@ -132,11 +132,11 @@ async function Region() {
 - `ebi mcp` serves the same commands as [MCP](https://modelcontextprotocol.io) tools on stdio: `routes`, `match`, `explain`, `errors`, `add_route`, and `build`. `build` runs `vite build` and returns each `EBI_` code in the output with its fix, and the gzip size of the client JavaScript. Run it from the app root:
 
   ```sh
-  claude mcp add ebi -- npx ebi mcp   # Claude Code
-  amp mcp add ebi -- npx ebi mcp      # Amp
+  claude mcp add --scope project ebi -- npx @ngrok/ebi mcp   # Claude Code
+  amp mcp add --workspace ebi -- npx @ngrok/ebi mcp          # Amp
   ```
 
-  Other clients take `{ "command": "npx", "args": ["ebi", "mcp"] }`.
+  Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the app's workspace settings. Name the scoped package: `npx ebi` outside the app finds an unrelated package.
 
 - [AGENTS.md](./AGENTS.md) is the guide for agents that work on this repo.
 

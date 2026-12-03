@@ -10,13 +10,27 @@ import type { RouteDef } from "../core/routes.js";
 import { addRouteToSource, routeModuleSource } from "./add-route.js";
 import type { RouteKind } from "./add-route.js";
 
-/** Loads a routes file through Vite, so TypeScript and the app's aliases work. Route modules are not loaded. */
+/**
+ * Loads a routes file through Vite, so TypeScript and the app's aliases work. Route modules are not loaded.
+ * Why the config load: `runnerImport` reads no config file, so it would miss `resolve.alias`.
+ */
 export async function loadRoutes(file: string): Promise<RouteDef[]> {
-	const { runnerImport } = await import("vite");
-	const { module } = await runnerImport<{ default: RouteDef[] }>(path.resolve(file));
+	const { loadConfigFromFile, runnerImport } = await import("vite");
+	const loaded = await loadConfigFromFile(
+		{ command: "serve", mode: "development" },
+		undefined,
+		process.cwd(),
+		"silent",
+	);
+	const { module } = await runnerImport<{ default: RouteDef[] }>(path.resolve(file), {
+		resolve: { alias: loaded?.config.resolve?.alias ?? [] },
+	});
 	validateRoutes(module.default);
 	return module.default;
 }
+
+/** A route id that is safe as a file name, such as `endpoint` or `docs-page`. */
+const ROUTE_ID = /^[A-Za-z][\w-]*$/u;
 
 /** The directory of the route modules: the one of the first `import("...")` in the file, else `.`. */
 function moduleDirectory(source: string): string {
@@ -29,8 +43,10 @@ export async function matchUrl(
 	url: string,
 	routesFile: string,
 ): Promise<{ id: string; key: string; params: Record<string, string> }[] | undefined> {
-	const pathname = URL.parse(url, "http://localhost")?.pathname ?? url;
-	return matchRoutes(await loadRoutes(routesFile), pathname)?.map((match) => ({
+	// Why the query: a page with a `search` schema keys its segment by the query too.
+	const parsed = URL.parse(url, "http://localhost");
+	const target = parsed == null ? url : `${parsed.pathname}${parsed.search}`;
+	return matchRoutes(await loadRoutes(routesFile), target)?.map((match) => ({
 		id: match.route.id,
 		key: match.key,
 		params: match.params,
@@ -53,6 +69,12 @@ export async function addRoute({
 	moduleFile: string | undefined;
 	parent: string | undefined;
 }): Promise<string[]> {
+	if (!ROUTE_ID.test(id) || !routePath.startsWith("/")) {
+		throw new EbiError({
+			code: "EBI_CLI_INVALID_ROUTE",
+			detail: `id \`${id}\`, path \`${routePath}\``,
+		});
+	}
 	const routesPath = path.resolve(routesFile);
 	if (routeManifest(await loadRoutes(routesPath)).some((item) => item.id === id)) {
 		throw new EbiError({ code: "EBI_ROUTE_DUPLICATE_ID", detail: `id \`${id}\`` });
