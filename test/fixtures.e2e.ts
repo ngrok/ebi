@@ -200,6 +200,22 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("filters by a search param on a client navigation, with no request", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		await hover(page, "/endpoints?region=eu");
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/endpoints?region=eu"]');
+			await page.waitForFunction(() => document.querySelectorAll("li").length < 20);
+		});
+
+		expect(during).toStrictEqual([]);
+		expect(new URL(page.url()).search).toBe("?region=eu");
+		// The fixture data puts every third endpoint in eu: 7 of 20.
+		await expect(page.locator("li").count()).resolves.toBe(7);
+
+		await page.close();
+	});
+
 	it("back after a navigation makes no request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 		await hover(page, "/endpoints/ep_0003");
