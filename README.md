@@ -245,7 +245,7 @@ async function Region() {
   amp mcp add --workspace ebi -- npx @ngrok/ebi mcp          # Amp
   ```
 
-  Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the app's workspace settings. Name the scoped package: `npx ebi` outside the app finds an unrelated package.
+  Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the app's workspace settings. Name the scoped package: `npx ebi` outside the app finds an unrelated package. The server's instructions send an agent to mantle's MCP server (`https://mantle.ngrok.com/mcp`) and `llms.txt` for UI components.
 
 - [AGENTS.md](./AGENTS.md) is the guide for agents that work on this repo.
 
