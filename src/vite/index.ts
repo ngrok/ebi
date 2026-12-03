@@ -230,7 +230,13 @@ export function ebi({
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
 					environments: {
-						client: { build: { outDir: `${outDir}/client` } },
+						client: {
+							build: { outDir: `${outDir}/client` },
+							// Why: a server layout renders mantle's client components from its files, and
+							// a client component imports them from the prebundle. Two copies of mantle's
+							// contexts break `useTheme`, so the browser loads mantle from its files only.
+							optimizeDeps: { exclude: ["@ngrok/mantle"] },
+						},
 						// Why rsc inside ssr: app-server's entry is in the ssr build, and a host such as
 						// `vercel()` deploys the directory of that entry. It must hold the rsc build too.
 						rsc: {

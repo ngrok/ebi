@@ -362,3 +362,97 @@ if (globalThis.process?.env.EBI_FAIL_ONCE === "1") {
 		}
 	});
 });
+
+describe("vite dev with mantle", () => {
+	const mantleRoot = join(fixturesDirectory, ".dev-mantle");
+	let mantle: ViteDevServer;
+	let mantleBase = "";
+
+	beforeAll(async () => {
+		rmSync(mantleRoot, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "mantle"), mantleRoot, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		mantle = await createServer({ root: mantleRoot, server: { port: 0, host: "127.0.0.1" } });
+		await mantle.listen();
+		mantleBase = mantle.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
+	});
+
+	afterAll(async () => {
+		await mantle.close();
+		rmSync(mantleRoot, { recursive: true, force: true });
+	});
+
+	/** Replaces text in a file of the mantle copy, as an editor save does. */
+	function editMantle(file: string, from: string, to: string): void {
+		const path = join(mantleRoot, file);
+		const before = readFileSync(path, "utf8");
+		if (!before.includes(from)) {
+			throw new Error(`${file} does not contain ${from}`);
+		}
+		writeFileSync(path, before.replace(from, to));
+	}
+
+	/**
+	 * A page with the dark theme that a click chose, which is client state. It records each frame
+	 * after the click where `<html>` does not have the dark theme, so a check can see a flash.
+	 */
+	async function openDarkPage(): Promise<Page> {
+		const page = await browser.newPage();
+		await page.goto(`${mantleBase}/`, { waitUntil: "networkidle" });
+		await page.click("#theme-dark");
+		await page.waitForFunction(() => document.documentElement.dataset.appliedTheme === "dark");
+		// Why each frame: the browser paints only between frames, so a frame shows each theme a person sees.
+		await page.evaluate(() => {
+			const wrong: string[] = [];
+			Reflect.set(globalThis, "themeChanges", wrong);
+			Reflect.set(globalThis, "ebiKept", true);
+			const html = document.documentElement;
+			const sample = (): void => {
+				if (html.dataset.appliedTheme !== "dark" || !html.classList.contains("dark")) {
+					wrong.push(`${html.className} ${html.dataset.appliedTheme ?? ""}`);
+				}
+				requestAnimationFrame(sample);
+			};
+			requestAnimationFrame(sample);
+		});
+		return page;
+	}
+
+	async function themeChanges(page: Page): Promise<string[]> {
+		return page.evaluate(() => Reflect.get(globalThis, "themeChanges") as string[]);
+	}
+
+	it("a CSS edit keeps the theme and client state, with no flash", async () => {
+		const page = await openDarkPage();
+		editMantle(
+			"app/app.css",
+			'@import "@ngrok/mantle/source-all.css";',
+			'@import "@ngrok/mantle/source-all.css";\n#title { color: rgb(255, 0, 0); }',
+		);
+		await page.waitForFunction(
+			() =>
+				getComputedStyle(document.querySelector("#title") ?? document.body).color ===
+				"rgb(255, 0, 0)",
+		);
+
+		await expect(kept(page)).resolves.toBe(true);
+		await expect(text(page, "#theme")).resolves.toBe("dark");
+		await expect(themeChanges(page)).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a server layout edit keeps the theme and client state, with no flash", async () => {
+		const page = await openDarkPage();
+		editMantle("app/root.tsx", '<a href="/account">Account</a>', '<a href="/account">Settings</a>');
+		await page.waitForSelector("nav a:text('Settings')");
+
+		await expect(kept(page)).resolves.toBe(true);
+		await expect(text(page, "#theme")).resolves.toBe("dark");
+		await expect(themeChanges(page)).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+});
