@@ -247,19 +247,42 @@ export const SEGMENT_FULL = 70;
 /** The first byte of a segment file whose holes are still open (`P`): the client fetches them on use. */
 export const SEGMENT_PARTIAL = 80;
 
+/** The header of a redirect that the client must follow with a document load. React Router uses the same name. */
+export const RELOAD_DOCUMENT_HEADER = "X-Remix-Reload-Document";
+
+/** The longest segment file name before the hash. File systems allow 255 bytes for a name. */
+const SEGMENT_NAME_MAX = 120;
+
+/** A 64-bit FNV-1a hash in base 36. Why not `node:crypto`: the core runs in the browser too, and imports nothing. */
+function hash(value: string): string {
+	let result = 14_695_981_039_346_656_037n;
+	for (const char of value) {
+		// oxlint-disable-next-line eslint/no-bitwise -- FNV-1a is defined by an XOR.
+		result ^= BigInt(char.codePointAt(0) ?? 0);
+		result = BigInt.asUintN(64, result * 1_099_511_628_211n);
+	}
+	return result.toString(36);
+}
+
 /**
- * The URL of a prerendered segment payload in `directory`, the build's segment directory.
+ * The URL of a prerendered segment payload in `directory`, the build's segment directory. A long key
+ * keeps a readable prefix and adds a hash of the whole key, so the file name stays under the file
+ * system's limit.
  *
  * @example
  * segmentFile("about@/about", { directory: "/assets/ebi/1a2b3c4d/" }); // => "/assets/ebi/1a2b3c4d/about~40~2Fabout.rsc"
  */
 export function segmentFile(key: string, { directory }: { directory: string }): string {
-	return `${directory}${encodeURIComponent(key).replaceAll("%", "~")}.rsc`;
+	const name = encodeURIComponent(key).replaceAll("%", "~");
+	return name.length <= SEGMENT_NAME_MAX
+		? `${directory}${name}.rsc`
+		: `${directory}${name.slice(0, SEGMENT_NAME_MAX - 20)}-${hash(key)}.rsc`;
 }
 
 /**
  * One segment of a document or a navigation payload. `element` is a React node. `boundary` is the
- * route's `ErrorBoundary`, a client component. `error` is set when the route's loader failed.
+ * route's `ErrorBoundary`, a client component. `error` is set when the route's loader failed. `data`
+ * is the server route's loader data, so `useMatches` and `useRouteLoaderData` can read it.
  */
 export type Segment = {
 	id: string;
@@ -267,6 +290,7 @@ export type Segment = {
 	element: unknown;
 	boundary?: unknown;
 	error?: RouteErrorValue;
+	data?: unknown;
 };
 
 export type QueryEntry =
@@ -277,6 +301,8 @@ export type QueryEntry =
 export type NavPayload = {
 	segments: Segment[];
 	redirect?: string;
+	/** The redirect needs a document load, as from React Router's `redirectDocument`. */
+	reload?: boolean;
 	actionData?: unknown;
 };
 

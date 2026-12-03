@@ -73,6 +73,17 @@ describe("segmentFile", () => {
 		expect(one.startsWith(directory)).toBe(true);
 		expect(one.slice(directory.length)).not.toMatch(/[/?#%@]/u);
 	});
+
+	it("keeps a long key's file name under the file system limit, and unique", () => {
+		// A real ngrok.com press-release path: its key encodes to more than 255 bytes.
+		const path = `/press-releases/${"check-out-the-pitch-deck-".repeat(8)}`;
+		const directory = "/assets/ebi/build/";
+		const one = segmentFile(`routes${path}@${path}a`, { directory });
+		const two = segmentFile(`routes${path}@${path}b`, { directory });
+
+		expect(one.slice(directory.length).length).toBeLessThanOrEqual(255);
+		expect(one).not.toBe(two);
+	});
 });
 
 describe("validateRoutes", () => {
