@@ -5,12 +5,12 @@ import type { ReactNode } from "react";
 import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
-import { injectRSCPayload } from "rsc-html-stream/server";
 
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
+import { injectFlight } from "./inject-flight.js";
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
 setErrorCatalog(errors);
@@ -111,7 +111,7 @@ export async function renderHtml(
 	if (allReady) {
 		await html.allReady;
 	}
-	return html.pipeThrough(injectRSCPayload(forBrowser, nonce == null ? {} : { nonce }));
+	return html.pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 
 /** An inline script with no attribute, or only an `id`, and its text. */
@@ -242,7 +242,7 @@ export async function prerenderHtml({
 		return prelude == null ? null : { prelude, postponed: result.postponed };
 	}
 	// A static page carries its own Flight data for hydration.
-	const withData = result.prelude.pipeThrough(injectRSCPayload(bytesStream(flight)));
+	const withData = result.prelude.pipeThrough(injectFlight(bytesStream(flight)));
 	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
 	return {
 		prelude: withNonce(await new Response(withData).text(), { placeholder, nonce: undefined }),
@@ -256,7 +256,7 @@ export async function resumeHtml(
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
 	const resumed = await resume(root(forHtml), postponed, { nonce, onError });
-	return resumed.pipeThrough(injectRSCPayload(forBrowser, nonce == null ? {} : { nonce }));
+	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 
 /** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */

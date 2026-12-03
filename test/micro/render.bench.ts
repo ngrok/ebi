@@ -6,8 +6,8 @@
 import { createElement } from "react";
 import type { ReactNode } from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
-import { injectRSCPayload } from "rsc-html-stream/server";
 
+import { injectFlight } from "../../src/server/inject-flight.ts";
 import type { MicroCase } from "./run.ts";
 
 const rows = Array.from({ length: 50 }, (_, index) => ({
@@ -85,13 +85,7 @@ export const cases: MicroCase[] = [
 	},
 	{
 		name: "inject Flight data into the HTML stream",
-		run: async () => {
-			// oxlint-disable-next-line typescript/no-unsafe-assignment -- rsc-html-stream types its stream as `ReadableStream<any>`; it carries bytes.
-			const out: ReadableStream<Uint8Array> = streamOf(html).pipeThrough(
-				injectRSCPayload(streamOf(flight)),
-			);
-			return drain(out);
-		},
-		budget: 15_000,
+		run: async () => drain(streamOf(html).pipeThrough(injectFlight(streamOf(flight)))),
+		budget: 600,
 	},
 ];
