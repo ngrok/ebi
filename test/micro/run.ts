@@ -9,7 +9,10 @@ import { readdirSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-/** One hot-path operation. `budget` is the most that it may cost, in units of the control. */
+/**
+ * One hot-path operation. `budget` is the most that it may cost, in units of the control. A `run`
+ * that returns a promise, such as a stream render, is measured to the promise's end.
+ */
 export type MicroCase = { name: string; run: () => unknown; budget: number };
 
 const { values } = parseArgs({ options: { check: { type: "boolean", default: false } } });
@@ -27,25 +30,46 @@ function control(): number {
 	return sum;
 }
 
+/** Runs `calls` calls. Why two loops: a sync case must not pay for an `await` on each call. */
+async function batch({
+	run,
+	calls,
+	isAsync,
+}: {
+	run: () => unknown;
+	calls: number;
+	isAsync: boolean;
+}): Promise<void> {
+	if (isAsync) {
+		for (let index = 0; index < calls; index++) {
+			// oxlint-disable-next-line no-await-in-loop -- each call ends before the next starts, as a request does.
+			sink = await run();
+		}
+		return;
+	}
+	for (let index = 0; index < calls; index++) {
+		sink = run();
+	}
+}
+
 /** The median of 7 batches, in nanoseconds per call. Each batch runs for at least 20 ms. */
-function measure(run: () => unknown): number {
+async function measure(run: () => unknown): Promise<number> {
+	const isAsync = run() instanceof Promise;
 	let calls = 1;
 	for (;;) {
 		const start = performance.now();
-		for (let index = 0; index < calls; index++) {
-			sink = run();
-		}
+		// oxlint-disable-next-line no-await-in-loop -- the batches must not overlap.
+		await batch({ run, calls, isAsync });
 		if (performance.now() - start >= 20) {
 			break;
 		}
 		calls *= 2;
 	}
 	const samples: number[] = [];
-	for (let batch = 0; batch < 7; batch++) {
+	for (let index = 0; index < 7; index++) {
 		const start = performance.now();
-		for (let index = 0; index < calls; index++) {
-			sink = run();
-		}
+		// oxlint-disable-next-line no-await-in-loop -- the batches must not overlap.
+		await batch({ run, calls, isAsync });
 		samples.push(((performance.now() - start) * 1e6) / calls);
 	}
 	// Why: a case reads `sink` here, so the engine cannot drop the work, and a case that returns an error fails.
@@ -62,12 +86,13 @@ const files = readdirSync(directory)
 	.toSorted();
 const rows: string[] = ["| case | ns/op | × control | budget |", "| --- | ---: | ---: | ---: |"];
 const over: string[] = [];
-const unit = measure(control);
+const unit = await measure(control);
 for (const file of files) {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- each bench file exports `cases`, by the convention of this directory.
 	const { cases } = (await import(path.join(directory, file))) as { cases: MicroCase[] };
 	for (const item of cases) {
-		const ns = measure(item.run);
+		// oxlint-disable-next-line no-await-in-loop -- one case at a time, so the cases share no CPU.
+		const ns = await measure(item.run);
 		const ratio = ns / unit;
 		rows.push(`| ${item.name} | ${ns.toFixed(1)} | ${ratio.toFixed(2)} | ${item.budget} |`);
 		if (ratio > item.budget) {
