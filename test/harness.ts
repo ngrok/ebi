@@ -135,7 +135,8 @@ export async function listen(name: string, port = 0): Promise<string> {
 	return `http://127.0.0.1:${address.port}`;
 }
 
-export type Served = { url: string; close: () => void };
+/** A fixture server: its URL, its process id, and a function that stops it. */
+export type Served = { url: string; pid: number; close: () => void };
 
 /** Starts the server entry that `@ngrok/app-server` built, on a free port, and resolves with its URL. */
 async function serveWithAppServer(name: string): Promise<Served> {
@@ -160,6 +161,7 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	});
 	return {
 		url,
+		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
 		},
@@ -193,6 +195,7 @@ async function serveWithNext(name: string): Promise<Served> {
 	});
 	return {
 		url,
+		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
 		},
@@ -226,6 +229,7 @@ export async function serveFixture(name: string): Promise<Served> {
 	});
 	return {
 		url,
+		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
 		},
