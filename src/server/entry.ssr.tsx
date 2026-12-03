@@ -74,6 +74,28 @@ export async function renderHtml(
 /** How long the HTML prerender waits for a partial page before it cuts off the open holes. */
 const HTML_CUTOFF_MS = 300;
 
+/**
+ * The script that React puts after a shell with open boundaries. It records when the shell painted,
+ * and React then holds each boundary until 300 ms after that paint.
+ *
+ * Why remove it from a PPR prelude: the prelude paints at once, and its holes are often the page's
+ * largest content, so the hold adds up to 300 ms to LCP. With no mark, React reveals the first holes
+ * on the next frame. React's reveal sets the mark again, so later holes still batch every 300 ms.
+ */
+const SHELL_PAINT_MARK =
+	/<script\b[^>]*>requestAnimationFrame\(function\(\)\{\$RT=performance\.now\(\)\}\);<\/script>/gu;
+
+/**
+ * Removes React's paint mark from a PPR prelude. Why the last match: React writes the mark after the
+ * shell, so an earlier match is the app's own markup, such as an inert script in a `<template>`.
+ */
+function withoutPaintMark(prelude: string): string {
+	const mark = [...prelude.matchAll(SHELL_PAINT_MARK)].at(-1);
+	return mark == null
+		? prelude
+		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
+}
+
 /** Build time. A partial Flight prelude gives an HTML prelude plus `postponed`; a full one gives a static page. */
 export async function prerenderHtml({
 	flight,
@@ -99,7 +121,8 @@ export async function prerenderHtml({
 	}
 	const result = await pending;
 	if (result.postponed != null) {
-		return { prelude: await new Response(result.prelude).text(), postponed: result.postponed };
+		const prelude = await new Response(result.prelude).text();
+		return { prelude: withoutPaintMark(prelude), postponed: result.postponed };
 	}
 	// A static page carries its own Flight data for hydration.
 	const withData = result.prelude.pipeThrough(injectRSCPayload(bytesStream(flight)));

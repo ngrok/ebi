@@ -186,6 +186,37 @@ describe("app", () => {
 		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
 	});
 
+	it("a partial prerender shows its hole without React's 300 ms reveal hold", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			new MutationObserver((_records, observer) => {
+				const list = document.querySelector("ul");
+				if (list == null) {
+					return;
+				}
+				// Why two times: the hole's HTML arrives in a hidden element, and React reveals it later.
+				// The test measures only React's part, so a slow server cannot fail it.
+				if (!Reflect.has(globalThis, "__arrivedAt")) {
+					Reflect.set(globalThis, "__arrivedAt", performance.now());
+				}
+				if (list.closest("[hidden]") == null) {
+					Reflect.set(globalThis, "__shownAt", performance.now());
+					observer.disconnect();
+				}
+			}).observe(document, { childList: true, subtree: true });
+		});
+		await page.goto(`${base("app")}/endpoints`, { waitUntil: "networkidle" });
+		const { shownAt, arrivedAt } = await page.evaluate(() => ({
+			shownAt: Reflect.get(globalThis, "__shownAt") as number,
+			arrivedAt: Reflect.get(globalThis, "__arrivedAt") as number,
+		}));
+
+		// React's hold keeps an arrived hole hidden until 300 ms after the shell's paint.
+		expect(shownAt - arrivedAt).toBeLessThan(150);
+
+		await page.close();
+	});
+
 	it("the first load makes no API request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 
