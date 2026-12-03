@@ -56,19 +56,29 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 	return [
 		{
 			name: "ebi",
-			config: (_config, { command }) => {
+			config: (userConfig, { command }) => {
 				// Why: the server builds bundle React, which picks its build from `NODE_ENV` when it runs. A
 				// server started with no `NODE_ENV` would send a development payload that the production
 				// client rejects. A build is for production, so the server builds say so.
 				const define =
 					command === "build" ? { "process.env.NODE_ENV": JSON.stringify("production") } : {};
+				// Why: the server build runs with no install, as on the Vercel function, and app-server copies
+				// only the external packages of the ssr build. So the rsc build bundles each package too,
+				// unless the app sets its own rule.
+				const rscResolve = userConfig.environments?.rsc?.resolve;
+				const bundleAll =
+					command === "build" && rscResolve?.noExternal == null && rscResolve?.external == null;
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
 					environments: {
 						client: { build: { outDir: `${outDir}/client` } },
 						// Why rsc inside ssr: app-server's entry is in the ssr build, and a host such as
 						// `vercel()` deploys the directory of that entry. It must hold the rsc build too.
-						rsc: { define, build: { outDir: `${outDir}/server/rsc` } },
+						rsc: {
+							define,
+							...(bundleAll && { resolve: { noExternal: true } }),
+							build: { outDir: `${outDir}/server/rsc` },
+						},
 						ssr: { define, build: { outDir: `${outDir}/server` } },
 					},
 				};

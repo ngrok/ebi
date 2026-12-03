@@ -1,3 +1,4 @@
+import { isbot } from "isbot";
 import type { ReactNode } from "react";
 
 import { redirect } from "../../../../dist/server/index.js";
@@ -14,6 +15,8 @@ export default function Contact({ actionData }: { actionData?: { error?: string 
 	return (
 		<>
 			<h1>Contact</h1>
+			{/* Why a package: the Vercel check runs the server build with no `node_modules` beside it, so a package that the rsc build leaves external fails there. */}
+			{isbot("Googlebot/2.1") ? <p id="crawlers">Crawlers welcome</p> : null}
 			<form method="post">
 				<input name="email" aria-label="Email" />
 				<button type="submit">Send</button>

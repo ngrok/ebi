@@ -1,15 +1,16 @@
 // Serves a fixture's `.vercel/output` as Vercel's edge does, close enough for the fixture checks:
 // the routes of `config.json` (Build Output API v3), the files of `static/` for the CDN, and the one
-// function for each other request. Each answer has `x-vercel-test: cdn` or `function`, so a check
+// function for each other request. Each answer has `x-vercel-test: cdn`, `function`, or `none`, so a check
 // can tell which one answered. It writes its URL as the first line of stdout.
 // Usage: node test/serve-vercel.ts <fixture>
 //
 // It covers the route fields that `@ngrok/app-server`'s `vercel()` writes: `src`, `dest`,
 // `methods`, `headers`, `continue`, and the `filesystem` and `hit` phases. It does not compress.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -22,14 +23,26 @@ type Route = {
 	headers?: Record<string, string>;
 	continue?: boolean;
 	handle?: string;
+	has?: unknown;
+	missing?: unknown;
 };
 type FunctionHandler = (incoming: IncomingMessage, outgoing: ServerResponse) => Promise<void>;
 
 const [name = "site-vercel"] = process.argv.slice(2);
-const output = join(fixturesDirectory, name, ".vercel", "output");
+// Why a copy outside the repo: Node would find a package that the deploy lacks in the repo's own
+// `node_modules`, and the function would pass here and fail on Vercel.
+const output = mkdtempSync(join(tmpdir(), "ebi-vercel-"));
+cpSync(join(fixturesDirectory, name, ".vercel", "output"), output, { recursive: true });
 const staticDirectory = join(output, "static");
 const functionDirectory = join(output, "functions", "index.func");
 const config = JSON.parse(readFileSync(join(output, "config.json"), "utf8")) as { routes: Route[] };
+// Why refuse: this copy does not evaluate header conditions, so it would pick the wrong target.
+const conditional = config.routes.find((entry) => entry.has != null || entry.missing != null);
+if (conditional != null) {
+	throw new Error(
+		`serve-vercel cannot evaluate \`has\` or \`missing\`: ${JSON.stringify(conditional)}`,
+	);
+}
 const vcConfig = JSON.parse(readFileSync(join(functionDirectory, ".vc-config.json"), "utf8")) as {
 	handler: string;
 };
@@ -104,6 +117,11 @@ function handleRequest(message: IncomingMessage, out: ServerResponse): void {
 				return;
 			}
 		} else if (answers(entry, pathname, method)) {
+			if (entry.dest === "/index") {
+				out.setHeader("x-vercel-test", "function");
+				void functionModule.default(message, out);
+				return;
+			}
 			const file = entry.dest == null ? undefined : staticFile(entry.dest);
 			if (file != null) {
 				sendStatic(out, file, entry.headers ?? {});
@@ -112,8 +130,9 @@ function handleRequest(message: IncomingMessage, out: ServerResponse): void {
 			break;
 		}
 	}
-	out.setHeader("x-vercel-test", "function");
-	void functionModule.default(message, out);
+	// Why a 404: Vercel calls the function only when a route sends the request to it.
+	out.writeHead(404, { "x-vercel-test": "none" });
+	out.end();
 }
 
 const server = createServer(handleRequest);

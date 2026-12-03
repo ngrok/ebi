@@ -587,12 +587,12 @@ describe("site on Vercel", () => {
 		await page.close();
 
 		expect(prefetched).toStrictEqual([
-			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{8}\/about~40~2Fabout\.rsc cdn$/u),
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about~40~2Fabout\.rsc cdn$/u),
 		]);
 		expect(during).toStrictEqual([]);
 		expect(answeredBy.toSorted()).toStrictEqual([
 			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing function",
-			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{8}\/pricing~40~2Fpricing\.rsc cdn$/u),
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
 		]);
 	});
 
@@ -602,21 +602,35 @@ describe("site on Vercel", () => {
 		});
 		const reader = response.body?.getReader();
 		const decoder = new TextDecoder();
-		const chunks: string[] = [];
+		let body = "";
+		let atShell: string | undefined;
 		for (let read = await reader?.read(); read != null && !read.done; read = await reader?.read()) {
-			chunks.push(decoder.decode(read.value, { stream: true }));
+			body += decoder.decode(read.value, { stream: true });
+			if (atShell == null && body.includes("Loading prices")) {
+				atShell = body;
+			}
 		}
 
 		expect(response.headers.get("x-vercel-test")).toBe("function");
 		expect(response.headers.get("x-ebi")).toBe("ppr");
-		expect(chunks.findIndex((chunk) => chunk.includes("Loading prices"))).toBeLessThan(
-			chunks.findIndex((chunk) => /Prices for (?:<!-- -->)?eu/u.test(chunk)),
-		);
+		// What the client held when the shell arrived: the fallback, and not yet the hole.
+		expect(atShell).toBeDefined();
+		expect(atShell).not.toMatch(/Prices for (?:<!-- -->)?eu/u);
+		expect(body).toMatch(/Prices for (?:<!-- -->)?eu/u);
+	});
+
+	it("the function renders a page that imports a package, with no node_modules beside it", async () => {
+		const response = await fetch(`${base("site-vercel")}/contact`);
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.status).toBe(200);
+		await expect(response.text()).resolves.toMatch(/Crawlers welcome/u);
 	});
 
 	it("the function runs a no-JS form action", async () => {
 		const response = await fetch(`${base("site-vercel")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site-vercel") },
 			body: new URLSearchParams({ email: "a@example.com" }),
 			redirect: "manual",
 		});

@@ -3,7 +3,7 @@
 // Usage: node test/vercel-deploy.ts <deploy URL>
 // It reads the segment directory from the local `.vercel/output`, so run it after the build that it
 // deployed. `VERCEL_AUTOMATION_BYPASS_SECRET` passes Vercel's deployment protection, if the project has it.
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { fixturesDirectory } from "./harness.ts";
@@ -15,9 +15,16 @@ if (base == null) {
 const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
 const headers: Record<string, string> =
 	bypass == null || bypass === "" ? {} : { "x-vercel-protection-bypass": bypass };
-const [buildId] = readdirSync(
-	join(fixturesDirectory, "site-vercel", ".vercel", "output", "static", "assets", "ebi"),
+const segments = join(
+	fixturesDirectory,
+	"site-vercel",
+	".vercel",
+	"output",
+	"static",
+	"assets",
+	"ebi",
 );
+const [buildId = ""] = readdirSync(segments);
 
 const failures: string[] = [];
 function check(name: string, actual: unknown, expected: unknown): void {
@@ -37,20 +44,42 @@ async function get(path: string, init: RequestInit = {}): Promise<Response> {
 	});
 }
 
-const page = await get("/about");
+// Why a request ID: app-server echoes it, and the CDN does not, so it tells the two apart.
+const probeId = crypto.randomUUID();
+const page = await get("/about", { headers: { "x-request-id": probeId } });
+check("static page from the CDN", page.headers.get("x-request-id") !== probeId, true);
 check("static page status", page.status, 200);
 check("static page cache", page.headers.get("cache-control"), "public, max-age=0, must-revalidate");
 check("static page body", (await page.text()).includes("<h1>About</h1>"), true);
 
-const segment = await get(`/assets/ebi/${buildId ?? ""}/about~40~2Fabout.rsc`);
+const segmentName = "about~40~2Fabout.rsc";
+const segment = await get(`/assets/ebi/${buildId}/${segmentName}`);
 check("segment status", segment.status, 200);
 check("segment cache", segment.headers.get("cache-control"), /immutable/u);
-await segment.arrayBuffer();
+check(
+	"segment bytes match the build",
+	Buffer.from(await segment.arrayBuffer()).equals(
+		readFileSync(join(segments, buildId, segmentName)),
+	),
+	true,
+);
 
-const ppr = await get("/pricing", { headers: { "x-region": "eu" } });
+const ppr = await get("/pricing", { headers: { "x-region": "eu", "x-request-id": probeId } });
 check("PPR status", ppr.status, 200);
+check("PPR from the function", ppr.headers.get("x-request-id"), probeId);
 check("PPR from the shell", ppr.headers.get("x-ebi"), "ppr");
-check("PPR hole", await ppr.text(), /Prices for (?:<!-- -->)?eu/u);
+const hole = /Prices for (?:<!-- -->)?eu/u;
+const decoder = new TextDecoder();
+let body = "";
+let atShell: string | undefined;
+for await (const chunk of ppr.body ?? []) {
+	body += decoder.decode(chunk, { stream: true });
+	if (atShell == null && body.includes("Loading prices")) {
+		atShell = body;
+	}
+}
+check("PPR shell streams before its hole", atShell != null && !hole.test(atShell), true);
+check("PPR hole", hole.test(body), true);
 
 const action = await get("/contact", {
 	method: "POST",
