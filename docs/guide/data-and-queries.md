@@ -6,7 +6,7 @@ ebi has two ways to load data. A server route uses a `loader` or an `async` serv
 
 ```tsx
 // app/usage.tsx
-export async function loader({ params, request, url }) {
+export async function loader({ params, search, request, url }) {
 	return { agent: request.headers.get("user-agent") ?? "unknown" };
 }
 
@@ -15,6 +15,7 @@ export default function Usage({ loaderData }) {
 }
 ```
 
+- The loader gets `params`, `search` (the output of the route's `search` schema), `request`, and `url`.
 - The loader runs on the server before the component. For a prerendered route, it runs at build time.
 - Throw or return `redirect("/login")` from `@ngrok/ebi/server` to redirect.
 - `useLoaderData()` from `@ngrok/ebi/client` reads the data in a client component below the route.

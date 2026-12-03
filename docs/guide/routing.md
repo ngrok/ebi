@@ -46,7 +46,59 @@ A link is a plain `<a href>`. The router enhances it from a document listener, s
 - Hover or focus on a link for 65 ms prefetches the next page's segments and its route queries. The click then renders from the cache, with no request.
 - `NavLink` from `@ngrok/ebi/client` adds `aria-current="page"` to the active link.
 - `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does.
-- `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
+- `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
+- `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
+
+## Typed links and search params
+
+Register the route table once. TypeScript then checks each link, param, and search param against it, with no code generation.
+
+```ts
+// app/routes.ts
+import { layout, route } from "@ngrok/ebi";
+import { z } from "zod";
+
+const routes = [
+	layout("root", { server: () => import("./root") }, [
+		route("endpoints", "/endpoints", {
+			client: () => import("./endpoints"),
+			search: z.object({ region: z.string().optional() }),
+		}),
+		route("endpoint", "/endpoints/:endpointId", { client: () => import("./endpoint") }),
+	]),
+] as const;
+export default routes;
+
+declare module "@ngrok/ebi" {
+	interface Register {
+		routes: typeof routes;
+	}
+}
+```
+
+Link with the path pattern, not a built string:
+
+```tsx
+import { href } from "@ngrok/ebi";
+import { Link, useParams, useSearch } from "@ngrok/ebi/client";
+
+<Link to="/endpoints/:endpointId" params={{ endpointId: "ep_1" }}>
+	Open
+</Link>;
+<Link to="/endpoints" search={{ region: "eu" }}>
+	EU endpoints
+</Link>;
+href("/endpoints/:endpointId", { params: { endpointId: "ep_1" } }); // "/endpoints/ep_1"
+
+const { endpointId } = useParams<"/endpoints/:endpointId">();
+const { region } = useSearch<"/endpoints">();
+```
+
+- A path that no page has, a missing or misspelled param, and a search param of the wrong type fail the type check. At run time, a missing param throws `EBI_HREF_PARAM_MISSING`.
+- `Link` renders a plain `<a>`, so a server component can render it.
+- `search` takes any [Standard Schema](https://standardschema.dev), such as zod, valibot, or arktype. `prefetch`, `loader`, and `useSearch` get its output. A URL that does not match the schema throws `EBI_SEARCH_INVALID`, so give each param a default or make it optional. A schema must validate at once (`EBI_SEARCH_ASYNC`).
+- A page with a `search` schema caches one payload for each query string. Other pages ignore the query, so a filter change does not reload them.
+- With no `Register`, `href` and `Link` take any string.
 
 ## Prerendering
 
