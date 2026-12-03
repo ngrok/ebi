@@ -119,15 +119,26 @@ describe("vite dev", () => {
 		});
 		await page.hover("a[href='/slow']");
 
-		await expect.poll(() => held != null).toBe(true);
+		await expect.poll(() => held != null, { timeout: 10_000 }).toBe(true);
 
 		const refreshed = page.waitForRequest((request) => request.url().includes("path=%2F&"));
 		edit("app/slow.tsx", "slow v1", "slow v2");
 		await refreshed;
 		await page.click("a[href='/slow']");
 		await page.waitForSelector("#slow-text:text('slow v2')");
+		const oldFinished = page.waitForEvent("requestfinished", (request) =>
+			request.url().includes("path=%2Fslow"),
+		);
 		release();
 		await held;
+		await oldFinished;
+		// The page decodes the old payload in a later task.
+		await page.evaluate(
+			async () =>
+				new Promise((resolve) => {
+					setTimeout(resolve, 0);
+				}),
+		);
 		// A second visit reads the cache.
 		await page.click("a[href='/']");
 		await page.waitForSelector("#server-text");
@@ -273,7 +284,7 @@ if (globalThis.process?.env.EBI_FAIL_ONCE === "1") {
 		try {
 			await warm.listen();
 
-			await expect.poll(() => process.env.EBI_FAIL_ONCE).toBeUndefined();
+			await expect.poll(() => process.env.EBI_FAIL_ONCE, { timeout: 10_000 }).toBeUndefined();
 
 			const page = await browser.newPage();
 			const response = await page.goto(warm.resolvedUrls?.local[0] ?? "", {

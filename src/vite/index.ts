@@ -85,7 +85,9 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						const environment = server.environments[name];
 						if (environment != null && isRunnableDevEnvironment(environment)) {
 							environment.runner.import(packageFile(entry)).catch(() => {
-								environment.runner.clearCache();
+								// Why not `clearCache()`: it also clears the HMR data of the module hot contexts that
+								// the runner keeps, so `import.meta.hot.data` of a module that loads again is undefined.
+								environment.runner.evaluatedModules.clear();
 							});
 						}
 					}
