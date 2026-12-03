@@ -108,11 +108,4 @@ Call `request()` only after `await dynamic()`. `isPrerendering()` is `true` whil
 
 ## An API next to the app
 
-`routes.ts` can export `api(request)`. The server calls it for each request under `/api/`, before it matches a page. Return `null` to let the request fall through.
-
-```ts
-export async function api(request: Request): Promise<Response | null> {
-	const body = await lookup(new URL(request.url).pathname);
-	return body === undefined ? null : Response.json(body);
-}
-```
+Serve an API from a resource route. See [Resource routes](./routing.md#resource-routes).

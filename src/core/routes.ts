@@ -48,12 +48,30 @@ export type ServerRouteModule = {
 
 export type MetaDescriptor = Record<string, unknown>;
 
+/** The arguments of a resource route's `loader` and `action`. */
+export type ResourceArgs<RouteParams = Params> = {
+	params: RouteParams;
+	request: Request;
+	url: URL;
+};
+
+/**
+ * The module of a resource route. `loader` answers GET and HEAD; `action` answers every other
+ * method. Each returns a `Response`, which goes to the client as is.
+ */
+export type ResourceModule<RouteParams = Params> = {
+	loader?: (args: ResourceArgs<RouteParams>) => Response | Promise<Response>;
+	action?: (args: ResourceArgs<RouteParams>) => Response | Promise<Response>;
+};
+
 export type ClientRouteModule = { default: unknown; ErrorBoundary?: unknown; handle?: unknown };
 
 export type RouteDef = {
 	id: string;
 	/** The absolute pattern of a page, such as `/endpoints/:id`. A layout has none. */
 	path?: string;
+	/** `"resource"` for a route that answers with a `Response` and renders nothing. See `resource()`. */
+	kind?: "resource";
 	/** A server route or layout. `true` in the ssr and client builds. */
 	server?: (() => Promise<ServerRouteModule>) | true;
 	/** A client route: the browser renders it, so a navigation to it needs no server payload. */
@@ -132,6 +150,32 @@ export function route<
 >(id: Id, path: Path, options: RouteOptions<Path, Schema>): PageRoute<Id, Path, Schema> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the generic options keep the page's types; `RouteDef` widens them at run time only.
 	return { id, path, ...options } as PageRoute<Id, Path, Schema>;
+}
+
+/** A resource route, with its id and path in its type, for typed links. */
+export type ResourceRoute<Id extends string, Path extends string> = RouteDef & {
+	readonly id: Id;
+	readonly path: Path;
+	readonly kind: "resource";
+	readonly search?: undefined;
+	readonly children?: undefined;
+};
+
+/**
+ * A resource route: a URL that answers with the `Response` of its module, such as a feed, a sitemap,
+ * a token endpoint, or an API proxy. It renders no layout and sends no payload. The router loads it
+ * as a document. With `prerender: true`, the build writes the GET body to the client build.
+ *
+ * @example
+ * resource("sitemap", "/sitemap.xml", { server: () => import("./sitemap.ts"), prerender: true });
+ */
+export function resource<const Id extends string, const Path extends string>(
+	id: Id,
+	path: Path,
+	options: { server: () => Promise<ResourceModule<PathParams<Path>>>; prerender?: boolean },
+): ResourceRoute<Id, Path> {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the module type keeps the typed params; `RouteDef` widens them at run time only.
+	return { id, path, kind: "resource", ...options } as unknown as ResourceRoute<Id, Path>;
 }
 
 export type Match = {

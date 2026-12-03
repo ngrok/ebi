@@ -112,6 +112,61 @@ describe("site", () => {
 		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
 	});
 
+	it("a prerendered resource is a file in the client build", async () => {
+		const response = await fetch(`${base("site")}/feed.xml`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		await expect(response.text()).resolves.toBe(
+			"<rss><channel><title>Fixture</title></channel></rss>",
+		);
+	});
+
+	it("a resource answers GET and HEAD from its loader, as is", async () => {
+		const url = `${base("site")}/echo/ada`;
+		const get = await fetch(url);
+		const head = await fetch(url, { method: "HEAD" });
+
+		expect([get.status, get.headers.get("x-echo")]).toStrictEqual([203, "loader"]);
+		await expect(get.json()).resolves.toStrictEqual({ name: "ada" });
+		expect([head.status, head.headers.get("x-echo")]).toStrictEqual([203, "loader"]);
+		await expect(head.text()).resolves.toBe("");
+	});
+
+	it("a resource answers each other method from its action, with the raw body", async () => {
+		const url = `${base("site")}/echo/ada`;
+		const post = await fetch(url, {
+			method: "POST",
+			body: JSON.stringify({ a: 1 }),
+			headers: { "content-type": "application/json" },
+		});
+		const put = await fetch(url, { method: "PUT", body: "raw" });
+		const thrown = await fetch(url, { method: "DELETE" });
+
+		await expect(post.json()).resolves.toStrictEqual({ method: "POST", body: '{"a":1}' });
+		await expect(put.json()).resolves.toStrictEqual({ method: "PUT", body: "raw" });
+		expect([thrown.status, thrown.headers.get("x-echo")]).toStrictEqual([409, "thrown"]);
+	});
+
+	it("a link to a resource loads a document, and a hover does not prefetch it", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => Reflect.set(globalThis, "ebiKept", true));
+		const during = await requestsDuring(requests, async () => {
+			await hover(page, "/echo/ada");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.click('a[href="/echo/ada"]');
+		await page.waitForURL("**/echo/ada");
+
+		expect(requests.some((path) => path.startsWith("/_ebi/rsc"))).toBe(false);
+		await expect(page.evaluate(() => Reflect.get(globalThis, "ebiKept") === true)).resolves.toBe(
+			false,
+		);
+
+		await page.close();
+	});
+
 	it("a partial prerender sends the shell, then fills the hole for the request", async () => {
 		const response = await fetch(`${base("site")}/pricing`, { headers: { "x-region": "eu" } });
 

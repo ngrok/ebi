@@ -7,6 +7,7 @@ import {
 	layout,
 	matchPath,
 	matchRoutes,
+	resource,
 	route,
 	segmentFile,
 	staticPaths,
@@ -227,6 +228,31 @@ describe("validateRoutes", () => {
 		expect(() => {
 			validateRoutes(bad);
 		}).toThrow(EbiError);
+	});
+
+	it("rejects a page and a resource at the same path, in either order", () => {
+		const feed = async () => ({});
+		for (const bad of [
+			[route("page", "/feed.xml", { server }), resource("feed", "/feed.xml", { server: feed })],
+			[
+				layout("root", { server }, [resource("feed", "/feed.xml", { server: feed })]),
+				route("page", "/feed.xml", { server }),
+			],
+		]) {
+			expect(() => {
+				validateRoutes(bad);
+			}).toThrow(expect.objectContaining({ code: "EBI_RESOURCE_PAGE_CONFLICT" }));
+		}
+	});
+
+	it("matches a resource as a leaf, and the first route in the table wins", () => {
+		const table = [
+			layout("root", { server }, [route("users", "/users/:id", { server })]),
+			resource("me", "/users/me", { server: async () => ({}) }),
+		];
+
+		expect(matchRoutes(table, "/users/me")?.at(-1)?.route.id).toBe("users");
+		expect(routeManifest(table).at(-1)).toMatchObject({ id: "me", kind: "resource", parent: null });
 	});
 
 	it("accepts a valid table", () => {

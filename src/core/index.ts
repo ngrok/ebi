@@ -34,6 +34,7 @@ export {
 	compileRoutes,
 	matchPath,
 	matchRoutes,
+	resource,
 	route,
 	staticPaths,
 } from "./routes.js";
@@ -51,6 +52,9 @@ export type {
 	PrefetchFn,
 	QueryOptionsLike,
 	QueryEntry,
+	ResourceArgs,
+	ResourceModule,
+	ResourceRoute,
 	RouteDef,
 	Segment,
 	ServerRouteModule,
