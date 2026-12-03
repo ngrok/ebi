@@ -105,8 +105,9 @@ describe("site", () => {
 			.map((file) => readFileSync(join(assets, file), "utf8"))
 			.join("\n");
 
-		// A string in query-core, which a minifier keeps.
-		expect(code).not.toContain("Missing queryFn");
+		// The stub in place of Query carries this code. Why not a string of query-core: with Query off, the
+		// build stops when a query-core module is in the bundle, so the stub is what this check must see.
+		expect(code).toContain("EBI_QUERY_OFF");
 	});
 
 	it("a static page comes from the client build", async () => {

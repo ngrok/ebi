@@ -4,11 +4,12 @@ import { pathToFileURL } from "node:url";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
-import { isRunnableDevEnvironment, loadEnv } from "vite";
-import type { Plugin } from "vite";
+import { isRunnableDevEnvironment, loadEnv, runnerImport } from "vite";
+import type { Plugin, ResolvedConfig } from "vite";
 
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { assertAllowedOrigins } from "../core/origin.js";
+import type { RouteDef } from "../core/routes.js";
 import type { build } from "../server/entry.rsc.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
@@ -18,10 +19,22 @@ setErrorCatalog(errors);
  * The file of one of the package's modules. Why the extension check: the tests run this file from
  * `src`, where the modules are `.tsx`, and an app runs it from `dist`, where they are `.js`.
  */
+/** The real path of a file, or the path itself when it does not exist. */
+function realPath(file: string): string {
+	try {
+		return fs.realpathSync(file);
+	} catch {
+		return path.resolve(file);
+	}
+}
+
 function packageFile(name: string): string {
 	const extension = import.meta.filename.endsWith(".ts") ? ".tsx" : ".js";
 	return path.join(import.meta.dirname, "..", `${name}${extension}`);
 }
+
+/** This package's `dist` (or `src` in the tests). */
+const ownDirectory = path.join(import.meta.dirname, "..");
 
 const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
@@ -29,8 +42,45 @@ const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
 const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
-/** A route that declares queries. Why a text check: it reads the file before any module loads. */
-const PREFETCH = /\bprefetch\b/u;
+/** A TanStack Query module in the bundle. */
+const QUERY_MODULE = /[\\/]@tanstack[\\/](?:react-query|query-core)[\\/]/u;
+
+/** Whether a route in the table, at any depth, declares `prefetch`. */
+function declaresPrefetch(table: readonly RouteDef[]): boolean {
+	return table.some((item) => item.prefetch != null || declaresPrefetch(item.children ?? []));
+}
+
+/**
+ * Whether the routes file declares a route `prefetch`. Why load it and not read its text: a route
+ * can take its options from another module, and a comment can name `prefetch`. Route modules do not
+ * load. When the file does not load, Query stays on, because that is always correct.
+ */
+async function routesDeclarePrefetch(file: string, config: ResolvedConfig): Promise<boolean> {
+	// Why: `runnerImport` sets `NODE_ENV`, and the build reads it after this.
+	const nodeEnv = process.env.NODE_ENV;
+	try {
+		const { module } = await runnerImport<{ default: RouteDef[] }>(file, {
+			configFile: false,
+			root: config.root,
+			logLevel: "silent",
+			resolve: { alias: config.resolve.alias },
+		});
+		return declaresPrefetch(module.default);
+	} catch {
+		return true;
+	} finally {
+		if (nodeEnv == null) {
+			delete process.env.NODE_ENV;
+		} else {
+			process.env.NODE_ENV = nodeEnv;
+		}
+	}
+}
+
+/** Whether a module id is app code, not a package or ebi itself. */
+function isAppModule(id: string): boolean {
+	return !id.startsWith("\0") && !id.includes("/node_modules/") && !id.startsWith(ownDirectory);
+}
 /** The window event that the routes module sends in development after the routes file changes. */
 const ROUTES_EVENT = "ebi:routes";
 
@@ -82,8 +132,22 @@ export function ebi({
 	// each environment must name the same directory.
 	// Why 16 hex digits: the directory is cached as immutable, so two builds must not share one.
 	const buildId = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
-	const queryOn = (): boolean => query ?? PREFETCH.test(fs.readFileSync(routesFile, "utf8"));
-	let withQuery = false;
+	let config: ResolvedConfig | undefined;
+	/** Whether Query is on. Throws when `query: false` meets a route `prefetch`, which needs Query. */
+	async function queryOn(): Promise<boolean> {
+		if (query === true || config == null) {
+			return true;
+		}
+		const prefetch = await routesDeclarePrefetch(routesFile, config);
+		if (query === false && prefetch) {
+			throw new EbiError({
+				code: "EBI_QUERY_OFF",
+				detail: "`query: false`, but a route declares `prefetch`",
+			});
+		}
+		return prefetch;
+	}
+	let withQuery = true;
 	return [
 		{
 			name: "ebi",
@@ -120,9 +184,9 @@ export function ebi({
 					},
 				};
 			},
-			configResolved(config) {
+			async configResolved(resolved) {
+				config = resolved;
 				routesFile = path.resolve(config.root, routes);
-				withQuery = queryOn();
 				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
 				// from `process.env`. Without the `.env` files, a static page drops what they configure.
 				// A value that the environment already sets wins.
@@ -142,6 +206,7 @@ export function ebi({
 					throw new EbiError({ code: "EBI_ASSETS_DIR", detail: JSON.stringify(assetsDir) });
 				}
 				segmentDirectory = `${assetsPath === "/" ? "/assets/" : assetsPath}ebi/${config.command === "build" ? buildId : "dev"}/`;
+				withQuery = await queryOn();
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
 			// takes about a second. The server loads it as soon as it listens, so the first page a person
@@ -149,12 +214,21 @@ export function ebi({
 			// a passing failure, such as a database that is not up yet, would fail each request.
 			configureServer(server) {
 				// Why a restart: the first route `prefetch`, or the removal of the last one, changes which
-				// module `virtual:ebi/query` is, and each environment has already loaded it.
-				server.watcher.on("change", (file) => {
-					if (path.resolve(file) === routesFile && queryOn() !== withQuery) {
-						void server.restart();
+				// module `virtual:ebi/query` is, and each environment has already loaded it. Why each event
+				// and the real path: an editor can save by a delete and a new file, and the routes file can
+				// be a link. Why a check at once: a save during the last restart has no event here.
+				const own = new Set([routesFile, realPath(routesFile)]);
+				async function check(): Promise<void> {
+					if ((await queryOn().catch(() => withQuery)) !== withQuery) {
+						await server.restart();
+					}
+				}
+				server.watcher.on("all", (_event, file) => {
+					if (own.has(path.resolve(file)) || own.has(realPath(file))) {
+						void check();
 					}
 				});
+				void check();
 				server.httpServer?.once("listening", () => {
 					for (const [name, entry] of serverEntries) {
 						const environment = server.environments[name];
@@ -263,16 +337,49 @@ export function ebi({
 		},
 		{
 			// Why `pre`: in dev, Vite resolves a pre-bundled dependency before a normal plugin sees it.
+			// Why only app imports in the two environments that run the router: a package can import Query
+			// for code that the app never runs, and the dependency scan reads files that never load.
 			name: "ebi:query-off",
 			enforce: "pre",
-			resolveId(id, importer) {
-				if (id === TANSTACK_QUERY && !withQuery && this.environment.name !== "rsc") {
-					throw new EbiError({
-						code: "EBI_QUERY_OFF",
-						detail: `imported by ${importer ?? "the app"}`,
-					});
+			resolveId(id, importer, options) {
+				if (
+					id === TANSTACK_QUERY &&
+					!withQuery &&
+					(this.environment.name === "client" || this.environment.name === "ssr") &&
+					this.environment.mode === "dev" &&
+					// Why `Reflect.get`: the dependency scan passes `scan: true`, which Vite does not type.
+					Reflect.get(options, "scan") !== true &&
+					importer != null &&
+					isAppModule(importer)
+				) {
+					throw new EbiError({ code: "EBI_QUERY_OFF", detail: `imported by ${importer}` });
 				}
 				return null;
+			},
+			// Why after the bundle: only code that the bundle keeps needs Query. A Query module in it,
+			// through a package too, has no provider, so the build stops with the app module that needs it.
+			generateBundle(_options, bundle) {
+				if (withQuery || (this.environment.name !== "client" && this.environment.name !== "ssr")) {
+					return;
+				}
+				const ids = Object.values(bundle).flatMap((item) =>
+					item.type === "chunk" ? item.moduleIds : [],
+				);
+				for (const id of ids.filter((item) => QUERY_MODULE.test(item))) {
+					const seen = new Set<string>();
+					const queue = [id];
+					for (let next = queue.shift(); next != null; next = queue.shift()) {
+						for (const importer of this.getModuleInfo(next)?.importers ?? []) {
+							if (isAppModule(importer)) {
+								throw new EbiError({ code: "EBI_QUERY_OFF", detail: `imported by ${importer}` });
+							}
+							if (!seen.has(importer)) {
+								seen.add(importer);
+								queue.push(importer);
+							}
+						}
+					}
+				}
 			},
 		},
 		...rsc({

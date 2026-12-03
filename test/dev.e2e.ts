@@ -81,18 +81,18 @@ async function overlay(page: Page): Promise<string> {
 }
 
 /**
- * Waits until the server restarts and answers. Why the new URL: the server listens on port 0, so a
- * restart picks another port.
+ * Waits until the server restarts and answers. Why the HTTP server and not the URL: a restart makes
+ * a new one, and it can listen on the same port again or on another one.
  */
 async function restarted(): Promise<void> {
-	const before = base;
+	const before = server.httpServer;
 
 	await expect
 		.poll(
 			async () => {
 				base = server.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
 				return (
-					base !== before &&
+					server.httpServer !== before &&
 					(await fetch(base).then(
 						(response) => response.ok,
 						() => false,
@@ -299,10 +299,15 @@ describe("vite dev", () => {
 			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
 		);
 
+		// Why options from another module: the plugin must see a `prefetch` that `routes.ts` does not spell.
+		writeFileSync(
+			join(root, "board-options.ts"),
+			"export const options = { prefetch: () => undefined };\n",
+		);
 		edit(
 			"routes.ts",
 			'{ client: () => import("./app/board.tsx") }',
-			'{ client: () => import("./app/board.tsx"), prefetch: () => undefined }',
+			'{ client: () => import("./app/board.tsx"), ...(await import("./board-options.ts")).options }',
 		);
 		await restarted();
 		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
