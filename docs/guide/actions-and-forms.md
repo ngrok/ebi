@@ -1,0 +1,55 @@
+# Actions and forms
+
+A server route handles a POST with its `action` export. The form works with no JavaScript. With JavaScript, the router submits it in place and renders only the page segment again.
+
+## A form with an action
+
+```tsx
+// app/contact.tsx
+import { redirect } from "@ngrok/ebi/server";
+
+export async function action({ formData }) {
+	const email = formData.get("email");
+	if (typeof email !== "string" || !email.includes("@")) {
+		return { error: "Enter an email address." };
+	}
+	await saveLead(email);
+	return redirect("/thanks", 303);
+}
+
+export default function Contact({ actionData }) {
+	return (
+		<form method="post">
+			<input name="email" aria-label="Email" />
+			<button type="submit">Send</button>
+			{actionData?.error == null ? null : <p role="alert">{actionData.error}</p>}
+		</form>
+	);
+}
+```
+
+- The form is a plain `<form method="post">`. It posts to the current URL, so the page's own `action` handles it.
+- The action gets `params`, `request`, `url`, and `formData`.
+- Return data to render the page again with `actionData`. Use this for validation errors.
+- Return or throw `redirect(to, 303)` to go to another page after a success.
+- The query string of the page stays on the POST, so tracking params such as `utm_source` reach the action.
+
+A POST to a route with no `action` fails with `EBI_ACTION_MISSING`.
+
+## Without and with JavaScript
+
+|                  | No JavaScript                  | JavaScript                          |
+| ---------------- | ------------------------------ | ----------------------------------- |
+| Submit           | A full POST and a new document | A `fetch` POST, no document load    |
+| Validation error | The page with `actionData`     | Only the page segment renders again |
+| Redirect         | A 303 to the new page          | A client navigation to the new page |
+
+`useNavigation()` returns the router's state, so a client component can show that a submit is in flight.
+
+## In a client component
+
+`useActionData()` from `@ngrok/ebi/client` reads the last result of the route's action in a client component below the route.
+
+## Client routes
+
+A client route has no `action`. Send mutations with your own code, such as a TanStack Query `useMutation`, and call `queryClient.invalidateQueries` after a success.

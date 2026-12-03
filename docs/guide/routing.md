@@ -1,0 +1,155 @@
+# Routing
+
+The route table in `app/routes.ts` is the one source of the app's URLs. The Vite plugin reads it at build and in development, and the CLI reads it for `ebi routes`.
+
+## Layouts and routes
+
+```ts
+import { layout, route } from "@ngrok/ebi";
+
+export default [
+	layout("root", { server: () => import("./root") }, [
+		layout("shell", { server: () => import("./shell") }, [
+			route("endpoints", "/endpoints", { client: () => import("./endpoints") }),
+			route("endpoint", "/endpoints/:endpointId", { client: () => import("./endpoint") }),
+			route("usage", "/usage", { server: () => import("./usage") }),
+		]),
+	]),
+];
+```
+
+- `layout(id, options, children)` wraps its children. A navigation between two children keeps the layout, its state, and its DOM.
+- `route(id, path, options)` is a page. `path` is absolute. `:name` is a param, and a trailing `*` matches the rest of the path into the `*` param.
+- Each `id` is unique. It is the cache key of the segment, so do not reuse one for a different page.
+- The first route that matches wins, in table order.
+
+## Server routes and client routes
+
+Each route has `server` or `client`, never both.
+
+|                           | Server route (`server: () => import(...)`) | Client route (`client: () => import(...)`) |
+| ------------------------- | ------------------------------------------ | ------------------------------------------ |
+| Renders                   | On the server, as React Server Components  | In the browser                             |
+| JavaScript in the browser | None for the route itself                  | The route's module                         |
+| Data                      | A `loader`, or `async` server components   | TanStack Query, declared with `prefetch`   |
+| Forms                     | An `action`, with or without JavaScript    | Your own mutation code                     |
+| Use it for                | Content, marketing pages, forms            | Dashboards and other interactive pages     |
+
+A layout is always a server route. A client component inside a server route is a module with `"use client"` at the top, as in any RSC app.
+
+A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
+
+## Links and navigation
+
+A link is a plain `<a href>`. The router enhances it from a document listener, so a server component renders links with no client code.
+
+- Hover or focus on a link for 65 ms prefetches the next page's segments and its route queries. The click then renders from the cache, with no request.
+- `NavLink` from `@ngrok/ebi/client` adds `aria-current="page"` to the active link.
+- `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does.
+- `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
+- `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
+
+## Typed links and search params
+
+Register the route table once. TypeScript then checks each link, param, and search param against it, with no code generation.
+
+```ts
+// app/routes.ts
+import { layout, route } from "@ngrok/ebi";
+import { z } from "zod";
+
+const routes = [
+	layout("root", { server: () => import("./root") }, [
+		route("endpoints", "/endpoints", {
+			client: () => import("./endpoints"),
+			search: z.object({ region: z.string().optional() }),
+		}),
+		route("endpoint", "/endpoints/:endpointId", { client: () => import("./endpoint") }),
+	]),
+] as const;
+export default routes;
+
+declare module "@ngrok/ebi" {
+	interface Register {
+		routes: typeof routes;
+	}
+}
+```
+
+Link with the path pattern, not a built string:
+
+```tsx
+import { href } from "@ngrok/ebi";
+import { Link, useParams, useSearch } from "@ngrok/ebi/client";
+
+<Link to="/endpoints/:endpointId" params={{ endpointId: "ep_1" }}>
+	Open
+</Link>;
+<Link to="/endpoints" search={{ region: "eu" }}>
+	EU endpoints
+</Link>;
+href("/endpoints/:endpointId", { params: { endpointId: "ep_1" } }); // "/endpoints/ep_1"
+
+const { endpointId } = useParams<"/endpoints/:endpointId">();
+const { region } = useSearch<"/endpoints">();
+```
+
+- A path that no page has, a missing or misspelled param, and a search param of the wrong type fail the type check. At run time, a missing param throws `EBI_HREF_PARAM_MISSING`.
+- `Link` renders a plain `<a>`, so a server component can render it.
+- `search` takes any [Standard Schema](https://standardschema.dev), such as zod, valibot, or arktype. `prefetch`, `loader`, and `useSearch` get its output. A URL that does not match the schema throws `EBI_SEARCH_INVALID`, so give each param a default or make it optional. A schema must validate at once (`EBI_SEARCH_ASYNC`).
+- A page with a `search` schema caches one payload for each query string. Other pages ignore the query, so a filter change does not reload them.
+- With no `Register`, `href` and `Link` take any string.
+
+## Errors and not-found pages
+
+A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when its loader or component throws, or when a child with no boundary of its own throws.
+
+```tsx
+// app/error-boundary.tsx
+"use client";
+import { isRouteErrorResponse, useRouteError } from "@ngrok/ebi/client";
+
+export function ErrorBoundary() {
+	const error = useRouteError();
+	return isRouteErrorResponse(error) ? (
+		<h1>
+			{error.status} {error.statusText}
+		</h1>
+	) : (
+		<h1>Something went wrong</h1>
+	);
+}
+```
+
+```tsx
+// app/endpoint.tsx, a server route
+import { notFound } from "@ngrok/ebi/server";
+export { ErrorBoundary } from "./error-boundary";
+
+export async function loader({ params }) {
+	return (await getEndpoint(params.endpointId)) ?? notFound();
+}
+```
+
+- `notFound()` sends a 404. A thrown `Response` sends its own status. A `search` schema that rejects the query sends a 400 with the issues in `error.data`. Each other error sends a 500, with the message hidden in production.
+- A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page.
+- The server renders the boundary and sends the status, so error pages work with no JavaScript.
+- A root layout's boundary renders in place of the layout, so it must render `<html>` too.
+- A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200.
+
+## Prerendering
+
+`prerender: true` renders the page at build time.
+
+- A page with no params and no dynamic hole becomes a static HTML file and a static segment file. A CDN serves both.
+- A page with params, or with a [dynamic hole](./data-and-queries.md#dynamic-holes), gets a partial prerender (PPR) shell. A request sends the shell at once and streams only the holes.
+
+A prerendered route with params cannot read its params in a `loader` (`EBI_PRERENDER_PARAMS_LOADER`), because one shell serves each URL. Read them in a dynamic hole or in a client route.
+
+## Inspect the table
+
+```sh
+ebi routes            # each route, with its kind and flags
+ebi routes --json     # the manifest, for scripts and agents
+ebi match /endpoints/ep_1   # the segments that render a URL
+```
