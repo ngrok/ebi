@@ -73,6 +73,13 @@ async function kept(page: Page): Promise<boolean> {
 	return page.evaluate(() => Reflect.get(globalThis, "ebiKept") === true);
 }
 
+/** The text of Vite's error overlay, once it opens. */
+async function overlay(page: Page): Promise<string> {
+	const body = page.locator("vite-error-overlay .message-body");
+	await body.waitFor();
+	return (await body.textContent()) ?? "";
+}
+
 async function text(page: Page, selector: string): Promise<string | null> {
 	return page.locator(selector).textContent();
 }
@@ -163,6 +170,41 @@ describe("vite dev", () => {
 		await expect(kept(page)).resolves.toBe(true);
 		await expect(text(page, "#layout-counter")).resolves.toBe("clicks 1");
 		expect(api).toStrictEqual(["/api/hits"]);
+
+		await page.close();
+	});
+
+	it("an EbiError shows its code and fix, and the page reloads after the fix", async () => {
+		const response = await fetch(`${base}/no-default`);
+
+		expect(response.status).toBe(500);
+		await expect(response.text()).resolves.toMatch(
+			/EBI_NOT_A_COMPONENT[^]*Fix: [^]*ebi explain EBI_NOT_A_COMPONENT/u,
+		);
+
+		const page = await browser.newPage();
+		await page.goto(`${base}/no-default`, { waitUntil: "networkidle" });
+
+		await expect(overlay(page)).resolves.toMatch(
+			/EBI_NOT_A_COMPONENT[^]*Fix: Export the page component/u,
+		);
+
+		edit("app/no-default.tsx", "export function Page", "export default function Page");
+		await page.waitForSelector("#has-default");
+
+		await page.close();
+	});
+
+	it("a loader error opens the overlay, and the fix renders in place", async () => {
+		const { page } = await openPage("/broken");
+
+		await expect(overlay(page)).resolves.toContain("the loader is broken");
+
+		edit("app/broken.tsx", 'throw new Error("the loader is broken");', 'return "ok";');
+		await page.waitForSelector("#fixed");
+
+		await expect(kept(page)).resolves.toBe(true);
+		await expect(page.locator("vite-error-overlay").count()).resolves.toBe(0);
 
 		await page.close();
 	});

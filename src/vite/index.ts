@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
-import { loadEnv } from "vite";
+import { isRunnableDevEnvironment, loadEnv } from "vite";
 import type { Plugin } from "vite";
 
 import type { build } from "../server/entry.rsc.js";
@@ -32,6 +32,12 @@ const ROUTES_EVENT = "ebi:routes";
  */
 const CLIENT_IMPORT = /client:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
 const SERVER_IMPORT = /server:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
+
+/** The server environments and their entries, which the dev server loads before the first request. */
+const serverEntries = [
+	["rsc", "server/entry.rsc"],
+	["ssr", "server/entry.ssr"],
+] as const;
 
 /**
  * The ebi Vite plugin: plugin-rsc with ebi's entries, the route table as a virtual module, and the
@@ -68,6 +74,19 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				for (const [name, value] of Object.entries(loadEnv(config.mode, config.envDir, ""))) {
 					process.env[name] ??= value;
 				}
+			},
+			// Why: the first request loads React's server code in the rsc and ssr environments, which
+			// takes about a second. The server loads it as soon as it listens, so the first page a person
+			// opens is fast. An error here shows again on the request, so the warm-up ignores it.
+			configureServer(server) {
+				server.httpServer?.once("listening", () => {
+					for (const [name, entry] of serverEntries) {
+						const environment = server.environments[name];
+						if (environment != null && isRunnableDevEnvironment(environment)) {
+							environment.runner.import(packageFile(entry)).catch(() => null);
+						}
+					}
+				});
 			},
 			// Why: plugin-rsc reads each `"use client"` directive before the bundler does, so the bundler's
 			// warning that it may drop the directive does not apply.
@@ -162,8 +181,8 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 		...rsc({
 			entries: {
 				client: packageFile("client/entry.browser"),
-				rsc: packageFile("server/entry.rsc"),
-				ssr: packageFile("server/entry.ssr"),
+				rsc: packageFile(serverEntries[0][1]),
+				ssr: packageFile(serverEntries[1][1]),
 			},
 		}),
 		// Why: React Fast Refresh. An edit to a client component keeps its state instead of reloading the page.
