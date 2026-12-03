@@ -125,6 +125,7 @@ describe("site", () => {
 	it("a form works with no JavaScript", async () => {
 		const invalid = await fetch(`${base("site")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site") },
 			body: new URLSearchParams({ email: "nobody" }),
 		});
 
@@ -133,6 +134,7 @@ describe("site", () => {
 
 		const valid = await fetch(`${base("site")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site") },
 			body: new URLSearchParams({ email: "a@example.com" }),
 			redirect: "manual",
 		});
@@ -582,9 +584,25 @@ describe("site on app-server", () => {
 		await expect(response.text()).resolves.toMatch(/Prices for (?:<!-- -->)?eu/u);
 	});
 
+	it("refuses an action from another site or with no origin, before it runs", async () => {
+		for (const headers of [{ origin: "https://evil.example" }, { origin: "null" }, {}]) {
+			const response = await fetch(`${base("site-app-server")}/contact`, {
+				method: "POST",
+				headers,
+				body: new URLSearchParams({ email: "a@example.com" }),
+				redirect: "manual",
+			});
+
+			expect(response.status).toBe(403);
+			expect(response.headers.get("location")).toBeNull();
+			await expect(response.text()).resolves.toMatch(/^EBI_ACTION_ORIGIN/u);
+		}
+	});
+
 	it("runs a no-JS form action", async () => {
 		const valid = await fetch(`${base("site-app-server")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site-app-server") },
 			body: new URLSearchParams({ email: "a@example.com" }),
 			redirect: "manual",
 		});

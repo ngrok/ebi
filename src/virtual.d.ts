@@ -6,6 +6,8 @@ declare module "virtual:ebi/routes" {
 	export const api: ((request: Request) => Promise<Response | null>) | undefined;
 	/** The URL directory of this build's segment files, such as `/assets/ebi/1a2b3c4d/`. */
 	export const segmentDirectory: string;
+	/** The `Origin` hosts besides the request's own that may run an action. */
+	export const allowedActionOrigins: readonly string[];
 }
 
 declare module "virtual:ebi/ppr-manifest" {
