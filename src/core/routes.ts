@@ -506,6 +506,33 @@ export function* walkRoutes(routes: readonly RouteDef[]): Generator<RouteDef> {
 	}
 }
 
+/**
+ * A regular expression source that matches the pathname of each resource route, or `""` when the app
+ * has none. Why: the browser runtime of a page with no React has no route table, and a link to a
+ * resource must load as a document, with no prefetch.
+ *
+ * @example
+ * resourcePattern([resource("feed", "/feed.xml", options)]); // => "^(?:/feed\\.xml)/?$"
+ */
+export function resourcePattern(routes: readonly RouteDef[]): string {
+	const sources: string[] = [];
+	for (const candidate of walkRoutes(routes)) {
+		if (candidate.kind === "resource" && candidate.path != null) {
+			const parts = candidate.path.split("/").filter(Boolean);
+			const source = parts.map((part, index) => {
+				if (part === "*" && index === parts.length - 1) {
+					return "(?:/.*)?";
+				}
+				return part.startsWith(":")
+					? "/[^/]+"
+					: `/${part.replaceAll(/[$()*+.?[\\\]^{|}]/gu, String.raw`\$&`)}`;
+			});
+			sources.push(source.join("") || "/");
+		}
+	}
+	return sources.length === 0 ? "" : `^(?:${sources.join("|")})/?$`;
+}
+
 /** Each pathname to prerender: the pages with `prerender` and no params. */
 export function staticPaths(routes: readonly RouteDef[]): string[] {
 	const paths: string[] = [];

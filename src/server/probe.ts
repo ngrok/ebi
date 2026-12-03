@@ -7,9 +7,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * - `0` never: the page has no event handler and no effect.
  * - `1` on wake: only framework effects run, such as TanStack Query's refetch on focus. React boots
  *   on the same events that would make them do work.
- * - `2` at load: an event handler, a callback ref, a function `action`, or an app effect.
+ * - `2` at idle: a component reads an external store with `useSyncExternalStore`. Why boot: the
+ *   browser's snapshot can differ from the server's, such as a theme in `localStorage` against a
+ *   cookie. Why not at load: the server's text is right until then for most visitors.
+ * - `3` at load: an event handler, a callback ref, a function `action`, or an app effect.
  */
-export type BootMode = 0 | 1 | 2;
+export type BootMode = 0 | 1 | 2 | 3;
 
 const store = new AsyncLocalStorage<{ mode: BootMode }>();
 
@@ -35,12 +38,12 @@ export function probeProps(props: Record<string, unknown> | null | undefined): v
 		return;
 	}
 	const state = store.getStore();
-	if (state == null || state.mode === 2) {
+	if (state == null || state.mode === 3) {
 		return;
 	}
 	for (const name in props) {
 		if (typeof props[name] === "function") {
-			state.mode = 2;
+			state.mode = 3;
 			return;
 		}
 	}

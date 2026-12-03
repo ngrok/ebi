@@ -6,6 +6,7 @@ A page loads React only when it needs it. Each page now loads a runtime of about
 
 - A page with an event handler, a callback ref, a function `action`, or an app effect boots React at load, as before. Its head keeps the module preloads.
 - A page whose only effects are TanStack Query's boots React when the tab gets focus, becomes visible, or comes back online.
+- A page that reads an external store with `useSyncExternalStore`, such as a stored theme, boots React when the browser is idle after load. Then the store's value replaces the server's.
 - Each other page never loads React.
 
-Until React boots, the runtime navigates by swapping in the server's HTML for the target page. A hover prefetches that page, and the click uses it with no request. Back and forward show the kept page with no request. A navigation that the runtime makes sends one document request with the `x-ebi: document` header, in place of the segment requests. In `vite dev`, each page boots React, so HMR keeps client state.
+Until React boots, the runtime navigates by swapping in the server's HTML for the target page. A hover prefetches that page, and the click uses it with no request. Back and forward show the kept page with no request. A swap puts the new page's attributes on `<html>`, such as a theme class, and runs its inline head scripts again with the live CSP nonce. A page whose head script the live CSP does not allow loads as a document. A link to a resource route always loads as a document, and a hover does not prefetch it. A navigation that the runtime makes sends one document request with the `x-ebi: document` header, in place of the segment requests. In `vite dev`, each page boots React, so HMR keeps client state.

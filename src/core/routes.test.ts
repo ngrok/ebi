@@ -8,6 +8,7 @@ import {
 	matchPath,
 	matchRoutes,
 	resource,
+	resourcePattern,
 	route,
 	segmentFile,
 	staticPaths,
@@ -205,6 +206,48 @@ describe("segmentFile", () => {
 
 		expect(one.slice(directory.length).length).toBeLessThanOrEqual(255);
 		expect(one).not.toBe(two);
+	});
+});
+
+describe("resourcePattern", () => {
+	const feed = async () => ({});
+
+	it("matches each resource path, as matchPath does, and no page", () => {
+		const pattern = new RegExp(
+			resourcePattern([
+				layout("root", { server }, [
+					route("home", "/", { server }),
+					route("echo-page", "/echo", { server }),
+					resource("feed", "/feed.xml", { server: feed }),
+					resource("echo", "/echo/:name", { server: feed }),
+					resource("files", "/files/*", { server: feed }),
+				]),
+			]),
+			"u",
+		);
+		const paths = [
+			"/feed.xml",
+			"/feedxxml",
+			"/echo/ada",
+			"/echo/ada/",
+			"/echo",
+			"/echo/a/b",
+			"/files",
+			"/files/a/b",
+			"/",
+		];
+
+		expect(paths.filter((path) => pattern.test(path))).toStrictEqual([
+			"/feed.xml",
+			"/echo/ada",
+			"/echo/ada/",
+			"/files",
+			"/files/a/b",
+		]);
+	});
+
+	it("is empty for a table with no resource", () => {
+		expect(resourcePattern([route("home", "/", { server })])).toBe("");
 	});
 });
 

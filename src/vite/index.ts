@@ -176,7 +176,13 @@ async function probeModule(name: string, real: string): Promise<string> {
 		const exports: Record<string, unknown> = await import(
 			pathToFileURL(real.split("?")[0] ?? real).href
 		);
-		const wrapped = new Set(["useEffect", "useLayoutEffect", "createElement", "default"]);
+		const wrapped = new Set([
+			"useEffect",
+			"useLayoutEffect",
+			"useSyncExternalStore",
+			"createElement",
+			"default",
+		]);
 		const names = Object.keys(exports).filter(
 			(exported) => !wrapped.has(exported) && /^[A-Za-z_$][\w$]*$/u.test(exported),
 		);
@@ -186,10 +192,11 @@ async function probeModule(name: string, real: string): Promise<string> {
 			"const R = N.default ?? N;",
 			`import { markBoot, probeProps } from ${probe};`,
 			...names.map((exported) => `export const ${exported} = R.${exported};`),
-			"export function useEffect(effect, deps) { markBoot(2); return R.useEffect(effect, deps); }",
-			"export function useLayoutEffect(effect, deps) { markBoot(2); return R.useLayoutEffect(effect, deps); }",
+			"export function useEffect(effect, deps) { markBoot(3); return R.useEffect(effect, deps); }",
+			"export function useLayoutEffect(effect, deps) { markBoot(3); return R.useLayoutEffect(effect, deps); }",
+			"export function useSyncExternalStore(subscribe, client, server) { markBoot(2); return R.useSyncExternalStore(subscribe, client, server); }",
 			`export function createElement(type, props, ...children) { if (typeof type === "string") probeProps(props); return R.createElement(type, props, ...children); }`,
-			"export default { ...R, useEffect, useLayoutEffect, createElement };",
+			"export default { ...R, useEffect, useLayoutEffect, useSyncExternalStore, createElement };",
 		].join("\n");
 	}
 	if (name === "react/jsx-dev-runtime") {

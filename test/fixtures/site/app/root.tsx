@@ -10,13 +10,19 @@ export default function Root(): ReactNode {
 			<head>
 				<meta charSet="utf-8" />
 				<title>ebi site fixture</title>
-				{/* Why: it stands in for mantle's theme script, which takes `nonce()` in a root layout. */}
-				<script nonce={nonce()}>{"document.documentElement.dataset.theme = 'light';"}</script>
+				{/* Why: it stands in for mantle's theme script, which takes `nonce()` in a root layout. It
+				 clears the forced theme, as mantle's script must on each run. */}
+				<script nonce={nonce()}>
+					{
+						"document.documentElement.dataset.theme = 'light'; document.documentElement.forcedTheme = null;"
+					}
+				</script>
 			</head>
 			<body>
 				<nav>
 					<a href="/">Home</a> <a href="/about">About</a> <a href="/pricing">Pricing</a>{" "}
-					<a href="/contact">Contact</a> <NavSheet />
+					<a href="/contact">Contact</a> <a href="/dark">Dark</a> <a href="/dark/live">Dark live</a>{" "}
+					<NavSheet />
 				</nav>
 				<main>
 					<Outlet />

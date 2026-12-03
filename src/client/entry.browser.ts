@@ -56,8 +56,16 @@ function onWake(): void {
 
 function start(): void {
 	const mode = bootMode();
-	if (mode === 2) {
+	if (mode === 3) {
 		boot();
+	} else if (mode === 2) {
+		// Why idle: a store's text from the server is right for most visitors, so the boot waits for
+		// the page to settle. Why the fallback: Safari has no `requestIdleCallback`.
+		if (typeof requestIdleCallback === "function") {
+			requestIdleCallback(boot);
+		} else {
+			setTimeout(boot, 1);
+		}
 	}
 }
 
@@ -69,15 +77,22 @@ function linkOf(event: Event): HTMLAnchorElement | null {
 		anchor.target !== "" ||
 		anchor.hasAttribute("download") ||
 		anchor.dataset.reload != null ||
-		new URL(anchor.href).origin !== location.origin
+		new URL(anchor.href).origin !== location.origin ||
+		isResource(new URL(anchor.href).pathname)
 	) {
 		return null;
 	}
 	return anchor;
 }
 
-/** A page from the server: its document, and its URL after redirects. */
-type Page = { document: Document; url: string };
+/** Whether a pathname is a resource route's, which answers the browser itself. The server writes the pattern. */
+function isResource(pathname: string): boolean {
+	const pattern = document.querySelector<HTMLMetaElement>('meta[name="ebi-resources"]')?.content;
+	return pattern != null && new RegExp(pattern, "u").test(pathname);
+}
+
+/** A page from the server: its document, its URL after redirects, and its CSP header. */
+type Page = { document: Document; url: string; csp: string | null };
 
 // oxlint-disable-next-line typescript/promise-function-async -- the handoff keeps this exact promise.
 function fetchPage(href: string): Promise<Page | null> {
@@ -89,21 +104,94 @@ function fetchPage(href: string): Promise<Page | null> {
 				? {
 						document: new DOMParser().parseFromString(await response.text(), "text/html"),
 						url: response.url + new URL(href).hash,
+						csp: response.headers.get("content-security-policy"),
 					}
 				: null,
 		() => null,
 	);
 }
 
-/** Makes each script of the new body run when it goes in, in order, as a document load runs them. */
-function runScripts(root: Element): void {
-	for (const old of root.querySelectorAll("script")) {
-		const script = document.createElement("script");
-		for (const { name, value } of old.attributes) {
-			script.setAttribute(name, value);
+/**
+ * The nonce of this document's CSP, or `""` for a page with no nonce. Why this document's: a script
+ * from another response carries that response's nonce, which this document's CSP blocks. Why read
+ * the property: the browser hides the `nonce` attribute after the parse.
+ */
+function liveNonce(): string {
+	return document.querySelector<HTMLScriptElement>("script[nonce]")?.nonce ?? "";
+}
+
+/**
+ * The text of each inline script of the first document. Why: the live CSP is that document's, so a
+ * page with no nonce allows only the scripts whose hashes it lists, which are the scripts it ran.
+ */
+const firstScripts = new Set(
+	[...document.querySelectorAll("script:not([src])")].map((script) => script.textContent),
+);
+
+async function sha256(text: string): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+	return btoa(String.fromCodePoint(...new Uint8Array(digest)));
+}
+
+/**
+ * Decides, before a swap, which scripts of the new page run. A script runs when its own server
+ * trusted it (a nonce, a hash in its CSP, or no CSP) and the live CSP allows it. `null` when a
+ * needed script cannot run: a head script, which sets state such as the theme, or any script of a
+ * page that boots React. Then the page loads as a document, so it is never wrong.
+ */
+async function scriptPlan(page: Page): Promise<HTMLScriptElement[] | null> {
+	const nonce = liveNonce();
+	const needsBody = Number(
+		page.document.querySelector<HTMLMetaElement>('meta[name="ebi-boot"]')?.content ?? 0,
+	);
+	const run: HTMLScriptElement[] = [];
+	for (const script of page.document.querySelectorAll("script")) {
+		const text = script.textContent;
+		// oxlint-disable-next-line no-await-in-loop -- a page has few scripts, and the order is the page's.
+		const trusted =
+			page.csp == null ||
+			script.hasAttribute("nonce") ||
+			(script.src === "" && page.csp.includes(`'sha256-${await sha256(text)}'`));
+		// Why skip an untrusted script: its own CSP blocks it on a document load too.
+		if (trusted && (page.csp == null || nonce !== "" || firstScripts.has(text))) {
+			run.push(script);
+		} else if (trusted && (page.document.head.contains(script) || needsBody > 0)) {
+			return null;
 		}
-		script.textContent = old.textContent;
-		old.replaceWith(script);
+	}
+	return run;
+}
+
+/** A copy of a script that runs when it goes in, in order, as a document load runs it. */
+function freshScript(old: HTMLScriptElement, nonce: string): HTMLScriptElement {
+	const script = document.createElement("script");
+	for (const name of old.getAttributeNames()) {
+		if (name !== "nonce") {
+			script.setAttribute(name, old.getAttribute(name) ?? "");
+		}
+	}
+	// Why the live nonce: the new page's nonce belongs to another response, which this CSP blocks.
+	if (nonce !== "") {
+		script.nonce = nonce;
+	}
+	script.textContent = old.textContent;
+	return script;
+}
+
+/**
+ * Puts a page's attributes on the live `<html>`, such as a theme class, `data-*`, `lang`, and `dir`.
+ * Why: the server renders a cookie or forced theme there, and a swap keeps the live element.
+ */
+function setRoot(attributes: RootAttributes): void {
+	const root = document.documentElement;
+	const names = new Set(attributes.map(([name]) => name));
+	for (const name of root.getAttributeNames()) {
+		if (!names.has(name)) {
+			root.removeAttribute(name);
+		}
+	}
+	for (const [name, value] of attributes) {
+		root.setAttribute(name, value);
 	}
 }
 
@@ -112,7 +200,10 @@ function runScripts(root: Element): void {
  * form state, and make no request. Why not a cache: each page has one owner, its history entry, and
  * the browser drops entries the same way. The size cap bounds a long session.
  */
-const left = new Map<number, { head: Node[]; body: Node[]; offset: number }>();
+const left = new Map<
+	number,
+	{ head: Node[]; body: Node[]; offset: number; root: RootAttributes }
+>();
 const LEFT_MAX = 20;
 let entry = 0;
 
@@ -128,6 +219,7 @@ function leave(): void {
 		head: [...document.head.childNodes],
 		body: [...document.body.childNodes],
 		offset: scrollY,
+		root: rootAttributes(document.documentElement),
 	});
 	for (const key of left.keys()) {
 		if (left.size <= LEFT_MAX) {
@@ -137,13 +229,24 @@ function leave(): void {
 	}
 }
 
+/** The attributes of `<html>`, as name and value. */
+type RootAttributes = [string, string][];
+
+function rootAttributes(root: Element): RootAttributes {
+	return root.getAttributeNames().map((name) => [name, root.getAttribute(name) ?? ""]);
+}
+
 /** Shows a page: its head and body nodes, then its scroll position or its hash target. */
 function show({
+	scripts,
+	nonce,
 	head,
 	body,
 	url,
 	offset,
 }: {
+	scripts: HTMLScriptElement[];
+	nonce: string;
 	head: Node[];
 	body: Node[];
 	url: string;
@@ -163,6 +266,11 @@ function show({
 	);
 	// Why the children: listeners and observers on the body element stay, as in a React commit.
 	document.body.replaceChildren(...body);
+	// Why copies, and only now: a script that went into another document is marked as started and
+	// never runs again. A copy put in this document runs at once, in page order, before a paint.
+	for (const script of scripts) {
+		script.replaceWith(freshScript(script, nonce));
+	}
 	const { hash } = new URL(url);
 	const anchor =
 		hash === ""
@@ -182,7 +290,8 @@ async function go(href: string): Promise<void> {
 	navigating = true;
 	const page = await pending;
 	navigating = false;
-	if (page == null || booting != null) {
+	const scripts = page == null ? null : await scriptPlan(page);
+	if (page == null || scripts == null || booting != null) {
 		location.assign(href);
 		return;
 	}
@@ -195,8 +304,12 @@ async function go(href: string): Promise<void> {
 	for (const { name, value } of page.document.body.attributes) {
 		document.body.setAttribute(name, value);
 	}
-	runScripts(page.document.body);
+	setRoot(rootAttributes(page.document.documentElement));
 	show({
+		// Why the head too: an inline head script, such as mantle's theme script, sets state on
+		// `<html>` that the new page needs. Each script must set or clear its state on each run.
+		scripts,
+		nonce: liveNonce(),
 		head: [...page.document.head.childNodes],
 		body: [...page.document.body.childNodes],
 		url: page.url,
@@ -216,7 +329,13 @@ async function pop(): Promise<void> {
 	leave();
 	left.delete(target);
 	entry = target;
-	show({ ...kept, url: location.href });
+	setRoot(kept.root);
+	// Why again: the page's head scripts set state on `<html>`, such as the forced theme, that the
+	// page left behind changed. They ran in this document before, so the live CSP allows them.
+	const scripts = kept.head.filter(
+		(node): node is HTMLScriptElement => node instanceof HTMLScriptElement && node.src === "",
+	);
+	show({ ...kept, scripts, nonce: liveNonce(), url: location.href });
 }
 
 let intent: ReturnType<typeof setTimeout> | undefined;
@@ -275,7 +394,7 @@ history.scrollRestoration = "manual";
 history.replaceState({ ...history.state, ebi: entry }, "");
 
 // Why at once when the head says so: the page hydrates while it streams, as with no runtime.
-if (document.readyState === "loading" && bootMode() < 2) {
+if (document.readyState === "loading" && bootMode() < 3) {
 	document.addEventListener("DOMContentLoaded", start, { once: true });
 } else {
 	start();

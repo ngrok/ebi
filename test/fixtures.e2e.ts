@@ -61,8 +61,17 @@ function base(name: Fixture): string {
 }
 
 /** A fresh page and a list of the paths that it requests from the fixture's origin. */
-async function openPage(name: Fixture, path: string): Promise<{ page: Page; requests: string[] }> {
+async function openPage(
+	name: Fixture,
+	path: string,
+	storage: Record<string, string> = {},
+): Promise<{ page: Page; requests: string[] }> {
 	const page = await browser.newPage();
+	await page.addInitScript((items) => {
+		for (const [key, value] of Object.entries(items)) {
+			localStorage.setItem(key, value);
+		}
+	}, storage);
 	const requests: string[] = [];
 	page.on("request", (request) => {
 		const url = new URL(request.url());
@@ -72,6 +81,16 @@ async function openPage(name: Fixture, path: string): Promise<{ page: Page; requ
 	});
 	await page.goto(base(name) + path, { waitUntil: "networkidle" });
 	return { page, requests };
+}
+
+/**
+ * Opens `/store`, which boots React at idle, and waits for the boot. Why: a page with no reason to
+ * boot swaps HTML, so a test of the React router must start on a page that boots.
+ */
+async function openBooted(name: Fixture): Promise<{ page: Page; requests: string[] }> {
+	const opened = await openPage(name, "/store", { theme: "dark" });
+	await opened.page.waitForSelector("#stored-theme:text-is('dark')");
+	return opened;
 }
 
 /** Hovers a link as a person does, and waits until its prefetch settles. */
@@ -228,7 +247,7 @@ describe("site", () => {
 	});
 
 	it("a component that compares the location during render sees one change for each navigation", async () => {
-		const { page } = await openPage("site", "/");
+		const { page } = await openBooted("site");
 		const errors: string[] = [];
 		page.on("pageerror", (error) => errors.push(error.message));
 		await page.click('a[href="/about"]');
@@ -238,6 +257,24 @@ describe("site", () => {
 
 		await expect(page.textContent("#navigations")).resolves.toBe("2");
 		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a page that reads an external store boots React at idle and shows the stored value", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			localStorage.setItem("theme", "dark");
+		});
+		await page.goto(`${base("site")}/store`, { waitUntil: "networkidle" });
+		const modes = await page.$$eval('meta[name="ebi-boot"]', (metas) =>
+			metas.map((meta) => meta.getAttribute("content")),
+		);
+
+		expect(Math.max(...modes.map(Number))).toBe(2);
+		await expect(
+			page.waitForSelector("#stored-theme:text-is('dark')", { timeout: 5000 }),
+		).resolves.not.toBeNull();
 
 		await page.close();
 	});
@@ -829,7 +866,7 @@ describe("site on app-server", () => {
 	});
 
 	it("sends a segment file with an immutable cache", async () => {
-		const { page, requests } = await openPage("site-app-server", "/");
+		const { page, requests } = await openBooted("site-app-server");
 		const during = await requestsDuring(requests, async () => {
 			await coldClick(page, "/about");
 			await page.waitForSelector("h1:text('About')");
@@ -845,6 +882,60 @@ describe("site on app-server", () => {
 	});
 });
 
+describe("theme on a page swap", () => {
+	/** The theme state on `<html>`, and whether the document is the one the test opened. */
+	async function themeOf(page: Page): Promise<string> {
+		return page.evaluate(() => {
+			const root = document.documentElement;
+			const forced: unknown = Reflect.get(root, "forcedTheme");
+			return `${root.className || "-"} ${root.dataset.theme ?? "-"} ${typeof forced === "string" ? forced : "-"} ${root.dataset.forced ?? "-"}`;
+		});
+	}
+	const dark = "dark dark dark dark";
+	const light = "- light - -";
+
+	it("forced, plain, and forced again: the state on <html> is the page's, with no CSP violation", async () => {
+		for (const [start, steps] of [
+			["/contact", ["/dark", "/about", "/dark/live", "/"]],
+			["/", ["/dark", "/about", "/dark/live", "/contact"]],
+			["/dark/live", ["/", "/dark", "/contact", "/dark/live"]],
+		] as const) {
+			const page = await browser.newPage();
+			const violations: string[] = [];
+			page.on("console", (message) => {
+				if (message.text().includes("Content Security Policy")) {
+					violations.push(message.text());
+				}
+			});
+			await page.goto(base("site-app-server") + start, { waitUntil: "networkidle" });
+			const seen: string[] = [await themeOf(page)];
+			for (const step of steps) {
+				await coldClick(page, step);
+				await page.waitForURL((url) => url.pathname === step);
+				await page.waitForLoadState("networkidle");
+				seen.push(await themeOf(page));
+			}
+			await page.goBack();
+			await page.waitForLoadState("networkidle");
+			seen.push(await themeOf(page));
+			await page.goForward();
+			await page.waitForLoadState("networkidle");
+			seen.push(await themeOf(page));
+			const theme = (path: string): string => (path.startsWith("/dark") ? dark : light);
+			const last = steps.at(-1) ?? "";
+			const beforeLast = steps.at(-2) ?? "";
+
+			expect({ start, seen, violations }).toStrictEqual({
+				start,
+				seen: [theme(start), ...steps.map((step) => theme(step)), theme(beforeLast), theme(last)],
+				violations: [],
+			});
+
+			await page.close();
+		}
+	});
+});
+
 describe("site on Vercel", () => {
 	it("the CDN serves each static page, and the function serves no page in the build", async () => {
 		const response = await fetch(`${base("site-vercel")}/about`);
@@ -855,7 +946,7 @@ describe("site on Vercel", () => {
 	});
 
 	it("a prefetched navigation reaches only the CDN, and a cold PPR one calls the function for its hole", async () => {
-		const { page, requests } = await openPage("site-vercel", "/");
+		const { page, requests } = await openBooted("site-vercel");
 		const answeredBy: string[] = [];
 		page.on("response", (response) => {
 			const url = new URL(response.url());

@@ -9,14 +9,17 @@ import { prerender } from "react-dom/static.edge";
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
+import { resourcePattern } from "../core/routes.js";
 import type { Payload } from "../core/routes.js";
 import { injectFlight } from "./inject-flight.js";
+import routes from "virtual:ebi/routes";
+
 import { bootMarker, markBoot, probeRender } from "./probe.js";
 import type { BootMode } from "./probe.js";
 
 /** A render's boot probe. Why the load mode in development: each page boots React there, so HMR works. */
 function newProbe(): { mode: BootMode } {
-	return { mode: import.meta.env.DEV ? 2 : 0 };
+	return { mode: import.meta.env.DEV ? 3 : 0 };
 }
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
@@ -118,7 +121,7 @@ export async function renderHtml(
 				const digest = onError(error);
 				// The browser renders a boundary that the server handed off, so the page boots at load.
 				if (digest === CLIENT_RENDER_DIGEST) {
-					probe.mode = 2;
+					probe.mode = 3;
 				} else {
 					onRenderError?.(error, segmentDepth(info.componentStack));
 				}
@@ -176,6 +179,17 @@ function withBoot(
 const BOOT_URL = "__EBI_BOOT__";
 
 /**
+ * The paths of the resource routes, for the browser runtime: a link to one loads as a document, with
+ * no prefetch. Why in the page: the runtime has no route table. Why `""` in development: the routes
+ * file can change, and each page boots the React router there, which reads the live table.
+ */
+const RESOURCES = import.meta.env.DEV ? "" : resourcePattern(routes);
+const RESOURCES_META =
+	RESOURCES === ""
+		? ""
+		: `<meta name="ebi-resources" content="${RESOURCES.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">`;
+
+/**
  * The head for a boot mode that is known when the head goes out. A page that boots at load keeps
  * its preloads, gets the boot chunk's, and says so in the head, so the runtime boots at once. Each
  * other page loads none of them.
@@ -186,10 +200,10 @@ function withHead(html: string, mode: BootMode): string {
 		return html;
 	}
 	const head =
-		mode === 2
-			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(2)}`
+		mode === 3
+			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(3)}`
 			: html.slice(0, end).replaceAll(MODULE_PRELOAD, "");
-	return head + html.slice(end);
+	return head + RESOURCES_META + html.slice(end);
 }
 
 /** An inline script with no attribute, or only an `id`, and its text. */
@@ -352,7 +366,7 @@ export async function resumeHtml(
 			onError(error) {
 				const digest = onError(error);
 				if (digest === CLIENT_RENDER_DIGEST) {
-					probe.mode = 2;
+					probe.mode = 3;
 				}
 				return digest;
 			},

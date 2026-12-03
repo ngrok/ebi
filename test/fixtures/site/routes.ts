@@ -11,5 +11,10 @@ export default [
 		resource("feed", "/feed.xml", { server: () => import("./app/feed.ts"), prerender: true }),
 		resource("echo", "/echo/:name", { server: () => import("./app/echo.ts") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
+		route("store", "/store", { server: () => import("./app/store.tsx"), prerender: true }),
+	]),
+	layout("forced", { server: () => import("./app/forced-root.tsx") }, [
+		route("dark", "/dark", { server: () => import("./app/dark.tsx"), prerender: true }),
+		route("dark-live", "/dark/live", { server: () => import("./app/dark-live.tsx") }),
 	]),
 ];
