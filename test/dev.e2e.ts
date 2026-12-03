@@ -299,16 +299,20 @@ describe("vite dev", () => {
 			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
 		);
 
-		// Why options from another module: the plugin must see a `prefetch` that `routes.ts` does not spell.
-		writeFileSync(
-			join(root, "board-options.ts"),
-			"export const options = { prefetch: () => undefined };\n",
-		);
+		// Why options from another module, and an edit to that module only: the plugin must follow the
+		// routes file's imports, and watch them.
+		writeFileSync(join(root, "board-options.ts"), "export const options = {};\n");
 		edit(
 			"routes.ts",
 			'{ client: () => import("./app/board.tsx") }',
-			'{ client: () => import("./app/board.tsx"), ...(await import("./board-options.ts")).options }',
+			'{ client: () => import("./app/board.tsx"), ...options }',
 		);
+		edit(
+			"routes.ts",
+			"export default [",
+			'import { options } from "./board-options.ts";\n\nexport default [',
+		);
+		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
 		await restarted();
 		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
 
