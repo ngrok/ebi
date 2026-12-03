@@ -496,6 +496,14 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 			headers: { allow: allow.join(", ") },
 		});
 	}
+	// Why only with an `Origin`: a browser sends one on each cross-site POST, so a form on another
+	// site is refused. A server, such as a webhook sender, sends none, and the route checks its auth.
+	if (!isLoader && request.headers.has("origin")) {
+		const refused = foreignOrigin(request, url);
+		if (refused != null) {
+			return refused;
+		}
+	}
 	let response: unknown;
 	try {
 		response = await run({ params: match.params, request, url });

@@ -171,6 +171,7 @@ export async function action({ request, params }) {
 - A resource is a leaf, like a page. The first route in the table that matches a URL answers it. A page and a resource at the same path fail the build with `EBI_RESOURCE_PAGE_CONFLICT`.
 - A resource can sit inside a layout. The layout gives it nothing but its place in the table.
 - The router loads a link to a resource as a document, and does not prefetch it.
+- A request to a resource's `action` that has an `Origin` header must come from the app's origin or a host in `allowedActionOrigins`, or it gets a 403 with `EBI_ACTION_ORIGIN`, as a page action does. A request with no `Origin`, such as a webhook from a server, reaches the action, which checks its own auth. See [Cross-site requests](./actions-and-forms.md#cross-site-requests).
 - With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file.
 
 ## Prerendering

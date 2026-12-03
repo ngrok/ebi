@@ -44,7 +44,7 @@ A POST runs an action only when its `Origin` is the page's origin, so a form on 
 ebi({ routes: "./app/routes.ts", allowedActionOrigins: ["example.com", "*.previews.example.com"] });
 ```
 
-The check does not replace the session check in each action.
+A resource route's `action` gets the same check when the request has an `Origin` header. A request with no `Origin`, such as a webhook from a server, reaches it. The check does not replace the session check in each action.
 
 ## Without and with JavaScript
 

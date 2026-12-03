@@ -4,5 +4,6 @@ import { ebi } from "../../../dist/vite/index.js";
 
 export default {
 	logLevel: "warn",
-	plugins: [ebi({ routes: "./routes.ts" })],
+	// `partner.example` may post to the echo resource, for the origin check of resources.
+	plugins: [ebi({ routes: "./routes.ts", allowedActionOrigins: ["partner.example"] })],
 };
