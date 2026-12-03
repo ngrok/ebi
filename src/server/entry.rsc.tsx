@@ -3,7 +3,7 @@ import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
-import routes, { api } from "virtual:ebi/routes";
+import routes, { api, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, overlayMessage } from "../core/errors.js";
@@ -674,7 +674,7 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
 			data.set(out.bytes, 1);
 			files.push({
-				path: segmentFile(match.key),
+				path: segmentFile(match.key, { directory: segmentDirectory }),
 				data,
 				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
 			});

@@ -48,6 +48,11 @@ const serverEntries = [
  */
 export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: string }): Plugin[] {
 	let routesFile = "";
+	let segmentDirectory = "";
+	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
+	// each environment must name the same directory.
+	// Why 16 hex digits: the directory is cached as immutable, so two builds must not share one.
+	const buildId = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
 	return [
 		{
 			name: "ebi",
@@ -74,6 +79,14 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				for (const [name, value] of Object.entries(loadEnv(config.mode, config.envDir, ""))) {
 					process.env[name] ??= value;
 				}
+				// Why the assets directory and a build ID: each host serves it with an immutable cache, and
+				// Vercel puts it on its CDN, so a segment file never reaches the server. A new build gets a
+				// new directory, so a deploy never serves a segment of an earlier build.
+				// Why app-server's rule: it sends this path with an immutable cache, and `vercel()` puts it on
+				// the CDN. It maps the root (`""` or `"."`) to `/assets/`.
+				const assetsDir = config.environments.client?.build.assetsDir ?? config.build.assetsDir;
+				const assetsPath = path.posix.normalize(`/${assetsDir.replaceAll("\\", "/")}/`);
+				segmentDirectory = `${assetsPath === "/" ? "/assets/" : assetsPath}ebi/${config.command === "build" ? buildId : "dev"}/`;
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
 			// takes about a second. The server loads it as soon as it listens, so the first page a person
@@ -111,6 +124,7 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						`import * as app from ${file};`,
 						// Why `Reflect.get`: a member read of a missing export makes the bundler warn.
 						`export const api = Reflect.get(app, "api");`,
+						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
 					];
 					if (this.environment.name !== "client" || this.environment.mode !== "dev") {
 						return [...lines, "export default app.default;"].join("\n");

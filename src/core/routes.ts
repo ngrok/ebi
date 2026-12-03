@@ -247,9 +247,14 @@ export const SEGMENT_FULL = 70;
 /** The first byte of a segment file whose holes are still open (`P`): the client fetches them on use. */
 export const SEGMENT_PARTIAL = 80;
 
-/** The URL of a prerendered segment payload. */
-export function segmentFile(key: string): string {
-	return `/_ebi/s/${encodeURIComponent(key).replaceAll("%", "~")}.rsc`;
+/**
+ * The URL of a prerendered segment payload in `directory`, the build's segment directory.
+ *
+ * @example
+ * segmentFile("about@/about", { directory: "/assets/ebi/1a2b3c4d/" }); // => "/assets/ebi/1a2b3c4d/about~40~2Fabout.rsc"
+ */
+export function segmentFile(key: string, { directory }: { directory: string }): string {
+	return `${directory}${encodeURIComponent(key).replaceAll("%", "~")}.rsc`;
 }
 
 /**

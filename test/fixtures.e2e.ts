@@ -161,7 +161,7 @@ describe("site", () => {
 
 		expect(during.toSorted()).toStrictEqual([
 			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing",
-			"/_ebi/s/pricing~40~2Fpricing.rsc",
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
 		]);
 
 		await page.close();
@@ -537,5 +537,21 @@ describe("site on app-server", () => {
 		expect(during).toStrictEqual([]);
 
 		await page.close();
+	});
+
+	it("sends a segment file with an immutable cache", async () => {
+		const { page, requests } = await openPage("site-app-server", "/");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/about");
+			await page.waitForSelector("h1:text('About')");
+		});
+		await page.close();
+
+		expect(during).toStrictEqual([expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about/u)]);
+
+		const segment = await fetch(`${base("site-app-server")}${during[0] ?? ""}`);
+
+		expect(segment.status).toBe(200);
+		expect(segment.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
 	});
 });

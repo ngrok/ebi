@@ -124,7 +124,9 @@ export default defineConfig({
 });
 ```
 
-`node build/server/ssr/app-server.js` starts the server. Static pages and segment files (`/_ebi/s/*.rsc`) are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. With `appServer({ host: vercel() })`, the same build deploys to Vercel.
+`node build/server/ssr/app-server.js` starts the server. Static pages and segment files are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. Segment files go in `<build.assetsDir>/ebi/<build ID>/`, so app-server sends them with an immutable cache, and a new build never serves the segment of an earlier one. With `appServer({ host: vercel() })`, the same build deploys to Vercel, and the CDN serves the static pages (with `cdnPages`) and the segment files.
+
+A prerendered route is public. Its segment files are assets, so a `beforeStatic` check of app-server does not run for them, also with `cdnPages: false`. Do not prerender a route that needs a session.
 
 ## Errors, not-found pages, and redirects
 
