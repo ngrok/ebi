@@ -829,6 +829,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				}
 				throw error;
 			}
+			// Why: the visitor went to another page during the POST, so the answer belongs to a page that
+			// is gone. Why the updater: a newer navigation can own the state now.
+			if (sentAt !== latestNavigation) {
+				setNavigation((current) => (current.state === "submitting" ? { state: "idle" } : current));
+				return;
+			}
 			if (payload.redirect != null) {
 				setNavigation({ state: "idle" });
 				if (payload.reload === true) {
