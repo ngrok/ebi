@@ -1,17 +1,12 @@
 #!/usr/bin/env node
 // The ebi CLI. Each command prints text for a person and JSON with `--json` for an agent.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import path from "node:path";
 import { parseArgs } from "node:util";
 
 import { errors, isErrorCode, EbiError } from "../core/errors.js";
-import { routeManifest, validateRoutes } from "../core/manifest.js";
+import { routeManifest } from "../core/manifest.js";
 import type { ManifestRoute } from "../core/manifest.js";
-import { matchRoutes } from "../core/routes.js";
-import type { RouteDef } from "../core/routes.js";
-import { addRouteToSource, routeModuleSource } from "./add-route.js";
-import type { RouteKind } from "./add-route.js";
+import { addRoute, loadRoutes, matchUrl } from "./commands.js";
 
 const usage = `Usage: ebi <command> [options]
 
@@ -22,80 +17,8 @@ Commands (each reads app/routes.ts, or --routes <file>):
   match <url>       Print the segments that render a URL, with their keys and params. --json for the list.
   add route <id> <path> [--server | --client] [--parent <layout>] [--module <file>] [--routes <file>]
                     Add a route to routes.ts and write its module. A server route is the default.
+  mcp               Serve the commands as MCP tools on stdio, for an agent.
 `;
-
-/** Loads a routes file through Vite, so TypeScript and the app's aliases work. Route modules are not loaded. */
-async function loadRoutes(file: string): Promise<RouteDef[]> {
-	const { runnerImport } = await import("vite");
-	const { module } = await runnerImport<{ default: RouteDef[] }>(path.resolve(file));
-	validateRoutes(module.default);
-	return module.default;
-}
-
-/** The directory of the route modules: the one of the first `import("...")` in the file, else `.`. */
-function moduleDirectory(source: string): string {
-	const first = /import\(\s*["'](?<specifier>\.[^"']*)["']/u.exec(source)?.groups?.specifier;
-	return first == null ? "." : path.posix.dirname(first);
-}
-
-/** The segments that render a URL, outermost first, or `undefined` when no route matches. */
-async function matchUrl(
-	url: string,
-	routesFile: string,
-): Promise<{ id: string; key: string; params: Record<string, string> }[] | undefined> {
-	const pathname = URL.parse(url, "http://localhost")?.pathname ?? url;
-	return matchRoutes(await loadRoutes(routesFile), pathname)?.map((match) => ({
-		id: match.route.id,
-		key: match.key,
-		params: match.params,
-	}));
-}
-
-/** Adds a route to the routes file, writes its module, and returns the two files, relative to the cwd. */
-async function addRoute({
-	id,
-	path: routePath,
-	kind,
-	routesFile,
-	moduleFile,
-	parent,
-}: {
-	id: string;
-	path: string;
-	kind: RouteKind;
-	routesFile: string;
-	moduleFile: string | undefined;
-	parent: string | undefined;
-}): Promise<string[]> {
-	const routesPath = path.resolve(routesFile);
-	if (routeManifest(await loadRoutes(routesPath)).some((item) => item.id === id)) {
-		throw new EbiError({ code: "EBI_ROUTE_DUPLICATE_ID", detail: `id \`${id}\`` });
-	}
-	const source = readFileSync(routesPath, "utf8");
-	const modulePath =
-		moduleFile == null
-			? path.resolve(path.dirname(routesPath), moduleDirectory(source), `${id}.tsx`)
-			: path.resolve(moduleFile);
-	if (existsSync(modulePath)) {
-		throw new EbiError({
-			code: "EBI_CLI_MODULE_EXISTS",
-			detail: path.relative(process.cwd(), modulePath),
-		});
-	}
-	const specifier = path.relative(path.dirname(routesPath), modulePath).split(path.sep).join("/");
-	const next = addRouteToSource({
-		source,
-		id,
-		path: routePath,
-		kind,
-		modulePath: specifier.startsWith(".") ? specifier : `./${specifier}`,
-		parent,
-	});
-	mkdirSync(path.dirname(modulePath), { recursive: true });
-	writeFileSync(modulePath, routeModuleSource({ id, path: routePath, kind }));
-	writeFileSync(routesPath, next);
-	return [path.relative(process.cwd(), routesPath), path.relative(process.cwd(), modulePath)];
-}
 
 function formatRoute(item: ManifestRoute): string {
 	const where = item.path ?? "(layout)";
@@ -103,6 +26,24 @@ function formatRoute(item: ManifestRoute): string {
 		Boolean,
 	);
 	return `${where.padEnd(32)} ${item.id.padEnd(20)} ${flags.join(" ")}`;
+}
+
+/** Prints the cause and the fix of an error code, and returns the exit code. */
+function explain(
+	argument: string | undefined,
+	print: (text: string, json: unknown) => void,
+): number {
+	const code = argument ?? "";
+	if (!isErrorCode(code)) {
+		print(`Unknown error code: ${argument ?? "(none)"}. Run \`ebi errors\` for the list.`, {
+			error: "unknown code",
+			code: argument ?? null,
+		});
+		return 1;
+	}
+	const entry = errors[code];
+	print(`${code}\n\nCause: ${entry.cause}\nFix: ${entry.fix}`, { code, ...entry });
+	return 0;
 }
 
 /** Runs one command and returns the exit code. */
@@ -136,19 +77,7 @@ export async function main(
 			return 0;
 		}
 		case "explain": {
-			if (argument == null || !isErrorCode(argument)) {
-				print(`Unknown error code: ${argument ?? "(none)"}. Run \`ebi errors\` for the list.`, {
-					error: "unknown code",
-					code: argument ?? null,
-				});
-				return 1;
-			}
-			const entry = errors[argument];
-			print(`${argument}\n\nCause: ${entry.cause}\nFix: ${entry.fix}`, {
-				code: argument,
-				...entry,
-			});
-			return 0;
+			return explain(argument, print);
 		}
 		case "match": {
 			if (argument == null) {
@@ -176,7 +105,7 @@ export async function main(
 		}
 		case "add": {
 			const [id, routePath] = rest;
-			if (argument !== "route" || id == null || routePath?.startsWith("/") !== true) {
+			if (argument !== "route" || id == null || routePath == null) {
 				write(usage);
 				return 1;
 			}
@@ -195,6 +124,11 @@ export async function main(
 				kind,
 				files,
 			});
+			return 0;
+		}
+		case "mcp": {
+			// Why a lazy import: the other commands do not load the server.
+			await (await import("./mcp.js")).serveMcp({ routes: values.routes });
 			return 0;
 		}
 		case "errors": {

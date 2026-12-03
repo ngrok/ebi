@@ -130,6 +130,18 @@ function componentName(id: string): string {
 	return /^[A-Z]/u.test(name) ? name : `Route${name}`;
 }
 
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/u;
+
+/** A param as an object key. Why the quotes: a param such as `item-id` is not an identifier. */
+function key(param: string): string {
+	return IDENTIFIER.test(param) ? param : JSON.stringify(param);
+}
+
+/** A param as a property access, such as `.id` or `["item-id"]`. */
+function read(param: string): string {
+	return IDENTIFIER.test(param) ? `.${param}` : `[${JSON.stringify(param)}]`;
+}
+
 /**
  * The source of a new route module. A server route gets a `loader`; a client route reads `params`.
  *
@@ -150,12 +162,13 @@ export function routeModuleSource({
 		.split("/")
 		.filter((part) => part.startsWith(":"))
 		.map((part) => part.slice(1));
-	const paramsType = `{ ${params.map((param) => `${param}: string`).join("; ")}${params.length > 0 ? " " : ""}}`;
+	const paramsType = `{ ${params.map((param) => `${key(param)}: string`).join("; ")}${params.length > 0 ? " " : ""}}`;
+	const first = params[0];
 	if (kind === "client") {
 		return `import type { ReactNode } from "react";
 
 export default function ${name}({ params }: { params: ${paramsType} }): ReactNode {
-	return <h1>${name}${params.length > 0 ? ` {params.${params[0]}}` : ""}</h1>;
+	return <h1>${name}${first == null ? "" : ` {params${read(first)}}`}</h1>;
 }
 `;
 	}
@@ -166,7 +179,7 @@ export async function loader({ params }: { params: ${paramsType} }) {
 }
 
 export default function ${name}({ loaderData }: { loaderData: Awaited<ReturnType<typeof loader>> }): ReactNode {
-	return <h1>${name}${params.length > 0 ? ` {loaderData.params.${params[0]}}` : ""}</h1>;
+	return <h1>${name}${first == null ? "" : ` {loaderData.params${read(first)}}`}</h1>;
 }
 `;
 }
