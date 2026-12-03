@@ -6,6 +6,8 @@ export default {
 	cacheComponents: true,
 	partialPrefetching: true,
 	distDir: "build",
+	// Why: the other variants send each response with no compression, so Next does too.
+	compress: false,
 	// Why: the bench reads the response sizes, and Next adds a header that no other variant sends.
 	poweredByHeader: false,
 };
