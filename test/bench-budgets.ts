@@ -27,10 +27,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 30,
 		inpMs: 50,
-		// Why 91.5: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
+		// Why 91.3: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
 		// route matcher adds 0.7 KB. The matcher makes each match 100 to 200 times faster on a table of
-		// 200 pages, and a navigation matches up to four times.
-		jsGzipKB: 91.5,
+		// 200 pages, and a navigation matches up to four times. No Vite preload helper: −0.2 KB.
+		jsGzipKB: 91.3,
 		coldMs: 60,
 		coldRequests: 2,
 		prefetchedMs: 30,
@@ -44,10 +44,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 80,
 		inpMs: 80,
-		// Why 91.5: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
+		// Why 91.3: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
 		// route matcher adds 0.7 KB. The matcher makes each match 100 to 200 times faster on a table of
-		// 200 pages, and a navigation matches up to four times.
-		jsGzipKB: 91.5,
+		// 200 pages, and a navigation matches up to four times. No Vite preload helper: −0.2 KB.
+		jsGzipKB: 91.3,
 		coldMs: 250,
 		coldRequests: 2,
 		prefetchedMs: 40,

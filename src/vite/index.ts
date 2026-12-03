@@ -88,7 +88,9 @@ export function ebi({
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
 					environments: {
-						client: { build: { outDir: `${outDir}/client` } },
+						// Why no module preload: the HTML already preloads the page's modules, and a navigation
+						// loads a route's modules on intent. Vite's preload wrapper only repeats that work at boot.
+						client: { build: { outDir: `${outDir}/client`, modulePreload: false } },
 						// Why rsc inside ssr: app-server's entry is in the ssr build, and a host such as
 						// `vercel()` deploys the directory of that entry. It must hold the rsc build too.
 						rsc: {
