@@ -67,3 +67,10 @@ export const serverCpuVsBest = 1.6;
  * 500 pages would add 4.4 KB to each document.
  */
 export const largeSiteDocumentGzipKB = 1.2;
+
+/**
+ * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of
+ * three chunks. Why: Vite's preload helper starts the whole chain at once. Without it, each chunk
+ * waits for the one before it, and the mobile click took 657 ms in place of 198 ms.
+ */
+export const chainBudgetMs: Record<"desktop" | "mobile", number> = { desktop: 60, mobile: 300 };

@@ -16,7 +16,12 @@ import { gzipSync } from "node:zlib";
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
-import { budgets, largeSiteDocumentGzipKB, serverCpuVsBest } from "./bench-budgets.ts";
+import {
+	budgets,
+	chainBudgetMs,
+	largeSiteDocumentGzipKB,
+	serverCpuVsBest,
+} from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
 import { buildFixture, serveFixture } from "./harness.ts";
 import type { Served } from "./harness.ts";
@@ -49,6 +54,8 @@ type Sample = Vitals & {
 	coldRequests: number;
 	prefetchedMs: number;
 	prefetchedRequests: number;
+	/** ebi only: a cold click into a client route whose module imports a chain of three chunks. */
+	chainColdMs: number;
 };
 
 async function openPage(
@@ -144,6 +151,17 @@ async function measure(browser: Browser, variant: Variant, url: string): Promise
 	await warm.page.waitForLoadState("networkidle");
 	const prefetchedRequests = warm.requests.length - start;
 	await warm.page.context().close();
+	// Why ebi only: the other variants have no `/deep` route. Why a chain: a dashboard route imports
+	// shared chunks that import more chunks, and a cold click must load them all at once.
+	let chainColdMs = Number.NaN;
+	if (variant.fixture === "app") {
+		const chain = await openPage(browser, `${url}/endpoints`);
+		await chain.page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="/deep">Deep</a>');
+		});
+		chainColdMs = await timeClick(chain.page, "/deep", "#deep");
+		await chain.page.context().close();
+	}
 	return {
 		...load,
 		inpMs,
@@ -153,6 +171,7 @@ async function measure(browser: Browser, variant: Variant, url: string): Promise
 		coldRequests,
 		prefetchedMs,
 		prefetchedRequests,
+		chainColdMs,
 	};
 }
 
@@ -328,6 +347,10 @@ const [ebiServer, ...otherServers] = servers;
 const bestCpu = Math.min(...otherServers.map((row) => row.cpuMsPerRequest));
 const cpuRatio = ebiServer == null ? Number.NaN : ebiServer.cpuMsPerRequest / bestCpu;
 const cpuMiss = cpuRatio > serverCpuVsBest;
+const chainMs = Math.round(
+	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
+);
+const chainMiss = chainMs > chainBudgetMs[profile];
 function tableRow(cells: string[]): string {
 	return `| ${cells.join(" | ")} |`;
 }
@@ -353,6 +376,8 @@ process.stdout.write(
 		misses.length === 0
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
+		"",
+		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		...(servers.length === 0
 			? []
@@ -403,6 +428,6 @@ if (values.json != null) {
 		),
 	);
 }
-if (values.check && (misses.length > 0 || cpuMiss || documentMiss)) {
+if (values.check && (misses.length > 0 || cpuMiss || chainMiss || documentMiss)) {
 	process.exitCode = 1;
 }

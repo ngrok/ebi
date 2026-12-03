@@ -7,7 +7,7 @@
     }
   ],
   "commit": false,
-  "fixed": [],
+  "fixed": [["@ngrok/ebi", "create-ebi"]],
   "linked": [],
   "access": "public",
   "baseBranch": "main",

@@ -457,6 +457,24 @@ export function ebi({
 				}
 				if (id === `\0${QUERY}`) {
 					const from = withQuery ? TANSTACK_QUERY : packageFile("query/off");
+					if (withQuery && this.environment.name === "ssr") {
+						// Why: a query that a client component runs during the render, such as with
+						// `useSuspenseQuery`, refetches on focus in the browser. The page must boot React on wake.
+						// The probe does not see it, because TanStack Query keeps the real `react` (UNPROBED).
+						return [
+							`import { QueryClient as Base } from ${JSON.stringify(from)};`,
+							`import { markBoot } from ${JSON.stringify(packageFile("server/probe"))};`,
+							`export { QueryClientProvider, useQueryClient } from ${JSON.stringify(from)};`,
+							"export class QueryClient extends Base {",
+							"\tconstructor(config) {",
+							"\t\tsuper(config);",
+							"\t\tconst cache = this.getQueryCache();",
+							"\t\tconst build = cache.build.bind(cache);",
+							"\t\tcache.build = (...args) => { markBoot(1); return build(...args); };",
+							"\t}",
+							"}",
+						].join("\n");
+					}
 					return `export { QueryClient, QueryClientProvider, useQueryClient } from ${JSON.stringify(from)};`;
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;

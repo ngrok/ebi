@@ -95,11 +95,20 @@ async function openBooted(name: Fixture): Promise<{ page: Page; requests: string
 
 /** Hovers a link as a person does, and waits until its prefetch settles. */
 async function hover(page: Page, href: string): Promise<void> {
+	const started: Promise<unknown>[] = [];
+	const track = (request: Request): void => {
+		started.push(request.response().then(async (response) => response?.finished()));
+	};
+	page.on("request", track);
 	await page.hover(`a[href="${href}"]`);
-	await page.waitForLoadState("networkidle");
-	// Why a second wait: the prefetch starts after the hover intent delay, which `networkidle` can miss.
-	await page.waitForTimeout(150);
-	await page.waitForLoadState("networkidle");
+	// Why a timer in the page: the router's 65 ms intent timer runs on the page's clock, and a busy CI runner slows that clock.
+	await page.evaluate(async () => {
+		await new Promise((resolve) => {
+			setTimeout(resolve, 100);
+		});
+	});
+	page.off("request", track);
+	await Promise.all(started);
 }
 
 /** Clicks a link with no hover first, so the router has no prefetch to reuse. */
@@ -325,6 +334,42 @@ describe("app", () => {
 
 		expect(scripts().some((path) => path.includes("/boot-"))).toBe(true);
 		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a suspending client route with no Suspense boundary runs its query once", async () => {
+		const { page } = await openPage("app", "/live");
+		// Why focus: the page has no event handler, so React boots only when the tab wakes.
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForFunction(() => Reflect.get(globalThis, "liveCalls") != null);
+		await page.waitForSelector("#live:text('live data')");
+		await page.waitForTimeout(500);
+		const onLoad = await page.evaluate(() => Reflect.get(globalThis, "liveCalls") as number);
+
+		// Why `/endpoints` and focus: the router handles the click only once React boots, and that page
+		// boots on wake.
+		await page.goto(`${base("app")}/endpoints`);
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForLoadState("networkidle");
+		// Why a new link: the fixture's nav has none to `/live`, and the router handles any same-origin link.
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/live";
+			document.body.append(link);
+		});
+		await coldClick(page, "/live");
+		await page.waitForSelector("#live:text('live data')");
+		await page.waitForTimeout(500);
+		const afterNavigation = await page.evaluate(
+			() => Reflect.get(globalThis, "liveCalls") as number,
+		);
+
+		expect([onLoad, afterNavigation]).toStrictEqual([1, 1]);
 
 		await page.close();
 	});

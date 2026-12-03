@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ebi": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["@ngrok/ebi", "mcp"]
+    },
+    "mantle": {
+      "type": "http",
+      "url": "https://mantle.ngrok.com/mcp"
+    }
+  }
+}

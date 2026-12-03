@@ -5,7 +5,7 @@
 A page loads React only when it needs it. Each page now loads a runtime of about 1.4 KB gzip. The server records what each page needs while it renders:
 
 - A page with an event handler, a callback ref, a function `action`, or an app effect boots React at load, as before. Its head keeps the module preloads.
-- A page whose only effects are TanStack Query's boots React when the tab gets focus, becomes visible, or comes back online.
+- A page whose only effects are TanStack Query's, such as a page that runs a query while it renders, boots React when the tab gets focus, becomes visible, or comes back online.
 - A page that reads an external store with `useSyncExternalStore`, such as a stored theme, boots React when the browser is idle after load. Then the store's value replaces the server's.
 - Each other page never loads React.
 
