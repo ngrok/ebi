@@ -105,9 +105,9 @@ describe("site", () => {
 			.map((file) => readFileSync(join(assets, file), "utf8"))
 			.join("\n");
 
-		// The stub in place of Query carries this code. Why not a string of query-core: with Query off, the
-		// build stops when a query-core module is in the bundle, so the stub is what this check must see.
+		// The stub in place of Query carries the code, and query-core is gone: this string is in it.
 		expect(code).toContain("EBI_QUERY_OFF");
+		expect(code).not.toContain("Missing queryFn");
 	});
 
 	it("a static page comes from the client build", async () => {

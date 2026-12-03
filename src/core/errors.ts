@@ -108,7 +108,7 @@ export const errors = {
 	EBI_QUERY_OFF: {
 		cause:
 			"App code uses TanStack Query, but ebi built the app with Query off. Query is on only when a route declares `prefetch`, or with `query: true`.",
-		fix: "Declare the page's queries with the route's `prefetch`, or pass `query: true` to the `ebi()` Vite plugin. With `query: false`, remove each route `prefetch`.",
+		fix: "Declare the page's queries with the route's `prefetch`, or pass `query: true` to the `ebi()` Vite plugin. With `query: false`, remove each route `prefetch`. Install `@tanstack/react-query` if the app does not have it.",
 	},
 	EBI_ERROR_BOUNDARY_NOT_CLIENT: {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",

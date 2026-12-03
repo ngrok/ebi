@@ -288,19 +288,8 @@ describe("vite dev", () => {
 
 	// Why a longer timeout: it restarts the server twice.
 	it("with Query off, a TanStack Query import shows EBI_QUERY_OFF, and a route `prefetch` turns Query on", async () => {
-		// With no `query` option, Query is on only when a route declares `prefetch`, and none does.
-		edit("vite.config.js", ", query: true", "");
-		await restarted();
-
-		const page = await browser.newPage();
-		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
-
-		await expect(overlay(page)).resolves.toMatch(
-			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
-		);
-
-		// Why options from another module, and an edit to that module only: the plugin must follow the
-		// routes file's imports, and watch them.
+		// With no `query` option, Query is on only when a route declares `prefetch`, and none does. Why
+		// the options module now: the last step edits only it, so the check fails if it is not watched.
 		writeFileSync(join(root, "board-options.ts"), "export const options = {};\n");
 		edit(
 			"routes.ts",
@@ -312,6 +301,18 @@ describe("vite dev", () => {
 			"export default [",
 			'import { options } from "./board-options.ts";\n\nexport default [',
 		);
+		edit("vite.config.js", ", query: true", "");
+		await restarted();
+
+		const page = await browser.newPage();
+		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+
+		await expect(overlay(page)).resolves.toMatch(
+			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
+		);
+
+		// Why an edit to the options module only: the plugin must follow the routes file's imports, and
+		// watch them.
 		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
 		await restarted();
 		await page.goto(`${base}/board`, { waitUntil: "networkidle" });

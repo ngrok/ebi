@@ -46,25 +46,44 @@ const REACT_QUERY_MODULE = /[\\/]@tanstack[\\/]react-query[\\/]/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
 /** A static import or re-export of a relative path: `from "./x"` or `import "./x"`. */
-const RELATIVE_IMPORT = /(?:\bfrom|^\s*import)\s*["'](?<specifier>\.\.?\/[^"']+)["']/gmu;
-const SOURCE_SUFFIXES = [
-	"",
-	".ts",
-	".tsx",
-	".mts",
-	".js",
-	".jsx",
-	".mjs",
-	"/index.ts",
-	"/index.js",
-];
+const RELATIVE_IMPORT =
+	/(?:\bfrom|^\s*import)(?:\s|\/\*[\s\S]*?\*\/)*["'](?<specifier>\.\.?\/[^"']+)["']/gmu;
+const SOURCE_SUFFIXES = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
+const INDEX_FILES = ["/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+
+/**
+ * The file that a relative import names, as TypeScript and Vite resolve it: the path with a source
+ * extension or an index file, and a `.js` path that names a `.ts` file.
+ */
+function resolveSource(base: string): string | undefined {
+	const typed = base.replace(/\.(?<ext>[cm]?)js(?<x>x?)$/u, ".$<ext>ts$<x>");
+	return [
+		...SOURCE_SUFFIXES.map((suffix) => base + suffix),
+		typed,
+		...INDEX_FILES.map((index) => base + index),
+	].find((candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() === true);
+}
+
+/** Whether the app can import TanStack Query: it is an optional peer of ebi. */
+function hasReactQuery(root: string): boolean {
+	for (let directory = root; ; directory = path.dirname(directory)) {
+		if (fs.existsSync(path.join(directory, "node_modules", "@tanstack", "react-query"))) {
+			return true;
+		}
+		if (path.dirname(directory) === directory) {
+			return false;
+		}
+	}
+}
 
 /**
  * The routes file and each app file that it imports statically, at any depth, under `root`. Why not
  * dynamic imports: they are the route modules, which can name a `Link` `prefetch` prop. Why only
  * under `root`: a package, and ebi itself, name `prefetch` in their own code.
  */
-function routesSources(file: string, root: string): Map<string, string> {
+function routesSources(file: string, appRoot: string): Map<string, string> {
+	// Why `path.resolve`: Vite gives the root with `/`, and on Windows a resolved path has `\\`.
+	const root = path.resolve(appRoot);
 	const sources = new Map<string, string>();
 	const queue = [file];
 	for (let next = queue.shift(); next != null; next = queue.shift()) {
@@ -72,10 +91,9 @@ function routesSources(file: string, root: string): Map<string, string> {
 		const text = fs.existsSync(next) ? fs.readFileSync(next, "utf8") : "";
 		sources.set(next, text);
 		for (const match of text.matchAll(RELATIVE_IMPORT)) {
-			const base = path.resolve(path.dirname(next), match.groups?.specifier ?? "");
-			const found = SOURCE_SUFFIXES.map((suffix) => base + suffix).find(
-				(candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() === true,
-			);
+			// Why the real path: a linked file imports from where it really is, as Vite resolves it.
+			const base = path.resolve(path.dirname(realPath(next)), match.groups?.specifier ?? "");
+			const found = resolveSource(base);
 			if (
 				found != null &&
 				!sources.has(found) &&
@@ -177,15 +195,19 @@ export function ebi({
 	/**
 	 * Whether Query is on. Why a text scan and not a load of the routes file: a load runs app code in
 	 * the Vite process, with its side effects, and in a mode that is not the app's. A word `prefetch`
-	 * in a comment turns Query on too, which costs bytes but never breaks a page.
+	 * in a comment turns Query on too, which costs bytes. When the scan misses a real `prefetch`, the
+	 * build stops: `buildApp` checks the real route table. Why the package check: Query is an optional
+	 * peer, and a site with no queries can leave it out.
 	 */
 	function queryOn(): boolean {
 		if (query != null) {
 			return query;
 		}
 		const found = routesSources(routesFile, appRoot);
-		sources = new Set([...found.keys()].flatMap((file) => [file, realPath(file)]));
-		return [...found.values()].some((text) => PREFETCH.test(text));
+		// Why keep earlier files: an editor can delete a file and write it again, and the new file
+		// must still restart the server.
+		sources = new Set([...sources, ...[...found.keys()].flatMap((file) => [file, realPath(file)])]);
+		return [...found.values()].some((text) => PREFETCH.test(text)) && hasReactQuery(appRoot);
 	}
 	let withQuery = true;
 	return [
@@ -365,7 +387,15 @@ export function ebi({
 					const entry: { build: typeof build } = await import(
 						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href
 					);
-					const { files, ppr } = await entry.build();
+					const { files, ppr, prefetch } = await entry.build();
+					// Why: the text scan can miss a `prefetch`, such as one from a file that an alias names. A
+					// page that prefetches needs Query, so the build stops instead of shipping the stub.
+					if (prefetch && !withQuery) {
+						throw new EbiError({
+							code: "EBI_QUERY_OFF",
+							detail: "a route declares `prefetch`, and Query is off",
+						});
+					}
 					for (const file of files) {
 						const out = path.join(root, "client", file.path);
 						fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -401,8 +431,14 @@ export function ebi({
 			// Why after the bundle: only code that the bundle keeps needs Query. Why any React Query module,
 			// through a package or a dynamic import too: it needs a provider, and the stub has none. Why
 			// not query-core: a cache with no React needs no provider.
-			generateBundle(_options, bundle) {
-				if (withQuery || (this.environment.name !== "client" && this.environment.name !== "ssr")) {
+			// Why `isWrite`: plugin-rsc scans the ssr graph in a build that writes nothing first, and its
+			// scan keeps imports that the real build drops.
+			generateBundle(_options, bundle, isWrite) {
+				if (
+					withQuery ||
+					!isWrite ||
+					(this.environment.name !== "client" && this.environment.name !== "ssr")
+				) {
 					return;
 				}
 				const chunks = Object.values(bundle).filter((item) => item.type === "chunk");
