@@ -275,7 +275,12 @@ async function documentPayload({
 	};
 }
 
-const flightHeaders = { "content-type": "text/x-component;charset=utf-8" };
+// Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
+// keeps its own cache in memory. A prerendered segment is a file under the assets directory instead.
+const flightHeaders = {
+	"content-type": "text/x-component;charset=utf-8",
+	"cache-control": "private, no-store",
+};
 const htmlHeaders = {
 	"content-type": "text/html;charset=utf-8",
 	"cache-control": "private, no-store",
@@ -303,28 +308,47 @@ const flightOptions = {
 	},
 };
 
-function flightResponse(payload: NavPayload, headers: Record<string, string> = {}): Response {
-	return new Response(renderToReadableStream(payload, flightOptions), {
-		headers: { ...flightHeaders, ...headers },
-	});
-}
-
-function redirectTarget(value: unknown): string | null {
-	return value instanceof Response ? value.headers.get("location") : null;
+function flightResponse(payload: NavPayload): Response {
+	return new Response(renderToReadableStream(payload, flightOptions), { headers: flightHeaders });
 }
 
 /**
- * Why `no-store` in development: after an edit, the browser must not answer a segment request from
- * its HTTP cache with the payload of the old code.
+ * An action's or loader's own `Response`, with `private, no-store` when it sets no cache header.
+ * Why: it answers one visitor, such as a redirect after login.
  */
-const navigationCacheControl = import.meta.env.DEV ? "no-store" : "private, max-age=30";
+function privateResponse(response: Response): Response {
+	if (response.headers.has("cache-control")) {
+		return response;
+	}
+	// Why a copy: the headers of `Response.redirect()` are immutable.
+	const copy = new Response(response.body, response);
+	copy.headers.set("cache-control", "private, no-store");
+	return copy;
+}
+
+/**
+ * The Flight answer for a redirect that a loader or action returned or threw, or `null` for any
+ * other value. Why the cookies: a redirect after a login or a logout sets the session, and the
+ * client router follows only the location.
+ */
+function redirectPayload(value: unknown): Response | null {
+	const location = value instanceof Response ? value.headers.get("location") : null;
+	if (!(value instanceof Response) || location == null) {
+		return null;
+	}
+	const response = flightResponse({ segments: [], redirect: location });
+	for (const cookie of value.headers.getSetCookie()) {
+		response.headers.append("set-cookie", cookie);
+	}
+	return response;
+}
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
 	const target = new URL(url.searchParams.get("path") ?? "/", url);
 	const matches = matchRoutes(routes, target.pathname + target.search);
 	if (matches == null) {
-		return new Response("Not Found", { status: 404 });
+		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
 	}
 	const keys = new Set(url.searchParams.get("keys")?.split(","));
 	const wanted = matches.filter(
@@ -340,16 +364,11 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				}),
 			),
 		);
-		// An error segment is not cached, so the next visit tries again.
-		const failed = segments.some((segment) => segment.error != null);
-		return flightResponse(
-			{ segments },
-			{ "cache-control": failed ? "no-store" : navigationCacheControl },
-		);
+		return flightResponse({ segments });
 	} catch (error) {
-		const location = redirectTarget(error);
-		if (location != null) {
-			return flightResponse({ segments: [], redirect: location });
+		const redirect = redirectPayload(error);
+		if (redirect != null) {
+			return redirect;
 		}
 		throw error;
 	}
@@ -408,21 +427,24 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 			actionData = await runAction(request, url, leaf);
 		} catch (error) {
 			if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
-				return new Response("Method Not Allowed", { status: 405 });
+				return new Response("Method Not Allowed", {
+					status: 405,
+					headers: { "cache-control": "no-store" },
+				});
 			}
 			throw error;
 		}
-		const location = redirectTarget(actionData);
 		// A submit from the client router: answer with the leaf segment, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
-			if (location != null) {
-				return flightResponse({ segments: [], redirect: location });
+			const redirect = redirectPayload(actionData);
+			if (redirect != null) {
+				return redirect;
 			}
 			const segment = await renderSegment({ match: leaf, url, request, actionData });
 			return flightResponse({ segments: [segment], actionData });
 		}
 		if (actionData instanceof Response) {
-			return actionData;
+			return privateResponse(actionData);
 		}
 	}
 
@@ -452,7 +474,7 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 		return await renderDocument(payload);
 	} catch (error) {
 		if (error instanceof Response) {
-			return error;
+			return privateResponse(error);
 		}
 		throw error;
 	}
@@ -538,7 +560,7 @@ async function notFoundDocument({
 		return await renderDocument(await notFoundPayload({ url, request }));
 	} catch (error) {
 		if (error instanceof Response) {
-			return error;
+			return privateResponse(error);
 		}
 		throw error;
 	}
@@ -562,7 +584,19 @@ async function handler(
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
 	try {
-		return await scope.run({ request, nonce }, async () => handle(request, url, nonce));
+		return await scope.run({ request, nonce }, async () => {
+			try {
+				return await handle(request, url, nonce);
+			} catch (error) {
+				// Why here: a loader can throw a `Response` on each path, a document, a navigation, or the
+				// segment after an action, and each one answers one visitor.
+				if (!(error instanceof Response)) {
+					throw error;
+				}
+				const redirect = request.headers.get("x-ebi") === "action" ? redirectPayload(error) : null;
+				return redirect ?? privateResponse(error);
+			}
+		});
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			throw error;
@@ -633,6 +667,7 @@ async function prerenderPayload({
 	const prerender = {
 		dynamicReached: false,
 		nonce,
+		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
 			clearTimeout(quiet);
 			quiet = setTimeout(() => {
@@ -640,11 +675,15 @@ async function prerenderPayload({
 			}, FLIGHT_CUTOFF_MS);
 		},
 	};
+	// Why: an `EbiError` in a prerender, such as `EBI_REQUEST_AT_BUILD`, fails the build.
+	let failure: EbiError | undefined;
 	const result = await scope.run({ request, prerender }, async () =>
 		prerenderFlight(await render(), {
 			signal: controller.signal,
 			onError: (error: unknown) => {
-				if (!controller.signal.aborted) {
+				if (error instanceof EbiError) {
+					failure ??= error;
+				} else if (!controller.signal.aborted) {
 					// oxlint-disable-next-line no-console -- a build-time render error; Vite shows the console output.
 					console.error(error);
 				}
@@ -652,6 +691,11 @@ async function prerenderPayload({
 		}),
 	);
 	clearTimeout(quiet);
+	// Why `prerender.failure` too: the app can catch the error that `request()` threw.
+	failure ??= prerender.failure;
+	if (failure != null) {
+		throw failure;
+	}
 	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
 	return { bytes, partial: prerender.dynamicReached };
 }
