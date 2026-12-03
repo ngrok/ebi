@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import rsc from "@vitejs/plugin-rsc";
+import { loadEnv } from "vite";
 import type { Plugin } from "vite";
 
 import type { build } from "../server/entry.rsc.js";
@@ -58,6 +59,12 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 			},
 			configResolved(config) {
 				routesFile = path.resolve(config.root, routes);
+				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
+				// from `process.env`. Without the `.env` files, a static page drops what they configure.
+				// A value that the environment already sets wins.
+				for (const [name, value] of Object.entries(loadEnv(config.mode, config.envDir, ""))) {
+					process.env[name] ??= value;
+				}
 			},
 			// Why: plugin-rsc reads each `"use client"` directive before the bundler does, so the bundler's
 			// warning that it may drop the directive does not apply.
