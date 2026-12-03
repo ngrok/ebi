@@ -7,6 +7,7 @@ import rsc from "@vitejs/plugin-rsc";
 import { isRunnableDevEnvironment, loadEnv } from "vite";
 import type { Plugin } from "vite";
 
+import { EbiError } from "../core/errors.js";
 import type { build } from "../server/entry.rsc.js";
 
 /**
@@ -56,18 +57,36 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 	return [
 		{
 			name: "ebi",
-			config: (_config, { command }) => {
+			config: (userConfig, { command }) => {
 				// Why: the server builds bundle React, which picks its build from `NODE_ENV` when it runs. A
 				// server started with no `NODE_ENV` would send a development payload that the production
 				// client rejects. A build is for production, so the server builds say so.
 				const define =
 					command === "build" ? { "process.env.NODE_ENV": JSON.stringify("production") } : {};
+				// Why: the server build runs with no install, as on the Vercel function, and app-server copies
+				// only the external packages of the ssr build. So the rsc build bundles each package, unless
+				// the app sets `noExternal`. A package in the rsc `external` list, such as one that reads a
+				// file next to its own module, goes into the ssr list too, so app-server copies it.
+				const rscResolve = userConfig.environments?.rsc?.resolve;
+				const bundleAll =
+					command === "build" && rscResolve?.noExternal == null && rscResolve?.external !== true;
+				const rscExternal = Array.isArray(rscResolve?.external) ? rscResolve.external : [];
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
 					environments: {
 						client: { build: { outDir: `${outDir}/client` } },
-						rsc: { define, build: { outDir: `${outDir}/server` } },
-						ssr: { define, build: { outDir: `${outDir}/server/ssr` } },
+						// Why rsc inside ssr: app-server's entry is in the ssr build, and a host such as
+						// `vercel()` deploys the directory of that entry. It must hold the rsc build too.
+						rsc: {
+							define,
+							...(bundleAll && { resolve: { noExternal: true } }),
+							build: { outDir: `${outDir}/server/rsc` },
+						},
+						ssr: {
+							define,
+							...(rscExternal.length > 0 && { resolve: { external: rscExternal } }),
+							build: { outDir: `${outDir}/server` },
+						},
 					},
 				};
 			},
@@ -86,6 +105,11 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				// the CDN. It maps the root (`""` or `"."`) to `/assets/`.
 				const assetsDir = config.environments.client?.build.assetsDir ?? config.build.assetsDir;
 				const assetsPath = path.posix.normalize(`/${assetsDir.replaceAll("\\", "/")}/`);
+				// Why: the ssr chunks go in `server/<assetsDir>/`, and plugin-rsc puts the rsc build in
+				// `server/rsc/` after the ssr build, so it would delete them.
+				if (assetsPath.startsWith("/rsc/")) {
+					throw new EbiError({ code: "EBI_ASSETS_DIR", detail: JSON.stringify(assetsDir) });
+				}
 				segmentDirectory = `${assetsPath === "/" ? "/assets/" : assetsPath}ebi/${config.command === "build" ? buildId : "dev"}/`;
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
@@ -174,11 +198,11 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				order: "post",
 				async handler(builder) {
 					const root = path.resolve(builder.config.root, outDir);
-					const sidecar = path.join(root, "server", PPR_FILE);
+					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
 					// oxlint-disable-next-line typescript/no-unsafe-assignment -- `import()` of a built file has no type; it is this package's rsc entry.
 					const entry: { build: typeof build } = await import(
-						pathToFileURL(path.join(root, "server", "index.js")).href
+						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href
 					);
 					const { files, ppr } = await entry.build();
 					for (const file of files) {

@@ -22,15 +22,18 @@ beforeAll(async () => {
 	await buildFixture("app");
 	await buildFixture("site-app-server");
 	await buildFixture("errors");
-	const [site, app, onAppServer, errors] = await Promise.all([
+	await buildFixture("site-vercel");
+	const [site, app, onAppServer, errors, onVercel] = await Promise.all([
 		serveFixture("site"),
 		serveFixture("app"),
 		serveFixture("site-app-server"),
 		serveFixture("errors"),
+		serveFixture("site-vercel"),
 	]);
 	servers.site = site;
 	servers.errors = errors;
 	servers["site-app-server"] = onAppServer;
+	servers["site-vercel"] = onVercel;
 	servers.app = app;
 	browser = await chromium.launch(
 		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
@@ -44,7 +47,7 @@ afterAll(async () => {
 	}
 });
 
-type Fixture = "site" | "app" | "site-app-server" | "errors";
+type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -553,5 +556,86 @@ describe("site on app-server", () => {
 
 		expect(segment.status).toBe(200);
 		expect(segment.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+	});
+});
+
+describe("site on Vercel", () => {
+	it("the CDN serves each static page, and the function serves no page in the build", async () => {
+		const response = await fetch(`${base("site-vercel")}/about`);
+
+		expect(response.headers.get("x-vercel-test")).toBe("cdn");
+		expect(response.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+		await expect(response.text()).resolves.toMatch(/<h1>About<\/h1>/u);
+	});
+
+	it("a prefetched navigation reaches only the CDN, and a cold PPR one calls the function for its hole", async () => {
+		const { page, requests } = await openPage("site-vercel", "/");
+		const answeredBy: string[] = [];
+		page.on("response", (response) => {
+			const url = new URL(response.url());
+			answeredBy.push(`${url.pathname}${url.search} ${response.headers()["x-vercel-test"] ?? ""}`);
+		});
+		await hover(page, "/about");
+		const prefetched = answeredBy.splice(0);
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("#region:text('Prices for')");
+		await page.waitForLoadState("networkidle");
+		await page.close();
+
+		expect(prefetched).toStrictEqual([
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about~40~2Fabout\.rsc cdn$/u),
+		]);
+		expect(during).toStrictEqual([]);
+		expect(answeredBy.toSorted()).toStrictEqual([
+			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing function",
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
+		]);
+	});
+
+	it("the function streams a partial prerender: the shell arrives before the hole", async () => {
+		const hole = /Prices for (?:<!-- -->)?eu/u;
+		const response = await fetch(`${base("site-vercel")}/pricing`, {
+			headers: { "x-region": "eu", "x-hole-delay": "500" },
+		});
+		const reader = response.body?.getReader();
+		const decoder = new TextDecoder();
+		let body = "";
+		let shellAt: number | undefined;
+		let holeAt: number | undefined;
+		for (let read = await reader?.read(); read != null && !read.done; read = await reader?.read()) {
+			body += decoder.decode(read.value, { stream: true });
+			shellAt ??= body.includes("Loading prices") ? performance.now() : undefined;
+			holeAt ??= hole.test(body) ? performance.now() : undefined;
+		}
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		// Why a time: a buffered response gives the shell and the hole at once, in any split of chunks.
+		expect((holeAt ?? 0) - (shellAt ?? Infinity)).toBeGreaterThan(400);
+	});
+
+	it("the function renders a page that imports a package, with no node_modules beside it", async () => {
+		const response = await fetch(`${base("site-vercel")}/contact`);
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.status).toBe(200);
+		await expect(response.text()).resolves.toMatch(/Crawlers welcome/u);
+	});
+
+	it("the function runs a no-JS form action", async () => {
+		const response = await fetch(`${base("site-vercel")}/contact`, {
+			method: "POST",
+			headers: { origin: base("site-vercel") },
+			body: new URLSearchParams({ email: "a@example.com" }),
+			redirect: "manual",
+		});
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.status).toBe(303);
+		expect(response.headers.get("location")).toBe("/thanks");
 	});
 });

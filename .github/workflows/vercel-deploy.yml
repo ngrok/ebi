@@ -1,0 +1,100 @@
+name: Vercel Deploy Check
+
+# Deploys the `site-vercel` fixture to a real Vercel project and checks it. It runs only when the
+# repo has the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID`, and `VERCEL_PROJECT_ID`; else it skips.
+# The fixture checks in Vibe Check run the same build on a local copy of Vercel's routing.
+# Leave Root Directory unset in the Vercel project: the deploy step runs in the fixture's directory,
+# and the CLI would add the setting to it.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: vercel-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: 1
+  VERCEL_TELEMETRY_DISABLED: 1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # An exact version, never a dist-tag. To update, run `npm view vercel version`.
+      VERCEL_CLI_VERSION: "68.2.0"
+    steps:
+      - name: Skip with no Vercel secrets
+        id: secrets
+        # Why only presence here: each secret reaches only the step that uses it.
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Vercel secrets: skipped. See the workflow's header for the secrets it needs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout 🛎️
+        if: steps.secrets.outputs.present == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pnpm 📦
+        if: steps.secrets.outputs.present == 'true'
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7.1.0
+        if: steps.secrets.outputs.present == 'true'
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Install Dependencies 📥
+        if: steps.secrets.outputs.present == 'true'
+        run: pnpm install --frozen-lockfile && npm install --global "vercel@${VERCEL_CLI_VERSION}"
+
+      - name: Build 🏗️
+        if: steps.secrets.outputs.present == 'true'
+        env:
+          NODE_ENV: production
+        run: |
+          pnpm run build
+          node --input-type=module -e 'const { buildFixture } = await import("./test/harness.ts"); await buildFixture("site-vercel");'
+
+      - name: Deploy 🚀
+        if: steps.secrets.outputs.present == 'true'
+        id: deploy
+        working-directory: test/fixtures/site-vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          url=$(vercel deploy --prebuilt --yes --token "$VERCEL_TOKEN")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Deployed to $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the deploy 🧪
+        if: steps.secrets.outputs.present == 'true'
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+        # Why pipefail: else the step takes the exit status of `tee`, and a failed check passes.
+        run: |
+          set -o pipefail
+          node test/vercel-deploy.ts "$DEPLOY_URL" | tee -a "$GITHUB_STEP_SUMMARY"

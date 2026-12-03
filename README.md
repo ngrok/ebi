@@ -53,7 +53,7 @@ export default [
 - `prefetch`: the queries that the page mounts first.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
-Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/index.js` exports `{ fetch }`.
+Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
 
 ## Develop
 
@@ -124,7 +124,18 @@ export default defineConfig({
 });
 ```
 
-`node build/server/ssr/app-server.js` starts the server. Static pages and segment files are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. Segment files go in `<build.assetsDir>/ebi/<build ID>/`, so app-server sends them with an immutable cache, and a new build never serves the segment of an earlier one. With `appServer({ host: vercel() })`, the same build deploys to Vercel, and the CDN serves the static pages (with `cdnPages`) and the segment files.
+`node build/server/app-server.js` starts the server. Static pages and segment files are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. Segment files go in `<build.assetsDir>/ebi/<build ID>/`, so app-server sends them with an immutable cache, and a new build never serves the segment of an earlier one. With `appServer({ host: vercel() })`, the same build deploys to Vercel, and the CDN serves the static pages (with `cdnPages`) and the segment files.
+
+### Deploy to Vercel
+
+```ts
+// vite.config.ts
+import { vercel } from "@ngrok/app-server/vercel/vite";
+
+appServer({ framework: ebiAdapter(), host: vercel({ cdnPages: true }) });
+```
+
+`vite build` writes `.vercel/output`. Deploy it with `vercel deploy --prebuilt`. The CDN serves each static page, each segment file, and each asset, so a prefetched navigation and a cold navigation to a static page call no function. One function streams each PPR and rendered page and runs each action. The fixture checks build `test/fixtures/site-vercel` and serve its output with a local copy of Vercel's routing. The `Vercel Deploy Check` workflow deploys the same build to a real Vercel project when the repo has the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID`, and `VERCEL_PROJECT_ID`.
 
 A prerendered route is public. Its segment files are assets, so a `beforeStatic` check of app-server does not run for them, also with `cdnPages: false`. Do not prerender a route that needs a session.
 
@@ -236,7 +247,6 @@ CI runs the benchmark on each pull request, writes the tables to the job summary
 
 - Cache invalidation after a mutation: a `revalidate` by key.
 - A CSP nonce and an auth check that also protects prerendered segments.
-- A deploy test on the `vercel()` host. The fixtures check the `node` host only.
 - Routes with no React Server Components: today each route goes through the RSC render.
 
 ## License
