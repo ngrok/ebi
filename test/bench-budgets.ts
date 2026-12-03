@@ -27,7 +27,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 30,
 		inpMs: 50,
-		jsGzipKB: 90,
+		// Why 91: typed routes (#4) and `.env` loading (#24) took the fixture from 89.2 to 90.2 KB.
+		jsGzipKB: 91,
 		coldMs: 60,
 		coldRequests: 2,
 		prefetchedMs: 30,
@@ -41,7 +42,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 80,
 		inpMs: 80,
-		jsGzipKB: 90,
+		// Why 91: typed routes (#4) and `.env` loading (#24) took the fixture from 89.2 to 90.2 KB.
+		jsGzipKB: 91,
 		coldMs: 250,
 		coldRequests: 2,
 		prefetchedMs: 40,
