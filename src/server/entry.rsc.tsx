@@ -113,7 +113,19 @@ async function renderSegment({
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
-		return { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+		const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+		// Why check here: the browser renders a client route, but the server must send the 400 for
+		// invalid search params before a PPR shell goes out with a 200.
+		try {
+			routeSearch(route, url.search);
+		} catch (error) {
+			return {
+				...segment,
+				element: null,
+				error: routeErrorOf(error, { dev: import.meta.env.DEV }),
+			};
+		}
+		return segment;
 	}
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });

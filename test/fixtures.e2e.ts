@@ -253,6 +253,13 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("invalid search params send a 400 with the error page", async () => {
+		const response = await fetch(`${base("app")}/endpoints?region=nope`);
+
+		expect(response.status).toBe(400);
+		await expect(response.text()).resolves.toMatch(/<h1>400 Bad Request<\/h1>/u);
+	});
+
 	it("a query past the server's budget resumes in the browser with no second request", async () => {
 		const { page, requests } = await openPage("app", "/slow");
 		await page.waitForSelector("#slow:text('late data')");

@@ -1,5 +1,6 @@
 // What a route error boundary receives, in a form that crosses from the server to the browser. This
-// module runs in each environment, so it imports nothing.
+// module runs in each environment, so it imports only the core.
+import { EbiError } from "./errors.js";
 
 /** A route error as the payload carries it: a response (such as a 404), or an error. */
 export type RouteErrorValue =
@@ -49,6 +50,15 @@ export function routeErrorOf(
 			statusText: error.statusText || (statusTexts[error.status] ?? ""),
 			...(data != null && { data }),
 			...(location != null && { location }),
+		};
+	}
+	// Invalid search params are the visitor's mistake, so the page answers 400, not 500.
+	if (error instanceof EbiError && error.code === "EBI_SEARCH_INVALID") {
+		return {
+			kind: "response",
+			status: 400,
+			statusText: "Bad Request",
+			data: { issues: "issues" in error ? error.issues : [] },
 		};
 	}
 	const digest =

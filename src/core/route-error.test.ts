@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { EbiError } from "./errors.ts";
 import { decodeErrorDigest, errorDigest, routeErrorOf, statusOf } from "./route-error.ts";
 
 describe("routeErrorOf", () => {
@@ -26,6 +27,22 @@ describe("routeErrorOf", () => {
 		const decoded = routeErrorOf(Object.assign(new Error("hidden"), { digest }), { dev: false });
 
 		expect(decoded).toStrictEqual({ kind: "response", status: 403, statusText: "Forbidden" });
+	});
+
+	it("turns invalid search params into a 400 with their issues, in production too", () => {
+		const thrown = Object.assign(
+			new EbiError({ code: "EBI_SEARCH_INVALID", detail: "route `x`" }),
+			{
+				issues: [{ message: "Invalid option" }],
+			},
+		);
+
+		expect(routeErrorOf(thrown, { dev: false })).toStrictEqual({
+			kind: "response",
+			status: 400,
+			statusText: "Bad Request",
+			data: { issues: [{ message: "Invalid option" }] },
+		});
 	});
 
 	it("gives other errors no digest of its own", () => {

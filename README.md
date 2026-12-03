@@ -143,6 +143,7 @@ export async function loader({ params }) {
 ```
 
 - `notFound()` in a loader or a server component sends a 404, and `useRouteError()` returns `{ status: 404, statusText: "Not Found" }`. A thrown `Response` works the same way with its own status.
+- Search params that a route's `search` schema rejects send a 400, and `useRouteError()` returns `{ status: 400, statusText: "Bad Request", data: { issues } }`.
 - Each other error sends a 500. In production, `useRouteError()` gets the message `Unexpected Server Error`, so a page does not show server internals. In development, it gets the error's message and stack.
 - A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. A catch-all page (`route("*", "/*", …)`) can call `notFound()` instead.
 - With no `ErrorBoundary` on the page, ebi renders its own error page.
