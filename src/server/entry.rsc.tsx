@@ -3,6 +3,9 @@ import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
+// Why a static import: the build writes the manifest before the server starts, so the server reads it
+// once, when it loads. In development, the module is empty.
+import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
@@ -65,18 +68,6 @@ export type PprManifest = Record<
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
-
-let manifest: Promise<PprManifest> | undefined;
-async function pprManifest(): Promise<PprManifest> {
-	if (import.meta.env.DEV) {
-		return {};
-	}
-	manifest ??= import("virtual:ebi/ppr-manifest").then(
-		(module) => module.default,
-		() => ({}),
-	);
-	return manifest;
-}
 
 /** The server's default time budget for a page's streamed queries on a document load. */
 const QUERY_BUDGET_MS = 300;
@@ -591,7 +582,7 @@ async function pageResponse({
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
 	const shell =
 		request.method === "GET" && !url.searchParams.has("__noppr")
-			? (await pprManifest())[leaf.route.id]
+			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
 		const payload = await documentPayload({ url, request, matches, leaf, actionData });
@@ -771,12 +762,13 @@ function devErrorDocument(error: unknown, nonce: string | undefined): Response {
  * The pages with a static HTML file in the client build: each prerendered page with no params and
  * no dynamic hole. A page with a hole has a PPR shell, which the handler serves.
  */
-export async function prerenderedPaths(): Promise<string[]> {
-	const shells = await pprManifest();
+export function prerenderedPaths(): string[] {
 	return staticPaths(routes).filter((path) => {
 		const leaf = findMatches(path)?.at(-1);
 		// A prerendered resource is a file at its own path, which the host serves as an asset.
-		return leaf != null && leaf.route.kind !== "resource" && !Object.hasOwn(shells, leaf.route.id);
+		return (
+			leaf != null && leaf.route.kind !== "resource" && !Object.hasOwn(pprManifest, leaf.route.id)
+		);
 	});
 }
 
