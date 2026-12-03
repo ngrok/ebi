@@ -161,7 +161,7 @@ describe("site", () => {
 
 		expect(during.toSorted()).toStrictEqual([
 			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing",
-			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{8}\/pricing~40~2Fpricing\.rsc$/u),
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
 		]);
 
 		await page.close();
@@ -547,7 +547,7 @@ describe("site on app-server", () => {
 		});
 		await page.close();
 
-		expect(during).toStrictEqual([expect.stringMatching(/^\/assets\/ebi\/[\da-f]{8}\/about/u)]);
+		expect(during).toStrictEqual([expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about/u)]);
 
 		const segment = await fetch(`${base("site-app-server")}${during[0] ?? ""}`);
 

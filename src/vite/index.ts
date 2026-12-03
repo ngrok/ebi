@@ -51,7 +51,8 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
-	const buildId = crypto.randomUUID().slice(0, 8);
+	// Why 16 hex digits: the directory is cached as immutable, so two builds must not share one.
+	const buildId = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
 	return [
 		{
 			name: "ebi",
@@ -82,7 +83,12 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				// Vercel puts it on its CDN, so a segment file never reaches the server. A new build gets a
 				// new directory, so a deploy never serves a segment of an earlier build.
 				const assetsDir = config.environments.client?.build.assetsDir ?? "assets";
-				segmentDirectory = `/${assetsDir}/ebi/${config.command === "build" ? buildId : "dev"}/`;
+				// Why the replace: an empty `assetsDir` would make `//ebi/…`, a URL of another host.
+				segmentDirectory =
+					`/${assetsDir}/ebi/${config.command === "build" ? buildId : "dev"}/`.replaceAll(
+						/\/{2,}/gu,
+						"/",
+					);
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
 			// takes about a second. The server loads it as soon as it listens, so the first page a person
