@@ -10,6 +10,8 @@ export default [
 		route("gone", "/gone", { server: () => import("./app/gone.tsx") }),
 		resource("feed", "/feed.xml", { server: () => import("./app/feed.ts"), prerender: true }),
 		resource("echo", "/echo/:name", { server: () => import("./app/echo.ts") }),
+		route("sign-in", "/sign-in", { server: () => import("./app/sign-in.tsx") }),
+		route("leave", "/leave", { server: () => import("./app/leave.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 	]),
 ];

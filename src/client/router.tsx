@@ -56,6 +56,35 @@ export function setDecoder(next: Decoder): void {
 	decoder = next;
 }
 
+/**
+ * The server sent no payload, such as the 401 of auth middleware or a redirect. A document load gets
+ * the answer that the server gives a browser, such as its login page.
+ */
+class NoPayloadError extends Error {
+	public readonly status: number;
+
+	public constructor(status: number) {
+		super(`ebi: expected an RSC payload, got status ${status}`);
+		this.name = "NoPayloadError";
+		this.status = status;
+	}
+}
+
+/** The payload of a navigation or action request. */
+async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
+	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
+	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
+	// must not keep such a redirect for the next request.
+	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
+	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+	// Why the 401 first: the status says that the session ended, whatever the body is.
+	if (response.status === 401 || type !== "text/x-component") {
+		void response.body?.cancel();
+		throw new NoPayloadError(response.status);
+	}
+	return decoder.fetchPayload(Promise.resolve(response));
+}
+
 // ---------- route modules ----------
 
 type ClientModule = {
@@ -151,7 +180,8 @@ export function useActionData<T = unknown>(): T | undefined {
 
 type CacheEntry = { segment: Segment; partial: boolean; at: number; ttl: number };
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<string | undefined>>();
+/** Running work for each segment key, with the path that started it. */
+const inflight = new Map<string, { path: string; work: Promise<Redirect | undefined> }>();
 
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
@@ -166,7 +196,10 @@ function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
 }
 
 async function fetchStatic(key: string): Promise<boolean> {
-	const response = await fetch(segmentFile(key, { directory: segmentDirectory }));
+	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
+	const response = await fetch(segmentFile(key, { directory: segmentDirectory }), {
+		redirect: "manual",
+	});
 	if (!response.ok) {
 		return false;
 	}
@@ -187,22 +220,18 @@ async function fetchStatic(key: string): Promise<boolean> {
 	return true;
 }
 
-/** Fetches the segments the client lacks in one request. Returns a redirect target, if any. */
-async function fetchDynamic(path: string, keys: readonly string[]): Promise<string | undefined> {
+/** A loader's redirect. `document`: load the target as a document, as `redirectDocument` asks. */
+type Redirect = { to: string; document: boolean };
+
+/** Fetches the segments the client lacks in one request. Returns a redirect, if any. */
+async function fetchDynamic(path: string, keys: readonly string[]): Promise<Redirect | undefined> {
 	const query = keys.map((key) => encodeURIComponent(key)).join(",");
 	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
 	const sentAt = generation;
-	const payload = await decoder.fetchPayload(
-		fetch(url, { headers: { accept: "text/x-component" } }),
-	);
+	const payload = await fetchPayload(url, { headers: { accept: "text/x-component" } });
+	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
 	if (payload.redirect != null) {
-		if (payload.reload === true) {
-			location.assign(payload.redirect);
-			return new Promise<never>(() => {
-				// The document load replaces the page.
-			});
-		}
-		return payload.redirect;
+		return { to: payload.redirect, document: payload.reload === true };
 	}
 	// The old code's output: it must not replace the output of a request after the update.
 	if (sentAt !== generation) {
@@ -217,25 +246,26 @@ async function fetchDynamic(path: string, keys: readonly string[]): Promise<stri
 }
 
 /** A prerendered segment from its static file, else from the server. */
-async function fetchSegment(path: string, key: string): Promise<string | undefined> {
+async function fetchSegment(path: string, key: string): Promise<Redirect | undefined> {
 	return (await fetchStatic(key)) ? undefined : fetchDynamic(path, [key]);
 }
 
 /** Records running work for its keys, so a click joins a hover's request instead of starting one. */
 async function track(
+	path: string,
 	keys: readonly string[],
-	work: Promise<string | undefined>,
-): Promise<string | undefined> {
+	work: Promise<Redirect | undefined>,
+): Promise<Redirect | undefined> {
 	const settled = work.finally(() => {
 		for (const key of keys) {
 			// Why the check: after a dev update, a newer request can hold the key.
-			if (inflight.get(key) === settled) {
+			if (inflight.get(key)?.work === settled) {
 				inflight.delete(key);
 			}
 		}
 	});
 	for (const key of keys) {
-		inflight.set(key, settled);
+		inflight.set(key, { path, work: settled });
 	}
 	return settled;
 }
@@ -246,7 +276,7 @@ function isResource(path: string): boolean {
 }
 
 /** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
-async function load(path: string): Promise<string | undefined> {
+async function load(path: string): Promise<Redirect | undefined> {
 	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
 	// A resource has no segment to cache, so a prefetch of it does nothing.
@@ -258,28 +288,67 @@ async function load(path: string): Promise<string | undefined> {
 		leaf.route.prerender === true &&
 		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
-	const fetches: Promise<string | undefined>[] = [];
+	const fetches: Promise<Redirect | undefined>[] = [];
 	const dynamicKeys: string[] = [];
 	for (const match of matches) {
+		// Why only the same path's request: another page's request for a shared layout can end in
+		// that page's redirect or error, and then gives this page no segment.
 		const running = inflight.get(match.key);
 		if (match.route.client != null) {
 			modules.push(loadClient(match.route.id));
-		} else if (running != null) {
-			fetches.push(running);
+		} else if (running?.path === path) {
+			fetches.push(running.work);
 		} else if (isFresh(cache.get(match.key))) {
 			// Cached: nothing to fetch.
 		} else if (hasFile(match)) {
-			fetches.push(track([match.key], fetchSegment(path, match.key)));
+			fetches.push(track(path, [match.key], fetchSegment(path, match.key)));
 		} else {
 			dynamicKeys.push(match.key);
 		}
 	}
 	if (dynamicKeys.length > 0) {
-		fetches.push(track(dynamicKeys, fetchDynamic(path, dynamicKeys)));
+		fetches.push(track(path, dynamicKeys, fetchDynamic(path, dynamicKeys)));
 	}
 	await Promise.all(modules);
 	const redirects = await Promise.all(fetches);
 	return redirects.find((target) => target != null);
+}
+
+/** Loads a URL as a document, such as a login page, and ends the pending client navigation. */
+function loadDocument(href: string): void {
+	const target = new URL(href, location.href);
+	// Why: a `javascript:` or `blob:` URL from a redirect would run in this page.
+	if (target.protocol !== "https:" && target.protocol !== "http:") {
+		throw new Error(`ebi: refused a navigation to a ${target.protocol} URL`);
+	}
+	// Why: with only a new fragment, the browser does not load the page.
+	if (
+		target.origin === location.origin &&
+		target.pathname === location.pathname &&
+		target.search === location.search
+	) {
+		target.hash = "";
+	}
+	// Why: an older navigation must not replace this document load.
+	latestNavigation += 1;
+	pendingHref = null;
+	location.assign(target.href);
+}
+
+/** Where and how a form submits: a submit button's `formaction` and `formmethod` win over the form's. */
+function formTarget(
+	form: HTMLFormElement,
+	submitter: HTMLElement | null,
+): { action: URL; method: string } {
+	const button =
+		submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement
+			? submitter
+			: null;
+	// Why the properties: they resolve the URL against the document's base, as the browser does.
+	return {
+		action: new URL(button?.hasAttribute("formaction") === true ? button.formAction : form.action),
+		method: (button?.formMethod || form.method).toLowerCase(),
+	};
 }
 
 type View = {
@@ -572,6 +641,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	const navigate = useCallback(
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
+			// Another origin, such as the login page of a redirect: the router has no routes for it.
+			// Why the scheme too: a `blob:` URL can have this origin, and `loadDocument` refuses it.
+			if (target.origin !== location.origin || !target.protocol.startsWith("http")) {
+				loadDocument(target.href);
+				return;
+			}
 			const path = target.pathname + target.search;
 			if (isResource(path)) {
 				if (replace) {
@@ -587,26 +662,26 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			let view = viewFromCache(path);
 			if (view == null || view.stale) {
 				setNavigation({ state: "loading", location: path });
-				let redirectTo: string | undefined;
+				let redirect: Redirect | undefined;
 				try {
-					redirectTo = await load(path);
+					redirect = await load(path);
 				} catch {
 					// The payload failed: a document load still works, and shows the server's error page.
 					if (id === latestNavigation) {
-						location.assign(target.href);
+						loadDocument(target.href);
 					}
 					return;
 				}
 				if (id !== latestNavigation) {
 					return;
 				}
-				if (redirectTo != null) {
-					await navigate(redirectTo, { replace: true });
+				if (redirect != null) {
+					await follow(redirect);
 					return;
 				}
 				view = viewFromCache(path);
 				if (view == null) {
-					location.assign(target.href);
+					loadDocument(target.href);
 					return;
 				}
 			} else {
@@ -627,7 +702,34 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			// A partial (PPR) segment rendered at once from its static shell; now fill its holes.
 			if (committed.partial.length > 0) {
-				await fetchDynamic(path, committed.partial);
+				await fillHoles(committed.partial);
+			}
+
+			async function follow(redirect: Redirect): Promise<void> {
+				if (redirect.document) {
+					loadDocument(redirect.to);
+				} else {
+					await navigate(redirect.to, { replace: true });
+				}
+			}
+
+			async function fillHoles(keys: readonly string[]): Promise<void> {
+				let redirect: Redirect | undefined;
+				try {
+					redirect = await fetchDynamic(path, keys);
+				} catch {
+					// The holes failed, such as on a 401: a document load gets the server's answer.
+					if (id === latestNavigation) {
+						loadDocument(target.href);
+					}
+					return;
+				}
+				if (redirect != null) {
+					if (id === latestNavigation) {
+						await follow(redirect);
+					}
+					return;
+				}
 				const filled = viewFromCache(path);
 				if (filled != null) {
 					startTransition(() => {
@@ -691,13 +793,33 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
-			const payload = await decoder.fetchPayload(
-				fetch(action, { method: "POST", body, headers: { "x-ebi": "action" } }),
-			);
+			const sentAt = latestNavigation;
+			let payload: NavPayload;
+			try {
+				payload = await fetchPayload(action, {
+					method: "POST",
+					body,
+					headers: { "x-ebi": "action" },
+				});
+			} catch (error) {
+				// The session ended, or middleware redirected the POST, as to a login page: a document load
+				// of the form's target gets the server's answer. Why not send the form again: a redirect
+				// does not show that the action did not run.
+				if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
+					// Why idle: a document answer such as a 204 leaves this page in place.
+					setNavigation({ state: "idle" });
+					// Why the check: the visitor went to another page during the POST.
+					if (sentAt === latestNavigation) {
+						loadDocument(action.href);
+					}
+					return;
+				}
+				throw error;
+			}
 			if (payload.redirect != null) {
 				setNavigation({ state: "idle" });
 				if (payload.reload === true) {
-					location.assign(payload.redirect);
+					loadDocument(payload.redirect);
 					return;
 				}
 				await navigate(payload.redirect);
@@ -713,22 +835,29 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 		const onSubmit = (event: SubmitEvent): void => {
 			const form = event.target;
-			if (
-				event.defaultPrevented ||
-				!(form instanceof HTMLFormElement) ||
-				form.method.toLowerCase() !== "post"
-			) {
+			if (event.defaultPrevented || !(form instanceof HTMLFormElement)) {
 				return;
 			}
-			const action = new URL(form.action, location.href);
-			if (action.origin !== location.origin) {
+			const { submitter } = event;
+			const { action, method } = formTarget(form, submitter);
+			if (method !== "post") {
+				return;
+			}
+			// Why not a resource route: it answers the browser itself, such as with a 303 after a write.
+			if (action.origin !== location.origin || isResource(action.pathname + action.search)) {
 				return;
 			}
 			event.preventDefault();
-			submit(action, new FormData(form, event.submitter)).catch((error: unknown) => {
+			submit(action, new FormData(form, submitter)).catch((error: unknown) => {
 				setNavigation({ state: "idle" });
 				reportError(error);
 			});
+		};
+		// Why: the back/forward cache can restore the page as it was during a navigation or a submit.
+		const onPageShow = (event: PageTransitionEvent): void => {
+			if (event.persisted) {
+				setNavigation({ state: "idle" });
+			}
 		};
 		const onPop = (): void => {
 			void navigate(location.href, { pop: true });
@@ -740,6 +869,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		document.addEventListener("click", onClick);
 		document.addEventListener("submit", onSubmit);
 		globalThis.addEventListener("popstate", onPop);
+		globalThis.addEventListener("pageshow", onPageShow);
 		return () => {
 			document.removeEventListener("mouseover", arm);
 			document.removeEventListener("focusin", arm);
@@ -748,6 +878,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			document.removeEventListener("click", onClick);
 			document.removeEventListener("submit", onSubmit);
 			globalThis.removeEventListener("popstate", onPop);
+			globalThis.removeEventListener("pageshow", onPageShow);
 		};
 	}, [navigate, prefetch]);
 
@@ -1018,13 +1149,12 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			}
 			const formAction = action.pathname + action.search;
 			setState((current) => ({ ...current, state: "submitting", formAction }));
-			void decoder
-				.fetchPayload(fetch(action, { method: "POST", body: form, headers: { "x-ebi": "action" } }))
+			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
 				.then((payload) => {
 					setState({ state: "idle", formAction, data: payload.actionData });
 					if (payload.redirect != null) {
 						if (payload.reload === true) {
-							location.assign(payload.redirect);
+							loadDocument(payload.redirect);
 						} else {
 							navigate(payload.redirect);
 						}
@@ -1033,6 +1163,12 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 				})
 				.catch((error: unknown) => {
 					setState({ state: "idle", formAction });
+					// The session ended: a document load of the action's target gets the server's answer,
+					// such as a redirect to its login page.
+					if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
+						loadDocument(action.href);
+						return;
+					}
 					reportError(error);
 				});
 		},
@@ -1053,7 +1189,9 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							event.preventDefault();
 							const element = event.currentTarget;
 							const { submitter } = event.nativeEvent;
-							submit(new FormData(element, submitter), { action: element.action });
+							submit(new FormData(element, submitter), {
+								action: formTarget(element, submitter).action.href,
+							});
 						}}
 					/>
 				);
