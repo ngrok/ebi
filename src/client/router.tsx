@@ -30,7 +30,11 @@ import type {
 	Segment,
 } from "../core/routes.js";
 
-const routesById = new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
+function indexRoutes(): Map<string, RouteDef> {
+	return new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
+}
+// Why `let`: in development, an edit to the routes file swaps the table, and the router indexes it again.
+let routesById = indexRoutes();
 const isBrowser = typeof document !== "undefined";
 function ignore(): null {
 	return null;
@@ -128,6 +132,11 @@ export function useActionData<T = unknown>(): T | undefined {
 type CacheEntry = { segment: Segment; partial: boolean; at: number; ttl: number };
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<string | undefined>>();
+
+/** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
+let latestNavigation = 0;
+/** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
+let pendingHref: string | null = null;
 const DYNAMIC_TTL = 30_000;
 
 function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
@@ -449,6 +458,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
+			const id = ++latestNavigation;
+			pendingHref = pop ? null : target.href;
 			prefetchQueries(path, client);
 			let view = viewFromCache(path);
 			if (view == null || view.stale) {
@@ -458,7 +469,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					redirectTo = await load(path);
 				} catch {
 					// The payload failed: a document load still works, and shows the server's error page.
-					location.assign(target.href);
+					if (id === latestNavigation) {
+						location.assign(target.href);
+					}
+					return;
+				}
+				if (id !== latestNavigation) {
 					return;
 				}
 				if (redirectTo != null) {
@@ -474,6 +490,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// Client route modules: a prefetch loaded them, else the transition waits for them.
 				void load(path).catch(ignore);
 			}
+			pendingHref = null;
 			if (!pop) {
 				history[replace ? "replaceState" : "pushState"](null, "", target.href);
 			}
@@ -606,6 +623,33 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			globalThis.removeEventListener("popstate", onPop);
 		};
 	}, [navigate, prefetch]);
+
+	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
+	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
+	// segments again and renders them in place, so client state and the Query cache stay.
+	useEffect(() => {
+		const hot = import.meta.hot;
+		if (hot == null) {
+			return;
+		}
+		const refresh = (): void => {
+			// Why `inflight` too: a request that started before the edit has the old code's output.
+			cache.clear();
+			inflight.clear();
+			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));
+		};
+		const swapRoutes = (): void => {
+			routesById = indexRoutes();
+			clientModules.clear();
+			refresh();
+		};
+		hot.on("rsc:update", refresh);
+		globalThis.addEventListener("ebi:routes", swapRoutes);
+		return () => {
+			hot.off("rsc:update", refresh);
+			globalThis.removeEventListener("ebi:routes", swapRoutes);
+		};
+	}, [navigate]);
 
 	const api = useMemo<RouterApi>(
 		() => ({
