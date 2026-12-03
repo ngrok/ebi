@@ -1,7 +1,8 @@
 "use client";
 // The client router: a segment cache, intent prefetch, TanStack Query seeding, and form submits.
 // It also renders on the server (ssr environment) for the first HTML.
-import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+// Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
+import { QueryClient, QueryClientProvider, useQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
@@ -13,12 +14,12 @@ import {
 	useState,
 } from "react";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
-import routes from "virtual:ebi/routes";
+import routes, { segmentDirectory } from "virtual:ebi/routes";
 
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
-import { matchRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
 import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
 import type {
@@ -35,8 +36,9 @@ import type {
 function indexRoutes(): Map<string, RouteDef> {
 	return new Map([...walkRoutes(routes)].map((candidate) => [candidate.id, candidate]));
 }
-// Why `let`: in development, an edit to the routes file swaps the table, and the router indexes it again.
+// Why `let`: in development, an edit to the routes file swaps the table, and the router indexes and compiles it again.
 let routesById = indexRoutes();
+let findMatches = compileRoutes(routes);
 const isBrowser = typeof document !== "undefined";
 function ignore(): null {
 	return null;
@@ -56,7 +58,11 @@ export function setDecoder(next: Decoder): void {
 
 // ---------- route modules ----------
 
-type ClientModule = { default: ComponentType<{ params: Params }>; ErrorBoundary?: ComponentType };
+type ClientModule = {
+	default: ComponentType<{ params: Params }>;
+	ErrorBoundary?: ComponentType;
+	handle?: unknown;
+};
 /** A promise with the fields React reads, so `use()` of a settled promise does not suspend. */
 type ReadablePromise<T> = Promise<T> & {
 	status?: "fulfilled" | "rejected";
@@ -111,18 +117,20 @@ export function ClientRoute({ id, params }: { id: string; params: Params }): Rea
 
 // ---------- route data ----------
 
-const DataContext = createContext<{ loaderData?: unknown; actionData?: unknown }>({});
+const DataContext = createContext<{ id?: string; loaderData?: unknown; actionData?: unknown }>({});
 
 export function RouteData({
+	id,
 	loaderData,
 	actionData,
 	children,
 }: {
+	id: string;
 	loaderData: unknown;
 	actionData: unknown;
 	children: ReactNode;
 }): ReactNode {
-	return <DataContext value={{ loaderData, actionData }}>{children}</DataContext>;
+	return <DataContext value={{ id, loaderData, actionData }}>{children}</DataContext>;
 }
 
 /** The data from the route's loader. The caller names its type: the payload carries none. */
@@ -149,6 +157,8 @@ const inflight = new Map<string, Promise<string | undefined>>();
 let latestNavigation = 0;
 /** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
 let pendingHref: string | null = null;
+/** The number of dev updates so far. A response to a request from before the last update is dropped. */
+let generation = 0;
 const DYNAMIC_TTL = 30_000;
 
 function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
@@ -156,7 +166,7 @@ function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
 }
 
 async function fetchStatic(key: string): Promise<boolean> {
-	const response = await fetch(segmentFile(key));
+	const response = await fetch(segmentFile(key, { directory: segmentDirectory }));
 	if (!response.ok) {
 		return false;
 	}
@@ -181,11 +191,22 @@ async function fetchStatic(key: string): Promise<boolean> {
 async function fetchDynamic(path: string, keys: readonly string[]): Promise<string | undefined> {
 	const query = keys.map((key) => encodeURIComponent(key)).join(",");
 	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
+	const sentAt = generation;
 	const payload = await decoder.fetchPayload(
 		fetch(url, { headers: { accept: "text/x-component" } }),
 	);
 	if (payload.redirect != null) {
+		if (payload.reload === true) {
+			location.assign(payload.redirect);
+			return new Promise<never>(() => {
+				// The document load replaces the page.
+			});
+		}
 		return payload.redirect;
+	}
+	// The old code's output: it must not replace the output of a request after the update.
+	if (sentAt !== generation) {
+		return undefined;
 	}
 	for (const segment of payload.segments) {
 		// A segment with a route error is not cached: the next visit tries again.
@@ -207,7 +228,10 @@ async function track(
 ): Promise<string | undefined> {
 	const settled = work.finally(() => {
 		for (const key of keys) {
-			inflight.delete(key);
+			// Why the check: after a dev update, a newer request can hold the key.
+			if (inflight.get(key) === settled) {
+				inflight.delete(key);
+			}
 		}
 	});
 	for (const key of keys) {
@@ -216,11 +240,17 @@ async function track(
 	return settled;
 }
 
+/** Whether a path is a resource route, which the browser loads as a document. */
+function isResource(path: string): boolean {
+	return findMatches(path)?.at(-1)?.route.kind === "resource";
+}
+
 /** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
 async function load(path: string): Promise<string | undefined> {
-	const matches = matchRoutes(routes, path);
+	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
-	if (matches == null || leaf == null) {
+	// A resource has no segment to cache, so a prefetch of it does nothing.
+	if (matches == null || leaf == null || leaf.route.kind === "resource") {
 		return undefined;
 	}
 	// A prerendered page's layouts have static files; so does the page itself when it has no params.
@@ -263,7 +293,7 @@ type View = {
 
 /** The page for a path from the cache alone, or `undefined` when a segment is missing. */
 function viewFromCache(path: string): View | undefined {
-	const matches = matchRoutes(routes, path);
+	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return undefined;
@@ -311,7 +341,7 @@ function searchOrNull(route: RouteDef, query: string): unknown {
 
 function prefetchQueries(path: string, client: QueryClient): void {
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
-	for (const match of matchRoutes(routes, path) ?? []) {
+	for (const match of findMatches(path) ?? []) {
 		const search = searchOrNull(match.route, query);
 		// Invalid search params: the page itself reports them, so the prefetch skips the route.
 		if (search == null) {
@@ -343,6 +373,8 @@ type State = {
 };
 type RouterApi = {
 	url: URL;
+	location: Location;
+	segments: Segment[];
 	/** The page route and its params. */
 	leaf: Payload["leaf"];
 	navigation: Navigation;
@@ -541,6 +573,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
+			if (isResource(path)) {
+				if (replace) {
+					location.replace(target.href);
+				} else {
+					location.assign(target.href);
+				}
+				return;
+			}
 			const id = ++latestNavigation;
 			pendingHref = pop ? null : target.href;
 			prefetchQueries(path, client);
@@ -656,6 +696,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			);
 			if (payload.redirect != null) {
 				setNavigation({ state: "idle" });
+				if (payload.reload === true) {
+					location.assign(payload.redirect);
+					return;
+				}
 				await navigate(payload.redirect);
 				return;
 			}
@@ -717,12 +761,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 		const refresh = (): void => {
 			// Why `inflight` too: a request that started before the edit has the old code's output.
+			generation += 1;
 			cache.clear();
 			inflight.clear();
 			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));
 		};
 		const swapRoutes = (): void => {
 			routesById = indexRoutes();
+			findMatches = compileRoutes(routes);
 			clientModules.clear();
 			refresh();
 		};
@@ -746,9 +792,23 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 	}, [routeError]);
 
+	const url = useMemo(() => new URL(state.url, "http://ebi.local"), [state.url]);
+	// Why not `location`: that name would hide `window.location`, which the handlers above use.
+	const routerLocation = useMemo<Location>(
+		() => ({
+			pathname: url.pathname,
+			search: url.search,
+			hash: url.hash,
+			state: null,
+			key: url.pathname + url.search,
+		}),
+		[url],
+	);
 	const api = useMemo<RouterApi>(
 		() => ({
-			url: new URL(state.url, "http://ebi.local"),
+			url,
+			location: routerLocation,
+			segments: state.segments,
 			leaf: state.leaf,
 			navigation,
 			navigate: (to, options) => {
@@ -756,7 +816,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			},
 			prefetch,
 		}),
-		[state.url, navigation, navigate, prefetch],
+		[url, routerLocation, state.segments, state.leaf, navigation, navigate, prefetch],
 	);
 
 	return (
@@ -795,15 +855,12 @@ export type Location = {
 	key: string;
 };
 
+/**
+ * The current location. Why the router owns the object: it stays the same between renders of one
+ * navigation, as in React Router, so a component can compare it with a stored location during render.
+ */
 export function useLocation(): Location {
-	const { url } = useRouter();
-	return {
-		pathname: url.pathname,
-		search: url.search,
-		hash: url.hash,
-		state: null,
-		key: url.pathname + url.search,
-	};
+	return useRouter().location;
 }
 
 export function useSearchParams(): [
@@ -889,4 +946,135 @@ export function NavLink({ to, className, end = false, ...rest }: NavLinkProps): 
 			{...rest}
 		/>
 	);
+}
+
+// ---------- route data hooks ----------
+
+export type UIMatch = {
+	id: string;
+	pathname: string;
+	params: Params;
+	data: unknown;
+	loaderData: unknown;
+	handle: unknown;
+};
+
+/**
+ * Each segment of the current page, outermost first, with its loader data and `handle`. A server
+ * route's `handle` comes in the payload as a client reference; a client route's comes from its module.
+ */
+export function useMatches(): UIMatch[] {
+	const { url, segments, leaf } = useRouter();
+	return segments.map((segment) => ({
+		id: segment.id,
+		pathname: url.pathname,
+		params: leaf.params,
+		data: segment.data,
+		loaderData: segment.data,
+		handle:
+			typeof routesById.get(segment.id)?.client === "function"
+				? use(loadClient(segment.id)).handle
+				: segment.handle,
+	}));
+}
+
+/** The loader data of a route in the current page, by route id, or `undefined`. */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of that route's loader data.
+export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
+	const { segments } = useRouter();
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
+	return segments.find((segment) => segment.id === id)?.data as T | undefined;
+}
+
+type FetcherState = { state: "idle" | "submitting"; formAction?: string; data?: unknown };
+
+export type Fetcher<T> = {
+	state: "idle" | "submitting" | "loading";
+	formAction: string | undefined;
+	data: T | undefined;
+	submit: (
+		body: FormData | Record<string, string>,
+		options?: { action?: string; method?: string },
+	) => void;
+	Form: (props: ComponentProps<"form">) => ReactNode;
+};
+
+/**
+ * Submits to a route's action without a navigation, as React Router's `useFetcher` does. The page
+ * stays; `data` holds the action's result. A redirect from the action navigates.
+ */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
+export function useFetcher<T = unknown>(): Fetcher<T> {
+	const { url, navigate } = useRouter();
+	const [state, setState] = useState<FetcherState>({ state: "idle" });
+	const submit = useCallback(
+		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
+			const action = new URL(options.action ?? url.pathname + url.search, location.href);
+			const form = body instanceof FormData ? body : new FormData();
+			if (!(body instanceof FormData)) {
+				for (const [name, value] of Object.entries(body)) {
+					form.append(name, value);
+				}
+			}
+			const formAction = action.pathname + action.search;
+			setState((current) => ({ ...current, state: "submitting", formAction }));
+			void decoder
+				.fetchPayload(fetch(action, { method: "POST", body: form, headers: { "x-ebi": "action" } }))
+				.then((payload) => {
+					setState({ state: "idle", formAction, data: payload.actionData });
+					if (payload.redirect != null) {
+						if (payload.reload === true) {
+							location.assign(payload.redirect);
+						} else {
+							navigate(payload.redirect);
+						}
+					}
+					return null;
+				})
+				.catch((error: unknown) => {
+					setState({ state: "idle", formAction });
+					reportError(error);
+				});
+		},
+		[url, navigate],
+	);
+	const Form = useMemo(
+		() =>
+			function FetcherForm({ onSubmit, ...props }: ComponentProps<"form">): ReactNode {
+				return (
+					<form
+						method="post"
+						{...props}
+						onSubmit={(event) => {
+							onSubmit?.(event);
+							if (event.defaultPrevented) {
+								return;
+							}
+							event.preventDefault();
+							const element = event.currentTarget;
+							const { submitter } = event.nativeEvent;
+							submit(new FormData(element, submitter), { action: element.action });
+						}}
+					/>
+				);
+			},
+		[submit],
+	);
+	return {
+		state: state.state,
+		formAction: state.formAction,
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from the action, which the Flight payload cannot carry.
+		data: state.data as T | undefined,
+		submit,
+		Form,
+	};
+}
+
+/** Navigates when it renders, as React Router's `<Navigate>` does. */
+export function Navigate({ to, replace = false }: { to: string; replace?: boolean }): null {
+	const { navigate } = useRouter();
+	useEffect(() => {
+		navigate(to, { replace });
+	}, [navigate, to, replace]);
+	return null;
 }

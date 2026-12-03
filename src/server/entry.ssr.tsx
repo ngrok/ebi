@@ -1,22 +1,26 @@
 // The ssr environment entry: Flight to HTML, the PPR prelude at build time, and resume per request.
 import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
-import { use } from "react";
+import { Suspense, use } from "react";
 import type { ReactNode } from "react";
 import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
-import { injectRSCPayload } from "rsc-html-stream/server";
 
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
+import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
+import { injectFlight } from "./inject-flight.js";
 import { bootMarker, markBoot, probeRender } from "./probe.js";
 import type { BootMode } from "./probe.js";
 
-/** A render's boot probe. Why mode 2 in development: each page boots React there, so HMR works. */
+/** A render's boot probe. Why the load mode in development: each page boots React there, so HMR works. */
 function newProbe(): { mode: BootMode } {
 	return { mode: import.meta.env.DEV ? 2 : 0 };
 }
+
+// Why: the router renders here too, and a server error message carries the cause and the fix.
+setErrorCatalog(errors);
 
 function bootstrapScriptContent(): string {
 	return `import(${JSON.stringify(getClientEntryUrl())})`;
@@ -94,9 +98,11 @@ export async function renderHtml(
 	flight: ReadableStream<Uint8Array>,
 	{
 		allReady = false,
+		nonce,
 		onRenderError,
 	}: {
 		allReady?: boolean;
+		nonce?: string | undefined;
 		onRenderError?: (error: unknown, depth: number | undefined) => void;
 	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
@@ -105,6 +111,7 @@ export async function renderHtml(
 	const html = await probeRender(probe, async () =>
 		renderToReadableStream(root(forHtml), {
 			bootstrapScriptContent: bootstrapScriptContent(),
+			nonce,
 			// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
 			...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
 			onError(error, info) {
@@ -112,8 +119,7 @@ export async function renderHtml(
 				// The browser renders a boundary that the server handed off, so the page boots at load.
 				if (digest === CLIENT_RENDER_DIGEST) {
 					probe.mode = 2;
-				}
-				if (digest !== CLIENT_RENDER_DIGEST) {
+				} else {
 					onRenderError?.(error, segmentDepth(info.componentStack));
 				}
 				return digest;
@@ -123,7 +129,7 @@ export async function renderHtml(
 	if (allReady) {
 		await html.allReady;
 	}
-	return html.pipeThrough(withBoot(probe)).pipeThrough(injectRSCPayload(forBrowser));
+	return html.pipeThrough(withBoot(probe)).pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 
 /** Matches each `modulepreload` link that plugin-rsc puts in the head for client code. */
@@ -186,6 +192,70 @@ function withHead(html: string, mode: BootMode): string {
 	return head + html.slice(end);
 }
 
+/** An inline script with no attribute, or only an `id`, and its text. */
+const INLINE_SCRIPT = /<script(?<attributes>(?: id="[^"]*")?)>(?<text>[^<]*)<\/script>/gu;
+
+/** Why: React's `prerender` takes no nonce, so the build finds React's scripts by their text. */
+const PRERENDER_OPTIONS = {
+	bootstrapScriptContent: bootstrapScriptContent(),
+	// Why: a completed boundary goes into the shell inline, so the shell needs no reveal script.
+	progressiveChunkSize: Number.MAX_SAFE_INTEGER,
+};
+
+let frameworkScripts: Promise<Set<string>> | undefined;
+
+/**
+ * The text of each script that React and ebi write into a prelude, from a prelude with no page
+ * content: the bootstrap script, React's timer for a hole, and its replay of a form submitted
+ * before hydration. Why a prelude and not a list: the scripts change with the version of React.
+ */
+async function prerenderedScripts(): Promise<Set<string>> {
+	frameworkScripts ??= (async () => {
+		const controller = new AbortController();
+		function Hole(): ReactNode {
+			return use(new Promise<never>(() => {}));
+		}
+		const pending = prerender(
+			<html>
+				<body>
+					<Suspense>
+						<Hole />
+					</Suspense>
+					<form action={async () => {}} />
+				</body>
+			</html>,
+			{ ...PRERENDER_OPTIONS, signal: controller.signal, onError: () => undefined },
+		);
+		setTimeout(() => {
+			controller.abort(new Error("ebi: probe cutoff"));
+		}, 0);
+		const text = await new Response((await pending).prelude).text();
+		return new Set([...text.matchAll(INLINE_SCRIPT)].map((match) => match.groups?.text ?? ""));
+	})();
+	return frameworkScripts;
+}
+
+/**
+ * A script with no nonce that defines a function of React's runtime, such as `$RC` that reveals a
+ * boundary. Why any text: the runtime holds `<`, so `INLINE_SCRIPT` does not match it.
+ */
+const REACT_RUNTIME = /<script(?: id="[^"]*")?>(?:(?!<\/script>)[\s\S])*?\$R[A-Z]\s*=/u;
+
+/**
+ * Gives the placeholder to the scripts of a prelude that ebi or React wrote. Why not each script:
+ * raw HTML of the page can hold a script, and a nonce would trust it. A script that the app trusts
+ * carries `nonce()`, so it has the placeholder already. `null` when React wrote another runtime
+ * script, such as `$RC` for an image in a `ViewTransition`: the CSP would block it, and the resumed
+ * holes call it, so the page renders on each request instead.
+ */
+async function trustFrameworkScripts(prelude: string, placeholder: string): Promise<string | null> {
+	const trusted = await prerenderedScripts();
+	const out = prelude.replaceAll(INLINE_SCRIPT, (tag, attributes: string, text: string) =>
+		trusted.has(text) ? `<script nonce="${placeholder}"${attributes}>${text}</script>` : tag,
+	);
+	return REACT_RUNTIME.test(out) ? null : out;
+}
+
 /** How long the HTML prerender waits for a partial page before it cuts off the open holes. */
 const HTML_CUTOFF_MS = 300;
 
@@ -211,19 +281,25 @@ function withoutPaintMark(prelude: string): string {
 		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
 }
 
-/** Build time. A partial Flight prelude gives an HTML prelude plus `postponed`; a full one gives a static page. */
+/**
+ * Build time. A partial Flight prelude gives an HTML prelude plus `postponed`; a full one gives a
+ * static page. `null` when the page has holes but no shell that a CSP allows (see `trustFrameworkScripts`).
+ */
 export async function prerenderHtml({
 	flight,
 	partial,
+	placeholder,
 }: {
 	flight: Uint8Array<ArrayBuffer>;
 	partial: boolean;
-}): Promise<{ prelude: string; postponed: PostponedState | null }> {
+	/** What `nonce()` returned in the prerender. */
+	placeholder: string;
+}): Promise<{ prelude: string; postponed: PostponedState | null } | null> {
 	const controller = new AbortController();
 	const probe = newProbe();
 	const pending = probeRender(probe, async () =>
 		prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
-			bootstrapScriptContent: bootstrapScriptContent(),
+			...PRERENDER_OPTIONS,
 			signal: controller.signal,
 			onError(error) {
 				if (!controller.signal.aborted) {
@@ -239,29 +315,40 @@ export async function prerenderHtml({
 	}
 	const result = await pending;
 	if (result.postponed != null) {
-		const prelude = await new Response(result.prelude).text();
+		// Why: each request swaps in its own nonce (`withNonce`).
+		const prelude = await trustFrameworkScripts(
+			withoutPaintMark(await new Response(result.prelude).text()),
+			placeholder,
+		);
 		// Why the marker in the prelude: the shell's own parts count too, and the runtime takes the
 		// highest marker of the document.
-		return {
-			prelude: withHead(withoutPaintMark(prelude), probe.mode) + bootMarker(probe.mode),
-			postponed: result.postponed,
-		};
+		return prelude == null
+			? null
+			: {
+					prelude: withHead(prelude, probe.mode) + bootMarker(probe.mode),
+					postponed: result.postponed,
+				};
 	}
 	// A static page carries its own Flight data for hydration.
 	const withData = result.prelude
 		.pipeThrough(withBoot(probe))
-		.pipeThrough(injectRSCPayload(bytesStream(flight)));
-	return { prelude: await new Response(withData).text(), postponed: null };
+		.pipeThrough(injectFlight(bytesStream(flight)));
+	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
+	return {
+		prelude: withNonce(await new Response(withData).text(), { placeholder, nonce: undefined }),
+		postponed: null,
+	};
 }
 
 export async function resumeHtml(
 	flight: ReadableStream<Uint8Array>,
-	postponed: PostponedState,
+	{ postponed, nonce }: { postponed: PostponedState; nonce?: string | undefined },
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
 	const probe = newProbe();
 	const resumed = await probeRender(probe, async () =>
 		resume(root(forHtml), postponed, {
+			nonce,
 			onError(error) {
 				const digest = onError(error);
 				if (digest === CLIENT_RENDER_DIGEST) {
@@ -274,18 +361,27 @@ export async function resumeHtml(
 	// Why no head: the prelude already went out with its head.
 	return resumed
 		.pipeThrough(withBoot(probe, { head: false }))
-		.pipeThrough(injectRSCPayload(forBrowser));
+		.pipeThrough(injectFlight(forBrowser, { nonce }));
+}
+
+/** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */
+function withNonce(
+	prelude: string,
+	{ placeholder, nonce }: { placeholder: string; nonce: string | undefined },
+): string {
+	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
 }
 
 /** The prelude goes out at once; the resumed holes follow on the same response. */
 export function stitch(
-	prelude: string,
+	{ prelude, placeholder }: { prelude: string; placeholder: string },
 	rest: Promise<ReadableStream<Uint8Array>>,
+	{ nonce }: { nonce?: string | undefined } = {},
 ): ReadableStream<Uint8Array> {
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
 	const writer = writable.getWriter();
 	void (async () => {
-		await writer.write(new TextEncoder().encode(prelude));
+		await writer.write(new TextEncoder().encode(withNonce(prelude, { placeholder, nonce })));
 		writer.releaseLock();
 		await (await rest).pipeTo(writable);
 	})().catch(async (error: unknown) => writable.abort(error));

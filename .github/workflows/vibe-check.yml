@@ -175,6 +175,10 @@ jobs:
       - name: Build 🏗️
         run: pnpm run build
 
+      # Why first: it needs no browser, and a hot path over its budget fails fast.
+      - name: Microbenchmarks ⏱️
+        run: pnpm --silent run bench:micro --check >> "$GITHUB_STEP_SUMMARY"
+
       - name: Install Chromium 🌐
         run: pnpm exec playwright install --with-deps chromium
 

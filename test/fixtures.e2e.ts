@@ -2,7 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
@@ -22,15 +22,21 @@ beforeAll(async () => {
 	await buildFixture("app");
 	await buildFixture("site-app-server");
 	await buildFixture("errors");
-	const [site, app, onAppServer, errors] = await Promise.all([
+	await buildFixture("site-vercel");
+	await buildFixture("mantle");
+	const [site, app, onAppServer, errors, onVercel, mantle] = await Promise.all([
 		serveFixture("site"),
 		serveFixture("app"),
 		serveFixture("site-app-server"),
 		serveFixture("errors"),
+		serveFixture("site-vercel"),
+		serveFixture("mantle"),
 	]);
 	servers.site = site;
 	servers.errors = errors;
+	servers.mantle = mantle;
 	servers["site-app-server"] = onAppServer;
+	servers["site-vercel"] = onVercel;
 	servers.app = app;
 	browser = await chromium.launch(
 		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
@@ -44,7 +50,7 @@ afterAll(async () => {
 	}
 });
 
-type Fixture = "site" | "app" | "site-app-server" | "errors";
+type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel" | "mantle";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -92,6 +98,18 @@ async function requestsDuring(requests: string[], action: () => Promise<void>): 
 }
 
 describe("site", () => {
+	it("loads no TanStack Query, because no route declares `prefetch`", () => {
+		const assets = join(fixturesDirectory, "site", "build", "client", "assets");
+		const code = readdirSync(assets)
+			.filter((file) => file.endsWith(".js"))
+			.map((file) => readFileSync(join(assets, file), "utf8"))
+			.join("\n");
+
+		// The stub in place of Query carries the code, and query-core is gone: this string is in it.
+		expect(code).toContain("EBI_QUERY_OFF");
+		expect(code).not.toContain("Missing queryFn");
+	});
+
 	it("a static page comes from the client build", async () => {
 		const response = await fetch(`${base("site")}/`);
 
@@ -104,6 +122,61 @@ describe("site", () => {
 
 		expect(response.headers.get("x-static")).toBe("1");
 		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
+	});
+
+	it("a prerendered resource is a file in the client build", async () => {
+		const response = await fetch(`${base("site")}/feed.xml`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		await expect(response.text()).resolves.toBe(
+			"<rss><channel><title>Fixture</title></channel></rss>",
+		);
+	});
+
+	it("a resource answers GET and HEAD from its loader, as is", async () => {
+		const url = `${base("site")}/echo/ada`;
+		const get = await fetch(url);
+		const head = await fetch(url, { method: "HEAD" });
+
+		expect([get.status, get.headers.get("x-echo")]).toStrictEqual([203, "loader"]);
+		await expect(get.json()).resolves.toStrictEqual({ name: "ada" });
+		expect([head.status, head.headers.get("x-echo")]).toStrictEqual([203, "loader"]);
+		await expect(head.text()).resolves.toBe("");
+	});
+
+	it("a resource answers each other method from its action, with the raw body", async () => {
+		const url = `${base("site")}/echo/ada`;
+		const post = await fetch(url, {
+			method: "POST",
+			body: JSON.stringify({ a: 1 }),
+			headers: { "content-type": "application/json" },
+		});
+		const put = await fetch(url, { method: "PUT", body: "raw" });
+		const thrown = await fetch(url, { method: "DELETE" });
+
+		await expect(post.json()).resolves.toStrictEqual({ method: "POST", body: '{"a":1}' });
+		await expect(put.json()).resolves.toStrictEqual({ method: "PUT", body: "raw" });
+		expect([thrown.status, thrown.headers.get("x-echo")]).toStrictEqual([409, "thrown"]);
+	});
+
+	it("a link to a resource loads a document, and a hover does not prefetch it", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => Reflect.set(globalThis, "ebiKept", true));
+		const during = await requestsDuring(requests, async () => {
+			await hover(page, "/echo/ada");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.click('a[href="/echo/ada"]');
+		await page.waitForURL("**/echo/ada");
+
+		expect(requests.some((path) => path.startsWith("/_ebi/rsc"))).toBe(false);
+		await expect(page.evaluate(() => Reflect.get(globalThis, "ebiKept") === true)).resolves.toBe(
+			false,
+		);
+
+		await page.close();
 	});
 
 	it("a partial prerender sends the shell, then fills the hole for the request", async () => {
@@ -122,6 +195,7 @@ describe("site", () => {
 	it("a form works with no JavaScript", async () => {
 		const invalid = await fetch(`${base("site")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site") },
 			body: new URLSearchParams({ email: "nobody" }),
 		});
 
@@ -130,6 +204,7 @@ describe("site", () => {
 
 		const valid = await fetch(`${base("site")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site") },
 			body: new URLSearchParams({ email: "a@example.com" }),
 			redirect: "manual",
 		});
@@ -148,6 +223,21 @@ describe("site", () => {
 
 		expect(during).toStrictEqual([]);
 		expect(new URL(page.url()).pathname).toBe("/about");
+
+		await page.close();
+	});
+
+	it("a component that compares the location during render sees one change for each navigation", async () => {
+		const { page } = await openPage("site", "/");
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.click('a[href="/about"]');
+		await page.waitForSelector("h1:text('About')");
+		await page.click('a[href="/"]');
+		await page.waitForSelector("h1:text('Home')");
+
+		await expect(page.textContent("#navigations")).resolves.toBe("2");
+		expect(errors).toStrictEqual([]);
 
 		await page.close();
 	});
@@ -291,6 +381,21 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("useMatches reads each route's handle on the first load and after a navigation", async () => {
+		const { page } = await openPage("app", "/crumbs");
+
+		// A server route's handle comes in the payload as a client reference.
+		await expect(page.locator("#crumbs").textContent()).resolves.toBe("Server crumb");
+
+		await page.click('a[href="/crumbs/client"]');
+		await page.waitForSelector("#crumbs:text('Client crumb')");
+
+		// A client route's handle comes from its module; the server route's is gone.
+		await expect(page.locator("#crumbs").textContent()).resolves.toBe("Client crumb");
+
+		await page.close();
+	});
+
 	it("a cold navigation to a server route makes one request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 		const during = await requestsDuring(requests, async () => {
@@ -350,6 +455,26 @@ describe("errors", () => {
 		);
 		try {
 			await expect(buildFixture(".prerender-fail")).rejects.toThrow("EBI_PRERENDER_ROUTE_ERROR");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("a server route's handle that is not a client reference stops the build", async () => {
+		const root = join(fixturesDirectory, ".handle-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "app"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		// Why the usage route: it is not prerendered, so only the build's route check can catch it.
+		const usageFile = join(root, "app", "usage.tsx");
+		writeFileSync(
+			usageFile,
+			`${readFileSync(usageFile, "utf8")}\nexport const handle = { crumb: (): string => "Usage" };\n`,
+		);
+		try {
+			await expect(buildFixture(".handle-fail")).rejects.toThrow("EBI_HANDLE_NOT_CLIENT");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -510,6 +635,70 @@ describe("errors", () => {
 });
 
 describe("site on app-server", () => {
+	it("each script of a rendered or PPR page carries the request's nonce", async () => {
+		for (const path of ["/pricing", "/gallery", "/contact"]) {
+			const response = await fetch(`${base("site-app-server")}${path}`);
+			const nonce = /'nonce-(?<value>[^']+)'/u.exec(
+				response.headers.get("content-security-policy") ?? "",
+			)?.groups?.value;
+			const tags = (await response.text()).match(/<script[^>]*>/gu) ?? [];
+			const trusted = (tag: string): boolean => tag.includes(`nonce="${nonce ?? ""}"`);
+			// Why not the raw one: a script from raw HTML must not get the nonce. The Flight data holds
+			// it again, with escaped quotes.
+			const isRaw = (tag: string): boolean => /\bid=\\*"raw\\*"/u.test(tag);
+
+			expect(nonce).toBeDefined();
+			expect(tags.length).toBeGreaterThan(0);
+
+			expect(tags.filter((tag) => !isRaw(tag) && !trusted(tag))).toStrictEqual([]);
+
+			expect(tags.filter((tag) => isRaw(tag) && trusted(tag))).toStrictEqual([]);
+		}
+	});
+
+	it("the CSP blocks only an untrusted script, on each kind of page and after a navigation", async () => {
+		const ran: Record<string, string> = {};
+		const themes: Record<string, string | undefined> = {};
+		for (const path of ["/", "/pricing", "/contact"]) {
+			const page = await browser.newPage();
+			const violations: string[] = [];
+			await page.exposeFunction("reportViolation", (detail: string) => {
+				violations.push(detail);
+			});
+			await page.addInitScript(() => {
+				document.addEventListener("securitypolicyviolation", (event) => {
+					// oxlint-disable-next-line typescript/no-unsafe-call -- the test exposes this function above.
+					Reflect.get(
+						globalThis,
+						"reportViolation",
+					)(`${event.violatedDirective} ${event.blockedURI}`);
+				});
+			});
+			await page.goto(base("site-app-server") + path, { waitUntil: "networkidle" });
+			ran[path] = await page.evaluate(
+				() =>
+					`${String(Reflect.get(globalThis, "trustedRan"))} ${String(Reflect.get(globalThis, "rawRan"))}`,
+			);
+			themes[path] = await page.evaluate(() => document.documentElement.dataset.theme);
+			await hover(page, "/about");
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+
+			// Why one on /pricing: its raw-HTML script must stay blocked.
+			expect({ path, violations: violations.length }).toStrictEqual({
+				path,
+				violations: path === "/pricing" ? 1 : 0,
+			});
+
+			await page.close();
+		}
+
+		// The script with `nonce()` ran on the PPR page; the one from raw HTML did not.
+		expect(ran["/pricing"]).toBe("true undefined");
+		// The root layout's theme script, as mantle's, ran on a static, a PPR, and a rendered page.
+		expect(themes).toStrictEqual({ "/": "light", "/pricing": "light", "/contact": "light" });
+	});
+
 	it("serves a static page from the client build, as brotli", async () => {
 		const response = await fetch(`${base("site-app-server")}/about`, {
 			headers: { "accept-encoding": "br" },
@@ -529,9 +718,95 @@ describe("site on app-server", () => {
 		await expect(response.text()).resolves.toMatch(/Prices for (?:<!-- -->)?eu/u);
 	});
 
+	it("sends a cache header for each kind of response that no shared cache can keep", async () => {
+		const at = base("site-app-server");
+		const cacheControl = async (path: string, init?: RequestInit): Promise<string | null> =>
+			(await fetch(`${at}${path}`, { redirect: "manual", ...init })).headers.get("cache-control");
+
+		expect({
+			staticPage: await cacheControl("/about"),
+			pprPage: await cacheControl("/pricing"),
+			renderedPage: await cacheControl("/contact"),
+			navigationPayload: await cacheControl("/_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact"),
+			actionPayload: await cacheControl("/contact", {
+				method: "POST",
+				headers: { origin: at, "x-ebi": "action" },
+				body: new URLSearchParams({ email: "nobody" }),
+			}),
+			actionRedirect: await cacheControl("/contact", {
+				method: "POST",
+				headers: { origin: at },
+				body: new URLSearchParams({ email: "a@example.com" }),
+			}),
+			notFound: await cacheControl("/no-such-page"),
+		}).toStrictEqual({
+			staticPage: "public, max-age=0, must-revalidate",
+			pprPage: "private, no-store",
+			renderedPage: "private, no-store",
+			navigationPayload: "private, no-store",
+			actionPayload: "private, no-store",
+			actionRedirect: "private, no-store",
+			notFound: "private, no-store",
+		});
+	});
+
+	it("an action's redirect keeps its cookie, with and without JavaScript", async () => {
+		const at = base("site-app-server");
+		const cookies = async (headers: Record<string, string>): Promise<string[]> =>
+			(
+				await fetch(`${at}/contact`, {
+					method: "POST",
+					headers: { origin: at, ...headers },
+					body: new URLSearchParams({ email: "a@example.com" }),
+					redirect: "manual",
+				})
+			).headers.getSetCookie();
+
+		expect({
+			native: await cookies({}),
+			enhanced: await cookies({ "x-ebi": "action" }),
+		}).toStrictEqual({
+			native: ["subscribed=1; Path=/"],
+			enhanced: ["subscribed=1; Path=/"],
+		});
+	});
+
+	it("renders a loader's thrown Response as a route error, privately, on a document and a navigation", async () => {
+		const at = base("site-app-server");
+		const answer = async (path: string): Promise<string> => {
+			const response = await fetch(`${at}${path}`);
+			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+		};
+
+		expect({
+			document: await answer("/gone"),
+			navigation: await answer("/_ebi/rsc?path=%2Fgone&keys=gone%40%2Fgone"),
+		}).toStrictEqual({
+			document: "410 private, no-store",
+			// The navigation answer carries the error segment, which the router renders.
+			navigation: "200 private, no-store",
+		});
+	});
+
+	it("refuses an action from another site or with no origin, before it runs", async () => {
+		for (const headers of [{ origin: "https://evil.example" }, { origin: "null" }, {}]) {
+			const response = await fetch(`${base("site-app-server")}/contact`, {
+				method: "POST",
+				headers,
+				body: new URLSearchParams({ email: "a@example.com" }),
+				redirect: "manual",
+			});
+
+			expect(response.status).toBe(403);
+			expect(response.headers.get("location")).toBeNull();
+			await expect(response.text()).resolves.toMatch(/^EBI_ACTION_ORIGIN/u);
+		}
+	});
+
 	it("runs a no-JS form action", async () => {
 		const valid = await fetch(`${base("site-app-server")}/contact`, {
 			method: "POST",
+			headers: { origin: base("site-app-server") },
 			body: new URLSearchParams({ email: "a@example.com" }),
 			redirect: "manual",
 		});
@@ -551,5 +826,288 @@ describe("site on app-server", () => {
 		expect(during).toStrictEqual([]);
 
 		await page.close();
+	});
+
+	it("sends a segment file with an immutable cache", async () => {
+		const { page, requests } = await openPage("site-app-server", "/");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/about");
+			await page.waitForSelector("h1:text('About')");
+		});
+		await page.close();
+
+		expect(during).toStrictEqual([expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about/u)]);
+
+		const segment = await fetch(`${base("site-app-server")}${during[0] ?? ""}`);
+
+		expect(segment.status).toBe(200);
+		expect(segment.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+	});
+});
+
+describe("site on Vercel", () => {
+	it("the CDN serves each static page, and the function serves no page in the build", async () => {
+		const response = await fetch(`${base("site-vercel")}/about`);
+
+		expect(response.headers.get("x-vercel-test")).toBe("cdn");
+		expect(response.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+		await expect(response.text()).resolves.toMatch(/<h1>About<\/h1>/u);
+	});
+
+	it("a prefetched navigation reaches only the CDN, and a cold PPR one calls the function for its hole", async () => {
+		const { page, requests } = await openPage("site-vercel", "/");
+		const answeredBy: string[] = [];
+		page.on("response", (response) => {
+			const url = new URL(response.url());
+			answeredBy.push(`${url.pathname}${url.search} ${response.headers()["x-vercel-test"] ?? ""}`);
+		});
+		await hover(page, "/about");
+		const prefetched = answeredBy.splice(0);
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("#region:text('Prices for')");
+		await page.waitForLoadState("networkidle");
+		await page.close();
+
+		expect(prefetched).toStrictEqual([
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about~40~2Fabout\.rsc cdn$/u),
+		]);
+		expect(during).toStrictEqual([]);
+		expect(answeredBy.toSorted()).toStrictEqual([
+			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing function",
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
+		]);
+	});
+
+	it("the function streams a partial prerender: the shell arrives before the hole", async () => {
+		const hole = /Prices for (?:<!-- -->)?eu/u;
+		const response = await fetch(`${base("site-vercel")}/pricing`, {
+			headers: { "x-region": "eu", "x-hole-delay": "500" },
+		});
+		const reader = response.body?.getReader();
+		const decoder = new TextDecoder();
+		let body = "";
+		let shellAt: number | undefined;
+		let holeAt: number | undefined;
+		for (let read = await reader?.read(); read != null && !read.done; read = await reader?.read()) {
+			body += decoder.decode(read.value, { stream: true });
+			shellAt ??= body.includes("Loading prices") ? performance.now() : undefined;
+			holeAt ??= hole.test(body) ? performance.now() : undefined;
+		}
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		// Why a time: a buffered response gives the shell and the hole at once, in any split of chunks.
+		expect((holeAt ?? 0) - (shellAt ?? Infinity)).toBeGreaterThan(400);
+	});
+
+	it("the function renders a page that imports a package, with no node_modules beside it", async () => {
+		const response = await fetch(`${base("site-vercel")}/contact`);
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.status).toBe(200);
+		await expect(response.text()).resolves.toMatch(/Crawlers welcome/u);
+	});
+
+	it("the function runs a no-JS form action", async () => {
+		const response = await fetch(`${base("site-vercel")}/contact`, {
+			method: "POST",
+			headers: { origin: base("site-vercel") },
+			body: new URLSearchParams({ email: "a@example.com" }),
+			redirect: "manual",
+		});
+
+		expect(response.headers.get("x-vercel-test")).toBe("function");
+		expect(response.status).toBe(303);
+		expect(response.headers.get("location")).toBe("/thanks");
+	});
+});
+
+describe("mantle", () => {
+	const darkCookie = "mantle-ui-theme=dark";
+
+	/**
+	 * A page with the dark theme cookie, and the errors and warnings that it logs. Why warnings too:
+	 * React reports a hydration mismatch as a console error or a page error, and mantle warns in
+	 * the console.
+	 */
+	async function openDark(path: string): Promise<{ page: Page; logged: string[] }> {
+		const context = await browser.newContext();
+		await context.addCookies([{ name: "mantle-ui-theme", value: "dark", url: base("mantle") }]);
+		const page = await context.newPage();
+		const logged: string[] = [];
+		page.on("pageerror", (error) => logged.push(error.message));
+		page.on("console", (message) => {
+			if (message.type() === "error" || message.type() === "warning") {
+				logged.push(message.text());
+			}
+		});
+		// Why at the body: the theme script in the head has run, and the browser has not painted yet.
+		await page.addInitScript(() => {
+			new MutationObserver((_records, observer) => {
+				if (document.body == null) {
+					return;
+				}
+				observer.disconnect();
+				Reflect.set(globalThis, "__firstPaint", {
+					theme: document.documentElement.dataset.appliedTheme,
+					background: getComputedStyle(document.body).backgroundColor,
+				});
+			}).observe(document, { childList: true, subtree: true });
+		});
+		await page.goto(base("mantle") + path, { waitUntil: "networkidle" });
+		return { page, logged };
+	}
+
+	async function firstPaint(page: Page): Promise<{ theme: string; background: string }> {
+		return page.evaluate(
+			() => Reflect.get(globalThis, "__firstPaint") as { theme: string; background: string },
+		);
+	}
+
+	it("the server renders the theme of the request's cookie", async () => {
+		const response = await fetch(`${base("mantle")}/account`, {
+			headers: { cookie: `session=secret; ${darkCookie}` },
+		});
+		const html = await response.text();
+		const root = /<html[^>]*>/u.exec(html)?.[0] ?? "";
+
+		expect(root).toContain('data-applied-theme="dark"');
+		expect(root).toMatch(/class="[^"]*\bdark\b/u);
+		// The loader sends only the theme cookie to the browser.
+		expect(html).not.toContain("secret");
+
+		const { page, logged } = await openDark("/account");
+
+		await expect(firstPaint(page)).resolves.toMatchObject({ theme: "dark" });
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+	});
+
+	it("a prerendered page paints the cookie's theme before first paint", async () => {
+		const response = await fetch(`${base("mantle")}/`);
+
+		// The build has no cookie, so the static HTML is light, and the theme script must fix it.
+		expect(response.headers.get("x-static")).toBe("1");
+		await expect(response.text()).resolves.toContain('data-applied-theme="light"');
+
+		const light = await browser.newPage();
+		await light.goto(`${base("mantle")}/`, { waitUntil: "networkidle" });
+		const lightBackground = await light.evaluate(
+			() => getComputedStyle(document.body).backgroundColor,
+		);
+		await light.close();
+
+		const { page, logged } = await openDark("/");
+		const darkBackground = await page.evaluate(
+			() => getComputedStyle(document.body).backgroundColor,
+		);
+
+		expect(darkBackground).not.toBe(lightBackground);
+		await expect(firstPaint(page)).resolves.toStrictEqual({
+			theme: "dark",
+			background: darkBackground,
+		});
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+	});
+
+	it("mantle.css styles the components, and Tailwind styles the app", async () => {
+		const { page } = await openPage("mantle", "/");
+		const styles = await page.evaluate(() => {
+			const style = (selector: string) => {
+				const element = document.querySelector(selector);
+				return element == null ? null : getComputedStyle(element);
+			};
+			return {
+				button: style("#primary")?.backgroundColor,
+				buttonRadius: style("#primary")?.borderTopLeftRadius,
+				icon: style("#icon")?.width,
+				navDisplay: style("nav")?.display,
+				navGap: style("nav")?.columnGap,
+				title: style("#title")?.fontSize,
+			};
+		});
+
+		expect(styles.button).not.toMatch(/^(?:transparent|rgba\(0, 0, 0, 0\))$/u);
+		expect(styles.buttonRadius).not.toBe("0px");
+		expect(styles.icon).not.toBe("auto");
+		expect(styles).toMatchObject({ navDisplay: "flex", navGap: "16px", title: "24px" });
+
+		await page.close();
+	});
+
+	it("a forced-theme page is a static file that paints dark with any cookie", async () => {
+		const response = await fetch(`${base("mantle")}/brand`, {
+			headers: { cookie: "mantle-ui-theme=light" },
+		});
+		const root = /<html[^>]*>/u.exec(await response.text())?.[0] ?? "";
+
+		expect(response.headers.get("x-static")).toBe("1");
+		expect(root).toContain('data-applied-theme="dark"');
+
+		const context = await browser.newContext();
+		await context.addCookies([{ name: "mantle-ui-theme", value: "light", url: base("mantle") }]);
+		const page = await context.newPage();
+		const logged: string[] = [];
+		page.on("pageerror", (error) => logged.push(error.message));
+		page.on("console", (message) => {
+			if (message.type() === "error" || message.type() === "warning") {
+				logged.push(message.text());
+			}
+		});
+		await page.goto(`${base("mantle")}/brand`, { waitUntil: "networkidle" });
+
+		await expect(
+			page.evaluate(() => [
+				document.documentElement.dataset.appliedTheme,
+				document.documentElement.classList.contains("dark"),
+			]),
+		).resolves.toStrictEqual(["dark", true]);
+		expect(logged).toStrictEqual([]);
+
+		await context.close();
+	});
+
+	it("contexts reach a client island, and the theme survives a client navigation", async () => {
+		const { page, logged } = await openDark("/");
+		const documents: string[] = [];
+		page.on("request", (request) => {
+			if (request.resourceType() === "document") {
+				documents.push(request.url());
+			}
+		});
+
+		await page.hover("#tooltip-trigger");
+
+		await expect(page.getByRole("tooltip").textContent()).resolves.toBe("The theme is dark");
+
+		await page.click("#theme-light");
+		await page.waitForFunction(() => document.documentElement.dataset.appliedTheme === "light");
+		const cookies = await page.context().cookies();
+
+		expect(cookies.find((cookie) => cookie.name === "mantle-ui-theme")?.value).toBe("light");
+
+		await hover(page, "/account");
+		await page.click('a[href="/account"]');
+		await page.waitForSelector("#title:text('Account')");
+
+		// The island's context and `<html>` both keep the theme.
+		await expect(
+			page.evaluate(() => [
+				document.querySelector("#theme")?.textContent,
+				document.documentElement.dataset.appliedTheme,
+				document.documentElement.classList.contains("light"),
+			]),
+		).resolves.toStrictEqual(["light", "light", true]);
+		expect(documents).toStrictEqual([]);
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
 	});
 });

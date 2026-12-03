@@ -1,8 +1,14 @@
-import { layout, route } from "../../../dist/core/index.js";
+import { layout, resource, route } from "../../../dist/core/index.js";
 import { endpointQueries } from "./app/queries.ts";
 import { regionSearch } from "./app/search.ts";
 
+const api = () => import("./app/api.ts");
+
 export default [
+	// The fixture's API. The browser fetches it; the server calls the same data module directly.
+	resource("api-endpoints", "/api/endpoints", { server: api }),
+	resource("api-endpoint", "/api/endpoints/:endpointId", { server: api }),
+	resource("api-slow", "/api/slow", { server: api }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		layout("shell", { server: () => import("./app/shell.tsx") }, [
 			route("endpoints", "/endpoints", {
@@ -21,6 +27,8 @@ export default [
 				prerender: true,
 			}),
 			route("usage", "/usage", { server: () => import("./app/usage.tsx") }),
+			route("crumbs", "/crumbs", { server: () => import("./app/crumbs-page.tsx") }),
+			route("crumbs-client", "/crumbs/client", { client: () => import("./app/crumbs-client.tsx") }),
 			route("slow", "/slow", {
 				client: () => import("./app/slow.tsx"),
 				prefetch: ({ prefetch }) => {
@@ -31,10 +39,3 @@ export default [
 		]),
 	]),
 ];
-
-/** The fixture's API. The browser fetches it; the server calls the same data module directly. */
-export async function api(request: Request): Promise<Response | null> {
-	const { serve } = await import("./app/data.ts");
-	const body = await serve(new URL(request.url).pathname);
-	return body === undefined ? null : Response.json(body);
-}

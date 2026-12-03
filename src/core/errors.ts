@@ -23,6 +23,18 @@ export const errors = {
 		cause: "A prerendered route with params has a loader that reads its params.",
 		fix: "Read params in a dynamic hole (after `await dynamic()`) or in a client route, so the shell stays the same for each URL.",
 	},
+	EBI_RESOURCE_CLIENT: {
+		cause: "A resource route has a `client` module.",
+		fix: "Give it `server: () => import(...)`. A resource route answers on the server with a `Response`.",
+	},
+	EBI_RESOURCE_PAGE_CONFLICT: {
+		cause: "A page and a resource route have the same path, so one of them can never answer.",
+		fix: "Give one of them another path, or remove one.",
+	},
+	EBI_RESOURCE_NOT_RESPONSE: {
+		cause: "A resource route's `loader` or `action` returned a value that is not a `Response`.",
+		fix: "Return a `Response`, such as `Response.json(value)` or `new Response(body, { headers })`.",
+	},
 	EBI_ACTION_MISSING: {
 		cause: "A POST reached a route with no `action` export.",
 		fix: "Export `action` from the route module, or point the form at a route that has one.",
@@ -55,6 +67,23 @@ export const errors = {
 		cause: "The URL's search params do not match the route's `search` schema.",
 		fix: "Give each search param a default in the schema, or link with `href()`, which checks the params against the schema.",
 	},
+	EBI_ASSETS_DIR: {
+		cause:
+			"`build.assetsDir` is `rsc` or a directory in it, where ebi puts the rsc build of the server.",
+		fix: "Use another `build.assetsDir`, such as the default `assets`.",
+	},
+	EBI_ACTION_ORIGIN_ENTRY: {
+		cause: "An entry of `allowedActionOrigins` is not a host.",
+		fix: 'Give a host with an optional port, with no scheme or path, such as `"example.com"`, `"example.com:8443"`, or `"*.previews.example.com"`.',
+	},
+	EBI_ACTION_ORIGIN: {
+		cause: "A POST to an action came with no `Origin`, or from an origin that is not the app's.",
+		fix: 'Submit the form from a page of the app. Behind a proxy that changes the host, add the public host to `ebi({ allowedActionOrigins })`, such as `["example.com", "*.previews.example.com"]`.',
+	},
+	EBI_REQUEST_AT_BUILD: {
+		cause: "A server component called `request()` while the build prerendered its page.",
+		fix: "In a loader, use its `url` argument. Read the session in a component after `await dynamic()`, in a `<Suspense>` hole that each request renders. Or do not prerender the route.",
+	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",
@@ -76,34 +105,69 @@ export const errors = {
 		cause: "`ebi add route` would overwrite a file that exists.",
 		fix: "Pass `--module <path>` with a new file, or choose another route id.",
 	},
+	EBI_QUERY_OFF: {
+		cause:
+			"App code uses TanStack Query, but ebi built the app with Query off. Query is on only when a route declares `prefetch`, or with `query: true`.",
+		fix: "Declare the page's queries with the route's `prefetch`, or pass `query: true` to the `ebi()` Vite plugin. With `query: false`, remove each route `prefetch`. Install `@tanstack/react-query` if the app does not have it.",
+	},
 	EBI_ERROR_BOUNDARY_NOT_CLIENT: {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
 		fix: 'Move the `ErrorBoundary` into a module that starts with `"use client"`, and export it again from the route module: `export { ErrorBoundary } from "./error-boundary"`.',
+	},
+	EBI_HANDLE_NOT_CLIENT: {
+		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
+		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',
 	},
 	EBI_PRERENDER_ROUTE_ERROR: {
 		cause: "A prerendered route's loader threw or returned an error at build time.",
 		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",
 	},
+	EBI_CSP_NONCE: {
+		cause: "The host gave the handler a CSP nonce that is not base64.",
+		fix: "Make the nonce from random bytes in base64, as app-server's `contentSecurityPolicy()` does. ebi writes it into HTML attributes.",
+	},
 } as const satisfies Record<string, { cause: string; fix: string }>;
 
 export type ErrorCode = keyof typeof errors;
 
+type Catalog = Record<ErrorCode, { cause: string; fix: string }>;
+
 /**
- * An error from the framework, with a stable `code` and the fix for it.
+ * The catalog that gives each `EbiError` its cause and fix. Why not a plain import: the browser
+ * bundle must not carry every code's text. The server entries and the CLI processes set it;
+ * the browser's dev overlay looks codes up itself.
+ */
+let catalog: Catalog | undefined;
+
+/** Gives each `EbiError` from now on the cause and the fix of its code in its message. */
+export function setErrorCatalog(next: Catalog): void {
+	catalog = next;
+}
+
+/**
+ * An error from the framework, with a stable `code`. Where the catalog is set (the server, the CLI,
+ * and the build), the message carries the code's cause and fix. In the browser it carries the code
+ * and the command that explains it.
  *
  * @example
  * throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: "route `home`" });
  */
 export class EbiError extends Error {
 	public readonly code: ErrorCode;
-	public readonly fix: string;
+	/** The fix for the code. `undefined` in the browser, which does not load the catalog. */
+	public readonly fix: string | undefined;
 
 	public constructor({ code, detail }: { code: ErrorCode; detail?: string }) {
-		const entry = errors[code];
-		super(`${code}: ${entry.cause}${detail == null ? "" : ` (${detail})`} Fix: ${entry.fix}`);
+		const entry = catalog?.[code];
+		const where = detail == null ? "" : ` (${detail})`;
+		super(
+			entry == null
+				? `${code}${where}${explainHint(code)}`
+				: `${code}: ${entry.cause}${where} Fix: ${entry.fix}`,
+		);
 		this.name = "EbiError";
 		this.code = code;
-		this.fix = entry.fix;
+		this.fix = entry?.fix;
 	}
 }
 
@@ -112,23 +176,43 @@ export function isErrorCode(value: string): value is ErrorCode {
 	return Object.hasOwn(errors, value);
 }
 
+/** How a browser `EbiError` message ends: it has no catalog, so it names the command instead. */
+function explainHint(code: ErrorCode): string {
+	return `. Run \`ebi explain ${code}\` for the cause and the fix.`;
+}
+
 /**
- * An error message laid out for the dev error overlay. A message from an `EbiError` gets its fix on
- * its own line and the command that explains the code.
+ * An error message laid out for the dev error overlay. An `EbiError` message, from the server or
+ * from the browser, gets the code's cause, its fix on its own line, and the command that explains
+ * the code. Any other message stays as it is.
  *
  * @example
- * overlayMessage("EBI_NOT_FOUND: No route matches the URL. Fix: Add a route.");
- * // => "EBI_NOT_FOUND: No route matches the URL.\n\nFix: Add a route.\n\nRun `ebi explain EBI_NOT_FOUND` for more."
+ * overlayMessage("EBI_NOT_FOUND (/nope). Run `ebi explain EBI_NOT_FOUND` for the cause and the fix.");
+ * // => "EBI_NOT_FOUND: No route matches the URL. (/nope)\n\nFix: Add a route for the path …\n\nRun `ebi explain EBI_NOT_FOUND` for more."
  */
 export function overlayMessage(message: string): string {
-	const code = /^(?<code>EBI_[A-Z_]+):/u.exec(message)?.groups?.code;
+	const code = /^EBI_[A-Z_]+/u.exec(message)?.[0];
 	if (code == null || !isErrorCode(code)) {
 		return message;
 	}
-	const [cause = message, fix] = message.split(" Fix: ");
-	return [
-		cause,
-		...(fix == null ? [] : [`Fix: ${fix}`]),
-		`Run \`ebi explain ${code}\` for more.`,
-	].join("\n\n");
+	const { cause, fix } = errors[code];
+	// Why a match on both ends: a detail can hold any text, such as ` Fix: ` or `).`.
+	for (const [head, tail] of [
+		[`${code}: ${cause}`, ` Fix: ${fix}`],
+		[code, explainHint(code)],
+	] as const) {
+		if (
+			message.length >= head.length + tail.length &&
+			message.startsWith(head) &&
+			message.endsWith(tail)
+		) {
+			const where = message.slice(head.length, message.length - tail.length);
+			return [
+				`${code}: ${cause}${where}`,
+				`Fix: ${fix}`,
+				`Run \`ebi explain ${code}\` for more.`,
+			].join("\n\n");
+		}
+	}
+	return message;
 }

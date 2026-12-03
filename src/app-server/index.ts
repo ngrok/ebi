@@ -2,11 +2,15 @@
 // generates calls `runtime` with the module `virtual:ebi/app-server`.
 import type { FrameworkRuntime, Mode } from "@ngrok/app-server";
 
-import { EbiError } from "../core/errors.js";
+import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
+
+setErrorCatalog(errors);
 
 /** What `virtual:ebi/app-server` exports. */
 type EbiServerModule = {
-	default: { fetch: (request: Request) => Promise<Response> };
+	default: {
+		fetch: (request: Request, context?: { nonce?: string | undefined }) => Promise<Response>;
+	};
 	/** The pages with a static HTML file in the client build. `undefined` in development. */
 	prerenderedPaths?: readonly string[];
 };
@@ -37,7 +41,9 @@ export function runtime(serverModule: unknown, _options: { mode: Mode }): Framew
 	const { fetch } = serverModule.default;
 	return {
 		name: "ebi",
-		fetch: async (request) => fetch(request),
+		// Why the nonce from the context: the rsc handler runs in another environment, so it gets the
+		// nonce as an argument. Not `cspNonce()`: it reads request storage, which a host can lack.
+		fetch: async (request, context) => fetch(request, { nonce: context.get("cspNonce") }),
 		// Why: navigation payloads and actions are per user, so they get `Cache-Control: private`.
 		isDataRequest: (pathname) => pathname.startsWith("/_ebi/rsc"),
 		contentTypes: { ".rsc": "text/x-component" },

@@ -13,7 +13,7 @@ export default function Root(): ReactNode {
 			</head>
 			<body>
 				<nav>
-					<a href="/">Home</a> <a href="/board">Board</a>
+					<a href="/">Home</a> <a href="/board">Board</a> <a href="/slow">Slow</a>
 				</nav>
 				<p id="layout-text">layout v1</p>
 				<Counter id="layout-counter" />

@@ -3,10 +3,10 @@ import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
-import routes, { api } from "virtual:ebi/routes";
+import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
-import { EbiError, overlayMessage } from "../core/errors.js";
+import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/errors.js";
 import {
 	errorDigest,
 	isRedirect,
@@ -16,7 +16,8 @@ import {
 } from "../core/route-error.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
-	matchRoutes,
+	compileRoutes,
+	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
 	segmentFile,
@@ -29,12 +30,18 @@ import type {
 	NavPayload,
 	Payload,
 	QueryEntry,
+	ResourceModule,
+	RouteDef,
 	Segment,
+	ServerRouteModule,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
+import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { isPrerendering, neverResolves, scope } from "./request.js";
+
+setErrorCatalog(errors);
 
 type Ssr = {
 	renderHtml: typeof renderHtml;
@@ -46,7 +53,17 @@ async function ssr(): Promise<Ssr> {
 	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
 }
 
-export type PprManifest = Record<string, { prelude: string; postponed: string }>;
+/**
+ * `placeholder` stands in for the nonce in `prelude`: each request puts its own nonce there. `null`
+ * for a page with holes and no shell: each request renders it.
+ */
+export type PprManifest = Record<
+	string,
+	{ prelude: string; postponed: string; placeholder: string } | null
+>;
+
+/** The compiled route table. Each request matches with it and parses no pattern. */
+const findMatches = compileRoutes(routes);
 
 let manifest: Promise<PprManifest> | undefined;
 async function pprManifest(): Promise<PprManifest> {
@@ -105,6 +122,19 @@ function isClientReference(value: unknown): boolean {
 	);
 }
 
+/**
+ * Throws when a server route module exports an `ErrorBoundary` or a `handle` that the browser
+ * cannot receive. Both must come from a `"use client"` module, so Flight sends a client reference.
+ */
+function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
+	if (module.ErrorBoundary != null && !isClientReference(module.ErrorBoundary)) {
+		throw new EbiError({ code: "EBI_ERROR_BOUNDARY_NOT_CLIENT", detail: `route \`${route.id}\`` });
+	}
+	if (module.handle != null && !isClientReference(module.handle)) {
+		throw new EbiError({ code: "EBI_HANDLE_NOT_CLIENT", detail: `route \`${route.id}\`` });
+	}
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function renderSegment({
 	match,
@@ -137,10 +167,8 @@ async function renderSegment({
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
 	const module = await route.server();
+	checkServerModule(route, module);
 	const boundary = module.ErrorBoundary;
-	if (boundary != null && !isClientReference(boundary)) {
-		throw new EbiError({ code: "EBI_ERROR_BOUNDARY_NOT_CLIENT", detail: `route \`${route.id}\`` });
-	}
 	/** The segment for a loader error. It logs a server error, and it fails a build. */
 	const failed = (thrown: unknown): Segment => {
 		if (isPrerendering()) {
@@ -194,8 +222,10 @@ async function renderSegment({
 		id: route.id,
 		key,
 		boundary,
+		data: loaderData,
+		handle: module.handle,
 		element: (
-			<RouteData loaderData={loaderData} actionData={actionData}>
+			<RouteData id={route.id} loaderData={loaderData} actionData={actionData}>
 				{meta?.map((descriptor, index) => metaElement(descriptor, index))}
 				<Component params={params} loaderData={loaderData} actionData={actionData} />
 			</RouteData>
@@ -265,7 +295,12 @@ async function documentPayload({
 	};
 }
 
-const flightHeaders = { "content-type": "text/x-component;charset=utf-8" };
+// Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
+// keeps its own cache in memory. A prerendered segment is a file under the assets directory instead.
+const flightHeaders = {
+	"content-type": "text/x-component;charset=utf-8",
+	"cache-control": "private, no-store",
+};
 const htmlHeaders = {
 	"content-type": "text/html;charset=utf-8",
 	"cache-control": "private, no-store",
@@ -293,28 +328,53 @@ const flightOptions = {
 	},
 };
 
-function flightResponse(payload: NavPayload, headers: Record<string, string> = {}): Response {
-	return new Response(renderToReadableStream(payload, flightOptions), {
-		headers: { ...flightHeaders, ...headers },
-	});
-}
-
-function redirectTarget(value: unknown): string | null {
-	return value instanceof Response ? value.headers.get("location") : null;
+function flightResponse(payload: NavPayload): Response {
+	return new Response(renderToReadableStream(payload, flightOptions), { headers: flightHeaders });
 }
 
 /**
- * Why `no-store` in development: after an edit, the browser must not answer a segment request from
- * its HTTP cache with the payload of the old code.
+ * An action's or loader's own `Response`, with `private, no-store` when it sets no cache header.
+ * Why: it answers one visitor, such as a redirect after login.
  */
-const navigationCacheControl = import.meta.env.DEV ? "no-store" : "private, max-age=30";
+function privateResponse(response: Response): Response {
+	if (response.headers.has("cache-control")) {
+		return response;
+	}
+	// Why a copy: the headers of `Response.redirect()` are immutable.
+	const copy = new Response(response.body, response);
+	copy.headers.set("cache-control", "private, no-store");
+	return copy;
+}
+
+/**
+ * The Flight answer for a redirect that a loader or action returned or threw, or `null` for any
+ * other value. Why the cookies: a redirect after a login or a logout sets the session, and the
+ * client router follows only the location.
+ */
+function redirectPayload(value: unknown): Response | null {
+	const location = value instanceof Response ? value.headers.get("location") : null;
+	if (!(value instanceof Response) || location == null) {
+		return null;
+	}
+	// A `redirectDocument` response asks the client for a document load.
+	const reload = value.headers.has(RELOAD_DOCUMENT_HEADER);
+	const response = flightResponse({ segments: [], redirect: location, ...(reload && { reload }) });
+	for (const cookie of value.headers.getSetCookie()) {
+		response.headers.append("set-cookie", cookie);
+	}
+	return response;
+}
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
 	const target = new URL(url.searchParams.get("path") ?? "/", url);
-	const matches = matchRoutes(routes, target.pathname + target.search);
+	const matches = findMatches(target.pathname + target.search);
 	if (matches == null) {
-		return new Response("Not Found", { status: 404 });
+		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
+	}
+	// A resource renders no segment. The client loads it as a document; a redirect to itself says so.
+	if (matches.at(-1)?.route.kind === "resource") {
+		return flightResponse({ segments: [], redirect: target.pathname + target.search });
 	}
 	const keys = new Set(url.searchParams.get("keys")?.split(","));
 	const wanted = matches.filter(
@@ -330,16 +390,11 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				}),
 			),
 		);
-		// An error segment is not cached, so the next visit tries again.
-		const failed = segments.some((segment) => segment.error != null);
-		return flightResponse(
-			{ segments },
-			{ "cache-control": failed ? "no-store" : navigationCacheControl },
-		);
+		return flightResponse({ segments });
 	} catch (error) {
-		const location = redirectTarget(error);
-		if (location != null) {
-			return flightResponse({ segments: [], redirect: location });
+		const redirect = redirectPayload(error);
+		if (redirect != null) {
+			return redirect;
 		}
 		throw error;
 	}
@@ -364,37 +419,125 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	}
 }
 
-async function handle(request: Request, url: URL): Promise<Response> {
+/** The 403 for an action `POST` from another origin, or `null` when the origin may run it. */
+function foreignOrigin(request: Request, url: URL): Response | null {
+	const origin = request.headers.get("origin");
+	if (isAllowedOrigin({ origin, url, allowed: allowedActionOrigins })) {
+		return null;
+	}
+	const error = new EbiError({ code: "EBI_ACTION_ORIGIN", detail: `origin ${origin ?? "none"}` });
+	return new Response(error.message, {
+		status: 403,
+		headers: { "content-type": "text/plain;charset=utf-8", "cache-control": "no-store" },
+	});
+}
+
+/** The methods that a resource route's `loader` answers. Every other method goes to its `action`. */
+const LOADER_METHODS = new Set(["GET", "HEAD"]);
+
+/**
+ * Answers a request to a resource route with its module's `Response`, as is. A thrown `Response` goes
+ * out too. HEAD gets the loader's status and headers with no body.
+ */
+async function resourceResponse(request: Request, url: URL, match: Match): Promise<Response> {
+	if (typeof match.route.server !== "function") {
+		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${match.route.id}\`` });
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `resource()` types its module; the table widens it.
+	const module = (await match.route.server()) as unknown as ResourceModule;
+	const isLoader = LOADER_METHODS.has(request.method);
+	const run = isLoader ? module.loader : module.action;
+	if (run == null) {
+		const allow = [
+			...(module.loader == null ? [] : LOADER_METHODS),
+			...(module.action == null ? [] : ["POST"]),
+		];
+		return new Response("Method Not Allowed", {
+			status: 405,
+			headers: { allow: allow.join(", ") },
+		});
+	}
+	let response: unknown;
+	try {
+		response = await run({ params: match.params, request, url });
+	} catch (error) {
+		if (error instanceof Response) {
+			return error;
+		}
+		throw error;
+	}
+	if (!(response instanceof Response)) {
+		throw new EbiError({
+			code: "EBI_RESOURCE_NOT_RESPONSE",
+			detail: `route \`${match.route.id}\``,
+		});
+	}
+	return request.method === "HEAD"
+		? new Response(null, {
+				status: response.status,
+				statusText: response.statusText,
+				headers: response.headers,
+			})
+		: response;
+}
+
+async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
 		return navigationPayload(request, url);
 	}
-	const matches = matchRoutes(routes, url.pathname + url.search);
+	const matches = findMatches(url.pathname + url.search);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
 		return notFoundDocument({ url, request });
 	}
+	return leaf.route.kind === "resource"
+		? resourceResponse(request, url, leaf)
+		: pageResponse({ request, url, nonce, matches, leaf });
+}
 
+/** A page's document, or its action's answer. */
+async function pageResponse({
+	request,
+	url,
+	nonce,
+	matches,
+	leaf,
+}: {
+	request: Request;
+	url: URL;
+	nonce: string | undefined;
+	matches: readonly Match[];
+	leaf: Match;
+}): Promise<Response> {
 	let actionData: unknown;
 	if (request.method === "POST") {
+		// Why before the action: a form on another site can POST here with the visitor's cookies (CSRF).
+		const refused = foreignOrigin(request, url);
+		if (refused != null) {
+			return refused;
+		}
 		try {
 			actionData = await runAction(request, url, leaf);
 		} catch (error) {
 			if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
-				return new Response("Method Not Allowed", { status: 405 });
+				return new Response("Method Not Allowed", {
+					status: 405,
+					headers: { "cache-control": "no-store" },
+				});
 			}
 			throw error;
 		}
-		const location = redirectTarget(actionData);
 		// A submit from the client router: answer with the leaf segment, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
-			if (location != null) {
-				return flightResponse({ segments: [], redirect: location });
+			const redirect = redirectPayload(actionData);
+			if (redirect != null) {
+				return redirect;
 			}
 			const segment = await renderSegment({ match: leaf, url, request, actionData });
 			return flightResponse({ segments: [segment], actionData });
 		}
 		if (actionData instanceof Response) {
-			return actionData;
+			return privateResponse(actionData);
 		}
 	}
 
@@ -417,14 +560,17 @@ async function handle(request: Request, url: URL): Promise<Response> {
 		if (shell != null) {
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(html.stitch(shell.prelude, html.resumeHtml(flight, postponed)), {
-				headers: { ...htmlHeaders, "x-ebi": "ppr" },
-			});
+			return new Response(
+				html.stitch(shell, html.resumeHtml(flight, { postponed, nonce }), { nonce }),
+				{
+					headers: { ...htmlHeaders, "x-ebi": "ppr" },
+				},
+			);
 		}
 		return await renderDocument(payload);
 	} catch (error) {
 		if (error instanceof Response) {
-			return error;
+			return privateResponse(error);
 		}
 		throw error;
 	}
@@ -443,6 +589,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	try {
 		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
 			allReady: true,
+			nonce: scope.getStore()?.nonce,
 			onRenderError: (error, depth) => {
 				if (thrown == null) {
 					thrown = error;
@@ -509,29 +656,44 @@ async function notFoundDocument({
 		return await renderDocument(await notFoundPayload({ url, request }));
 	} catch (error) {
 		if (error instanceof Response) {
-			return error;
+			return privateResponse(error);
 		}
 		throw error;
 	}
 }
 
-async function handler(request: Request): Promise<Response> {
+/** `context.nonce` is the CSP nonce of the document, from the host, such as app-server's request context. */
+async function handler(
+	request: Request,
+	context: { nonce?: string | undefined } = {},
+): Promise<Response> {
 	const url = new URL(request.url);
-	if (api != null && url.pathname.startsWith("/api/")) {
-		const response = await api(request);
-		if (response != null) {
-			return response;
-		}
+	const { nonce } = context;
+	// Why: the nonce goes into HTML attributes as it is.
+	if (nonce != null && !/^[\w+/-]+={0,2}$/u.test(nonce)) {
+		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
 	try {
-		return await scope.run({ request }, async () => handle(request, url));
+		return await scope.run({ request, nonce }, async () => {
+			try {
+				return await handle(request, url, nonce);
+			} catch (error) {
+				// Why here: a loader can throw a `Response` on each path, a document, a navigation, or the
+				// segment after an action, and each one answers one visitor.
+				if (!(error instanceof Response)) {
+					throw error;
+				}
+				const redirect = request.headers.get("x-ebi") === "action" ? redirectPayload(error) : null;
+				return redirect ?? privateResponse(error);
+			}
+		});
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			throw error;
 		}
 		// oxlint-disable-next-line no-console -- in development, the terminal shows the error with its stack.
 		console.error(error);
-		return devErrorDocument(error);
+		return devErrorDocument(error, nonce);
 	}
 }
 
@@ -540,7 +702,7 @@ async function handler(request: Request): Promise<Response> {
  * for a person with no JavaScript and for an agent that reads the response. The script opens Vite's
  * error overlay, and reloads the page after the next server edit.
  */
-function devErrorDocument(error: unknown): Response {
+function devErrorDocument(error: unknown, nonce: string | undefined): Response {
 	const message = overlayMessage(error instanceof Error ? error.message : String(error));
 	const details = {
 		message,
@@ -555,7 +717,7 @@ function devErrorDocument(error: unknown): Response {
 		`document.body.append(new ErrorOverlay(${json}));`,
 		'createHotContext("/@ebi/error").on("rsc:update", () => location.reload());',
 	].join("\n");
-	const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Server error</title></head><body><pre id="ebi-error">${text}</pre><script type="module">${script}</script></body></html>`;
+	const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Server error</title></head><body><pre id="ebi-error">${text}</pre><script type="module"${nonce == null ? "" : ` nonce="${nonce}"`}>${script}</script></body></html>`;
 	return new Response(html, { status: 500, headers: htmlHeaders });
 }
 
@@ -566,8 +728,9 @@ function devErrorDocument(error: unknown): Response {
 export async function prerenderedPaths(): Promise<string[]> {
 	const shells = await pprManifest();
 	return staticPaths(routes).filter((path) => {
-		const leaf = matchRoutes(routes, path)?.at(-1);
-		return leaf != null && !Object.hasOwn(shells, leaf.route.id);
+		const leaf = findMatches(path)?.at(-1);
+		// A prerendered resource is a file at its own path, which the host serves as an asset.
+		return leaf != null && leaf.route.kind !== "resource" && !Object.hasOwn(shells, leaf.route.id);
 	});
 }
 
@@ -584,14 +747,18 @@ const FLIGHT_CUTOFF_MS = 250;
 async function prerenderPayload({
 	render,
 	request,
+	nonce,
 }: {
 	render: () => Promise<unknown>;
 	request: Request;
+	nonce: string;
 }): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
 		dynamicReached: false,
+		nonce,
+		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
 			clearTimeout(quiet);
 			quiet = setTimeout(() => {
@@ -599,11 +766,15 @@ async function prerenderPayload({
 			}, FLIGHT_CUTOFF_MS);
 		},
 	};
+	// Why: an `EbiError` in a prerender, such as `EBI_REQUEST_AT_BUILD`, fails the build.
+	let failure: EbiError | undefined;
 	const result = await scope.run({ request, prerender }, async () =>
 		prerenderFlight(await render(), {
 			signal: controller.signal,
 			onError: (error: unknown) => {
-				if (!controller.signal.aborted) {
+				if (error instanceof EbiError) {
+					failure ??= error;
+				} else if (!controller.signal.aborted) {
 					// oxlint-disable-next-line no-console -- a build-time render error; Vite shows the console output.
 					console.error(error);
 				}
@@ -611,12 +782,44 @@ async function prerenderPayload({
 		}),
 	);
 	clearTimeout(quiet);
+	// Why `prerender.failure` too: the app can catch the error that `request()` threw.
+	failure ??= prerender.failure;
+	if (failure != null) {
+		throw failure;
+	}
 	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
 	return { bytes, partial: prerender.dynamicReached };
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
 export type BuildFile = { path: string; data: Uint8Array | string; log: string };
+
+/** The GET body of a prerendered resource, at its own path. A status other than 200 fails the build. */
+async function resourceFile({
+	path,
+	url,
+	request,
+	leaf,
+}: {
+	path: string;
+	url: URL;
+	request: Request;
+	leaf: Match;
+}): Promise<BuildFile> {
+	const response = await scope.run(
+		// Why no nonce: a resource file is not a document, so it has no inline script to trust.
+		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {} } },
+		async () => resourceResponse(request, url, leaf),
+	);
+	if (response.status !== 200) {
+		throw new EbiError({
+			code: "EBI_PRERENDER_ROUTE_ERROR",
+			detail: `resource \`${leaf.route.id}\` answered ${response.status} at build time`,
+		});
+	}
+	const data = new Uint8Array(await response.arrayBuffer());
+	return { path, data, log: `resource ${path} ${data.length} B` };
+}
 
 /** The marker that stands in for each param of a prerendered route with params. */
 const PARAM_MARKER = "__ebi__";
@@ -627,20 +830,43 @@ const PARAM_MARKER = "__ebi__";
  * - one `.rsc` file per server segment, prefixed `F` (full) or `P` (partial, holes still open),
  * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
  */
-export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }> {
+/** `prefetch` is whether a route declares one, so the plugin can check that Query is on. */
+export async function build(): Promise<{
+	files: BuildFile[];
+	ppr: PprManifest;
+	prefetch: boolean;
+}> {
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
+	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
+	for (const route of walkRoutes(routes)) {
+		if (typeof route.server === "function") {
+			checkServerModule(route, await route.server());
+		}
+	}
 	const html = await ssr();
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	const paths = [
-		...staticPaths(routes),
+		...staticPaths(routes).filter((path) => findMatches(path)?.at(-1)?.route.kind !== "resource"),
 		...[...walkRoutes(routes)]
-			.filter((route) => route.prerender === true && route.path?.includes(":") === true)
+			.filter(
+				(route) =>
+					route.prerender === true &&
+					route.kind !== "resource" &&
+					route.path?.includes(":") === true,
+			)
 			.map((route) => route.path?.replaceAll(/:[^/]+/gu, PARAM_MARKER) ?? ""),
 	];
+	for (const path of staticPaths(routes)) {
+		const leaf = findMatches(path)?.at(-1);
+		if (leaf?.route.kind === "resource") {
+			const url = new URL(path, "http://ebi.local");
+			files.push(await resourceFile({ path, url, request: new Request(url), leaf }));
+		}
+	}
 	for (const path of paths) {
-		const matches = matchRoutes(routes, path);
+		const matches = findMatches(path);
 		const leaf = matches?.at(-1);
 		if (matches == null || leaf == null) {
 			throw new EbiError({ code: "EBI_NOT_FOUND", detail: path });
@@ -648,13 +874,31 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 		const url = new URL(path, "http://ebi.local");
 		const request = new Request(url);
 		const isParam = path.includes(PARAM_MARKER);
+		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
+		// each request's nonce. The build makes it after the content exists.
+		const placeholder = crypto.randomUUID();
 		const flight = await prerenderPayload({
 			render: async () => documentPayload({ url, request, matches, leaf, prerendering: true }),
 			request,
+			nonce: placeholder,
 		});
-		const page = await html.prerenderHtml({ flight: flight.bytes, partial: flight.partial });
-		if (page.postponed != null) {
-			ppr[leaf.route.id] = { prelude: page.prelude, postponed: JSON.stringify(page.postponed) };
+		const page = await html.prerenderHtml({
+			flight: flight.bytes,
+			partial: flight.partial,
+			placeholder,
+		});
+		if (page == null) {
+			ppr[leaf.route.id] = null;
+			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+			console.warn(
+				`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
+			);
+		} else if (page.postponed != null) {
+			ppr[leaf.route.id] = {
+				prelude: page.prelude,
+				postponed: JSON.stringify(page.postponed),
+				placeholder,
+			};
 		} else if (!isParam) {
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
@@ -672,18 +916,19 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 			const out = await prerenderPayload({
 				render: async () => renderSegment({ match, url, request }),
 				request,
+				nonce: placeholder,
 			});
 			const data = new Uint8Array(out.bytes.length + 1);
 			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
 			data.set(out.bytes, 1);
 			files.push({
-				path: segmentFile(match.key),
+				path: segmentFile(match.key, { directory: segmentDirectory }),
 				data,
 				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
 			});
 		}
 	}
-	return { files, ppr };
+	return { files, ppr, prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null) };
 }
 
 if (import.meta.hot) {

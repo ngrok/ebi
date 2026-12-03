@@ -104,8 +104,8 @@ async function handlerOf(file: string): Promise<FetchHandler> {
 export async function listen(name: string, port = 0): Promise<string> {
 	const root = join(fixturesDirectory, name, "build");
 	const clientDirectory = join(root, "client");
-	// Why two names: TanStack Start names its server entry `server.js`.
-	const entry = ["index.js", "server.js"]
+	// Why the names: ebi's rsc handler is in `server/rsc/`, and TanStack Start names its entry `server.js`.
+	const entry = [join("rsc", "index.js"), "index.js", "server.js"]
 		.map((file) => join(root, "server", file))
 		.find((file) => existsSync(file));
 	const fetchHandler = await handlerOf(entry ?? join(root, "server", "index.js"));
@@ -135,11 +135,12 @@ export async function listen(name: string, port = 0): Promise<string> {
 	return `http://127.0.0.1:${address.port}`;
 }
 
-export type Served = { url: string; close: () => void };
+/** A fixture server: its URL, its process id, and a function that stops it. */
+export type Served = { url: string; pid: number; close: () => void };
 
 /** Starts the server entry that `@ngrok/app-server` built, on a free port, and resolves with its URL. */
 async function serveWithAppServer(name: string): Promise<Served> {
-	const entry = join(fixturesDirectory, name, "build", "server", "ssr", "app-server.js");
+	const entry = join(fixturesDirectory, name, "build", "server", "app-server.js");
 	const child = spawn(process.execPath, [entry], {
 		env: { ...process.env, PORT: "0", NODE_ENV: "production" },
 		stdio: ["ignore", "pipe", "inherit"],
@@ -160,6 +161,7 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	});
 	return {
 		url,
+		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
 		},
@@ -193,6 +195,7 @@ async function serveWithNext(name: string): Promise<Served> {
 	});
 	return {
 		url,
+		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
 		},
@@ -204,13 +207,15 @@ async function serveWithNext(name: string): Promise<Served> {
  * loader on `globalThis`, so two server builds in one process would load each other's modules.
  */
 export async function serveFixture(name: string): Promise<Served> {
-	if (existsSync(join(fixturesDirectory, name, "build", "server", "ssr", "app-server.js"))) {
+	const vercel = existsSync(join(fixturesDirectory, name, ".vercel", "output", "config.json"));
+	if (!vercel && existsSync(join(fixturesDirectory, name, "build", "server", "app-server.js"))) {
 		return serveWithAppServer(name);
 	}
 	if (isNext(name)) {
 		return serveWithNext(name);
 	}
-	const child = spawn(process.execPath, [join(import.meta.dirname, "serve.ts"), name], {
+	const script = vercel ? "serve-vercel.ts" : "serve.ts";
+	const child = spawn(process.execPath, [join(import.meta.dirname, script), name], {
 		stdio: ["ignore", "pipe", "inherit"],
 	});
 	const url = await new Promise<string>((resolve, reject) => {
@@ -224,6 +229,7 @@ export async function serveFixture(name: string): Promise<Served> {
 	});
 	return {
 		url,
+		pid: child.pid ?? 0,
 		close: () => {
 			child.kill();
 		},

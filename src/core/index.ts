@@ -31,8 +31,10 @@ export type { ManifestRoute } from "./manifest.js";
 export {
 	//,
 	layout,
+	compileRoutes,
 	matchPath,
 	matchRoutes,
+	resource,
 	route,
 	staticPaths,
 } from "./routes.js";
@@ -42,6 +44,7 @@ export type {
 	PageRoute,
 	PrefetchArgs,
 	Match,
+	Matcher,
 	MetaDescriptor,
 	NavPayload,
 	Payload,
@@ -49,6 +52,9 @@ export type {
 	PrefetchFn,
 	QueryOptionsLike,
 	QueryEntry,
+	ResourceArgs,
+	ResourceModule,
+	ResourceRoute,
 	RouteDef,
 	Segment,
 	ServerRouteModule,

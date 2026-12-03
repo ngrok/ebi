@@ -24,7 +24,7 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 
 The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, or the hooks above builds with no edit. So you can move one app at a time while shared packages still serve React Router apps.
 
-These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, `useMatches`, `useRouteLoaderData`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself.
+These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself.
 
 ## Step by step
 
@@ -34,6 +34,7 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestora
 1. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`.
 1. Move each `handle.prefetch` to the route's `prefetch`. Remove the `IntentPrefetchListener`: the router prefetches on intent.
 1. Mark the interactive components of server routes with `"use client"`.
+1. Move each server route's `handle` into a `"use client"` module, as in [Route handles](#route-handles).
 1. Run `ebi routes` to check the table, then `vite build`. Each error has a code: run `ebi explain <code>` for its fix.
 1. Serve with app-server and `ebiAdapter()`, as in [Deployment](./deployment.md).
 

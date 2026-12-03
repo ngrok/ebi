@@ -50,10 +50,10 @@ export default [
 - `layout(id, options, children)`: a segment that wraps its children. A navigation between the children keeps it.
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
-- `prefetch`: the queries that the page mounts first.
+- `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
-Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/index.js` exports `{ fetch }`.
+Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
 
 ## Develop
 
@@ -124,7 +124,81 @@ export default defineConfig({
 });
 ```
 
-`node build/server/ssr/app-server.js` starts the server. Static pages and segment files (`/_ebi/s/*.rsc`) are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. With `appServer({ host: vercel() })`, the same build deploys to Vercel.
+`node build/server/app-server.js` starts the server. Static pages and segment files are files of the client build, so a CDN serves them, and a prefetched navigation reaches no server. Segment files go in `<build.assetsDir>/ebi/<build ID>/`, so app-server sends them with an immutable cache, and a new build never serves the segment of an earlier one. With `appServer({ host: vercel() })`, the same build deploys to Vercel, and the CDN serves the static pages (with `cdnPages`) and the segment files.
+
+### Deploy to Vercel
+
+```ts
+// vite.config.ts
+import { vercel } from "@ngrok/app-server/vercel/vite";
+
+appServer({ framework: ebiAdapter(), host: vercel({ cdnPages: true }) });
+```
+
+`vite build` writes `.vercel/output`. Deploy it with `vercel deploy --prebuilt`. The CDN serves each static page, each segment file, and each asset, so a prefetched navigation and a cold navigation to a static page call no function. One function streams each PPR and rendered page and runs each action. The fixture checks build `test/fixtures/site-vercel` and serve its output with a local copy of Vercel's routing. The `Vercel Deploy Check` workflow deploys the same build to a real Vercel project when the repo has the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID`, and `VERCEL_PROJECT_ID`.
+
+A prerendered route is public. Its segment files are assets, so a `beforeStatic` check of app-server does not run for them, also with `cdnPages: false`. Do not prerender a route that needs a session.
+
+### A Content Security Policy
+
+Set `contentSecurityPolicy` in app-server's `server.ts`. ebi gives each document the trust that app-server's policy expects:
+
+```ts
+// server.ts
+import { createServer, defaultPlugins } from "@ngrok/app-server";
+
+export default createServer({
+	plugins: defaultPlugins({
+		contentSecurityPolicy: {
+			policy: ({ scriptSrc }) => `script-src ${scriptSrc}; object-src 'none'; base-uri 'none'`,
+		},
+	}),
+});
+```
+
+- **A rendered page** and **a PPR page:** each inline script that ebi or React writes, the Flight payload included, gets the request's nonce. A PPR shell goes out with each request's own nonce, not a nonce of the build. When React writes a reveal script into a shell, such as for an image in a `ViewTransition`, the build keeps no shell for the page, and each request renders it. A script in raw HTML, such as CMS content in `dangerouslySetInnerHTML`, gets no nonce, so the CSP blocks it.
+- **A static page:** app-server trusts its inline scripts by their hashes. The page has no nonce, because each visitor reads the same file.
+- **Your own inline script** in a server component, such as a theme script: give it `nonce()` from `@ngrok/ebi/server`. It is `undefined` with no CSP. In a PPR shell each request fills it in, and a static page drops it. `nonce()` matches the document only: after a client navigation, React does not run a script that it adds, and a `<style nonce={nonce()}>` has the nonce of another request, so the CSP blocks it. Put such a style in a stylesheet.
+
+The adapter reads the nonce from app-server's request context. On another host, give it to the handler: `fetch(request, { nonce })`. A nonce that is not base64 throws `EBI_CSP_NONCE`.
+
+## Auth and caches
+
+The build renders each prerendered page and segment with no visitor, and everyone can read what it writes. So private data stays out of the build:
+
+- `request()` throws `EBI_REQUEST_AT_BUILD` in a prerender, and the build fails, also when the app catches the error. In a loader, use the `url` argument. Read the session in a component after `await dynamic()`, in a hole that each request renders. Or do not prerender the route.
+- Check the session in each `loader`, `action`, and hole that reads private data, as in React Router. A loader of a prerendered route runs at build with an empty request.
+- Do not prerender a private route. Its segment files are public, and no check on the page stops a request for them.
+- To keep a whole section from visitors with no session, such as an app shell at `/app`, add the check as a `beforeStatic` plugin of app-server ([Protect pages](https://github.com/ngrok/app-server#protect-pages)). It then runs before each static page and each request to ebi. Check `/_ebi/rsc` too: the client router loads the section's segments there. Resolve its target as ebi does, `new URL(url.searchParams.get("path") ?? "/", url).pathname`, and collapse repeated slashes before you test the prefix. The check in each loader stays the guard that counts. On Vercel, `cdnPages` keeps such a page in the function, because the check refuses the build's anonymous request.
+
+Segment files are public, immutable files under the assets directory, as each JavaScript chunk is. Every other response has a cache header that no shared cache keeps:
+
+| Response                                           | `Cache-Control`                                    |
+| -------------------------------------------------- | -------------------------------------------------- |
+| Static page                                        | `public, max-age=0, must-revalidate` (app-server)  |
+| Segment file                                       | `public, max-age=31536000, immutable` (app-server) |
+| PPR, rendered, error, or 404 page                  | `private, no-store`                                |
+| Navigation payload (`/_ebi/rsc`) and action answer | `private, no-store`                                |
+| 405                                                | `no-store`                                         |
+
+A `Response` that an action returns and a redirect from a loader get `private, no-store` when they have no `Cache-Control`. A redirect to the client router keeps its `Set-Cookie` headers. A loader's other `Response` renders the route's `ErrorBoundary` with its status. A route under `/api/` sets its own cache header.
+
+The router keeps navigation payloads in memory, so the browser's HTTP cache needs none of them. `no-store` does not clear that memory: after a logout, go to the next page with a full document load, such as a redirect from a form with no JavaScript or `location.assign()`. The browser can also restore an earlier page from its back/forward cache with no request. On a page that shows private data, reload when a `pageshow` event has `persisted: true`.
+
+## Actions and cross-site requests
+
+A `POST` runs an action only when its `Origin` is the request's origin: the same scheme, host, and port. Each browser sends `Origin` on a form submit, with or without JavaScript, so another site cannot submit a form of the app with the visitor's cookies (CSRF). Any other `POST` gets a 403 with `EBI_ACTION_ORIGIN`, and the action does not run. It is React Router's `allowedActionOrigins` rule, and it fails closed as frontend's `assertSameOriginBrowserRequest` does.
+
+Behind a proxy, the server sees the proxy's request. Set app-server's `trustForwardedProto` when the proxy ends TLS, and list the public hosts when it changes the host:
+
+```ts
+ebi({ routes: "./app/routes.ts", allowedActionOrigins: ["example.com", "*.previews.example.com"] });
+```
+
+A `*.` entry matches one label. An entry matches the host in any spelling, such as an IDN or its punycode.
+
+- A page with `Referrer-Policy: no-referrer` makes the browser send `Origin: null` on a form submit with no JavaScript, and ebi refuses it. Use app-server's default, `strict-origin-when-cross-origin`, or another policy that sends the origin.
+- Keep the auth check in each action: the origin check stops cross-site forms, not a visitor with no session.
 
 ## Errors, not-found pages, and redirects
 
@@ -194,7 +268,7 @@ async function Region() {
   amp mcp add --workspace ebi -- npx @ngrok/ebi mcp          # Amp
   ```
 
-  Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the app's workspace settings. Name the scoped package: `npx ebi` outside the app finds an unrelated package.
+  Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the app's workspace settings. Name the scoped package: `npx ebi` outside the app finds an unrelated package. The server's instructions send an agent to mantle's MCP server (`https://mantle.ngrok.com/mcp`) and `llms.txt` for UI components.
 
 - [AGENTS.md](./AGENTS.md) is the guide for agents that work on this repo.
 
@@ -223,6 +297,7 @@ How we measured:
 
 - **Core Web Vitals** come from `PerformanceObserver` in the page, as Chrome reports them: TTFB from the navigation entry, FCP, LCP up to the first input, CLS as the largest session window, and TBT as the time over 50 ms of each long task that ends after FCP. INP is the cold click's interaction, from the input to the next paint.
 - **A navigation's time** runs from the click event of a real mouse click to the first DOM change that shows the page's heading, read with `performance.now()` in the page.
+- **Server throughput** comes from the desktop run: 50 clients send `GET /endpoints` to each server for 5 s, after a 1 s warm-up, and read each body. The server's CPU time per request comes from `/proc` for its process and its children. The budget is a ratio to the variant that uses the least CPU, so it does not change with the runner.
 - **"Mobile"** is the Lighthouse mobile profile: a 412 × 823 viewport, a 150 ms round trip, 1.6 Mbps down, and a 4× slower CPU, applied in the browser.
 - The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the other variants' JavaScript does not.
 - Next.js prefetches the detail route's shell for each link in the viewport, so its cold click is not cold. On desktop, its navigation shows the hole's fallback at about 20 ms and the page at about 320 ms, because React shows content no sooner than 300 ms after a fallback. The same hold sets its LCP: its FCP is the fallback, and the list shows 300 ms later.
@@ -233,8 +308,6 @@ CI runs the benchmark on each pull request, writes the tables to the job summary
 ## What is not done
 
 - Cache invalidation after a mutation: a `revalidate` by key.
-- A CSP nonce and an auth check that also protects prerendered segments.
-- A deploy test on the `vercel()` host. The fixtures check the `node` host only.
 - Routes with no React Server Components: today each route goes through the RSC render.
 
 ## License

@@ -1,0 +1,3 @@
+/* As mantle's docs say: `mantle.css` imports Tailwind itself, so no `@import "tailwindcss"`. */
+@import "@ngrok/mantle/mantle.css";
+@import "@ngrok/mantle/source-all.css";

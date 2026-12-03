@@ -39,6 +39,9 @@ describe("ebi mcp", () => {
 			result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
 		});
 		expect(unknown).toMatchObject({ id: 2, result: { protocolVersion: "2025-06-18" } });
+		expect(known).toMatchObject({
+			result: { instructions: expect.stringContaining("https://mantle.ngrok.com/mcp") },
+		});
 	});
 
 	it("sends no response to a notification and an error to an unknown method", async () => {

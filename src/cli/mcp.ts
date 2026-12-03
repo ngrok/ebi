@@ -28,6 +28,7 @@ const INSTRUCTIONS = [
 	"Use `add_route` to add a page: it edits routes.ts and writes the module.",
 	"Each ebi error has a stable code, such as EBI_ROUTE_NO_MODULE. Call `explain` with the code for its cause and its fix.",
 	"Call `build` after a change. It runs `vite build` and returns each EBI_ code that the output names, and the client JavaScript size.",
+	"For UI components, use @ngrok/mantle, not another UI library. Its MCP server is https://mantle.ngrok.com/mcp, and its docs index is https://mantle.ngrok.com/llms.txt. The installed package has node_modules/@ngrok/mantle/dist/llms.txt.",
 ].join("\n");
 
 /** The most characters of build output that a `build` result keeps. */

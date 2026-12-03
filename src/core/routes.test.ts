@@ -2,7 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import { EbiError } from "./errors.js";
 import { routeManifest, validateRoutes } from "./manifest.js";
-import { layout, matchRoutes, route, segmentFile, staticPaths } from "./routes.js";
+import {
+	compileRoutes,
+	layout,
+	matchPath,
+	matchRoutes,
+	resource,
+	route,
+	segmentFile,
+	staticPaths,
+} from "./routes.js";
+import type { RouteDef } from "./routes.js";
 
 async function server() {
 	return { default: null };
@@ -56,6 +66,118 @@ describe("matchRoutes", () => {
 	it("returns undefined for a URL with no route", () => {
 		expect(matchRoutes(routes, "/nope/deeper")).toBeUndefined();
 	});
+
+	it("lets an earlier pattern win over a later static path that it also matches", () => {
+		const table = [
+			route("any", "/a/:x", { server }),
+			route("exact", "/a/b", { server }),
+			route("other", "/c", { server }),
+		];
+		const match = compileRoutes(table);
+
+		expect(match("/a/b")?.at(-1)?.route.id).toBe("any");
+		expect(match("/c/")?.at(-1)?.key).toBe("other@/c/");
+	});
+
+	it("does not throw on a bad escape in a URL that a static part rejects", () => {
+		const match = compileRoutes([
+			route("pair", "/:x/a", { server }),
+			route("rest", "/:x/b", { server }),
+		]);
+
+		expect(() => match("/%E0/b")).toThrow(URIError);
+		expect(match("/%E0/c")).toBeUndefined();
+	});
+
+	// Why a reference: the compiled matcher must pick the same page, params, and key as the plain
+	// definition, "the first page in definition order whose pattern matches".
+	it("agrees with a scan in definition order over many tables and URLs", () => {
+		const reference = (table: readonly RouteDef[], path: string) => {
+			const [beforeHash = ""] = path.split("#", 1);
+			const mark = beforeHash.indexOf("?");
+			const pathname = mark === -1 ? beforeHash : beforeHash.slice(0, mark);
+			const query = mark === -1 ? "" : beforeHash.slice(mark + 1);
+			const chains: RouteDef[][] = [];
+			const collect = (list: readonly RouteDef[], parents: RouteDef[]) => {
+				for (const item of list) {
+					if (item.children == null) {
+						chains.push([...parents, item]);
+					} else {
+						collect(item.children, [...parents, item]);
+					}
+				}
+			};
+			collect(table, []);
+			for (const chain of chains) {
+				const page = chain.at(-1);
+				const params = page?.path == null ? undefined : matchPath(page.path, pathname);
+				if (page != null && params != null) {
+					const sorted = new URLSearchParams(query);
+					sorted.sort();
+					const search = page.search != null && sorted.size > 0 ? `?${sorted.toString()}` : "";
+					return chain.map((item) =>
+						item === page
+							? { id: item.id, params, key: `${item.id}@${pathname}${search}` }
+							: { id: item.id, params: {}, key: item.id },
+					);
+				}
+			}
+			return null;
+		};
+		// A seeded Park-Miller generator, so a failure repeats. Why the high bits: the low bits of
+		// such a generator repeat with a short period.
+		let seed = 7;
+		const next = (size: number) => {
+			seed = (seed * 48_271) % 2_147_483_647;
+			return Math.floor((seed / 2_147_483_647) * size);
+		};
+		const pick = <T>(list: readonly T[]): T => list[next(list.length)] as T;
+		const words = ["a", "b"];
+		const schema = {
+			"~standard": { version: 1, vendor: "test", validate: (value: unknown) => ({ value }) },
+		} as const;
+		const pattern = () => {
+			const count = next(4);
+			const parts = Array.from({ length: count }, (_, index) => {
+				const kind = next(5);
+				if (kind === 0 || kind === 2) {
+					return `:p${index}`;
+				}
+				return kind === 1 && index === count - 1 ? "*" : pick(words);
+			});
+			return `/${parts.join("/")}${next(6) === 0 ? "/" : ""}`;
+		};
+		const url = () => {
+			const parts = Array.from({ length: next(6) }, () => pick([...words, "x%20y", "", "q"]));
+			const query = pick(["", "?", "?z=1&a=2", "?a=1#h", "#top"]);
+			return `/${parts.join("/")}${query}`;
+		};
+		for (let table = 0; table < 200; table++) {
+			let id = 0;
+			const page = () =>
+				route(`r${id++}`, pattern(), { server, ...(next(3) === 0 ? { search: schema } : {}) });
+			const routesTable = [
+				...Array.from({ length: next(4) }, page),
+				layout(`l${id++}`, { server }, Array.from({ length: 1 + next(4) }, page)),
+				...Array.from({ length: next(3) }, page),
+			];
+			const match = compileRoutes(routesTable);
+			for (let probe = 0; probe < 40; probe++) {
+				const path = url();
+				const expected = reference(routesTable, path);
+				const actual = match(path)?.map((item) => ({
+					id: item.route.id,
+					params: item.params,
+					key: item.key,
+				}));
+
+				expect(
+					actual ?? null,
+					`${path} in ${routesTable.map((item) => item.path ?? item.id).join(" ")}`,
+				).toStrictEqual(expected);
+			}
+		}
+	});
 });
 
 describe("staticPaths", () => {
@@ -66,10 +188,23 @@ describe("staticPaths", () => {
 
 describe("segmentFile", () => {
 	it("gives each key a different file name with no reserved URL character", () => {
-		const one = segmentFile("endpoint@/endpoints/a");
+		const directory = "/assets/ebi/build/";
+		const one = segmentFile("endpoint@/endpoints/a", { directory });
 
-		expect(one).not.toBe(segmentFile("endpoint@/endpoints/b"));
-		expect(one.slice("/_ebi/s/".length)).not.toMatch(/[/?#%@]/u);
+		expect(one).not.toBe(segmentFile("endpoint@/endpoints/b", { directory }));
+		expect(one.startsWith(directory)).toBe(true);
+		expect(one.slice(directory.length)).not.toMatch(/[/?#%@]/u);
+	});
+
+	it("keeps a long key's file name under the file system limit, and unique", () => {
+		// A real ngrok.com press-release path: its key encodes to more than 255 bytes.
+		const path = `/press-releases/${"check-out-the-pitch-deck-".repeat(8)}`;
+		const directory = "/assets/ebi/build/";
+		const one = segmentFile(`routes${path}@${path}a`, { directory });
+		const two = segmentFile(`routes${path}@${path}b`, { directory });
+
+		expect(one.slice(directory.length).length).toBeLessThanOrEqual(255);
+		expect(one).not.toBe(two);
 	});
 });
 
@@ -93,6 +228,31 @@ describe("validateRoutes", () => {
 		expect(() => {
 			validateRoutes(bad);
 		}).toThrow(EbiError);
+	});
+
+	it("rejects a page and a resource at the same path, in either order", () => {
+		const feed = async () => ({});
+		for (const bad of [
+			[route("page", "/feed.xml", { server }), resource("feed", "/feed.xml", { server: feed })],
+			[
+				layout("root", { server }, [resource("feed", "/feed.xml", { server: feed })]),
+				route("page", "/feed.xml", { server }),
+			],
+		]) {
+			expect(() => {
+				validateRoutes(bad);
+			}).toThrow(expect.objectContaining({ code: "EBI_RESOURCE_PAGE_CONFLICT" }));
+		}
+	});
+
+	it("matches a resource as a leaf, and the first route in the table wins", () => {
+		const table = [
+			layout("root", { server }, [route("users", "/users/:id", { server })]),
+			resource("me", "/users/me", { server: async () => ({}) }),
+		];
+
+		expect(matchRoutes(table, "/users/me")?.at(-1)?.route.id).toBe("users");
+		expect(routeManifest(table).at(-1)).toMatchObject({ id: "me", kind: "resource", parent: null });
 	});
 
 	it("accepts a valid table", () => {

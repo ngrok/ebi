@@ -4,6 +4,7 @@
 import { Component, createContext, useContext } from "react";
 import type { ComponentType, ReactNode } from "react";
 
+import { overlayMessage } from "../core/errors.js";
 import { decodeErrorDigest } from "../core/route-error.js";
 import type { ErrorResponse, RouteErrorValue } from "../core/route-error.js";
 import type { Segment } from "../core/routes.js";
@@ -166,8 +167,12 @@ export function DefaultErrorPage(): ReactNode {
 	const title = isRouteErrorResponse(error)
 		? `${error.status} ${error.statusText}`
 		: "Unexpected Application Error";
+	// Why `overlayMessage`: a browser `EbiError` has no cause or fix in its message. Only development
+	// loads the catalog; the production build drops this branch and the catalog with it.
 	const detail =
-		error instanceof Error && import.meta.env.DEV ? error.stack || error.message : null;
+		error instanceof Error && import.meta.env.DEV
+			? `${overlayMessage(error.message)}\n\n${error.stack ?? ""}`
+			: null;
 	return (
 		<html lang="en">
 			<head>

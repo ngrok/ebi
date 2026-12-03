@@ -137,6 +137,42 @@ export async function loader({ params }) {
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.
 - A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200.
 
+## Resource routes
+
+A resource route answers with a `Response` and renders nothing: a feed, a sitemap, a token endpoint, or an API proxy. `resource()` takes an id, a path, and a server module.
+
+```ts
+import { resource } from "@ngrok/ebi";
+
+export default [
+	resource("sitemap", "/sitemap.xml", {
+		server: () => import("./app/sitemap.ts"),
+		prerender: true,
+	}),
+	resource("rpx", "/_api/rpx/:service/:method", { server: () => import("./app/rpx.ts") }),
+	layout("root", { server: () => import("./app/root.tsx") }, [
+		// ...
+	]),
+];
+```
+
+The module exports `loader` for GET and HEAD, and `action` for every other method. Each gets `{ params, request, url }` and returns a `Response`, which goes to the client as is. The server does not read the body, so an action can stream it. A thrown `Response` goes out too. HEAD gets the loader's status and headers with no body. A method with no handler gets 405.
+
+```ts
+export async function action({ request, params }) {
+	return fetch(`${upstream}/${params.service}/${params.method}`, {
+		method: "POST",
+		body: request.body,
+		duplex: "half",
+	});
+}
+```
+
+- A resource is a leaf, like a page. The first route in the table that matches a URL answers it. A page and a resource at the same path fail the build with `EBI_RESOURCE_PAGE_CONFLICT`.
+- A resource can sit inside a layout. The layout gives it nothing but its place in the table.
+- The router loads a link to a resource as a document, and does not prefetch it.
+- With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file.
+
 ## Prerendering
 
 `prerender: true` renders the page at build time.

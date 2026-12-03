@@ -36,6 +36,16 @@ export default function Contact({ actionData }) {
 
 A POST to a route with no `action` fails with `EBI_ACTION_MISSING`.
 
+## Cross-site requests
+
+A POST runs an action only when its `Origin` is the page's origin, so a form on another site cannot run it with the visitor's cookies (CSRF). Any other POST gets a 403 with `EBI_ACTION_ORIGIN`. Behind a proxy that changes the host, list the public hosts:
+
+```ts
+ebi({ routes: "./app/routes.ts", allowedActionOrigins: ["example.com", "*.previews.example.com"] });
+```
+
+The check does not replace the session check in each action.
+
 ## Without and with JavaScript
 
 |                  | No JavaScript                  | JavaScript                          |

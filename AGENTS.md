@@ -29,7 +29,7 @@ Read the files for your task before the first edit. Work is incomplete until you
 - **An error:** add its code, cause, and fix to `src/core/errors.ts`. Throw `EbiError`. A code never changes its meaning. Apply [agent first](./docs/principles/agent-first.md).
 - **An export, an option, or a default:** update the README section and the [guide](./docs/guide/README.md) page that document it. `test/docs.test.ts` fails when a doc imports a name that the package does not export, or names a code that the catalog does not have. Apply [experience first](./docs/principles/experience-first.md).
 - **A custom lint rule:** `scripts/oxlint-rules/`, one file for each rule, with tests in `scripts/oxlint-plugin-ebi.test.ts`.
-- **A performance change or claim:** apply [explain the number](./docs/principles/explain-the-number.md) and [redesign before you cache](./docs/principles/redesign-before-you-cache.md). Run `pnpm run bench`, with and without `--slow`.
+- **A performance change or claim:** apply [explain the number](./docs/principles/explain-the-number.md), [keep the hot path lean](./docs/principles/keep-the-hot-path-lean.md), and [redesign before you cache](./docs/principles/redesign-before-you-cache.md). Run `pnpm run bench`, with and without `--slow`, and `pnpm run bench:micro`. A new hot path gets a case in `test/micro/`.
 - **Comments, JSDoc, changesets, commits, PR descriptions, and repo markdown:** load the [`simplified-technical-english`](./.claude/skills/simplified-technical-english/SKILL.md) skill.
 
 ## Principles
@@ -54,8 +54,8 @@ Short, named rules for how to work. They are the methods that meet the [north st
 - [Add no round trips to a navigation](./docs/principles/zero-round-trip-navigation.md) (code): a prefetched navigation makes no request.
 - [Ship no unused JavaScript](./docs/principles/ship-no-unused-js.md) (code): a page loads only the client code it runs.
 - [Stream, don't buffer](./docs/principles/stream-dont-buffer.md) (code): send the shell first, then each hole as it settles.
-- [Keep the hot path lean](./docs/principles/keep-the-hot-path-lean.md) (code): do work once, at build or setup.
-- [Redesign before you cache](./docs/principles/redesign-before-you-cache.md) (code): a cache must beat the best design with no cache.
+- [Keep the hot path lean](./docs/principles/keep-the-hot-path-lean.md) (code): do work once, at build or setup. Per request or navigation, start independent work together and parse once. Route matching costs a lookup.
+- [Redesign before you cache](./docs/principles/redesign-before-you-cache.md) (code): a cache is a smell. Remove the need for it first; a cache that stays must beat the best design with no cache, in a benchmark.
 - [Explain the number](./docs/principles/explain-the-number.md) (code, prose): say how you measured it.
 - [Test behavior, not implementation](./docs/principles/test-behavior-not-implementation.md) (code): assert what a visitor sees and the requests a page makes.
 - [Prove it works](./docs/principles/prove-it-works.md) (code, prose): run the check, and say what you ran.
