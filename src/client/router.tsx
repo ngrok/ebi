@@ -356,8 +356,7 @@ const OutletContext = createContext<{
 	queries?: Payload["queries"];
 	/** Where the payload's route error renders, if it has one. */
 	plan?: ErrorPlan | undefined;
-	url: string;
-}>({ segments: [], depth: 0, url: "" });
+}>({ segments: [], depth: 0 });
 
 /** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
 export const CLIENT_RENDER_DIGEST = "ebi-client-render";
@@ -397,7 +396,7 @@ const segmentComponents = {
 		const { plan } = outlet;
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
-				return <RenderBoundary boundary={segment.boundary} error={plan.error} />;
+				return <RenderBoundary boundary={plan.boundary} error={plan.error} />;
 			}
 			return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
 		}
@@ -431,7 +430,8 @@ const segmentComponents = {
 			<RouteErrorBoundary
 				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 				fallback={segment.boundary as ComponentType | undefined}
-				resetKey={outlet.url}
+				// Why the segments: each commit, such as a navigation or a dev refresh, makes a new list.
+				resetKey={outlet.segments}
 			>
 				{content}
 			</RouteErrorBoundary>
@@ -495,6 +495,16 @@ function initialTtl({
 		return 0;
 	}
 	return prerendered || !isLeaf ? Infinity : DYNAMIC_TTL;
+}
+
+/**
+ * A segment's `ErrorBoundary`. Why a client route loads its module: only the module knows its
+ * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
+ */
+function boundaryOf(segment: Segment): unknown {
+	return segment.error != null && routesById.get(segment.id)?.client != null
+		? use(loadClient(segment.id)).ErrorBoundary
+		: segment.boundary;
 }
 
 /** The router root. The ssr and browser entries render it with the document's payload. */
@@ -742,8 +752,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 						segments: state.segments,
 						depth: 0,
 						queries: state.queries,
-						plan: errorPlan(state.segments),
-						url: state.url,
+						plan: errorPlan(state.segments, boundaryOf),
 					}}
 				>
 					<SegmentAt depth={0} />

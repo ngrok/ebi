@@ -12,6 +12,9 @@ export type ErrorResponse = { status: number; statusText: string; data: unknown 
 
 const DIGEST_PREFIX = "ebi:";
 
+/** The digest prefix of a server error that the Flight render logged, so the SSR render does not log it again. */
+export const SERVER_ERROR_DIGEST = "ebi-server-error:";
+
 const statusTexts: Record<number, string> = {
 	400: "Bad Request",
 	401: "Unauthorized",

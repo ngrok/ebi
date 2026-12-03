@@ -2,11 +2,14 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
+import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { buildFixture, serveFixture } from "./harness.ts";
+import { buildFixture, fixturesDirectory, serveFixture } from "./harness.ts";
 import type { Served } from "./harness.ts";
 
 let browser: Browser;
@@ -283,6 +286,28 @@ describe("errors", () => {
 		};
 	}
 
+	it("a prerendered page whose loader fails stops the build", async () => {
+		const root = join(fixturesDirectory, ".prerender-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				'import("./app/broken.tsx") }',
+				'import("./app/broken.tsx"), prerender: true }',
+			),
+		);
+		try {
+			await expect(buildFixture(".prerender-fail")).rejects.toThrow("EBI_PRERENDER_ROUTE_ERROR");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a page with no error has no robots tag", async () => {
 		const { status, html } = await load("/docs");
 
@@ -323,6 +348,14 @@ describe("errors", () => {
 		expect(html).toMatch(/id="docs-error">404 Not Found/u);
 	});
 
+	it("a client route's error on a document load renders the route's own boundary", async () => {
+		const { status, html } = await load("/docs/client?tab=bad");
+
+		expect(status).toBe(400);
+		expect(html).toMatch(/id="own-error">400 Bad Request/u);
+		expect(html).not.toMatch(/id="docs-error"/u);
+	});
+
 	it("a layout component's error renders the layout's boundary, not the page's", async () => {
 		const { status, html } = await load("/shaky");
 
@@ -339,6 +372,13 @@ describe("errors", () => {
 		await expect(page.locator("#own-error").count()).resolves.toBe(0);
 
 		await page.close();
+	});
+
+	it("a URL with no route follows the root layout's redirect", async () => {
+		const { status, location } = await load("/private/nope");
+
+		expect(status).toBe(302);
+		expect(location).toBe("/docs");
 	});
 
 	it("a URL with no route sends a 404 with the root boundary", async () => {

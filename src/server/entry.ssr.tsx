@@ -8,7 +8,7 @@ import { prerender } from "react-dom/static.edge";
 import { injectRSCPayload } from "rsc-html-stream/server";
 
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
-import { decodeErrorDigest } from "../core/route-error.js";
+import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
 
 function bootstrapScriptContent(): string {
@@ -33,8 +33,14 @@ function onError(error: unknown): string | undefined {
 		typeof error.digest === "string"
 			? error.digest
 			: undefined;
-	// The handoff, and a route error response such as `notFound()`: the browser reads the digest.
-	if (digest != null && (digest === CLIENT_RENDER_DIGEST || decodeErrorDigest(digest) != null)) {
+	// The handoff, and a route error response such as `notFound()`: the browser reads the digest. A
+	// server error that the Flight render logged keeps its id.
+	if (
+		digest != null &&
+		(digest === CLIENT_RENDER_DIGEST ||
+			digest.startsWith(SERVER_ERROR_DIGEST) ||
+			decodeErrorDigest(digest) != null)
+	) {
 		return digest;
 	}
 	// oxlint-disable-next-line no-console -- the server has no other error sink yet; React swallows the error otherwise.

@@ -1,8 +1,14 @@
 import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
+import { redirect } from "../../../../dist/server/index.js";
 
 export { RootBoundary as ErrorBoundary } from "./boundaries.tsx";
+
+/** Sends each URL under `/private` to the docs, as a sign-in check would. */
+export function loader({ url }: { url: URL }): Response | null {
+	return url.pathname.startsWith("/private") ? redirect("/docs") : null;
+}
 
 export default function Root(): ReactNode {
 	return (

@@ -41,9 +41,8 @@ function toRouteError(value: RouteErrorValue): unknown {
 		return { status: value.status, statusText: value.statusText, data: value.data };
 	}
 	const error = new Error(value.message);
-	if (value.stack != null) {
-		error.stack = value.stack;
-	}
+	// Why a stack in each case: the stack of a new `Error` differs between the server and the browser.
+	error.stack = value.stack ?? "";
 	return Object.assign(error, value.digest == null ? {} : { digest: value.digest });
 }
 
@@ -74,17 +73,26 @@ function WithRouteError({ value, children }: { value: unknown; children: ReactNo
 	);
 }
 
-/** Where a payload's route error renders: the error, and the depth of the nearest boundary (-1: none). */
-export type ErrorPlan = { error: RouteErrorValue; depth: number };
+/** Where a payload's route error renders: the error, and the nearest boundary and its depth (-1: none). */
+export type ErrorPlan = { error: RouteErrorValue; depth: number; boundary: unknown };
 
-export function errorPlan(segments: readonly Segment[]): ErrorPlan | undefined {
+export function errorPlan(
+	segments: readonly Segment[],
+	boundaryOf: (segment: Segment) => unknown,
+): ErrorPlan | undefined {
 	const index = segments.findIndex((segment) => segment.error != null);
 	const error = segments[index]?.error;
 	if (error == null) {
 		return undefined;
 	}
-	const depth = segments.slice(0, index + 1).findLastIndex((segment) => segment.boundary != null);
-	return { error, depth };
+	for (let depth = index; depth >= 0; depth--) {
+		const segment = segments[depth];
+		const boundary = segment == null ? undefined : boundaryOf(segment);
+		if (boundary != null) {
+			return { error, depth, boundary };
+		}
+	}
+	return { error, depth: -1, boundary: undefined };
 }
 
 /** A route's `ErrorBoundary` with the error it renders for. */
@@ -104,18 +112,25 @@ export function RenderBoundary({
 	);
 }
 
-type BoundaryProps = { fallback: ComponentType | undefined; resetKey: string; children: ReactNode };
-type BoundaryState = { error: { value: unknown; resetKey: string } | null };
+type BoundaryProps = {
+	fallback: ComponentType | undefined;
+	resetKey: unknown;
+	children: ReactNode;
+};
+type BoundaryState = { error: { value: unknown; resetKey: unknown } | null };
+
+/** The reset key of an error that `getDerivedStateFromProps` has not seen yet. */
+const UNSET = Symbol("unset");
 
 /**
  * Catches an error that a route throws in the browser, such as a failed query or an error in a server
- * component, and renders the route's `ErrorBoundary`. A navigation to another URL clears the error.
+ * component, and renders the route's `ErrorBoundary`. A new `resetKey`, such as after a navigation, clears the error.
  */
 export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> {
 	public override state: BoundaryState = { error: null };
 
 	public static getDerivedStateFromError(error: unknown): Partial<BoundaryState> {
-		return { error: { value: fromThrown(error), resetKey: "" } };
+		return { error: { value: fromThrown(error), resetKey: UNSET } };
 	}
 
 	public static getDerivedStateFromProps(
@@ -125,7 +140,7 @@ export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> 
 		if (state.error == null) {
 			return null;
 		}
-		if (state.error.resetKey === "") {
+		if (state.error.resetKey === UNSET) {
 			return { error: { ...state.error, resetKey: props.resetKey } };
 		}
 		return state.error.resetKey === props.resetKey ? null : { error: null };

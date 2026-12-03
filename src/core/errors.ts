@@ -75,6 +75,10 @@ export const errors = {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
 		fix: 'Move the `ErrorBoundary` into a module that starts with `"use client"`, and export it again from the route module: `export { ErrorBoundary } from "./error-boundary"`.',
 	},
+	EBI_PRERENDER_ROUTE_ERROR: {
+		cause: "A prerendered route's loader threw or returned an error at build time.",
+		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",
+	},
 } as const satisfies Record<string, { cause: string; fix: string }>;
 
 export type ErrorCode = keyof typeof errors;

@@ -7,7 +7,13 @@ import routes, { api } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
 import { EbiError } from "../core/errors.js";
-import { errorDigest, isRedirect, routeErrorOf, statusOf } from "../core/route-error.js";
+import {
+	errorDigest,
+	isRedirect,
+	routeErrorOf,
+	SERVER_ERROR_DIGEST,
+	statusOf,
+} from "../core/route-error.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	matchRoutes,
@@ -28,7 +34,7 @@ import type {
 import { routeSearch } from "../core/href.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
-import { neverResolves, scope } from "./request.js";
+import { isPrerendering, neverResolves, scope } from "./request.js";
 
 type Ssr = {
 	renderHtml: typeof renderHtml;
@@ -135,6 +141,20 @@ async function renderSegment({
 	if (boundary != null && !isClientReference(boundary)) {
 		throw new EbiError({ code: "EBI_ERROR_BOUNDARY_NOT_CLIENT", detail: `route \`${route.id}\`` });
 	}
+	/** The segment for a loader error. It logs a server error, and it fails a build. */
+	const failed = (thrown: unknown): Segment => {
+		if (isPrerendering()) {
+			// oxlint-disable-next-line no-console -- the cause of the build error.
+			console.error(thrown);
+			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
+		}
+		const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
+		if (error.kind === "error") {
+			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows only a generic message.
+			console.error(thrown);
+		}
+		return { id: route.id, key, element: null, boundary, error };
+	};
 	let loaderData: unknown;
 	try {
 		loaderData = await module.loader?.({
@@ -148,23 +168,11 @@ async function renderSegment({
 		if (isRedirect(error)) {
 			throw error;
 		}
-		return {
-			id: route.id,
-			key,
-			element: null,
-			boundary,
-			error: routeErrorOf(error, { dev: import.meta.env.DEV }),
-		};
+		return failed(error);
 	}
 	if (loaderData instanceof Response) {
 		if (!isRedirect(loaderData)) {
-			return {
-				id: route.id,
-				key,
-				element: null,
-				boundary,
-				error: routeErrorOf(loaderData, { dev: import.meta.env.DEV }),
-			};
+			return failed(loaderData);
 		}
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw loaderData;
@@ -261,8 +269,23 @@ const htmlHeaders = {
 	"cache-control": "private, no-store",
 };
 
-/** Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode. */
-const flightOptions = { onError: errorDigest };
+/**
+ * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode. Logs each
+ * other error with an id in its digest, which the error page shows. Why log here: an `onError`
+ * replaces React's own log, and in production the SSR render sees only a generic copy of the error.
+ */
+const flightOptions = {
+	onError(error: unknown): string {
+		const digest = errorDigest(error);
+		if (digest != null) {
+			return digest;
+		}
+		const id = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
+		// oxlint-disable-next-line no-console -- the server has no other error sink yet.
+		console.error(`[ebi] ${id}`, error);
+		return id;
+	},
+};
 
 function flightResponse(payload: NavPayload, headers: Record<string, string> = {}): Response {
 	return new Response(renderToReadableStream(payload, flightOptions), {
@@ -301,7 +324,12 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				}),
 			),
 		);
-		return flightResponse({ segments }, { "cache-control": navigationCacheControl });
+		// An error segment is not cached, so the next visit tries again.
+		const failed = segments.some((segment) => segment.error != null);
+		return flightResponse(
+			{ segments },
+			{ "cache-control": failed ? "no-store" : navigationCacheControl },
+		);
 	} catch (error) {
 		const location = redirectTarget(error);
 		if (location != null) {
@@ -337,7 +365,7 @@ async function handle(request: Request, url: URL): Promise<Response> {
 	const matches = matchRoutes(routes, url.pathname + url.search);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
-		return renderDocument(await notFoundPayload({ url, request }));
+		return notFoundDocument({ url, request });
 	}
 
 	let actionData: unknown;
@@ -458,6 +486,24 @@ async function notFoundPayload({ url, request }: { url: URL; request: Request })
 		leaf: { id: NOT_FOUND_ID, params: {} },
 		url: url.pathname + url.search,
 	};
+}
+
+/** The 404 document, or the redirect of the outer layout's loader, such as to a sign-in page. */
+async function notFoundDocument({
+	url,
+	request,
+}: {
+	url: URL;
+	request: Request;
+}): Promise<Response> {
+	try {
+		return await renderDocument(await notFoundPayload({ url, request }));
+	} catch (error) {
+		if (error instanceof Response) {
+			return error;
+		}
+		throw error;
+	}
 }
 
 async function handler(request: Request): Promise<Response> {
