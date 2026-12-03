@@ -910,14 +910,21 @@ describe("auth on app-server", () => {
 		}, href);
 	}
 
-	/** Adds a form that posts to `action`, with a valid email. */
+	/** Adds a form whose button posts to `action`, with a valid email. */
 	async function addForm(page: Page, action: string): Promise<void> {
 		await page.evaluate((target) => {
 			const form = document.createElement("form");
 			form.method = "post";
-			form.action = target;
-			form.innerHTML =
-				'<input name="email" value="a@example.com"><button type="submit">Post it</button>';
+			// Why a `formaction`: the button's target wins over the form's.
+			form.action = "/";
+			const input = document.createElement("input");
+			input.name = "email";
+			input.value = "a@example.com";
+			const button = document.createElement("button");
+			button.type = "submit";
+			button.textContent = "Post it";
+			button.setAttribute("formaction", target);
+			form.append(input, button);
 			document.body.prepend(form);
 		}, action);
 	}
@@ -1027,7 +1034,7 @@ describe("auth on app-server", () => {
 		await page.close();
 	});
 
-	it("sends the form again as a document when middleware redirects its action", async () => {
+	it("loads the form's target as a document when middleware redirects its action", async () => {
 		const { page, requests } = await openWatched("/contact");
 		await setSession(page, "moved");
 		await page.fill('input[name="email"]', "a@example.com");
@@ -1035,8 +1042,8 @@ describe("auth on app-server", () => {
 			await page.click('button[type="submit"]');
 		});
 
-		// The browser follows the redirect of the document POST, as with no JavaScript.
-		expect(requests()).toStrictEqual(["POST /contact fetch", "POST /contact document", toLogin]);
+		// Why a GET: the redirect does not show that the action did not run, so it must not run again.
+		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
 
 		await page.close();
 	});
@@ -1056,6 +1063,23 @@ describe("auth on app-server", () => {
 
 		// The prefetch kept no redirect, so the click asks again.
 		expect(requests()).toStrictEqual([payload, payload, toLogin]);
+
+		await page.close();
+	});
+
+	it("follows a loader's document redirect on a click, and not in a prefetch", async () => {
+		const { page, requests } = await openWatched("/");
+		await addLink(page, "/leave");
+		await prefetch(page, "/leave", /\/_ebi\/rsc\?path=%2Fleave&/u);
+		const payload = "GET /_ebi/rsc?path=%2Fleave&keys=leave%40%2Fleave fetch";
+
+		expect(requests()).toStrictEqual([payload]);
+		expect(page.url()).toBe(`${base("site-app-server")}/`);
+
+		await Promise.all([page.waitForURL(/\/about$/u), page.click('a[href="/leave"]')]);
+
+		// After the document, the new page loads its own scripts.
+		expect(requests().slice(0, 3)).toStrictEqual([payload, payload, "GET /about document"]);
 
 		await page.close();
 	});
