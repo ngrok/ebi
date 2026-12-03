@@ -23,6 +23,18 @@ export const errors = {
 		cause: "A prerendered route with params has a loader that reads its params.",
 		fix: "Read params in a dynamic hole (after `await dynamic()`) or in a client route, so the shell stays the same for each URL.",
 	},
+	EBI_RESOURCE_CLIENT: {
+		cause: "A resource route has a `client` module.",
+		fix: "Give it `server: () => import(...)`. A resource route answers on the server with a `Response`.",
+	},
+	EBI_RESOURCE_PAGE_CONFLICT: {
+		cause: "A page and a resource route have the same path, so one of them can never answer.",
+		fix: "Give one of them another path, or remove one.",
+	},
+	EBI_RESOURCE_NOT_RESPONSE: {
+		cause: "A resource route's `loader` or `action` returned a value that is not a `Response`.",
+		fix: "Return a `Response`, such as `Response.json(value)` or `new Response(body, { headers })`.",
+	},
 	EBI_ACTION_MISSING: {
 		cause: "A POST reached a route with no `action` export.",
 		fix: "Export `action` from the route module, or point the form at a route that has one.",

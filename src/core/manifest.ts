@@ -6,7 +6,7 @@ export type ManifestRoute = {
 	id: string;
 	/** `null` for a layout. */
 	path: string | null;
-	kind: "layout" | "server" | "client";
+	kind: "layout" | "server" | "client" | "resource";
 	params: string[];
 	parent: string | null;
 	prerender: boolean;
@@ -22,6 +22,8 @@ export type ManifestRoute = {
  */
 export function validateRoutes(routes: readonly RouteDef[]): void {
 	const ids = new Set<string>();
+	/** The kind of the first route at each path: a page and a resource cannot share one. */
+	const paths = new Map<string, RouteDef>();
 	const visit = (list: readonly RouteDef[]) => {
 		for (const item of list) {
 			if (ids.has(item.id)) {
@@ -37,6 +39,18 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${item.id}\`` });
 			} else if (item.server != null && item.client != null) {
 				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: `route \`${item.id}\`` });
+			} else if (item.kind === "resource" && item.client != null) {
+				throw new EbiError({ code: "EBI_RESOURCE_CLIENT", detail: `route \`${item.id}\`` });
+			}
+			if (item.path != null && item.children == null) {
+				const other = paths.get(item.path);
+				if (other != null && (other.kind === "resource") !== (item.kind === "resource")) {
+					throw new EbiError({
+						code: "EBI_RESOURCE_PAGE_CONFLICT",
+						detail: `\`${other.id}\` and \`${item.id}\` at \`${item.path}\``,
+					});
+				}
+				paths.set(item.path, item);
 			}
 		}
 	};
@@ -52,6 +66,9 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 function kindOf(item: RouteDef): ManifestRoute["kind"] {
 	if (item.children != null) {
 		return "layout";
+	}
+	if (item.kind === "resource") {
+		return "resource";
 	}
 	return item.client == null ? "server" : "client";
 }

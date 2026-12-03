@@ -239,11 +239,17 @@ async function track(
 	return settled;
 }
 
+/** Whether a path is a resource route, which the browser loads as a document. */
+function isResource(path: string): boolean {
+	return findMatches(path)?.at(-1)?.route.kind === "resource";
+}
+
 /** Fills the cache for a path. Intent prefetch and navigation share it. Returns a redirect target, if any. */
 async function load(path: string): Promise<string | undefined> {
 	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
-	if (matches == null || leaf == null) {
+	// A resource has no segment to cache, so a prefetch of it does nothing.
+	if (matches == null || leaf == null || leaf.route.kind === "resource") {
 		return undefined;
 	}
 	// A prerendered page's layouts have static files; so does the page itself when it has no params.
@@ -566,6 +572,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
+			if (isResource(path)) {
+				if (replace) {
+					location.replace(target.href);
+				} else {
+					location.assign(target.href);
+				}
+				return;
+			}
 			const id = ++latestNavigation;
 			pendingHref = pop ? null : target.href;
 			prefetchQueries(path, client);

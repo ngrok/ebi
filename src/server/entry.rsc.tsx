@@ -3,7 +3,7 @@ import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
-import routes, { allowedActionOrigins, api, segmentDirectory } from "virtual:ebi/routes";
+import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/errors.js";
@@ -30,6 +30,7 @@ import type {
 	NavPayload,
 	Payload,
 	QueryEntry,
+	ResourceModule,
 	RouteDef,
 	Segment,
 	ServerRouteModule,
@@ -371,6 +372,10 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	if (matches == null) {
 		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
 	}
+	// A resource renders no segment. The client loads it as a document; a redirect to itself says so.
+	if (matches.at(-1)?.route.kind === "resource") {
+		return flightResponse({ segments: [], redirect: target.pathname + target.search });
+	}
 	const keys = new Set(url.searchParams.get("keys")?.split(","));
 	const wanted = matches.filter(
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
@@ -427,6 +432,55 @@ function foreignOrigin(request: Request, url: URL): Response | null {
 	});
 }
 
+/** The methods that a resource route's `loader` answers. Every other method goes to its `action`. */
+const LOADER_METHODS = new Set(["GET", "HEAD"]);
+
+/**
+ * Answers a request to a resource route with its module's `Response`, as is. A thrown `Response` goes
+ * out too. HEAD gets the loader's status and headers with no body.
+ */
+async function resourceResponse(request: Request, url: URL, match: Match): Promise<Response> {
+	if (typeof match.route.server !== "function") {
+		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${match.route.id}\`` });
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `resource()` types its module; the table widens it.
+	const module = (await match.route.server()) as unknown as ResourceModule;
+	const isLoader = LOADER_METHODS.has(request.method);
+	const run = isLoader ? module.loader : module.action;
+	if (run == null) {
+		const allow = [
+			...(module.loader == null ? [] : LOADER_METHODS),
+			...(module.action == null ? [] : ["POST"]),
+		];
+		return new Response("Method Not Allowed", {
+			status: 405,
+			headers: { allow: allow.join(", ") },
+		});
+	}
+	let response: unknown;
+	try {
+		response = await run({ params: match.params, request, url });
+	} catch (error) {
+		if (error instanceof Response) {
+			return error;
+		}
+		throw error;
+	}
+	if (!(response instanceof Response)) {
+		throw new EbiError({
+			code: "EBI_RESOURCE_NOT_RESPONSE",
+			detail: `route \`${match.route.id}\``,
+		});
+	}
+	return request.method === "HEAD"
+		? new Response(null, {
+				status: response.status,
+				statusText: response.statusText,
+				headers: response.headers,
+			})
+		: response;
+}
+
 async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
 		return navigationPayload(request, url);
@@ -436,7 +490,25 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	if (matches == null || leaf == null) {
 		return notFoundDocument({ url, request });
 	}
+	return leaf.route.kind === "resource"
+		? resourceResponse(request, url, leaf)
+		: pageResponse({ request, url, nonce, matches, leaf });
+}
 
+/** A page's document, or its action's answer. */
+async function pageResponse({
+	request,
+	url,
+	nonce,
+	matches,
+	leaf,
+}: {
+	request: Request;
+	url: URL;
+	nonce: string | undefined;
+	matches: readonly Match[];
+	leaf: Match;
+}): Promise<Response> {
 	let actionData: unknown;
 	if (request.method === "POST") {
 		// Why before the action: a form on another site can POST here with the visitor's cookies (CSRF).
@@ -593,12 +665,6 @@ async function handler(
 	context: { nonce?: string | undefined } = {},
 ): Promise<Response> {
 	const url = new URL(request.url);
-	if (api != null && url.pathname.startsWith("/api/")) {
-		const response = await api(request);
-		if (response != null) {
-			return response;
-		}
-	}
 	const { nonce } = context;
 	// Why: the nonce goes into HTML attributes as it is.
 	if (nonce != null && !/^[\w+/-]+={0,2}$/u.test(nonce)) {
@@ -660,7 +726,8 @@ export async function prerenderedPaths(): Promise<string[]> {
 	const shells = await pprManifest();
 	return staticPaths(routes).filter((path) => {
 		const leaf = findMatches(path)?.at(-1);
-		return leaf != null && !Object.hasOwn(shells, leaf.route.id);
+		// A prerendered resource is a file at its own path, which the host serves as an asset.
+		return leaf != null && leaf.route.kind !== "resource" && !Object.hasOwn(shells, leaf.route.id);
 	});
 }
 
@@ -724,6 +791,33 @@ async function prerenderPayload({
 /** One file the build writes into the client output, with a line for the build log. */
 export type BuildFile = { path: string; data: Uint8Array | string; log: string };
 
+/** The GET body of a prerendered resource, at its own path. A status other than 200 fails the build. */
+async function resourceFile({
+	path,
+	url,
+	request,
+	leaf,
+}: {
+	path: string;
+	url: URL;
+	request: Request;
+	leaf: Match;
+}): Promise<BuildFile> {
+	const response = await scope.run(
+		// Why no nonce: a resource file is not a document, so it has no inline script to trust.
+		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {} } },
+		async () => resourceResponse(request, url, leaf),
+	);
+	if (response.status !== 200) {
+		throw new EbiError({
+			code: "EBI_PRERENDER_ROUTE_ERROR",
+			detail: `resource \`${leaf.route.id}\` answered ${response.status} at build time`,
+		});
+	}
+	const data = new Uint8Array(await response.arrayBuffer());
+	return { path, data, log: `resource ${path} ${data.length} B` };
+}
+
 /** The marker that stands in for each param of a prerendered route with params. */
 const PARAM_MARKER = "__ebi__";
 
@@ -746,11 +840,23 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 	const html = await ssr();
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	const paths = [
-		...staticPaths(routes),
+		...staticPaths(routes).filter((path) => findMatches(path)?.at(-1)?.route.kind !== "resource"),
 		...[...walkRoutes(routes)]
-			.filter((route) => route.prerender === true && route.path?.includes(":") === true)
+			.filter(
+				(route) =>
+					route.prerender === true &&
+					route.kind !== "resource" &&
+					route.path?.includes(":") === true,
+			)
 			.map((route) => route.path?.replaceAll(/:[^/]+/gu, PARAM_MARKER) ?? ""),
 	];
+	for (const path of staticPaths(routes)) {
+		const leaf = findMatches(path)?.at(-1);
+		if (leaf?.route.kind === "resource") {
+			const url = new URL(path, "http://ebi.local");
+			files.push(await resourceFile({ path, url, request: new Request(url), leaf }));
+		}
+	}
 	for (const path of paths) {
 		const matches = findMatches(path);
 		const leaf = matches?.at(-1);

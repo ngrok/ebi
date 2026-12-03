@@ -162,11 +162,8 @@ export function ebi({
 			load(id) {
 				if (id === `\0${ROUTES}`) {
 					const file = JSON.stringify(routesFile);
-					// Why a wrapper: `api` is optional, and a named import of a missing export fails the build.
 					const lines = [
 						`import * as app from ${file};`,
-						// Why `Reflect.get`: a member read of a missing export makes the bundler warn.
-						`export const api = Reflect.get(app, "api");`,
 						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
 						`export const allowedActionOrigins = ${JSON.stringify(allowedActionOrigins)};`,
 					];
