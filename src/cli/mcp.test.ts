@@ -164,6 +164,24 @@ export default [route("regions", "/regions", { server: () => import("./r.tsx"), 
 		await expect(handle({ jsonrpc: "2.0", id: 1.5, method: "ping" })).resolves.toMatchObject({
 			error: { code: -32600 },
 		});
+		await expect(handle({ jsonrpc: "2.0", id: 2 ** 53, method: "ping" })).resolves.toMatchObject({
+			error: { code: -32600 },
+		});
+	});
+
+	it("refuses null arguments, initialize params that are not an object, and an unknown argument", async () => {
+		await expect(
+			handle({
+				jsonrpc: "2.0",
+				id: 6,
+				method: "tools/call",
+				params: { name: "errors", arguments: null },
+			}),
+		).resolves.toMatchObject({ id: 6, error: { code: -32602 } });
+		await expect(
+			handle({ jsonrpc: "2.0", id: 7, method: "initialize", params: "oops" }),
+		).resolves.toMatchObject({ id: 7, error: { code: -32602 } });
+		await expect(call("errors", { toString: "x" })).resolves.toMatchObject({ isError: true });
 	});
 
 	it("refuses an envelope that is not JSON-RPC 2.0", async () => {

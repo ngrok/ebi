@@ -70,7 +70,7 @@ export const errors = {
 	EBI_CLI_INVALID_ROUTE: {
 		cause:
 			"`ebi add route` got an id that is not a plain name, or a path that does not start with `/`.",
-		fix: "Pass an id of letters, digits, `-`, and `_` that starts with a letter, and an absolute path such as `/endpoints/:endpointId`.",
+		fix: "Pass an id of letters, digits, `-`, `_`, and inner `.`, such as `docs-page` or `404`, and an absolute path such as `/endpoints/:endpointId`.",
 	},
 	EBI_CLI_MODULE_EXISTS: {
 		cause: "`ebi add route` would overwrite a file that exists.",

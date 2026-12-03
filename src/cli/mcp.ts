@@ -6,18 +6,14 @@
 // Why a worker process for each job that runs app code: a routes file or a Vite config can write to
 // file descriptor 1, which is the protocol stream. See `mcp-worker.ts`.
 
-import { fork, spawn } from "node:child_process";
+import { fork } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import path from "node:path";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
-import { gzipSync } from "node:zlib";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { errors, isErrorCode } from "../core/errors.js";
-import { answerJob } from "./mcp-worker.js";
+import { answerJob, REPLY } from "./mcp-worker.js";
 import type { Job, JobResult } from "./mcp-worker.js";
 
 /** The protocol versions this server speaks, newest first. */
@@ -42,7 +38,12 @@ type Property = { type: "string"; description: string; enum?: string[]; pattern?
 type Tool = {
 	name: string;
 	description: string;
-	inputSchema: { type: "object"; properties: Record<string, Property>; required?: string[] };
+	inputSchema: {
+		type: "object";
+		properties: Record<string, Property>;
+		required?: string[];
+		additionalProperties?: false;
+	};
 	run: (input: Record<string, string>) => Promise<unknown>;
 };
 
@@ -61,14 +62,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value != null && !Array.isArray(value);
 }
 
-/** What the server runs outside its own process: app code and the Vite build. */
-type Effects = {
-	runJob: (job: Job) => Promise<JobResult>;
-	build: () => Promise<unknown>;
-};
+/** What a job's worker printed, for a build: the error codes and the end of the log. */
+type JobOutput = { result: JobResult; codes: Set<string>; tail: string };
+
+/** Where the server runs app code: a worker process, or this process in tests. */
+type Effects = { runJob: (job: Job) => Promise<JobOutput> };
 
 async function viaJob(effects: Effects, job: Job): Promise<unknown> {
-	const result = await effects.runJob(job);
+	const { result } = await effects.runJob(job);
 	if ("error" in result) {
 		throw new ToolFailureError(result.error);
 	}
@@ -77,44 +78,10 @@ async function viaJob(effects: Effects, job: Job): Promise<unknown> {
 
 const EBI_CODE = /\bEBI_[A-Z_]+\b/gu;
 
-/** The child processes in flight, so a shutdown can stop them. */
-const children = new Set<ChildProcess>();
+/** The longest text that a line keeps before its end: longer than any code. */
+const PARTIAL_LIMIT = 256;
 
-/** The `NODE_ENV` that the server started with, for each child. */
-function childEnv(): NodeJS.ProcessEnv {
-	return { ...process.env };
-}
-
-/** Runs one job in a worker whose stdout is the server's stderr. */
-async function forkJob(job: Job): Promise<JobResult> {
-	const worker = fork(new URL("mcp-worker.js", import.meta.url), [], {
-		env: childEnv(),
-		stdio: ["ignore", 2, 2, "ipc"],
-	});
-	children.add(worker);
-	try {
-		return await new Promise<JobResult>((resolve) => {
-			let answered = false;
-			worker.once("message", (result: JobResult) => {
-				answered = true;
-				resolve(result);
-			});
-			worker.once("error", (error) => {
-				resolve({ error: { message: String(error) } });
-			});
-			worker.once("exit", (code, signal) => {
-				if (!answered) {
-					resolve({ error: { message: `The worker stopped (${signal ?? code ?? "unknown"}).` } });
-				}
-			});
-			worker.send(job);
-		});
-	} finally {
-		children.delete(worker);
-	}
-}
-
-/** Collects one output stream: the error codes in each full line, and nothing else. */
+/** Collects the error codes of one output stream, line by line, in bounded memory. */
 function codeScanner(codes: Set<string>) {
 	let partial = "";
 	const scan = (line: string) => {
@@ -124,8 +91,9 @@ function codeScanner(codes: Set<string>) {
 	};
 	return {
 		push(chunk: string) {
-			const lines = (partial + chunk).split("\n");
-			partial = lines.pop() ?? "";
+			// Why `\r`: progress output redraws one line with no `\n`.
+			const lines = (partial + chunk).split(/[\r\n]/u);
+			partial = (lines.pop() ?? "").slice(-PARTIAL_LIMIT);
 			for (const line of lines) {
 				scan(line);
 			}
@@ -136,75 +104,89 @@ function codeScanner(codes: Set<string>) {
 	};
 }
 
-/** Runs `vite build` in the cwd and returns the error codes, the log tail, and the JS size. */
-async function viteBuild(runJob: Effects["runJob"]): Promise<unknown> {
-	// Why from the cwd: the app's own Vite builds it, as `vite build` would.
-	const require = createRequire(path.resolve("package.json"));
-	const vite = path.join(path.dirname(require.resolve("vite/package.json")), "bin/vite.js");
-	const child = spawn(process.execPath, [vite, "build"], {
-		env: childEnv(),
-		stdio: ["ignore", "pipe", "pipe"],
+/** The workers in flight, and whether each runs a build, so a shutdown can stop them. */
+const children = new Map<ChildProcess, { build: boolean }>();
+
+/** Stops the workers: each build, or each worker with `all`. A route edit runs to its end otherwise. */
+function stopChildren({ all }: { all: boolean }): void {
+	for (const [child, { build }] of children) {
+		if (all || build) {
+			child.kill();
+		}
+	}
+}
+
+/** Scans one output stream of a worker for codes, and keeps the end of the log. */
+function watchOutput(
+	stream: NodeJS.ReadableStream | null,
+	{ codes, log }: { codes: Set<string>; log: { tail: string } },
+): void {
+	const scanner = codeScanner(codes);
+	stream?.on("data", (chunk: Buffer) => {
+		scanner.push(chunk.toString());
+		log.tail = (log.tail + chunk.toString()).slice(-LOG_TAIL);
 	});
-	children.add(child);
+	stream?.on("end", () => {
+		scanner.end();
+	});
+}
+
+/** Runs one job in a worker. Its stdout never reaches the protocol stream. */
+async function forkJob(job: Job): Promise<JobOutput> {
+	const build = job.op === "build";
+	const worker = fork(new URL("mcp-worker.js", import.meta.url), [], {
+		env: { ...process.env },
+		// Why pipes for a build: the server reads its log. Each other job logs to the server's stderr.
+		stdio: build ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", 2, 2, "ipc"],
+	});
+	children.set(worker, { build });
 	const codes = new Set<string>();
+	const log = { tail: "" };
 	// Why one scanner for each stream: a code at the start of a stderr line must not join a stdout chunk.
-	const out = codeScanner(codes);
-	const err = codeScanner(codes);
-	let tail = "";
-	const keep = (chunk: string) => {
-		tail = (tail + chunk).slice(-LOG_TAIL);
-	};
-	child.stdout.on("data", (chunk: Buffer) => {
-		out.push(chunk.toString());
-		keep(chunk.toString());
-	});
-	child.stderr.on("data", (chunk: Buffer) => {
-		err.push(chunk.toString());
-		keep(chunk.toString());
-	});
-	const exitCode = await new Promise<number>((resolve) => {
-		child.on("error", (error) => {
-			keep(`${String(error)}\n`);
-			resolve(-1);
+	watchOutput(worker.stdout, { codes, log });
+	watchOutput(worker.stderr, { codes, log });
+	try {
+		const result = await new Promise<JobResult>((resolve) => {
+			worker.on("message", (message: unknown) => {
+				if (isRecord(message) && message.type === REPLY && isRecord(message.result)) {
+					resolve(message.result as JobResult); // oxlint-disable-line typescript/no-unsafe-type-assertion -- the worker sends a `JobResult` with this tag
+				}
+			});
+			worker.once("error", (error) => {
+				resolve({ error: { message: String(error) } });
+			});
+			worker.once("exit", (code, signal) => {
+				resolve({ error: { message: `The worker stopped (${signal ?? code ?? "unknown"}).` } });
+			});
+			worker.send(job);
 		});
-		child.on("close", (code) => {
-			resolve(code ?? 1);
-		});
-	});
-	children.delete(child);
-	out.end();
-	err.end();
-	let clientJsGzipBytes: number | null = null;
-	if (exitCode === 0) {
-		const outDir = await runJob({ op: "client_out_dir" });
-		const directory = "ok" in outDir && typeof outDir.ok === "string" ? outDir.ok : undefined;
-		clientJsGzipBytes =
-			directory != null && existsSync(directory) ? clientJsBytes(directory) : null;
+		return { result, codes, tail: log.tail };
+	} finally {
+		// Why: app code can leave a timer or a socket open, which would keep the worker alive.
+		worker.kill();
+		children.delete(worker);
+	}
+}
+
+/** Runs `vite build` in a worker and returns the error codes, the log tail, and the JS size. */
+async function viteBuild(effects: Effects): Promise<unknown> {
+	const { result, codes, tail } = await effects.runJob({ op: "build" });
+	if ("error" in result && result.error.code != null) {
+		codes.add(result.error.code);
 	}
 	const known = [...codes].filter((code) => isErrorCode(code));
-	const result = {
-		ok: exitCode === 0,
-		exitCode,
+	const size = "ok" in result && isRecord(result.ok) ? result.ok.clientJsGzipBytes : null;
+	const value = {
+		ok: "ok" in result,
 		errors: known.map((code) => ({ code, cause: errors[code].cause, fix: errors[code].fix })),
-		clientJsGzipBytes,
+		clientJsGzipBytes: typeof size === "number" ? size : null,
 		// Why the tail: the cause of a failed build is at the end, and the whole log would fill the context.
 		output: tail,
 	};
-	if (!result.ok) {
-		throw new ToolFailureError(result);
+	if (!value.ok) {
+		throw new ToolFailureError(value);
 	}
-	return result;
-}
-
-/** The gzip size of each `.js` and `.mjs` file under a directory, summed. */
-function clientJsBytes(directory: string): number {
-	let total = 0;
-	for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
-		if (entry.isFile() && /\.m?js$/u.test(entry.name)) {
-			total += gzipSync(readFileSync(path.join(entry.parentPath, entry.name))).length;
-		}
-	}
-	return total;
+	return value;
 }
 
 /** Builds the tools. `routesFile` is the default routes file, from `ebi mcp --routes`. */
@@ -274,7 +256,7 @@ function createTools(routesFile: string, effects: Effects): Tool[] {
 						type: "string",
 						description:
 							"A unique route id, such as `docs-page`. It is the segment's cache key and the default file name.",
-						pattern: String.raw`^[\w-]+$`,
+						pattern: String.raw`^[\w-]+(?:\.[\w-]+)*$`,
 					},
 					path: {
 						type: "string",
@@ -310,7 +292,7 @@ function createTools(routesFile: string, effects: Effects): Tool[] {
 			description:
 				"Runs `vite build` in the app root. Returns ok, each EBI_ error in the output with its fix, the gzip size of the client JavaScript, and the end of the log. A failed build is a tool error with the same fields.",
 			inputSchema: { type: "object", properties: {} },
-			run: effects.build,
+			run: async () => viteBuild(effects),
 		},
 	];
 }
@@ -322,7 +304,9 @@ function parseInput(
 ): { input: Record<string, string> } | { problem: string } {
 	const parsed: Record<string, string> = {};
 	for (const [name, value] of Object.entries(input)) {
-		const property = tool.inputSchema.properties[name];
+		const property = Object.hasOwn(tool.inputSchema.properties, name)
+			? tool.inputSchema.properties[name]
+			: undefined;
 		const problem = invalidValue(name, property, value);
 		if (problem != null) {
 			return { problem };
@@ -378,7 +362,8 @@ function idOf(message: Record<string, unknown>): { id: Id | undefined } | { inva
 		return { id: undefined };
 	}
 	const { id } = message;
-	if (typeof id === "string" || (typeof id === "number" && Number.isInteger(id))) {
+	// Why safe integers: `JSON.parse` rounds a larger one, and the reply would name another request.
+	if (typeof id === "string" || (typeof id === "number" && Number.isSafeInteger(id))) {
 		return { id };
 	}
 	return { invalid: true };
@@ -412,10 +397,10 @@ function createServer(tools: Tool[]) {
 		if (tool == null) {
 			return failure(id, -32602, `Unknown tool: ${params.name}`);
 		}
-		if (params.arguments != null && !isRecord(params.arguments)) {
+		if (Object.hasOwn(params, "arguments") && !isRecord(params.arguments)) {
 			return failure(id, -32602, "`arguments` must be an object.");
 		}
-		const parsed = parseInput(tool, params.arguments ?? {});
+		const parsed = parseInput(tool, isRecord(params.arguments) ? params.arguments : {});
 		if ("problem" in parsed) {
 			return {
 				jsonrpc: "2.0",
@@ -455,6 +440,9 @@ function createServer(tools: Tool[]) {
 				if (inBatch) {
 					return failure(id, -32600, "`initialize` cannot be in a batch.");
 				}
+				if (!isRecord(message.params)) {
+					return failure(id, -32602, "`params` must be an object.");
+				}
 				const asked =
 					typeof params.protocolVersion === "string" ? params.protocolVersion : undefined;
 				version = asked != null && PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
@@ -469,7 +457,12 @@ function createServer(tools: Tool[]) {
 				return reply({});
 			}
 			case "tools/list": {
-				return reply({ tools: tools.map(({ run: _run, ...tool }) => tool) });
+				return reply({
+					tools: tools.map(({ run: _run, inputSchema, ...tool }) => ({
+						...tool,
+						inputSchema: { ...inputSchema, additionalProperties: false },
+					})),
+				});
 			}
 			case "tools/call": {
 				return callTool(id, params);
@@ -509,10 +502,9 @@ function createServer(tools: Tool[]) {
 	return { dispatch, respond, close };
 }
 
-/** Runs jobs in this process: for tests, where app code may write to stdout. */
+/** Runs jobs in this process: for tests. */
 const inProcess: Effects = {
-	runJob: answerJob,
-	build: async () => viteBuild(answerJob),
+	runJob: async (job) => ({ result: await answerJob(job), codes: new Set(), tail: "" }),
 };
 
 /**
@@ -528,12 +520,6 @@ export async function handle(message: unknown): Promise<unknown> {
 	});
 }
 
-function stopChildren(): void {
-	for (const child of children) {
-		child.kill();
-	}
-}
-
 /**
  * Serves MCP on stdin and stdout, one JSON-RPC message for each line, until stdin ends.
  *
@@ -541,7 +527,7 @@ function stopChildren(): void {
  * await serveMcp({ routes: "app/routes.ts" });
  */
 export async function serveMcp({ routes }: { routes: string }): Promise<void> {
-	const effects: Effects = { runJob: forkJob, build: async () => viteBuild(forkJob) };
+	const effects: Effects = { runJob: forkJob };
 	const server = createServer(createTools(routes, effects));
 	// Why: a Vite plugin in this process that logs would put a line that is not JSON-RPC on the
 	// protocol stream. App code runs in a worker, whose stdout is this process's stderr.
@@ -549,14 +535,19 @@ export async function serveMcp({ routes }: { routes: string }): Promise<void> {
 	process.stdout.write = process.stderr.write.bind(process.stderr);
 	// Why: a client stops the server with a signal, and no child may outlive it.
 	const stop = (signal: NodeJS.Signals) => {
-		stopChildren();
+		stopChildren({ all: true });
 		process.kill(process.pid, signal);
 	};
+	// Why: a client that closes its end makes a late answer fail with EPIPE. That is a disconnect.
+	let connected = true;
+	process.stdout.on("error", () => {
+		connected = false;
+	});
 	process.once("SIGTERM", stop);
 	process.once("SIGINT", stop);
 	const answer = async (line: string) => {
 		const response = await server.respond(line);
-		if (response != null) {
+		if (response != null && connected) {
 			protocol(`${JSON.stringify(response)}\n`);
 		}
 	};
@@ -566,8 +557,9 @@ export async function serveMcp({ routes }: { routes: string }): Promise<void> {
 			void answer(line);
 		}
 	}
-	// Why stop first: the client went away, so the build in flight and the queued calls are not needed.
+	// Why: the client went away, so the build in flight and the queued calls are not needed. A route
+	// edit in flight runs to its end, so `routes.ts` and the module stay in step.
 	const closing = server.close();
-	stopChildren();
+	stopChildren({ all: false });
 	await closing;
 }

@@ -105,7 +105,7 @@ export async function main(
 		}
 		case "add": {
 			const [id, routePath] = rest;
-			if (argument !== "route" || id == null || routePath?.startsWith("/") !== true) {
+			if (argument !== "route" || id == null || routePath == null) {
 				write(usage);
 				return 1;
 			}

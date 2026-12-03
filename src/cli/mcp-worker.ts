@@ -1,6 +1,10 @@
-// One job of `ebi mcp` in its own process. Why a process: a routes file or a Vite config runs app
-// code, and app code can write to file descriptor 1, which is the MCP protocol stream. The server
-// starts this file with its stdout on the server's stderr, and gets the answer over IPC.
+// One job of `ebi mcp` in its own process. Why a process: a routes file, a Vite config, and a build
+// run app code, and app code can write to file descriptor 1, which is the MCP protocol stream. The
+// server starts this file with its stdout away from the protocol, and gets the answer over IPC.
+
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { gzipSync } from "node:zlib";
 
 import { EbiError } from "../core/errors.js";
 import { routeManifest } from "../core/manifest.js";
@@ -19,18 +23,42 @@ export type Job =
 			module: string | undefined;
 			parent: string | undefined;
 	  }
-	| { op: "client_out_dir" };
+	| { op: "build" };
 
 export type JobResult =
 	| { ok: unknown }
 	| { error: { code?: string; message: string; fix?: string } };
 
-/** The client build directory from the app's Vite config, or `build/client`. */
-async function clientOutDir(): Promise<string> {
-	const path = await import("node:path");
-	const { resolveConfig } = await import("vite");
-	const config = await resolveConfig({ logLevel: "silent" }, "build", "production", "production");
-	return path.resolve(config.root, config.environments.client?.build.outDir ?? "build/client");
+/** The tag of a job's reply. Why: app code in the worker can send its own IPC messages. */
+export const REPLY = "ebi:job-reply";
+
+/** The gzip size of each `.js` and `.mjs` file under a directory, summed. */
+function clientJsBytes(directory: string): number {
+	let total = 0;
+	for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
+		if (entry.isFile() && /\.m?js$/u.test(entry.name)) {
+			total += gzipSync(readFileSync(path.join(entry.parentPath, entry.name))).length;
+		}
+	}
+	return total;
+}
+
+/**
+ * Runs the app's production build once, and returns the gzip size of its client JavaScript. Why
+ * `watch: null`: a config with `build.watch` would never end. Why the size here: it reads the
+ * output directory of this build, not a second config load.
+ */
+async function build(): Promise<{ clientJsGzipBytes: number | null }> {
+	const { createBuilder } = await import("vite");
+	const builder = await createBuilder({ mode: "production", build: { watch: null } });
+	await builder.buildApp();
+	const client = builder.environments.client;
+	if (client == null) {
+		return { clientJsGzipBytes: null };
+	}
+	return {
+		clientJsGzipBytes: clientJsBytes(path.resolve(builder.config.root, client.config.build.outDir)),
+	};
 }
 
 /**
@@ -62,8 +90,8 @@ export async function runJob(job: Job): Promise<unknown> {
 			});
 			return { id: job.id, path: job.path, kind: job.kind, files };
 		}
-		case "client_out_dir": {
-			return clientOutDir();
+		case "build": {
+			return build();
 		}
 		default: {
 			throw new Error("Unknown job");
@@ -76,6 +104,8 @@ export async function answerJob(job: Job): Promise<JobResult> {
 	try {
 		return { ok: await runJob(job) };
 	} catch (error) {
+		// Why stderr: the server scans the build output for error codes.
+		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
 		return {
 			error:
 				error instanceof EbiError
@@ -85,12 +115,10 @@ export async function answerJob(job: Job): Promise<JobResult> {
 	}
 }
 
-/** Answers the job and lets the process end. */
+/** Answers the job. The server stops this process once it has the answer. */
 async function main(job: Job): Promise<void> {
 	const result = await answerJob(job);
-	process.send?.(result, () => {
-		process.disconnect?.();
-	});
+	process.send?.({ type: REPLY, result });
 }
 
 if (import.meta.main) {

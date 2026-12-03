@@ -31,8 +31,8 @@ export async function loadRoutes(file: string): Promise<RouteDef[]> {
 	}
 }
 
-/** A route id that is safe as a file name, such as `endpoint`, `docs-page`, or `404`. */
-export const ROUTE_ID = /^[\w-]+$/u;
+/** A route id that is safe as a file name, such as `endpoint`, `docs-page`, `docs.v2`, or `404`. */
+export const ROUTE_ID = /^[\w-]+(?:\.[\w-]+)*$/u;
 
 /** The directory of the route modules: the one of the first `import("...")` in the file, else `.`. */
 function moduleDirectory(source: string): string {

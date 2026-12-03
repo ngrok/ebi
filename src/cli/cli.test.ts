@@ -189,6 +189,22 @@ export default routes;
 		expect(source).toContain('loaderData.params["item-id"]');
 	});
 
+	it("accepts a dotted id and refuses a relative path with EBI_CLI_INVALID_ROUTE", async () => {
+		const { directory, file } = routesFixture(
+			`export default [route("home", "/", { server: () => import("./app/home.tsx") })];\n`,
+		);
+
+		await expect(
+			run(["add", "route", "docs.v2", "/docs", "--routes", file]),
+		).resolves.toMatchObject({
+			code: 0,
+		});
+		expect(readFileSync(path.join(directory, "app/docs.v2.tsx"), "utf8")).toContain("DocsV2");
+		await expect(run(["add", "route", "sales", "sales", "--routes", file])).rejects.toMatchObject({
+			code: "EBI_CLI_INVALID_ROUTE",
+		});
+	});
+
 	it("refuses a duplicate id and leaves routes.ts as it was", async () => {
 		const { file } = routesFixture(
 			`export default [route("home", "/", { server: () => import("./home.tsx") })];\n`,
