@@ -97,6 +97,10 @@ export const errors = {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
 		fix: 'Move the `ErrorBoundary` into a module that starts with `"use client"`, and export it again from the route module: `export { ErrorBoundary } from "./error-boundary"`.',
 	},
+	EBI_HANDLE_NOT_CLIENT: {
+		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
+		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',
+	},
 	EBI_PRERENDER_ROUTE_ERROR: {
 		cause: "A prerendered route's loader threw or returned an error at build time.",
 		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",

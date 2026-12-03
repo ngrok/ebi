@@ -30,7 +30,9 @@ import type {
 	NavPayload,
 	Payload,
 	QueryEntry,
+	RouteDef,
 	Segment,
+	ServerRouteModule,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
 import { isAllowedOrigin } from "../core/origin.js";
@@ -116,6 +118,19 @@ function isClientReference(value: unknown): boolean {
 	);
 }
 
+/**
+ * Throws when a server route module exports an `ErrorBoundary` or a `handle` that the browser
+ * cannot receive. Both must come from a `"use client"` module, so Flight sends a client reference.
+ */
+function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
+	if (module.ErrorBoundary != null && !isClientReference(module.ErrorBoundary)) {
+		throw new EbiError({ code: "EBI_ERROR_BOUNDARY_NOT_CLIENT", detail: `route \`${route.id}\`` });
+	}
+	if (module.handle != null && !isClientReference(module.handle)) {
+		throw new EbiError({ code: "EBI_HANDLE_NOT_CLIENT", detail: `route \`${route.id}\`` });
+	}
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function renderSegment({
 	match,
@@ -148,10 +163,8 @@ async function renderSegment({
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
 	const module = await route.server();
+	checkServerModule(route, module);
 	const boundary = module.ErrorBoundary;
-	if (boundary != null && !isClientReference(boundary)) {
-		throw new EbiError({ code: "EBI_ERROR_BOUNDARY_NOT_CLIENT", detail: `route \`${route.id}\`` });
-	}
 	/** The segment for a loader error. It logs a server error, and it fails a build. */
 	const failed = (thrown: unknown): Segment => {
 		if (isPrerendering()) {
@@ -206,6 +219,7 @@ async function renderSegment({
 		key,
 		boundary,
 		data: loaderData,
+		handle: module.handle,
 		element: (
 			<RouteData id={route.id} loaderData={loaderData} actionData={actionData}>
 				{meta?.map((descriptor, index) => metaElement(descriptor, index))}
@@ -720,6 +734,12 @@ export async function build(): Promise<{ files: BuildFile[]; ppr: PprManifest }>
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
+	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
+	for (const route of walkRoutes(routes)) {
+		if (typeof route.server === "function") {
+			checkServerModule(route, await route.server());
+		}
+	}
 	const html = await ssr();
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	const paths = [
