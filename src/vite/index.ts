@@ -149,6 +149,30 @@ const ROUTES_EVENT = "ebi:routes";
 const CLIENT_IMPORT = /client:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
 const SERVER_IMPORT = /server:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
 
+/**
+ * The client prebundle settings for `@ngrok/mantle`, when the app installs it. Why: a server layout
+ * renders mantle's client components from mantle's files, so a client component that imports mantle
+ * from the prebundle would get a second copy of mantle's contexts. The browser loads mantle from its
+ * files. Two of its dependencies still go in the prebundle: a CommonJS module that the browser cannot
+ * load, and phosphor's `IconBase`, so mantle's icons share the app's phosphor `IconContext`.
+ */
+function mantleOptimizeDeps(root: string): { exclude: string[]; include: string[] } {
+	for (let directory = root; ; directory = path.dirname(directory)) {
+		if (fs.existsSync(path.join(directory, "node_modules/@ngrok/mantle/package.json"))) {
+			return {
+				exclude: ["@ngrok/mantle"],
+				include: [
+					"@ngrok/mantle > @tanstack/react-table > @tanstack/react-store > use-sync-external-store/shim/with-selector",
+					"@ngrok/mantle > @phosphor-icons/react/dist/lib/IconBase",
+				],
+			};
+		}
+		if (path.dirname(directory) === directory) {
+			return { exclude: [], include: [] };
+		}
+	}
+}
+
 /** The server environments and their entries, which the dev server loads before the first request. */
 const serverEntries = [
 	["rsc", "server/entry.rsc"],
@@ -232,10 +256,7 @@ export function ebi({
 					environments: {
 						client: {
 							build: { outDir: `${outDir}/client` },
-							// Why: a server layout renders mantle's client components from its files, and
-							// a client component imports them from the prebundle. Two copies of mantle's
-							// contexts break `useTheme`, so the browser loads mantle from its files only.
-							optimizeDeps: { exclude: ["@ngrok/mantle"] },
+							optimizeDeps: mantleOptimizeDeps(path.resolve(userConfig.root ?? ".")),
 						},
 						// Why rsc inside ssr: app-server's entry is in the ssr build, and a host such as
 						// `vercel()` deploys the directory of that entry. It must hold the rsc build too.
