@@ -97,6 +97,59 @@ describe("vite dev", () => {
 		await page.close();
 	});
 
+	it("a response from before an edit does not put the old output in the cache", async () => {
+		const { page } = await openPage("/");
+		// The first request for the slow page answers last: after the edit, and after a newer request.
+		let release = (): void => {};
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let held: Promise<void> | undefined;
+		await page.route(/path=%2Fslow/u, async (route) => {
+			if (held != null) {
+				await route.continue();
+				return;
+			}
+			const response = await route.fetch();
+			held = (async () => {
+				await released;
+				await route.fulfill({ response });
+			})();
+			await held;
+		});
+		await page.hover("a[href='/slow']");
+
+		await expect.poll(() => held != null, { timeout: 10_000 }).toBe(true);
+
+		const refreshed = page.waitForRequest((request) => request.url().includes("path=%2F&"));
+		edit("app/slow.tsx", "slow v1", "slow v2");
+		await refreshed;
+		await page.click("a[href='/slow']");
+		await page.waitForSelector("#slow-text:text('slow v2')");
+		const oldFinished = page.waitForEvent("requestfinished", (request) =>
+			request.url().includes("path=%2Fslow"),
+		);
+		release();
+		await held;
+		await oldFinished;
+		// The page decodes the old payload in a later task.
+		await page.evaluate(
+			async () =>
+				new Promise((resolve) => {
+					setTimeout(resolve, 0);
+				}),
+		);
+		// A second visit reads the cache.
+		await page.click("a[href='/']");
+		await page.waitForSelector("#server-text");
+		await page.click("a[href='/slow']");
+
+		await expect(text(page, "#slow-text")).resolves.toBe("slow v2");
+		await expect(kept(page)).resolves.toBe(true);
+
+		await page.close();
+	});
+
 	it("an edit to a server layout renders in place and keeps client state", async () => {
 		const { page } = await openPage("/");
 		edit("app/root.tsx", "layout v1", "layout v2");
@@ -207,5 +260,45 @@ describe("vite dev", () => {
 		await expect(page.locator("vite-error-overlay").count()).resolves.toBe(0);
 
 		await page.close();
+	});
+});
+
+describe("vite dev warm-up", () => {
+	it("a module that fails while the server warms up loads again on the first request", async () => {
+		const warmRoot = join(fixturesDirectory, ".dev-warm");
+		rmSync(warmRoot, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "dev"), warmRoot, { recursive: true });
+		// The routes module fails once on the server, as a module whose database is not up yet does.
+		const routesFile = join(warmRoot, "routes.ts");
+		writeFileSync(
+			routesFile,
+			`${readFileSync(routesFile, "utf8")}
+if (globalThis.process?.env.EBI_FAIL_ONCE === "1") {
+	delete process.env.EBI_FAIL_ONCE;
+	throw new Error("not ready yet");
+}
+`,
+		);
+		process.env.EBI_FAIL_ONCE = "1";
+		const warm = await createServer({ root: warmRoot, server: { port: 0, host: "127.0.0.1" } });
+		try {
+			await warm.listen();
+
+			await expect.poll(() => process.env.EBI_FAIL_ONCE, { timeout: 10_000 }).toBeUndefined();
+
+			const page = await browser.newPage();
+			const response = await page.goto(warm.resolvedUrls?.local[0] ?? "", {
+				waitUntil: "networkidle",
+			});
+
+			expect(response?.status()).toBe(200);
+			await expect(text(page, "#server-text")).resolves.toBe("home v1");
+
+			await page.close();
+		} finally {
+			delete process.env.EBI_FAIL_ONCE;
+			await warm.close();
+			rmSync(warmRoot, { recursive: true, force: true });
+		}
 	});
 });

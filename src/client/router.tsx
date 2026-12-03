@@ -149,6 +149,8 @@ const inflight = new Map<string, Promise<string | undefined>>();
 let latestNavigation = 0;
 /** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
 let pendingHref: string | null = null;
+/** The number of dev updates so far. A response to a request from before the last update is dropped. */
+let generation = 0;
 const DYNAMIC_TTL = 30_000;
 
 function isFresh(entry: CacheEntry | undefined): entry is CacheEntry {
@@ -181,11 +183,16 @@ async function fetchStatic(key: string): Promise<boolean> {
 async function fetchDynamic(path: string, keys: readonly string[]): Promise<string | undefined> {
 	const query = keys.map((key) => encodeURIComponent(key)).join(",");
 	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
+	const sentAt = generation;
 	const payload = await decoder.fetchPayload(
 		fetch(url, { headers: { accept: "text/x-component" } }),
 	);
 	if (payload.redirect != null) {
 		return payload.redirect;
+	}
+	// The old code's output: it must not replace the output of a request after the update.
+	if (sentAt !== generation) {
+		return undefined;
 	}
 	for (const segment of payload.segments) {
 		// A segment with a route error is not cached: the next visit tries again.
@@ -207,7 +214,10 @@ async function track(
 ): Promise<string | undefined> {
 	const settled = work.finally(() => {
 		for (const key of keys) {
-			inflight.delete(key);
+			// Why the check: after a dev update, a newer request can hold the key.
+			if (inflight.get(key) === settled) {
+				inflight.delete(key);
+			}
 		}
 	});
 	for (const key of keys) {
@@ -717,6 +727,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 		const refresh = (): void => {
 			// Why `inflight` too: a request that started before the edit has the old code's output.
+			generation += 1;
 			cache.clear();
 			inflight.clear();
 			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));

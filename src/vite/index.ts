@@ -128,13 +128,18 @@ export function ebi({
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
 			// takes about a second. The server loads it as soon as it listens, so the first page a person
-			// opens is fast. An error here shows again on the request, so the warm-up ignores it.
+			// opens is fast. Why clear the cache after an error: the module runner keeps a failed module, so
+			// a passing failure, such as a database that is not up yet, would fail each request.
 			configureServer(server) {
 				server.httpServer?.once("listening", () => {
 					for (const [name, entry] of serverEntries) {
 						const environment = server.environments[name];
 						if (environment != null && isRunnableDevEnvironment(environment)) {
-							environment.runner.import(packageFile(entry)).catch(() => null);
+							environment.runner.import(packageFile(entry)).catch(() => {
+								// Why not `clearCache()`: it also clears the HMR data of the module hot contexts that
+								// the runner keeps, so `import.meta.hot.data` of a module that loads again is undefined.
+								environment.runner.evaluatedModules.clear();
+							});
 						}
 					}
 				});
