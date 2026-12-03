@@ -82,13 +82,10 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				// Why the assets directory and a build ID: each host serves it with an immutable cache, and
 				// Vercel puts it on its CDN, so a segment file never reaches the server. A new build gets a
 				// new directory, so a deploy never serves a segment of an earlier build.
-				const assetsDir = config.environments.client?.build.assetsDir ?? "assets";
-				// Why the replace: an empty `assetsDir` would make `//ebi/…`, a URL of another host.
-				segmentDirectory =
-					`/${assetsDir}/ebi/${config.command === "build" ? buildId : "dev"}/`.replaceAll(
-						/\/{2,}/gu,
-						"/",
-					);
+				// Why `assets` for an empty `assetsDir`: app-server sends `/assets/` with an immutable cache
+				// then, and an empty one would make `//ebi/…`, a URL of another host.
+				const assetsDir = config.environments.client?.build.assetsDir || "assets";
+				segmentDirectory = `/${assetsDir}/ebi/${config.command === "build" ? buildId : "dev"}/`;
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
 			// takes about a second. The server loads it as soon as it listens, so the first page a person
