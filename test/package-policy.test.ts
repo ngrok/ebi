@@ -64,6 +64,21 @@ describe("package policy: Node 26 LTS and ESM only", () => {
 		).toStrictEqual([]);
 	});
 
+	it("keeps every package.json, the create-ebi templates included, on Node 26 and ESM", () => {
+		const manifests = tracked.filter((file) => file.endsWith("package.json"));
+		const drift = manifests.filter((file) => {
+			// oxlint-disable-next-line typescript/no-unsafe-assignment -- package.json is JSON; the check reads two fields.
+			const manifest: Record<string, unknown> = JSON.parse(read(file));
+			return (
+				manifest.type !== "module" ||
+				JSON.stringify(manifest.engines) !== JSON.stringify({ node: "^26.0.0" })
+			);
+		});
+
+		expect(manifests.length).toBeGreaterThan(1);
+		expect(drift).toStrictEqual([]);
+	});
+
 	it("builds ESM only", () => {
 		expect(read("tsdown.config.ts")).toMatch(/format: "esm"/u);
 	});
@@ -73,7 +88,7 @@ describe("package policy: Node 26 LTS and ESM only", () => {
 
 		const source = tracked.filter(
 			(file) =>
-				/^(?:src|scripts|test)\/.*\.[jt]sx?$/u.test(file) &&
+				/^(?:src|scripts|test|packages)\/.*\.[jt]sx?$/u.test(file) &&
 				!file.includes("/build/") &&
 				file !== "test/package-policy.test.ts",
 		);

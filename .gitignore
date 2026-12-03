@@ -192,3 +192,5 @@ test/fixtures/*/.vercel
 .amp/portals/*
 # The route tree that TanStack Start generates for its baseline fixture
 test/fixtures/app-start/app/routeTree.gen.ts
+# The apps that `test/create-ebi.e2e.ts` scaffolds from the create-ebi templates
+test/fixtures/.create

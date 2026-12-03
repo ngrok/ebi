@@ -34,7 +34,13 @@
     // Why: Node runs `test/*.ts` with type stripping, which needs the `.ts` extension in an import.
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*", "test/**/*", "scripts/**/*", "*.config.ts"],
+  "include": [
+    "src/**/*",
+    "test/**/*",
+    "scripts/**/*",
+    "packages/create-ebi/index.js",
+    "*.config.ts"
+  ],
   // Why: each fixture app builds with its own Vite config.
   "exclude": ["test/fixtures"]
 }
