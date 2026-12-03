@@ -34,6 +34,7 @@ Each framework error is an `EbiError`. Its message starts with the code, such as
 
 ## Rules for an agent that edits an ebi app
 
+- Keep the app ESM only on Node.js 26 LTS: `"type": "module"`, `engines.node` `^26.0.0`, and no `require`, `module.exports`, `__dirname`, `__filename`, or `.cjs` file.
 - Read `ebi routes --json` before you edit `routes.ts`. Use `ebi add route` to add a page.
 - Choose a server route for content and forms, and a client route for interactive pages with queries. See [Routing](./routing.md#server-routes-and-client-routes).
 - Write links as plain `<a href>`. Do not add a prefetch listener: the router prefetches on intent.

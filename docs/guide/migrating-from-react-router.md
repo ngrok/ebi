@@ -28,13 +28,14 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestora
 
 ## Step by step
 
+1. Make the app ESM only on Node.js 26 LTS: `"type": "module"` and `"engines": { "node": "^26.0.0" }` in `package.json`, and no `.cjs` config files. See [Getting started](./getting-started.md#install).
 1. Install ebi and replace `@react-router/dev`'s plugin with `ebi({ routes: "./app/routes.ts" })` in `vite.config.ts`. Delete `react-router.config.ts`.
-2. Rewrite `app/routes.ts` with `layout` and `route`. Give each route an id. Choose `server` for a route with a `loader` or an `action`, and `client` for a route that loads its data with TanStack Query.
-3. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`.
-4. Move each `handle.prefetch` to the route's `prefetch`. Remove the `IntentPrefetchListener`: the router prefetches on intent.
-5. Mark the interactive components of server routes with `"use client"`.
-6. Run `ebi routes` to check the table, then `vite build`. Each error has a code: run `ebi explain <code>` for its fix.
-7. Serve with app-server and `ebiAdapter()`, as in [Deployment](./deployment.md).
+1. Rewrite `app/routes.ts` with `layout` and `route`. Give each route an id. Choose `server` for a route with a `loader` or an `action`, and `client` for a route that loads its data with TanStack Query.
+1. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`.
+1. Move each `handle.prefetch` to the route's `prefetch`. Remove the `IntentPrefetchListener`: the router prefetches on intent.
+1. Mark the interactive components of server routes with `"use client"`.
+1. Run `ebi routes` to check the table, then `vite build`. Each error has a code: run `ebi explain <code>` for its fix.
+1. Serve with app-server and `ebiAdapter()`, as in [Deployment](./deployment.md).
 
 ## What changes in behavior
 

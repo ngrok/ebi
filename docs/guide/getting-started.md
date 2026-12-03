@@ -2,7 +2,16 @@
 
 ## Install
 
-ebi needs Node.js 26 and Vite 8.
+ebi needs Node.js 26 LTS and Vite 8, and an app that is ESM only. Its `package.json` has:
+
+```json
+{
+	"type": "module",
+	"engines": { "node": "^26.0.0" }
+}
+```
+
+Write each config file as ESM, such as `vite.config.ts`. Do not use `.cjs` or `.cts` files, `require`, `module.exports`, `__dirname`, or `__filename`. Use `import` and `import.meta.dirname`.
 
 ```sh
 pnpm add -E @ngrok/ebi @vitejs/plugin-rsc react react-dom vite
