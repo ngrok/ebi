@@ -27,8 +27,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 30,
 		inpMs: 50,
-		// Why 91: typed routes (#4) and `.env` loading (#24) took the fixture from 89.2 to 90.2 KB.
-		jsGzipKB: 91,
+		// Why 92: error boundaries, the default error page, and the error plan add about 1.2 KB to 90.2 KB, all needed in the browser.
+		jsGzipKB: 92,
 		coldMs: 60,
 		coldRequests: 2,
 		prefetchedMs: 30,
@@ -42,8 +42,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 80,
 		inpMs: 80,
-		// Why 91: typed routes (#4) and `.env` loading (#24) took the fixture from 89.2 to 90.2 KB.
-		jsGzipKB: 91,
+		// Why 92: error boundaries, the default error page, and the error plan add about 1.2 KB to 90.2 KB, all needed in the browser.
+		jsGzipKB: 92,
 		coldMs: 250,
 		coldRequests: 2,
 		prefetchedMs: 40,
