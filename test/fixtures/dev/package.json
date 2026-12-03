@@ -6,5 +6,8 @@
     "@tanstack/react-query": "*",
     "react": "*",
     "react-dom": "*"
+  },
+  "engines": {
+    "node": "^26.0.0"
   }
 }
