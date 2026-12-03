@@ -31,6 +31,7 @@ export default [
 			route("usage", "/usage", { server: () => import("./app/usage.tsx") }),
 			route("crumbs", "/crumbs", { server: () => import("./app/crumbs-page.tsx") }),
 			route("crumbs-client", "/crumbs/client", { client: () => import("./app/crumbs-client.tsx") }),
+			route("deep", "/deep", { client: () => import("./app/deep.tsx") }),
 			route("slow", "/slow", {
 				client: () => import("./app/slow.tsx"),
 				prefetch: ({ prefetch }) => {

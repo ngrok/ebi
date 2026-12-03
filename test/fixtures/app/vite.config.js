@@ -6,4 +6,22 @@ import { ebi } from "../../../dist/vite/index.js";
 export default {
 	logLevel: "warn",
 	plugins: [ebi({ routes: "./routes.ts" })],
+	// Why: each level of the `/deep` chain is its own chunk, as shared modules are in a large app.
+	environments: {
+		client: {
+			build: {
+				rolldownOptions: {
+					output: {
+						codeSplitting: {
+							includeDependenciesRecursively: false,
+							groups: ["deep-1", "deep-2", "deep-3"].map((name) => ({
+								name,
+								test: new RegExp(`${name}\\.ts$`, "u"),
+							})),
+						},
+					},
+				},
+			},
+		},
+	},
 };
