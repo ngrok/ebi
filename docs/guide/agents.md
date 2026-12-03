@@ -28,6 +28,13 @@ Other clients take `{ "command": "npx", "args": ["@ngrok/ebi", "mcp"] }`, in the
 
 A failed build, an unknown code, and a bad argument come back as tool errors (`isError`). Route modules and Vite plugins that log write to stderr, so the protocol stream stays clean.
 
+## llms.txt and the skill
+
+The package ships two files for agents. Both match the installed version.
+
+- `node_modules/@ngrok/ebi/dist/llms.txt`: this guide and the error catalog in one file. The build writes it, so it never drifts from the docs.
+- `node_modules/@ngrok/ebi/skills/ebi/SKILL.md`: an agent skill. It tells an agent which source to read, the rules on this page, and the workflow. Copy it into your agent's skills directory, such as `.claude/skills/ebi/` or `.agents/skills/ebi/`.
+
 ## Errors
 
 Each framework error is an `EbiError`. Its message starts with the code, such as `EBI_ROUTE_NO_MODULE`, and ends with `Fix:`. The CLI prints the code alone on the first line of stderr. A code never changes its meaning, so search for it, or run `ebi explain <code>`.

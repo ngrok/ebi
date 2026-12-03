@@ -17,6 +17,7 @@
   },
   "files": [
     "dist",
+    "skills",
     "package.json"
   ],
   "type": "module",
@@ -57,7 +58,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "tsdown",
+    "build": "tsdown && node scripts/llms.ts",
     "changeset": "changeset",
     "fmt": "oxfmt --write .",
     "fmt:check": "oxfmt --check .",
