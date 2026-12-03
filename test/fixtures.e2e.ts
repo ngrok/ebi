@@ -191,20 +191,28 @@ describe("app", () => {
 		await page.addInitScript(() => {
 			new MutationObserver((_records, observer) => {
 				const list = document.querySelector("ul");
-				if (list != null && list.closest("[hidden]") == null) {
+				if (list == null) {
+					return;
+				}
+				// Why two times: the hole's HTML arrives in a hidden element, and React reveals it later.
+				// The test measures only React's part, so a slow server cannot fail it.
+				if (!Reflect.has(globalThis, "__arrivedAt")) {
+					Reflect.set(globalThis, "__arrivedAt", performance.now());
+				}
+				if (list.closest("[hidden]") == null) {
 					Reflect.set(globalThis, "__shownAt", performance.now());
 					observer.disconnect();
 				}
 			}).observe(document, { childList: true, subtree: true });
 		});
 		await page.goto(`${base("app")}/endpoints`, { waitUntil: "networkidle" });
-		const { shownAt, paintedAt } = await page.evaluate(() => ({
+		const { shownAt, arrivedAt } = await page.evaluate(() => ({
 			shownAt: Reflect.get(globalThis, "__shownAt") as number,
-			paintedAt: performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? 0,
+			arrivedAt: Reflect.get(globalThis, "__arrivedAt") as number,
 		}));
 
-		// The hole's data takes 50 ms. React's hold would show it 300 ms or more after the shell's paint.
-		expect(shownAt - paintedAt).toBeLessThan(200);
+		// React's hold keeps an arrived hole hidden until 300 ms after the shell's paint.
+		expect(shownAt - arrivedAt).toBeLessThan(150);
 
 		await page.close();
 	});

@@ -83,7 +83,18 @@ const HTML_CUTOFF_MS = 300;
  * on the next frame. React's reveal sets the mark again, so later holes still batch every 300 ms.
  */
 const SHELL_PAINT_MARK =
-	/<script\b[^>]*>requestAnimationFrame\(function\(\)\{\$RT=performance\.now\(\)\}\);<\/script>/u;
+	/<script\b[^>]*>requestAnimationFrame\(function\(\)\{\$RT=performance\.now\(\)\}\);<\/script>/gu;
+
+/**
+ * Removes React's paint mark from a PPR prelude. Why the last match: React writes the mark after the
+ * shell, so an earlier match is the app's own markup, such as an inert script in a `<template>`.
+ */
+function withoutPaintMark(prelude: string): string {
+	const mark = [...prelude.matchAll(SHELL_PAINT_MARK)].at(-1);
+	return mark == null
+		? prelude
+		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
+}
 
 /** Build time. A partial Flight prelude gives an HTML prelude plus `postponed`; a full one gives a static page. */
 export async function prerenderHtml({
@@ -111,7 +122,7 @@ export async function prerenderHtml({
 	const result = await pending;
 	if (result.postponed != null) {
 		const prelude = await new Response(result.prelude).text();
-		return { prelude: prelude.replace(SHELL_PAINT_MARK, ""), postponed: result.postponed };
+		return { prelude: withoutPaintMark(prelude), postponed: result.postponed };
 	}
 	// A static page carries its own Flight data for hydration.
 	const withData = result.prelude.pipeThrough(injectRSCPayload(bytesStream(flight)));
