@@ -313,13 +313,17 @@ describe("vite dev", () => {
 
 		// Why an edit to the options module only: the plugin must follow the routes file's imports, and
 		// watch them.
+		// Why a new page: on the edit and the restart, Vite's client in the open page reloads it by
+		// itself, and that reload interrupts a `goto`.
+		await page.close();
 		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
 		await restarted();
-		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+		const next = await browser.newPage();
+		await next.goto(`${base}/board`, { waitUntil: "networkidle" });
 
-		await expect.poll(async () => text(page, "#hits")).toMatch(/^hits \d+$/u);
+		await expect.poll(async () => text(next, "#hits")).toMatch(/^hits \d+$/u);
 
-		await page.close();
+		await next.close();
 	}, 60_000);
 });
 
