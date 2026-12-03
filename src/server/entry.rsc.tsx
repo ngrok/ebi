@@ -38,7 +38,14 @@ import type {
 import { routeSearch } from "../core/href.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
-import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
+import type {
+	prerenderHtml,
+	renderHtml,
+	resumeHtml,
+	setStaticPaths,
+	staticPathsMeta,
+	stitch,
+} from "./entry.ssr.js";
 import { isPrerendering, neverResolves, scope } from "./request.js";
 
 setErrorCatalog(errors);
@@ -48,9 +55,19 @@ type Ssr = {
 	prerenderHtml: typeof prerenderHtml;
 	resumeHtml: typeof resumeHtml;
 	stitch: typeof stitch;
+	setStaticPaths: typeof setStaticPaths;
+	staticPathsMeta: typeof staticPathsMeta;
 };
+let staticsSet: Promise<void> | undefined;
 async function ssr(): Promise<Ssr> {
-	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	const module = await import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	if (!import.meta.env.DEV) {
+		staticsSet ??= (async () => {
+			module.setStaticPaths(await prerenderedPaths());
+		})();
+		await staticsSet;
+	}
+	return module;
 }
 
 /**
@@ -483,7 +500,9 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 
 async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
-		return navigationPayload(request, url);
+		return url.searchParams.has("document")
+			? pageDocument(request, url, nonce)
+			: navigationPayload(request, url);
 	}
 	const matches = findMatches(url.pathname + url.search);
 	const leaf = matches?.at(-1);
@@ -495,19 +514,47 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 		: pageResponse({ request, url, nonce, matches, leaf });
 }
 
-/** A page's document, or its action's answer. */
+/**
+ * The whole document of a page, for the browser runtime's swap: no PPR shell, so no hole waits on a
+ * reveal script. Why on the payload endpoint: auth middleware already answers a request there as
+ * data, with a 401 or a redirect, so it needs no rule for the runtime.
+ */
+async function pageDocument(
+	request: Request,
+	url: URL,
+	nonce: string | undefined,
+): Promise<Response> {
+	const target = new URL(url.searchParams.get("path") ?? "/", url);
+	const matches = findMatches(target.pathname + target.search);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null || leaf.route.kind === "resource") {
+		return notFoundDocument({ url: target, request });
+	}
+	return pageResponse({
+		request: new Request(target, { headers: request.headers }),
+		url: target,
+		nonce,
+		matches,
+		leaf,
+		whole: true,
+	});
+}
+
+/** A page's document, or its action's answer. `whole` renders it with no PPR shell. */
 async function pageResponse({
 	request,
 	url,
 	nonce,
 	matches,
 	leaf,
+	whole = false,
 }: {
 	request: Request;
 	url: URL;
 	nonce: string | undefined;
 	matches: readonly Match[];
 	leaf: Match;
+	whole?: boolean;
 }): Promise<Response> {
 	let actionData: unknown;
 	if (request.method === "POST") {
@@ -543,10 +590,7 @@ async function pageResponse({
 
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
 	const shell =
-		// Why not for the browser runtime's swap: it shows the page at once, so it wants no holes.
-		request.method === "GET" &&
-		!url.searchParams.has("__noppr") &&
-		request.headers.get("x-ebi") !== "document"
+		request.method === "GET" && !whole && !url.searchParams.has("__noppr")
 			? (await pprManifest())[leaf.route.id]
 			: undefined;
 	try {
@@ -821,6 +865,35 @@ async function resourceFile({
 	return { path, data, log: `resource ${path} ${data.length} B` };
 }
 
+/** Stands in for the static pages in each prerendered head, until the build knows them. */
+const STATIC_PLACEHOLDER = "__ebi_static__";
+
+/** Puts the list of static pages in place of the placeholder, in each page and PPR shell. */
+function listStatics({
+	html,
+	statics,
+	files,
+	ppr,
+}: {
+	html: Ssr;
+	statics: readonly string[];
+	files: BuildFile[];
+	ppr: PprManifest;
+}): void {
+	const unlisted = html.staticPathsMeta([STATIC_PLACEHOLDER]);
+	const listed = (text: string): string => text.replace(unlisted, html.staticPathsMeta(statics));
+	for (const file of files) {
+		if (typeof file.data === "string") {
+			file.data = listed(file.data);
+		}
+	}
+	for (const shell of Object.values(ppr)) {
+		if (shell != null) {
+			shell.prelude = listed(shell.prelude);
+		}
+	}
+}
+
 /** The marker that stands in for each param of a prerendered route with params. */
 const PARAM_MARKER = "__ebi__";
 
@@ -839,6 +912,7 @@ export async function build(): Promise<{
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
+	const statics: string[] = [];
 	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
 	for (const route of walkRoutes(routes)) {
 		if (typeof route.server === "function") {
@@ -846,6 +920,8 @@ export async function build(): Promise<{
 		}
 	}
 	const html = await ssr();
+	// Why a placeholder: a page lists the static pages, which are known only after each prerender.
+	html.setStaticPaths([STATIC_PLACEHOLDER]);
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	const paths = [
 		...staticPaths(routes).filter((path) => findMatches(path)?.at(-1)?.route.kind !== "resource"),
@@ -900,6 +976,7 @@ export async function build(): Promise<{
 				placeholder,
 			};
 		} else if (!isParam) {
+			statics.push(path);
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
@@ -928,6 +1005,7 @@ export async function build(): Promise<{
 			});
 		}
 	}
+	listStatics({ html, statics, files, ppr });
 	return { files, ppr, prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null) };
 }
 

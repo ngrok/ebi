@@ -5,7 +5,7 @@ import type { Plugin } from "@ngrok/app-server";
 
 /**
  * Auth as ngrok's dashboard does it, for a visitor whose session ended: a document gets a redirect to
- * the login page on another origin, and a navigation payload, a page fetch, or an action gets a 401.
+ * the login page on another origin, and a navigation payload or an action from the router gets a 401.
  * With `session=moved`, each request gets the redirect.
  */
 const auth: Plugin = {
@@ -22,13 +22,7 @@ const auth: Plugin = {
 		if (session === "moved" || request.headers.get("sec-fetch-dest") === "document") {
 			return Response.redirect("https://login.example.test/", 302);
 		}
-		// Why `x-ebi: document`: the runtime of a page with no React fetches the next page's HTML, which
-		// is data to that page, as a payload is to the router.
-		if (
-			new URL(request.url).pathname === "/_ebi/rsc" ||
-			request.headers.get("x-ebi") === "document" ||
-			request.method === "POST"
-		) {
+		if (new URL(request.url).pathname === "/_ebi/rsc" || request.method === "POST") {
 			return new Response("Unauthorized", {
 				status: 401,
 				headers: { "cache-control": "no-store" },

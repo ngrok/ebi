@@ -286,8 +286,9 @@ describe("site", () => {
 			await page.waitForSelector("#region:text('Prices for')");
 		});
 
-		// One request: the page's HTML, with its holes filled. The page boots no React.
-		expect(during).toStrictEqual(["/pricing"]);
+		// One request: the page's HTML, with its holes filled, from the endpoint that auth treats as
+		// data. The page boots no React.
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fpricing&document"]);
 
 		await page.close();
 	});
@@ -440,7 +441,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/usage"]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&document"]);
 
 		await page.close();
 	});
@@ -627,7 +628,7 @@ describe("errors", () => {
 			await page.waitForSelector("#docs-error:text('404 Not Found')");
 		});
 
-		expect(during).toStrictEqual(["/docs/missing"]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fdocs%2Fmissing&document"]);
 
 		await coldClick(page, "/docs");
 		await page.waitForSelector("#index");
@@ -1041,19 +1042,20 @@ describe("auth on app-server", () => {
 	}
 
 	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact fetch";
+	const contactDocument = "/_ebi/rsc?path=%2Fcontact&document";
 
 	it("with no React, a prefetch neither keeps nor follows a 401 or a redirect, and the click loads the document", async () => {
 		for (const session of ["ended", "moved"] as const) {
 			const { page, requests } = await openWatched("/", { boot: false });
 			await setSession(page, session);
 			// Why the response, not `prefetch`: the runtime drops a 401 unread, so it never finishes.
-			const answered = page.waitForResponse((response) => response.url().endsWith("/contact"));
+			const answered = page.waitForResponse((response) => response.url().endsWith(contactDocument));
 			await page.hover('a[href="/contact"]');
 			await answered;
 
 			expect({ session, requests: requests() }).toStrictEqual({
 				session,
-				requests: ["GET /contact fetch"],
+				requests: [`GET ${contactDocument} fetch`],
 			});
 			expect(page.url()).toBe(`${base("site-app-server")}/`);
 
@@ -1061,7 +1063,11 @@ describe("auth on app-server", () => {
 				await page.click('a[href="/contact"]');
 			});
 
-			expect(requests()).toStrictEqual(["GET /contact fetch", "GET /contact document", toLogin]);
+			expect(requests()).toStrictEqual([
+				`GET ${contactDocument} fetch`,
+				"GET /contact document",
+				toLogin,
+			]);
 
 			await page.close();
 		}

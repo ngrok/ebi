@@ -190,6 +190,26 @@ const RESOURCES_META =
 		: `<meta name="ebi-resources" content="${RESOURCES.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">`;
 
 /**
+ * The pages with a static HTML file, for the browser runtime: it fetches one of them from the host,
+ * and each other page from the payload endpoint, which auth already treats as data. Why set by the
+ * rsc handler: only the build's PPR manifest tells a static page from a shell. `""` in development,
+ * where each page boots the React router.
+ */
+let staticMeta = "";
+
+/** The head tag that lists the static pages, or `""` for none. */
+export function staticPathsMeta(paths: readonly string[]): string {
+	return paths.length === 0
+		? ""
+		: `<meta name="ebi-static" content="${paths.join(" ").replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">`;
+}
+
+/** Sets the static pages that each page's head lists. */
+export function setStaticPaths(paths: readonly string[]): void {
+	staticMeta = staticPathsMeta(paths);
+}
+
+/**
  * The head for a boot mode that is known when the head goes out. A page that boots at load keeps
  * its preloads, gets the boot chunk's, and says so in the head, so the runtime boots at once. Each
  * other page loads none of them.
@@ -203,7 +223,7 @@ function withHead(html: string, mode: BootMode): string {
 		mode === 3
 			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(3)}`
 			: html.slice(0, end).replaceAll(MODULE_PRELOAD, "");
-	return head + RESOURCES_META + html.slice(end);
+	return head + RESOURCES_META + staticMeta + html.slice(end);
 }
 
 /** An inline script with no attribute, or only an `id`, and its text. */

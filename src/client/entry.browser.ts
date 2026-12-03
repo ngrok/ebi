@@ -91,16 +91,29 @@ function isResource(pathname: string): boolean {
 	return pattern != null && new RegExp(pattern, "u").test(pathname);
 }
 
-/** A page from the server: its document, its URL after redirects, and its CSP header. */
+/**
+ * Where the runtime fetches a page. A static page comes from the host, as a CDN serves it. Each other
+ * page comes from the payload endpoint, which auth middleware already answers as data. Why not the
+ * page's own URL: middleware that tells a document from an asset by `Sec-Fetch-Dest` sees a fetch as
+ * an asset, and a script cannot set that header.
+ */
+function pageSource(href: string): string {
+	const { pathname, search } = new URL(href);
+	const statics = document.querySelector<HTMLMetaElement>('meta[name="ebi-static"]')?.content;
+	return search === "" && statics?.split(" ").includes(pathname) === true
+		? pathname
+		: `/_ebi/rsc?path=${encodeURIComponent(pathname + search)}&document`;
+}
+
+/** A page from the server: its document, its URL, and its CSP header. */
 type Page = { document: Document; url: string; csp: string | null };
 
 // oxlint-disable-next-line typescript/promise-function-async -- the handoff keeps this exact promise.
 function fetchPage(href: string): Promise<Page | null> {
-	// Why the header: the server renders the whole page with no hidden segments, so the swap needs no
-	// reveal scripts and shows each part at once. Why any other status: a 404 or 500 page is a page
-	// too. Why no redirect and no 401 or 403: auth answers so, and a prefetch must not follow it to a
-	// login page or keep it. A document load follows it, as the router does.
-	return fetch(href, { headers: { "x-ebi": "document" }, redirect: "manual" }).then(
+	// Why any other status: a 404 or 500 page is a page too. Why no redirect and no 401 or 403: auth
+	// answers so, and a prefetch must not follow it to a login page or keep it. A document load
+	// follows it, as the router does. Why no custom header: auth must see what a page load sends.
+	return fetch(pageSource(href), { headers: { accept: "text/html" }, redirect: "manual" }).then(
 		async (response) =>
 			response.type !== "opaqueredirect" &&
 			response.status !== 401 &&
@@ -108,7 +121,7 @@ function fetchPage(href: string): Promise<Page | null> {
 			response.headers.get("content-type")?.startsWith("text/html") === true
 				? {
 						document: new DOMParser().parseFromString(await response.text(), "text/html"),
-						url: response.url + new URL(href).hash,
+						url: href,
 						csp: response.headers.get("content-security-policy"),
 					}
 				: null,
