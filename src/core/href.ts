@@ -208,7 +208,11 @@ export function routeSearch(route: RouteDef, search: string | URLSearchParams): 
 	}
 	if (result.issues != null) {
 		const issues = result.issues.map((issue) => issue.message).join("; ");
-		throw new EbiError({ code: "EBI_SEARCH_INVALID", detail: `route \`${route.id}\`: ${issues}` });
+		// Why the issues on the error: a route error boundary gets them as the data of a 400 response.
+		throw Object.assign(
+			new EbiError({ code: "EBI_SEARCH_INVALID", detail: `route \`${route.id}\`: ${issues}` }),
+			{ issues: result.issues.map((issue) => ({ message: issue.message })) },
+		);
 	}
 	return result.value;
 }

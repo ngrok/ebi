@@ -16,6 +16,11 @@ export {
 	useNavigation,
 	useSearchParams,
 } from "../client/router.js";
+export {
+	//,
+	isRouteErrorResponse,
+	useRouteError,
+} from "../client/route-error.js";
 
 type To = string | { pathname?: string; search?: string; hash?: string };
 
@@ -99,12 +104,6 @@ export function data<T>(value: T): T {
 	return value;
 }
 
-export function isRouteErrorResponse(
-	error: unknown,
-): error is { status: number; statusText: string; data: unknown } {
-	return typeof error === "object" && error != null && "status" in error && "statusText" in error;
-}
-
 export function matchPath(
 	pattern: string | { path: string; end?: boolean },
 	pathname: string,
@@ -137,11 +136,6 @@ export function useMatches(): UIMatch[] {
 
 /** No route shares its loader data with others yet, so this returns `null`. */
 export function useRouteLoaderData(): unknown {
-	return null;
-}
-
-/** Error boundaries are not in ebi yet, so no route sees an error. */
-export function useRouteError(): unknown {
 	return null;
 }
 

@@ -54,3 +54,16 @@ export async function neverResolves<T>(): Promise<T> {
 export function redirect(to: string, status = 302): Response {
 	return new Response(null, { status, headers: { location: to } });
 }
+
+/**
+ * Stops the render with a 404. Call it in a loader or a server component. The nearest route
+ * `ErrorBoundary` renders, and `useRouteError()` returns `{ status: 404, statusText: "Not Found" }`.
+ *
+ * @example
+ * const endpoint = await getEndpoint(params.id);
+ * if (endpoint == null) notFound();
+ */
+export function notFound(): never {
+	// oxlint-disable-next-line typescript/only-throw-error -- a thrown `Response` is a route error response, as in React Router.
+	throw new Response(null, { status: 404, statusText: "Not Found" });
+}

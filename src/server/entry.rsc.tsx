@@ -8,6 +8,14 @@ import routes, { api } from "virtual:ebi/routes";
 import { ClientRoute, RouteData } from "../client/router.js";
 import { EbiError } from "../core/errors.js";
 import {
+	errorDigest,
+	isRedirect,
+	routeErrorOf,
+	SERVER_ERROR_DIGEST,
+	statusOf,
+} from "../core/route-error.js";
+import type { RouteErrorValue } from "../core/route-error.js";
+import {
 	matchRoutes,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
@@ -26,7 +34,7 @@ import type {
 import { routeSearch } from "../core/href.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
-import { neverResolves, scope } from "./request.js";
+import { isPrerendering, neverResolves, scope } from "./request.js";
 
 type Ssr = {
 	renderHtml: typeof renderHtml;
@@ -88,6 +96,15 @@ type ServerComponent = ComponentType<{
 	actionData: unknown;
 }>;
 
+/** Whether a value is a `"use client"` export, which the browser can render. */
+function isClientReference(value: unknown): boolean {
+	return (
+		typeof value === "function" &&
+		"$$typeof" in value &&
+		value.$$typeof === Symbol.for("react.client.reference")
+	);
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function renderSegment({
 	match,
@@ -102,19 +119,63 @@ async function renderSegment({
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
-		return { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+		const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+		// Why check here: the browser renders a client route, but the server must send the 400 for
+		// invalid search params before a PPR shell goes out with a 200.
+		try {
+			routeSearch(route, url.search);
+		} catch (error) {
+			return {
+				...segment,
+				element: null,
+				error: routeErrorOf(error, { dev: import.meta.env.DEV }),
+			};
+		}
+		return segment;
 	}
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
 	const module = await route.server();
-	const loaderData = await module.loader?.({
-		params,
-		search: routeSearch(route, url.search),
-		request,
-		url,
-	});
+	const boundary = module.ErrorBoundary;
+	if (boundary != null && !isClientReference(boundary)) {
+		throw new EbiError({ code: "EBI_ERROR_BOUNDARY_NOT_CLIENT", detail: `route \`${route.id}\`` });
+	}
+	/** The segment for a loader error. It logs a server error, and it fails a build. */
+	const failed = (thrown: unknown): Segment => {
+		if (isPrerendering()) {
+			// oxlint-disable-next-line no-console -- the cause of the build error.
+			console.error(thrown);
+			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
+		}
+		const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
+		return {
+			id: route.id,
+			key,
+			element: null,
+			boundary,
+			error: error.kind === "error" ? { ...error, digest: logServerError(thrown) } : error,
+		};
+	};
+	let loaderData: unknown;
+	try {
+		loaderData = await module.loader?.({
+			params,
+			search: routeSearch(route, url.search),
+			request,
+			url,
+		});
+	} catch (error) {
+		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
+		if (isRedirect(error)) {
+			throw error;
+		}
+		return failed(error);
+	}
 	if (loaderData instanceof Response) {
+		if (!isRedirect(loaderData)) {
+			return failed(loaderData);
+		}
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw loaderData;
 	}
@@ -132,6 +193,7 @@ async function renderSegment({
 	return {
 		id: route.id,
 		key,
+		boundary,
 		element: (
 			<RouteData loaderData={loaderData} actionData={actionData}>
 				{meta?.map((descriptor, index) => metaElement(descriptor, index))}
@@ -154,12 +216,19 @@ function serverQueries(
 	if (prerendering) {
 		return neverResolves();
 	}
+	let parsed: unknown;
+	try {
+		parsed = routeSearch(leaf.route, search);
+	} catch {
+		// Invalid search params: the page's segment already carries the 400, so no query runs.
+		return null;
+	}
 	return routeQueries({
 		prefetch: (args) => {
 			route.prefetch?.(args);
 		},
 		params: leaf.params,
-		search: routeSearch(leaf.route, search),
+		search: parsed,
 		budgetMs: leaf.route.queryTimeoutMs ?? QUERY_BUDGET_MS,
 	});
 }
@@ -202,8 +271,30 @@ const htmlHeaders = {
 	"cache-control": "private, no-store",
 };
 
+/**
+ * Logs a server error with a new id, and returns the id. The id goes in the error's `digest`, which
+ * `useRouteError()` returns, so a log line can be found from a report of the page.
+ */
+function logServerError(error: unknown): string {
+	const id = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
+	// oxlint-disable-next-line no-console -- the server has no other error sink yet.
+	console.error(`[ebi] ${id}`, error);
+	return id;
+}
+
+/**
+ * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode, and logs
+ * each other error. Why log here: an `onError` replaces React's own log, and in production the SSR
+ * render sees only a generic copy of the error.
+ */
+const flightOptions = {
+	onError(error: unknown): string {
+		return errorDigest(error) ?? logServerError(error);
+	},
+};
+
 function flightResponse(payload: NavPayload, headers: Record<string, string> = {}): Response {
-	return new Response(renderToReadableStream(payload), {
+	return new Response(renderToReadableStream(payload, flightOptions), {
 		headers: { ...flightHeaders, ...headers },
 	});
 }
@@ -239,7 +330,12 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				}),
 			),
 		);
-		return flightResponse({ segments }, { "cache-control": navigationCacheControl });
+		// An error segment is not cached, so the next visit tries again.
+		const failed = segments.some((segment) => segment.error != null);
+		return flightResponse(
+			{ segments },
+			{ "cache-control": failed ? "no-store" : navigationCacheControl },
+		);
 	} catch (error) {
 		const location = redirectTarget(error);
 		if (location != null) {
@@ -275,7 +371,7 @@ async function handle(request: Request, url: URL): Promise<Response> {
 	const matches = matchRoutes(routes, url.pathname + url.search);
 	const leaf = matches?.at(-1);
 	if (matches == null || leaf == null) {
-		return new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } });
+		return notFoundDocument({ url, request });
 	}
 
 	let actionData: unknown;
@@ -309,7 +405,11 @@ async function handle(request: Request, url: URL): Promise<Response> {
 			: undefined;
 	try {
 		const payload = await documentPayload({ url, request, matches, leaf, actionData });
-		const flight = renderToReadableStream(payload);
+		const failed = payload.segments.find((segment) => segment.error != null)?.error;
+		if (failed != null) {
+			return await renderDocument(payload);
+		}
+		const flight = renderToReadableStream(payload, flightOptions);
 		const html = await ssr();
 		if (shell != null) {
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
@@ -318,11 +418,92 @@ async function handle(request: Request, url: URL): Promise<Response> {
 				headers: { ...htmlHeaders, "x-ebi": "ppr" },
 			});
 		}
-		// Why allReady: without PPR, a streamed Suspense boundary lands in a hidden segment that only JS
-		// reveals, so no-JS visitors and crawlers miss it. PPR pages stream their holes instead.
-		return new Response(await html.renderHtml(flight, { allReady: true }), {
-			headers: htmlHeaders,
+		return await renderDocument(payload);
+	} catch (error) {
+		if (error instanceof Response) {
+			return error;
+		}
+		throw error;
+	}
+}
+
+/**
+ * Renders a document whose status comes from its first route error. Why allReady: without PPR, a
+ * streamed Suspense boundary lands in a hidden segment that only JS reveals, so no-JS visitors and
+ * crawlers miss it. It also lets the status reflect an error that a server component throws.
+ */
+async function renderDocument(payload: Payload): Promise<Response> {
+	const html = await ssr();
+	const failed = payload.segments.find((segment) => segment.error != null)?.error;
+	let thrown: unknown;
+	let thrownAt: number | undefined;
+	try {
+		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
+			allReady: true,
+			onRenderError: (error, depth) => {
+				if (thrown == null) {
+					thrown = error;
+					thrownAt = depth;
+				}
+			},
 		});
+		if (thrown == null) {
+			return new Response(stream, {
+				status: failed == null ? 200 : statusOf(failed),
+				headers: htmlHeaders,
+			});
+		}
+		await stream.cancel();
+	} catch (error) {
+		thrown = error;
+	}
+	if (failed != null) {
+		// The error page itself failed: nothing is left to render it.
+		throw thrown;
+	}
+	// A component threw while it rendered. The server renderer has no error boundaries, so the page
+	// renders again with the error on the segment that threw, and its nearest boundary in its place.
+	const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
+	const depth = thrownAt ?? payload.segments.length - 1;
+	const segment = payload.segments[depth];
+	if (segment == null) {
+		throw thrown;
+	}
+	return renderDocument({
+		...payload,
+		segments: payload.segments.with(depth, { ...segment, element: null, error }),
+		queries: null,
+	});
+}
+
+/** The id of the segment that stands in for a page when no route matches the URL. */
+const NOT_FOUND_ID = "ebi:not-found";
+
+/** The document for a URL that matches no route: the outer layout, with a 404 in place of its page. */
+async function notFoundPayload({ url, request }: { url: URL; request: Request }): Promise<Payload> {
+	const outer = routes.find((candidate) => candidate.children != null && candidate.path == null);
+	const layoutSegment =
+		outer == null
+			? []
+			: [await renderSegment({ match: { route: outer, params: {}, key: outer.id }, url, request })];
+	const error: RouteErrorValue = { kind: "response", status: 404, statusText: "Not Found" };
+	return {
+		segments: [...layoutSegment, { id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error }],
+		leaf: { id: NOT_FOUND_ID, params: {} },
+		url: url.pathname + url.search,
+	};
+}
+
+/** The 404 document, or the redirect of the outer layout's loader, such as to a sign-in page. */
+async function notFoundDocument({
+	url,
+	request,
+}: {
+	url: URL;
+	request: Request;
+}): Promise<Response> {
+	try {
+		return await renderDocument(await notFoundPayload({ url, request }));
 	} catch (error) {
 		if (error instanceof Response) {
 			return error;

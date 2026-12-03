@@ -1,0 +1,26 @@
+import { layout, route } from "../../../dist/core/index.js";
+
+import { tabSearch } from "./app/search.ts";
+
+export default [
+	layout("root", { server: () => import("./app/root.tsx") }, [
+		layout("docs", { server: () => import("./app/docs.tsx") }, [
+			route("index", "/docs", { server: () => import("./app/index.tsx") }),
+			route("missing", "/docs/missing", { server: () => import("./app/missing.tsx") }),
+			route("broken", "/docs/broken", { server: () => import("./app/broken.tsx") }),
+			route("own", "/docs/own", { server: () => import("./app/own.tsx") }),
+			route("gone", "/docs/gone", { server: () => import("./app/gone.tsx") }),
+			route("old", "/docs/old", { server: () => import("./app/old.tsx") }),
+			route("client", "/docs/client", {
+				client: () => import("./app/client.tsx"),
+				search: tabSearch,
+			}),
+		]),
+		layout("shaky", { server: () => import("./app/shaky.tsx") }, [
+			route("shaky-page", "/shaky", { server: () => import("./app/shaky-page.tsx") }),
+		]),
+		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
+			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),
+		]),
+	]),
+];

@@ -181,6 +181,8 @@ mise.local.toml
 test/fixtures/*/build
 # The copy of the dev fixture that `test/dev.e2e.ts` edits
 test/fixtures/.dev-work
+# The copy of the errors fixture that `test/fixtures.e2e.ts` builds with a failing prerender
+test/fixtures/.prerender-fail
 
 # Amp orb portal metadata
 .amp/portals/*
