@@ -187,6 +187,8 @@ const inflight = new Map<string, { path: string; work: Promise<Redirect | undefi
 let latestNavigation = 0;
 /** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
 let pendingHref: string | null = null;
+/** The router started a document load, so this page is leaving. It then prefetches nothing. */
+let leaving = false;
 /** The number of dev updates so far. A response to a request from before the last update is dropped. */
 let generation = 0;
 const DYNAMIC_TTL = 30_000;
@@ -332,6 +334,9 @@ function loadDocument(href: string): void {
 	// Why: an older navigation must not replace this document load.
 	latestNavigation += 1;
 	pendingHref = null;
+	// Why: the page stays until the next one answers, and an intent timer, such as from the click's
+	// focus, must not fetch again in that time.
+	leaving = true;
 	location.assign(target.href);
 }
 
@@ -758,6 +763,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 
 	const prefetch = useCallback(
 		(to: string): void => {
+			if (leaving) {
+				return;
+			}
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
 			prefetchQueries(path, client);
@@ -875,6 +883,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		// Why: the back/forward cache can restore the page as it was during a navigation or a submit.
 		const onPageShow = (event: PageTransitionEvent): void => {
 			if (event.persisted) {
+				leaving = false;
 				setNavigation({ state: "idle" });
 			}
 		};
