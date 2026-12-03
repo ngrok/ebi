@@ -97,9 +97,14 @@ type Page = { document: Document; url: string; csp: string | null };
 // oxlint-disable-next-line typescript/promise-function-async -- the handoff keeps this exact promise.
 function fetchPage(href: string): Promise<Page | null> {
 	// Why the header: the server renders the whole page with no hidden segments, so the swap needs no
-	// reveal scripts and shows each part at once. Why any status: a 404 or 500 page is a page too.
-	return fetch(href, { headers: { "x-ebi": "document" } }).then(
+	// reveal scripts and shows each part at once. Why any other status: a 404 or 500 page is a page
+	// too. Why no redirect and no 401 or 403: auth answers so, and a prefetch must not follow it to a
+	// login page or keep it. A document load follows it, as the router does.
+	return fetch(href, { headers: { "x-ebi": "document" }, redirect: "manual" }).then(
 		async (response) =>
+			response.type !== "opaqueredirect" &&
+			response.status !== 401 &&
+			response.status !== 403 &&
 			response.headers.get("content-type")?.startsWith("text/html") === true
 				? {
 						document: new DOMParser().parseFromString(await response.text(), "text/html"),
