@@ -7,6 +7,7 @@ import rsc from "@vitejs/plugin-rsc";
 import { isRunnableDevEnvironment, loadEnv } from "vite";
 import type { Plugin } from "vite";
 
+import { EbiError } from "../core/errors.js";
 import type { build } from "../server/entry.rsc.js";
 
 /**
@@ -84,9 +85,7 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						ssr: {
 							define,
 							...(rscExternal.length > 0 && { resolve: { external: rscExternal } }),
-							// Why `assets`: an ssr chunk in `server/rsc/` would go when plugin-rsc puts the rsc
-							// build there, as with `build.assetsDir: "rsc"`.
-							build: { outDir: `${outDir}/server`, assetsDir: "assets" },
+							build: { outDir: `${outDir}/server` },
 						},
 					},
 				};
@@ -106,6 +105,11 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 				// the CDN. It maps the root (`""` or `"."`) to `/assets/`.
 				const assetsDir = config.environments.client?.build.assetsDir ?? config.build.assetsDir;
 				const assetsPath = path.posix.normalize(`/${assetsDir.replaceAll("\\", "/")}/`);
+				// Why: the ssr chunks go in `server/<assetsDir>/`, and plugin-rsc puts the rsc build in
+				// `server/rsc/` after the ssr build, so it would delete them.
+				if (assetsPath.startsWith("/rsc/")) {
+					throw new EbiError({ code: "EBI_ASSETS_DIR", detail: JSON.stringify(assetsDir) });
+				}
 				segmentDirectory = `${assetsPath === "/" ? "/assets/" : assetsPath}ebi/${config.command === "build" ? buildId : "dev"}/`;
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which

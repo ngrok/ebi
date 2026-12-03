@@ -55,6 +55,11 @@ export const errors = {
 		cause: "The URL's search params do not match the route's `search` schema.",
 		fix: "Give each search param a default in the schema, or link with `href()`, which checks the params against the schema.",
 	},
+	EBI_ASSETS_DIR: {
+		cause:
+			"`build.assetsDir` is `rsc` or a directory in it, where ebi puts the rsc build of the server.",
+		fix: "Use another `build.assetsDir`, such as the default `assets`.",
+	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
 		fix: "Add a route for the path to `routes.ts`, or link to a path that has one. `ebi routes` lists every pattern.",

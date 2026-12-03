@@ -50,7 +50,14 @@ const page = await get("/about", { headers: { "x-request-id": probeId } });
 check("static page from the CDN", page.headers.get("x-request-id") !== probeId, true);
 check("static page status", page.status, 200);
 check("static page cache", page.headers.get("cache-control"), "public, max-age=0, must-revalidate");
-check("static page body", (await page.text()).includes("<h1>About</h1>"), true);
+const pageHtml = await page.text();
+check("static page body", pageHtml.includes("<h1>About</h1>"), true);
+// Why: a page that looks right but cannot load its browser entry does not hydrate or prefetch.
+const entry = /import\("(?<src>\/[^"]+\.js)"\)/u.exec(pageHtml)?.groups?.src ?? "/missing-entry.js";
+const entryScript = await get(entry);
+check("browser entry status", entryScript.status, 200);
+check("browser entry type", entryScript.headers.get("content-type"), /javascript/u);
+check("browser entry cache", entryScript.headers.get("cache-control"), /immutable/u);
 
 const segmentName = "about~40~2Fabout.rsc";
 const segment = await get(`/assets/ebi/${buildId}/${segmentName}`, {

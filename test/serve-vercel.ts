@@ -43,7 +43,13 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
 cpSync(join(fixturesDirectory, name, ".vercel", "output"), output, { recursive: true });
 const staticDirectory = join(output, "static");
 const functionDirectory = join(output, "functions", "index.func");
-const config = JSON.parse(readFileSync(join(output, "config.json"), "utf8")) as { routes: Route[] };
+const config = JSON.parse(readFileSync(join(output, "config.json"), "utf8")) as {
+	version?: number;
+	routes: Route[];
+};
+if (config.version !== 3) {
+	throw new Error("serve-vercel needs `version: 3` in `config.json` (Build Output API v3)");
+}
 // Why refuse: this copy does not evaluate header conditions, so it would pick the wrong target.
 const conditional = config.routes.find((entry) => entry.has != null || entry.missing != null);
 if (conditional != null) {
@@ -53,8 +59,17 @@ if (conditional != null) {
 }
 const vcConfig = JSON.parse(readFileSync(join(functionDirectory, ".vc-config.json"), "utf8")) as {
 	handler: string;
+	runtime?: string;
+	launcherType?: string;
 	supportsResponseStreaming?: boolean;
 };
+// Why the Node of this process: CI runs the Node of `.nvmrc`, and the function must run on it too.
+const runtime = `nodejs${process.versions.node.split(".")[0] ?? ""}.x`;
+if (vcConfig.runtime !== runtime || vcConfig.launcherType !== "Nodejs") {
+	throw new Error(
+		`serve-vercel needs \`runtime: "${runtime}"\` and \`launcherType: "Nodejs"\` in \`.vc-config.json\``,
+	);
+}
 // Why refuse: this copy always streams, and Vercel buffers a function that does not ask to stream.
 if (vcConfig.supportsResponseStreaming !== true) {
 	throw new Error("serve-vercel needs `supportsResponseStreaming: true` in `.vc-config.json`");
@@ -92,14 +107,18 @@ function sendStatic(out: ServerResponse, file: string, headers: Record<string, s
 }
 
 /** The headers of each `hit`-phase route that matches, as Vercel adds them to a CDN file. */
-function hitHeaders(pathname: string): Record<string, string> {
+function hitHeaders(pathname: string, method: string): Record<string, string> {
 	const hit = config.routes.findIndex((route) => route.handle === "hit");
 	const headers: Record<string, string> = {};
 	for (const entry of hit === -1 ? [] : config.routes.slice(hit + 1)) {
 		if (entry.handle != null) {
 			break;
 		}
-		if (entry.src != null && new RegExp(entry.src, "u").test(pathname)) {
+		if (
+			entry.src != null &&
+			new RegExp(entry.src, "u").test(pathname) &&
+			(entry.methods == null || entry.methods.includes(method))
+		) {
 			Object.assign(headers, entry.headers);
 		}
 	}
@@ -126,7 +145,7 @@ function handleRequest(message: IncomingMessage, out: ServerResponse): void {
 		if (entry.handle === "filesystem") {
 			const file = method === "GET" || method === "HEAD" ? staticFile(pathname) : undefined;
 			if (file != null) {
-				sendStatic(out, file, hitHeaders(pathname));
+				sendStatic(out, file, hitHeaders(pathname, method));
 				return;
 			}
 		} else if (answers(entry, pathname, method)) {
