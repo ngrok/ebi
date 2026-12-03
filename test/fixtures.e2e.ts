@@ -6,7 +6,7 @@ import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { join } from "node:path";
 
 import { chromium } from "playwright";
-import type { Browser, Page } from "playwright";
+import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { buildFixture, fixturesDirectory, serveFixture } from "./harness.ts";
@@ -833,8 +833,62 @@ describe("site on app-server", () => {
 
 describe("auth on app-server", () => {
 	const login = "https://login.example.test/";
-	const payloadOf = (path: string): RegExp =>
-		new RegExp(`^/_ebi/rsc\\?path=${encodeURIComponent(path)}&`, "u");
+	const toLogin = `GET ${login} document`;
+
+	/**
+	 * A fixture page, and a function that lists each request that it made since, on any origin, as
+	 * `METHOD where kind`. Why its own list: `openPage` records only the fixture's origin, and a login
+	 * request must show.
+	 */
+	async function openWatched(path: string): Promise<{ page: Page; requests: () => string[] }> {
+		const { page } = await openPage("site-app-server", path);
+		const sent: Request[] = [];
+		page.on("request", (request) => {
+			sent.push(request);
+		});
+		// Why the filter: for a `redirect: "manual"` fetch, Chromium reports the redirect's target as a
+		// request that it aborts and never sends. A followed redirect fails on the login host's DNS.
+		const unsent = (request: Request): boolean =>
+			!request.isNavigationRequest() &&
+			request.redirectedFrom() != null &&
+			request.failure()?.errorText === "net::ERR_ABORTED";
+		const requests = (): string[] =>
+			sent
+				.filter((request) => !unsent(request))
+				.map((request) => {
+					const url = new URL(request.url());
+					const at = base("site-app-server");
+					const where = url.origin === at ? url.pathname + url.search : url.href;
+					const kind = request.isNavigationRequest() ? "document" : "fetch";
+					return `${request.method()} ${where} ${kind}`;
+				});
+		return { page, requests };
+	}
+
+	/** Sets the session cookie that the fixture's auth reads: `ended` or `moved`. */
+	async function setSession(page: Page, value: "ended" | "moved"): Promise<void> {
+		await page.context().addCookies([{ name: "session", value, url: base("site-app-server") }]);
+	}
+
+	/** Hovers a link, and waits until its prefetch request and each redirect after it settle. */
+	async function prefetch(page: Page, href: string, request: RegExp): Promise<void> {
+		// Why not `networkidle`: the network can look idle before a redirect is followed.
+		const first = (sent: Request): Request => {
+			const from = sent.redirectedFrom();
+			return from == null ? sent : first(from);
+		};
+		// Why the status: Chromium can report a redirect done before it starts the next request.
+		const last = async (sent: Request): Promise<boolean> => {
+			const status = (await sent.response())?.status() ?? 0;
+			return request.test(first(sent).url()) && (status < 300 || status >= 400);
+		};
+		const done = Promise.race([
+			page.waitForEvent("requestfinished", last),
+			page.waitForEvent("requestfailed", last),
+		]);
+		await page.hover(`a[href="${href}"]`);
+		await done;
+	}
 
 	/** Runs `action`, and waits until the browser asks for the login page as a document. */
 	async function untilLogin(page: Page, action: () => Promise<void>): Promise<void> {
@@ -844,13 +898,6 @@ describe("auth on app-server", () => {
 		);
 		await action();
 		await asked;
-	}
-
-	/** Ends the session, so the fixture's auth answers as ngrok's dashboard does. */
-	async function endSession(page: Page): Promise<void> {
-		await page
-			.context()
-			.addCookies([{ name: "session", value: "ended", url: base("site-app-server") }]);
 	}
 
 	/** Adds a link to a path that the fixture's pages do not link to. */
@@ -863,81 +910,164 @@ describe("auth on app-server", () => {
 		}, href);
 	}
 
-	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
-		const { page, requests } = await openPage("site-app-server", "/");
-		await endSession(page);
-		const prefetched = await requestsDuring(requests, async () => {
-			await hover(page, "/contact");
-		});
+	/** Adds a form that posts to `action`, with a valid email. */
+	async function addForm(page: Page, action: string): Promise<void> {
+		await page.evaluate((target) => {
+			const form = document.createElement("form");
+			form.method = "post";
+			form.action = target;
+			form.innerHTML =
+				'<input name="email" value="a@example.com"><button type="submit">Post it</button>';
+			document.body.prepend(form);
+		}, action);
+	}
 
-		// The prefetch neither loads the document nor keeps the 401: the click asks again.
-		expect(prefetched).toStrictEqual([expect.stringMatching(payloadOf("/contact"))]);
+	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact fetch";
+
+	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
+		const { page, requests } = await openWatched("/");
+		await setSession(page, "ended");
+		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
+
+		expect(requests()).toStrictEqual([contactPayload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
 
-		const clicked = await requestsDuring(requests, async () => {
-			await untilLogin(page, async () => {
-				await page.click('a[href="/contact"]');
-			});
+		await untilLogin(page, async () => {
+			await page.click('a[href="/contact"]');
 		});
 
-		expect(clicked).toStrictEqual([expect.stringMatching(payloadOf("/contact")), "/contact"]);
+		// The click asks again, and the document load gets the login redirect.
+		expect(requests()).toStrictEqual([
+			contactPayload,
+			contactPayload,
+			"GET /contact document",
+			toLogin,
+		]);
 
 		await page.close();
 	});
 
-	it("loads the document of a page whose action gets a 401", async () => {
-		const { page, requests } = await openPage("site-app-server", "/contact");
-		await endSession(page);
-		const during = await requestsDuring(requests, async () => {
-			await page.fill('input[name="email"]', "a@example.com");
-			await untilLogin(page, async () => {
-				await page.click('button[type="submit"]');
-			});
+	it("loads the document of a link whose payload gets a redirect, and does not follow it in a prefetch", async () => {
+		const { page, requests } = await openWatched("/");
+		await setSession(page, "moved");
+		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
+
+		expect(requests()).toStrictEqual([contactPayload]);
+
+		await untilLogin(page, async () => {
+			await page.click('a[href="/contact"]');
 		});
 
-		// The POST, then the document; the action does not run again.
-		expect(during).toStrictEqual(["/contact", "/contact"]);
+		expect(requests()).toStrictEqual([
+			contactPayload,
+			contactPayload,
+			"GET /contact document",
+			toLogin,
+		]);
+
+		await page.close();
+	});
+
+	it("does not follow a redirect of a segment file in a prefetch", async () => {
+		const { page, requests } = await openWatched("/");
+		await setSession(page, "moved");
+		await prefetch(page, "/about", /\/_ebi\/rsc\?path=%2Fabout&/u);
+
+		// The file gets the redirect, so the router asks the server; it follows neither redirect.
+		expect(requests()).toStrictEqual([
+			expect.stringMatching(/^GET \/assets\/ebi\/\w+\/about~40~2Fabout\.rsc fetch$/u),
+			"GET /_ebi/rsc?path=%2Fabout&keys=about%40%2Fabout fetch",
+		]);
+
+		await page.close();
+	});
+
+	it("loads the document of a PPR page whose holes get a 401", async () => {
+		const { page, requests } = await openWatched("/");
+		await prefetch(page, "/pricing", /\/assets\/ebi\//u);
+		await setSession(page, "ended");
+		const start = requests().length;
+		await untilLogin(page, async () => {
+			await page.click('a[href="/pricing"]');
+		});
+
+		expect(requests().slice(start)).toStrictEqual([
+			expect.stringMatching(/^GET \/_ebi\/rsc\?path=%2Fpricing&\S+ fetch$/u),
+			"GET /pricing document",
+			toLogin,
+		]);
+
+		await page.close();
+	});
+
+	it("loads the form's target as a document when its action gets a 401", async () => {
+		const { page, requests } = await openWatched("/");
+		await addForm(page, "/contact");
+		await setSession(page, "ended");
+		await untilLogin(page, async () => {
+			await page.click("text=Post it");
+		});
+
+		// The action did not run, and does not run again: the document load is a GET.
+		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
+
+		await page.close();
+	});
+
+	it("loads the document of a page with a fragment whose action gets a 401", async () => {
+		const { page, requests } = await openWatched("/contact#email");
+		await setSession(page, "ended");
+		await page.fill('input[name="email"]', "a@example.com");
+		await untilLogin(page, async () => {
+			await page.click('button[type="submit"]');
+		});
+
+		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
+
+		await page.close();
+	});
+
+	it("sends the form again as a document when middleware redirects its action", async () => {
+		const { page, requests } = await openWatched("/contact");
+		await setSession(page, "moved");
+		await page.fill('input[name="email"]', "a@example.com");
+		await untilLogin(page, async () => {
+			await page.click('button[type="submit"]');
+		});
+
+		// The browser follows the redirect of the document POST, as with no JavaScript.
+		expect(requests()).toStrictEqual(["POST /contact fetch", "POST /contact document", toLogin]);
 
 		await page.close();
 	});
 
 	it("sends a loader's redirect to another origin to the document, and a prefetch does not follow it", async () => {
-		const { page, requests } = await openPage("site-app-server", "/");
+		const { page, requests } = await openWatched("/");
 		await addLink(page, "/sign-in");
-		const prefetched = await requestsDuring(requests, async () => {
-			await hover(page, "/sign-in");
-		});
+		await prefetch(page, "/sign-in", /\/_ebi\/rsc\?path=%2Fsign-in&/u);
+		const payload = "GET /_ebi/rsc?path=%2Fsign-in&keys=sign-in%40%2Fsign-in fetch";
 
-		expect(prefetched).toStrictEqual([expect.stringMatching(payloadOf("/sign-in"))]);
+		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
 
-		const clicked = await requestsDuring(requests, async () => {
-			await untilLogin(page, async () => {
-				await page.click('a[href="/sign-in"]');
-			});
+		await untilLogin(page, async () => {
+			await page.click('a[href="/sign-in"]');
 		});
 
-		expect(clicked).toStrictEqual([expect.stringMatching(payloadOf("/sign-in"))]);
+		// The prefetch kept no redirect, so the click asks again.
+		expect(requests()).toStrictEqual([payload, payload, toLogin]);
 
 		await page.close();
 	});
 
 	it("sends an action's redirect to another origin to the document", async () => {
-		const { page, requests } = await openPage("site-app-server", "/");
-		await page.evaluate(() => {
-			const form = document.createElement("form");
-			form.method = "post";
-			form.action = "/sign-in";
-			form.innerHTML = '<button type="submit">Sign in</button>';
-			document.body.prepend(form);
-		});
-		const during = await requestsDuring(requests, async () => {
-			await untilLogin(page, async () => {
-				await page.click("text=Sign in");
-			});
+		const { page, requests } = await openWatched("/");
+		await addForm(page, "/sign-in");
+		await untilLogin(page, async () => {
+			await page.click("text=Post it");
 		});
 
-		expect(during).toStrictEqual(["/sign-in"]);
+		expect(requests()).toStrictEqual(["POST /sign-in fetch", toLogin]);
 
 		await page.close();
 	});
