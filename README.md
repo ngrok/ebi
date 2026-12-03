@@ -134,14 +134,14 @@ Each round loads `/endpoints` as a document, reads its Core Web Vitals, and then
 
 | Profile | Variant        |   TTFB |    FCP |    LCP | CLS |    TBT |   INP | JS (gzip) | Cold navigation | Prefetched navigation | Requests (prefetched) |
 | ------- | -------------- | -----: | -----: | -----: | --: | -----: | ----: | --------: | --------------: | --------------------: | --------------------: |
-| Desktop | ebi            |   4 ms |  28 ms |  72 ms |   0 |   0 ms | 16 ms |   89.2 KB |           39 ms |                 16 ms |                     0 |
-| Desktop | React Router 8 |  57 ms |  80 ms |  80 ms |   0 |   0 ms | 16 ms |  109.6 KB |           47 ms |                 44 ms |                     1 |
-| Desktop | TanStack Start |  56 ms |  76 ms |  76 ms |   0 |   0 ms | 16 ms |  108.4 KB |           46 ms |                  8 ms |                     0 |
-| Desktop | Next.js 16     |   4 ms |  24 ms |  24 ms |   0 |   0 ms | 16 ms |  135.2 KB |          316 ms |                321 ms |                     1 |
-| Mobile  | ebi            | 151 ms | 228 ms | 228 ms |   0 |  55 ms | 32 ms |   89.2 KB |          201 ms |                 29 ms |                     0 |
-| Mobile  | React Router 8 | 152 ms | 248 ms | 248 ms |   0 |  38 ms | 56 ms |  109.6 KB |          235 ms |                215 ms |                     1 |
-| Mobile  | TanStack Start | 151 ms | 224 ms | 224 ms |   0 |  64 ms | 48 ms |  108.4 KB |          227 ms |                 40 ms |                     0 |
-| Mobile  | Next.js 16     | 151 ms | 236 ms | 236 ms |   0 | 157 ms | 40 ms |  135.2 KB |          219 ms |                212 ms |                     1 |
+| Desktop | ebi            |   5 ms |  28 ms |  72 ms |   0 |   0 ms | 16 ms |   90.2 KB |           39 ms |                 16 ms |                     0 |
+| Desktop | React Router 8 |  57 ms |  80 ms |  80 ms |   0 |   0 ms | 16 ms |  109.6 KB |           48 ms |                 47 ms |                     1 |
+| Desktop | TanStack Start |  56 ms |  80 ms |  80 ms |   0 |   0 ms | 16 ms |  108.4 KB |           49 ms |                  8 ms |                     0 |
+| Desktop | Next.js 16     |   5 ms |  24 ms | 324 ms |   0 |   0 ms | 16 ms |  135.2 KB |          319 ms |                320 ms |                     1 |
+| Mobile  | ebi            | 151 ms | 228 ms | 228 ms |   0 |  59 ms | 32 ms |   90.2 KB |          200 ms |                 30 ms |                     0 |
+| Mobile  | React Router 8 | 151 ms | 220 ms | 220 ms |   0 |  37 ms | 48 ms |  109.6 KB |          230 ms |                216 ms |                     1 |
+| Mobile  | TanStack Start | 151 ms | 220 ms | 220 ms |   0 |  66 ms | 48 ms |  108.4 KB |          232 ms |                 39 ms |                     0 |
+| Mobile  | Next.js 16     | 151 ms | 212 ms | 520 ms |   0 | 151 ms | 32 ms |  135.2 KB |          215 ms |                213 ms |                     1 |
 
 How we measured:
 
@@ -149,7 +149,8 @@ How we measured:
 - **A navigation's time** runs from the click event of a real mouse click to the first DOM change that shows the page's heading, read with `performance.now()` in the page.
 - **"Mobile"** is the Lighthouse mobile profile: a 412 × 823 viewport, a 150 ms round trip, 1.6 Mbps down, and a 4× slower CPU, applied in the browser.
 - The fixture API waits 30 ms for a detail and 50 ms for a list. The ebi JavaScript includes TanStack Query, and the other variants' JavaScript does not.
-- Next.js prefetches the detail route's shell for each link in the viewport, so its cold click is not cold. On desktop, its navigation shows the hole's fallback at about 20 ms and the page at about 320 ms, because React shows content no sooner than 300 ms after a fallback.
+- Next.js prefetches the detail route's shell for each link in the viewport, so its cold click is not cold. On desktop, its navigation shows the hole's fallback at about 20 ms and the page at about 320 ms, because React shows content no sooner than 300 ms after a fallback. The same hold sets its LCP: its FCP is the fallback, and the list shows 300 ms later.
+- Every variant sends its responses with no HTTP compression, and in every variant the `Endpoints` heading renders with the list's data.
 
 CI runs the benchmark on each pull request, writes the tables to the job summary, and uploads the samples as the `bench` artifact. `pnpm run bench --check` fails when an ebi median is over its budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts).
 

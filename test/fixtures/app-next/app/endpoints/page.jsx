@@ -9,23 +9,25 @@ async function List() {
 	await connection();
 	const endpoints = await serve("/api/endpoints");
 	return (
-		<ul>
-			{endpoints.map((endpoint) => (
-				<li key={endpoint.id}>
-					<Link href={`/endpoints/${endpoint.id}`}>{endpoint.url}</Link>
-				</li>
-			))}
-		</ul>
+		<>
+			<h1>Endpoints</h1>
+			<ul>
+				{endpoints.map((endpoint) => (
+					<li key={endpoint.id}>
+						<Link href={`/endpoints/${endpoint.id}`}>{endpoint.url}</Link>
+					</li>
+				))}
+			</ul>
+		</>
 	);
 }
 
+// Why the heading is in the hole: in the other variants it renders with the list's data, so each
+// variant's LCP waits for the same data.
 export default function Endpoints() {
 	return (
-		<>
-			<h1>Endpoints</h1>
-			<Suspense fallback={<p id="skeleton">Loading</p>}>
-				<List />
-			</Suspense>
-		</>
+		<Suspense fallback={<p id="skeleton">Loading</p>}>
+			<List />
+		</Suspense>
 	);
 }

@@ -5,7 +5,6 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -167,32 +166,25 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	};
 }
 
-async function freePort(): Promise<number> {
-	const server = createNetServer();
-	await new Promise<void>((resolve) => {
-		server.listen(0, "127.0.0.1", resolve);
-	});
-	const { port } = server.address() as AddressInfo;
-	await new Promise((resolve) => {
-		server.close(resolve);
-	});
-	return port;
-}
-
 /** Starts `next start` for a built Next.js fixture, and resolves with its URL once it is ready. */
 async function serveWithNext(name: string): Promise<Served> {
-	const port = await freePort();
-	const child = spawn("next", ["start", join(fixturesDirectory, name), "-p", String(port)], {
-		env: { ...process.env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" },
-		stdio: ["ignore", "pipe", "inherit"],
-	});
-	await new Promise<void>((resolve, reject) => {
+	// Why port 0: Next binds a free port itself, so no other server can take it first.
+	const child = spawn(
+		"next",
+		["start", join(fixturesDirectory, name), "-p", "0", "-H", "127.0.0.1"],
+		{
+			env: { ...process.env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" },
+			stdio: ["ignore", "pipe", "inherit"],
+		},
+	);
+	const url = await new Promise<string>((resolve, reject) => {
 		let buffered = "";
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => {
 			buffered += chunk;
-			if (buffered.includes("Ready")) {
-				resolve();
+			const local = /Local:\s+(?<url>http:\/\/\S+)/u.exec(buffered)?.groups?.url;
+			if (local != null && buffered.includes("Ready")) {
+				resolve(local);
 			}
 		});
 		child.once("exit", (code) => {
@@ -200,7 +192,7 @@ async function serveWithNext(name: string): Promise<Served> {
 		});
 	});
 	return {
-		url: `http://127.0.0.1:${port}`,
+		url,
 		close: () => {
 			child.kill();
 		},
