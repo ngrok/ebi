@@ -13,7 +13,7 @@ export default function Hydrate(): ReactNode {
 		<div>
 			<nav>
 				<a href="/hydrate/one">One</a> <a href="/hydrate/two">Two</a>{" "}
-				<a href="/hydrate/lazy">Lazy</a>
+				<a href="/hydrate/lazy">Lazy</a> <a href="/hydrate/now">Now</a>
 			</nav>
 			<Suspense fallback={null}>
 				<Note />

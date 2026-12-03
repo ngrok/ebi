@@ -654,6 +654,48 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it("an instant navigation keeps one location object until the URL changes", async () => {
+		const { page } = await openPage("app", "/hydrate/one");
+		await hover(page, "/hydrate/two");
+		await page.click('a[href="/hydrate/two"]');
+		await page.locator("#hydrate-page:text('Page two')").waitFor({ state: "visible" });
+		const effects = async (): Promise<unknown> =>
+			page.evaluate((): unknown => Reflect.get(globalThis, "ebiLocationEffects"));
+		const after = await effects();
+		// A hover changes the hidden page, not the page on screen.
+		await hover(page, "/hydrate/lazy");
+
+		await expect(effects()).resolves.toBe(after);
+
+		await page.close();
+	});
+
+	it("a hidden page goes when its prefetch expires, and a later click renders fresh", async () => {
+		const page = await browser.newPage();
+		await page.clock.install();
+		await page.goto(`${base("app")}/hydrate/one`, { waitUntil: "networkidle" });
+		const settle = async (): Promise<void> => {
+			await page.clock.runFor(100);
+			await page.waitForLoadState("networkidle");
+			await page.clock.runFor(100);
+		};
+		await page.hover('a[href="/hydrate/now"]');
+		await settle();
+		const hidden = await page.locator("#hydrate-now").textContent();
+		// An intent on the page on screen starts no prefetch.
+		await page.hover('a[href="/hydrate/one"]');
+		await settle();
+		// Past the 30 s limit on a prefetch's age.
+		await page.clock.runFor(31_000);
+		await page.click('a[href="/hydrate/now"]');
+		await settle();
+		await page.locator("#hydrate-now").waitFor({ state: "visible" });
+
+		await expect(page.locator("#hydrate-now").textContent()).resolves.not.toBe(hidden);
+
+		await page.close();
+	});
+
 	it("an instant navigation leaves focus where a transition leaves it", async () => {
 		const focusAfter = async (prefetched: boolean): Promise<string> => {
 			const { page } = await openPage("app", "/endpoints");

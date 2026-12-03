@@ -252,7 +252,7 @@ function isHydrated(): boolean {
 }
 
 /** The page that the router renders hidden, and the token that its commit puts in the DOM. */
-let hiddenView: { segments: Segment[]; token: string } | null = null;
+let hiddenView: { path: string; segments: Segment[]; token: string } | null = null;
 let hiddenTokens = 0;
 
 /**
@@ -289,8 +289,16 @@ let handoff: {
  */
 const HANDOFF_MS = 30_000;
 
-function dropHandoff(): void {
-	if (handoff != null && hiddenPath === handoff.path) {
+/**
+ * Ends the one prefetch, and drops its hidden page unless a click shows that page. Why the path of
+ * the hidden page too: an intent on the page on screen changes `hiddenPath` but starts no prefetch.
+ */
+function dropHandoff(keepHidden = false): void {
+	if (
+		!keepHidden &&
+		handoff != null &&
+		(hiddenPath === handoff.path || hiddenView?.path === handoff.path)
+	) {
 		hiddenPath = null;
 		renderHidden?.(null);
 	}
@@ -584,6 +592,8 @@ let shownIsCurrent = true;
  */
 function forgetPages(): void {
 	keptPages.clear();
+	hiddenPath = null;
+	renderHidden?.(null);
 	dropHandoff();
 	shownIsCurrent = false;
 }
@@ -968,6 +978,34 @@ function createQueryClient(): QueryClient {
  */
 let browserQueryClient: QueryClient | undefined;
 
+/** The pages whose router objects the router keeps: the page on screen, the hidden page, one more. */
+const API_PAGES_MAX = 3;
+
+/** The URL and location of each recent path. Why: a page keeps one `location` object for its path. */
+const locations = new Map<string, { url: URL; location: Location }>();
+function locationOf(path: string): { url: URL; location: Location } {
+	let entry = locations.get(path);
+	if (entry == null) {
+		const url = new URL(path, "http://ebi.local");
+		entry = {
+			url,
+			location: {
+				pathname: url.pathname,
+				search: url.search,
+				hash: url.hash,
+				state: null,
+				key: url.pathname + url.search,
+			},
+		};
+	}
+	locations.delete(path);
+	locations.set(path, entry);
+	if (locations.size > API_PAGES_MAX) {
+		locations.delete(locations.keys().next().value ?? "");
+	}
+	return entry;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(() =>
@@ -1038,7 +1076,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			} else {
 				// The navigation needs no request, so the prefetch ends. Its hidden page goes on screen below.
 				hiddenPath = null;
-				dropHandoff();
+				dropHandoff(true);
 			}
 			if (loaded == null) {
 				loadDocument(target.href);
@@ -1059,10 +1097,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			hiddenView = null;
 			const commit = (): void => {
 				setNavigation({ state: "idle" });
-				// The hidden page that a click shows stays in state: the router reuses its router object.
-				if (ready == null) {
-					setHidden(null);
-				}
+				setHidden(null);
 				setState({
 					url: path,
 					segments: committed,
@@ -1315,7 +1350,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			const token = String(++hiddenTokens);
-			hiddenView = { segments, token };
+			hiddenView = { path, segments, token };
 			// Why a transition: the hidden render waits for each server boundary on its way to hydrate, so
 			// an urgent update never replaces a boundary that has not hydrated.
 			startTransition(() => {
@@ -1339,71 +1374,45 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 	}, [routeError]);
 
-	const url = useMemo(() => new URL(state.url, "http://ebi.local"), [state.url]);
-	// Why not `location`: that name would hide `window.location`, which the handlers above use.
-	const routerLocation = useMemo<Location>(
-		() => ({
-			pathname: url.pathname,
-			search: url.search,
-			hash: url.hash,
-			state: null,
-			key: url.pathname + url.search,
-		}),
-		[url],
-	);
-	const hiddenAt = hidden == null ? undefined : hiddenDepth(state.segments, hidden.segments);
-	const hiddenApi = useMemo<RouterApi | null>(() => {
-		if (hidden == null) {
-			return null;
+	const [apis] = useState(() => new Map<Segment[], RouterApi>());
+	/**
+	 * The router object of a page. Why one for each page: the hidden page renders with its object, and
+	 * a click shows that page with the same object, so its hooks and effects do not run again. A hover
+	 * that changes the hidden page leaves the object of the page on screen as it is.
+	 */
+	const apiOf = (path: string, page: State): RouterApi => {
+		const idle =
+			page === state ? navigation.state === "idle" && navigation.formAction == null : true;
+		const kept = idle ? apis.get(page.segments) : undefined;
+		if (kept != null) {
+			// The most recent page goes last, so the cap drops the least recent one.
+			apis.delete(page.segments);
+			apis.set(page.segments, kept);
+			return kept;
 		}
-		const next = new URL(hidden.path, "http://ebi.local");
-		return {
-			url: next,
-			location: {
-				pathname: next.pathname,
-				search: next.search,
-				hash: "",
-				state: null,
-				key: next.pathname + next.search,
-			},
-			segments: hidden.segments,
-			leaf: hidden.leaf,
-			navigation: { state: "idle" },
+		const { url, location: pageLocation } = locationOf(path);
+		const made: RouterApi = {
+			url,
+			location: pageLocation,
+			segments: page.segments,
+			leaf: page.leaf,
+			navigation: idle ? { state: "idle" } : navigation,
 			navigate: (to, options) => {
 				void navigate(to, options);
 			},
 			prefetch,
 		};
-	}, [hidden, navigate, prefetch]);
-	// Why the hidden page's own object after a click shows it: its hooks rendered with it, so they
-	// do not render again in the click's task.
-	const api = useMemo<RouterApi>(
-		() =>
-			hiddenApi != null && hidden?.segments === state.segments && navigation.state === "idle"
-				? hiddenApi
-				: {
-						url,
-						location: routerLocation,
-						segments: state.segments,
-						leaf: state.leaf,
-						navigation,
-						navigate: (to, options) => {
-							void navigate(to, options);
-						},
-						prefetch,
-					},
-		[
-			hiddenApi,
-			hidden,
-			url,
-			routerLocation,
-			state.segments,
-			state.leaf,
-			navigation,
-			navigate,
-			prefetch,
-		],
-	);
+		if (idle) {
+			apis.set(page.segments, made);
+			if (apis.size > API_PAGES_MAX) {
+				apis.delete(apis.keys().next().value ?? []);
+			}
+		}
+		return made;
+	};
+	const api = apiOf(state.url, state);
+	const hiddenAt = hidden == null ? undefined : hiddenDepth(state.segments, hidden.segments);
+	const hiddenApi = hidden == null ? null : apiOf(hidden.path, { ...hidden, url: hidden.path });
 
 	const hiddenOutlet =
 		hidden == null || hiddenAt == null || hiddenApi == null

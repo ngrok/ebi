@@ -1,5 +1,5 @@
 "use client";
-import { use } from "react";
+import { use, useEffect } from "react";
 import type { ReactNode } from "react";
 
 import { useLocation } from "../../../../dist/client/index.js";
@@ -9,7 +9,16 @@ import { useLocation } from "../../../../dist/client/index.js";
  * `ebiNoteGate` before the page loads: the note suspends on it, so its boundary stays dehydrated.
  */
 export function Note(): ReactNode {
-	const { pathname } = useLocation();
+	const location = useLocation();
+	const { pathname } = location;
+	// Counts the effects that run for a new location object, so a check can see a repeat.
+	useEffect(() => {
+		Reflect.set(
+			globalThis,
+			"ebiLocationEffects",
+			Number(Reflect.get(globalThis, "ebiLocationEffects") ?? 0) + 1,
+		);
+	}, [location]);
 	const gate: unknown =
 		typeof window === "undefined" ? undefined : Reflect.get(window, "ebiNoteGate");
 	if (gate instanceof Promise) {

@@ -15,6 +15,7 @@ export default [
 		// The instant navigation checks: a held boundary in a shared layout, and a page that suspends.
 		layout("hydrate", { server: () => import("./app/hydrate.tsx") }, [
 			route("hydrate-lazy", "/hydrate/lazy", { client: () => import("./app/lazy-page.tsx") }),
+			route("hydrate-now", "/hydrate/now", { server: () => import("./app/hydrate-now.tsx") }),
 			route("hydrate-page", "/hydrate/:page", {
 				server: () => import("./app/hydrate-page.tsx"),
 				prerender: true,
