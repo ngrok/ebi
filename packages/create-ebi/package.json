@@ -1,0 +1,28 @@
+{
+  "name": "create-ebi",
+  "version": "0.0.0",
+  "description": "Start an ebi app on ngrok's mantle design system: a site or an app template, ready for people and agents.",
+  "homepage": "https://github.com/ngrok/ebi/tree/main/packages/create-ebi#readme",
+  "bugs": {
+    "url": "https://github.com/ngrok/ebi/issues"
+  },
+  "license": "MIT",
+  "author": "ngrok",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ngrok/ebi",
+    "directory": "packages/create-ebi"
+  },
+  "bin": {
+    "create-ebi": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "templates"
+  ],
+  "type": "module",
+  "engines": {
+    "node": "^26.0.0"
+  }
+}

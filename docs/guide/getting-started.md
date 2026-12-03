@@ -1,5 +1,14 @@
 # Getting started
 
+## Start from a template
+
+```sh
+pnpm create ebi my-site                  # prerendered pages and a form
+pnpm create ebi my-app --template app    # client routes with TanStack Query, and a server form
+```
+
+Each template uses mantle, ngrok's design system, serves with `@ngrok/app-server`, and has an `AGENTS.md` and a `.mcp.json` for agents. Then run `pnpm install` and `pnpm run dev`. The rest of this page builds the same app by hand.
+
 ## Install
 
 ebi needs Node.js 26 LTS and Vite 8, and an app that is ESM only. Its `package.json` has:

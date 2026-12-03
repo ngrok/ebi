@@ -13,7 +13,7 @@
     "restriction": "error",
     "style": "error"
   },
-  "ignorePatterns": ["dist", "node_modules", "test/fixtures"],
+  "ignorePatterns": ["dist", "node_modules", "test/fixtures", "packages/create-ebi/templates"],
   "rules": {
     "ebi/descriptive-names": "error",
     "ebi/multiline-exports": "error",

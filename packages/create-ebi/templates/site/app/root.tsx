@@ -1,0 +1,57 @@
+import { Outlet } from "@ngrok/ebi/client";
+import { nonce } from "@ngrok/ebi/server";
+import { Main } from "@ngrok/mantle/main";
+import { SkipToMainLink } from "@ngrok/mantle/skip-to-main-link";
+import {
+	extractThemeCookie,
+	PreventWrongThemeFlashScript,
+	ThemeProvider,
+} from "@ngrok/mantle/theme";
+import { ThemeSwitcher } from "@ngrok/mantle/theme-switcher";
+import { Toaster } from "@ngrok/mantle/toast";
+import { TooltipProvider } from "@ngrok/mantle/tooltip";
+import type { ReactNode } from "react";
+
+import { Document } from "./document.tsx";
+import "./app.css";
+
+/** Only the theme cookie goes to the browser, never the whole header with its session cookies. */
+export function loader({ request }: { request: Request }): { ssrCookie: string | undefined } {
+	return { ssrCookie: extractThemeCookie(request.headers.get("cookie")) };
+}
+
+export default function Root({ loaderData }: { loaderData: ReturnType<typeof loader> }): ReactNode {
+	const { ssrCookie } = loaderData;
+	return (
+		<Document ssrCookie={ssrCookie}>
+			<head>
+				<meta charSet="utf-8" />
+				<meta name="viewport" content="width=device-width, initial-scale=1" />
+				<link rel="icon" href="data:," />
+				<PreventWrongThemeFlashScript nonce={nonce()} />
+				<title>ebi site</title>
+			</head>
+			<body className="bg-base text-body h-full">
+				<ThemeProvider ssrCookie={ssrCookie}>
+					<TooltipProvider>
+						<Toaster />
+						<SkipToMainLink />
+						<header className="border-b border-gray-200">
+							<div className="mx-auto flex max-w-3xl items-center gap-4 p-4 text-sm font-medium">
+								<nav className="flex flex-1 gap-4">
+									<a href="/">Home</a>
+									<a href="/about">About</a>
+									<a href="/contact">Contact</a>
+								</nav>
+								<ThemeSwitcher />
+							</div>
+						</header>
+						<Main className="mx-auto max-w-3xl space-y-4 p-4">
+							<Outlet />
+						</Main>
+					</TooltipProvider>
+				</ThemeProvider>
+			</body>
+		</Document>
+	);
+}
