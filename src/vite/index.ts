@@ -7,6 +7,7 @@ import { loadEnv } from "vite";
 import type { Plugin } from "vite";
 
 import type { build } from "../server/entry.rsc.js";
+import { reachable, rootLayoutImport } from "./root-chunk.js";
 
 /**
  * The file of one of the package's modules. Why the extension check: the tests run this file from
@@ -39,6 +40,9 @@ const SERVER_IMPORT = /server:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
  */
 export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: string }): Plugin[] {
 	let routesFile = "";
+	// The root layout's client references, from the rsc build, and what they import, from the client build.
+	let rootReferences = new Set<string>();
+	let rootModules: Set<string> | undefined;
 	return [
 		{
 			name: "ebi",
@@ -56,6 +60,54 @@ export function ebi({ routes, outDir = "build" }: { routes: string; outDir?: str
 						ssr: { define, build: { outDir: `${outDir}/server/ssr` } },
 					},
 				};
+			},
+			configEnvironment(name, _config, { command }) {
+				if (name !== "client" || command !== "build") {
+					return null;
+				}
+				// Why one root chunk: each page loads the root layout, so its code costs no page extra
+				// bytes, and the bundler would split each shared module into a request of its own.
+				return {
+					build: {
+						rolldownOptions: {
+							output: {
+								codeSplitting: {
+									groups: [
+										{
+											debugName: "ebi-root",
+											name: (id, context) => {
+												rootModules ??= reachable(
+													rootReferences,
+													(module) => context.getModuleInfo(module)?.importedIds,
+												);
+												return rootModules.has(id) ? "root" : null;
+											},
+										},
+									],
+								},
+							},
+						},
+					},
+				};
+			},
+			async generateBundle() {
+				if (this.environment.name !== "rsc" || this.environment.mode !== "build") {
+					return;
+				}
+				const specifier = rootLayoutImport(fs.readFileSync(routesFile, "utf8"), routesFile);
+				const root =
+					specifier == null ? undefined : (await this.resolve(specifier, routesFile))?.id;
+				const graph = reachable(
+					root == null ? [] : [root],
+					(id) => this.getModuleInfo(id)?.importedIds,
+				);
+				// plugin-rsc turns each `"use client"` module of the rsc build into a reference proxy.
+				rootReferences = new Set(
+					[...graph].filter(
+						(id) => this.getModuleInfo(id)?.code?.includes("registerClientReference") === true,
+					),
+				);
+				rootModules = undefined;
 			},
 			configResolved(config) {
 				routesFile = path.resolve(config.root, routes);
