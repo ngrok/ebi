@@ -200,6 +200,23 @@ async function isSameNode(page: Page, selector: string): Promise<boolean> {
 	);
 }
 
+describe("package", () => {
+	it("ships no runtime import of react-router, an optional peer for types only", () => {
+		const dist = new URL("../dist/", import.meta.url);
+		const files = readdirSync(dist, { recursive: true, encoding: "utf8" }).filter((file) =>
+			file.endsWith(".js"),
+		);
+		const importing = files.filter((file) =>
+			/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']react-router["']/u.test(
+				readFileSync(new URL(file, dist), "utf8"),
+			),
+		);
+
+		expect(files.length).toBeGreaterThan(0);
+		expect(importing).toStrictEqual([]);
+	});
+});
+
 describe("site", () => {
 	it("loads no TanStack Query, because no route declares `prefetch`", () => {
 		const assets = join(fixturesDirectory, "site", "build", "client", "assets");

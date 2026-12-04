@@ -23,7 +23,9 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 
 ## The compat module
 
-The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, or the hooks above builds with no edit. So you can move one app at a time while shared packages still serve React Router apps.
+The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, `matchRoutes`, `parsePath`, `useMatch`, or the hooks above builds with no edit. `matchRoutes`, `matchPath`, `useMatch`, and `parsePath` follow React Router 8.5.3's algorithm, so they give the same route, params, and pathnames, also for ranking, optional parts, encoded slashes, and case rules. So you can move one app at a time while shared packages still serve React Router apps.
+
+The types of `@ngrok/ebi/react-router` come from `react-router` itself, an optional peer dependency. With `skipLibCheck: false`, keep `react-router` installed, as a shared package that still serves React Router apps already does, or TypeScript cannot read the module's declarations (TS2307). Alias `react-router` only in Vite, as the `ebi()` plugin does. A `paths` entry in `tsconfig.json` that maps `react-router` to `@ngrok/ebi/react-router` makes the declarations import themselves (TS2303).
 
 These compat exports are stubs today: `Meta`, `Links`, `Scripts`, and `ScrollRestoration`. `useBlocker` works as in React Router for links, `navigate()`, form submits, and back or forward, and takes React Router's `BlockerFunction`. One difference: its state never becomes `proceeding`. Code that disables controls while `proceeding` has no effect. Remove them from the root layout. ebi writes the head and the scripts itself, and restores scroll on back and forward.
 
