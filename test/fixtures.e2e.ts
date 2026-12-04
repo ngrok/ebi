@@ -387,6 +387,15 @@ describe("site", () => {
 		expect(bot).not.toContain('<p id="region">Loading prices');
 	});
 
+	it("a page with no shell and the id `constructor` renders for the request", async () => {
+		const response = await fetch(`${base("site")}/named`);
+
+		// Why: the server found `Object.prototype.constructor` as the shell of the page, and failed.
+		expect(response.status).toBe(200);
+		expect(response.headers.get("x-ebi")).not.toBe("ppr");
+		await expect(response.text()).resolves.toContain('<h1 id="named">Named</h1>');
+	});
+
 	it("a document request renders its server components one time", async () => {
 		async function renders(): Promise<number> {
 			const html = await (await fetch(`${base("site")}/renders`)).text();
