@@ -121,10 +121,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
  * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
  * loads them in turn, and takes each server's CPU over its requests in each process, with no rounding.
  * The check uses the lowest of the 3 ratios, because one process can measure 0.3 higher than another. Why a ratio: the time per
- * request changes with the runner's CPU. Why 1.6: ebi measured 1.04 ms against TanStack Start's
- * 0.76 ms (1.37×), because it renders each document twice: the Flight payload, then the HTML from it.
+ * request changes with the runner's CPU. Why 1.2: ebi measured 0.86 ms against TanStack Start's
+ * 0.80 ms. The 3 ratios were 1.05, 1.07, and 1.12, and the budget is the lowest plus 0.15. It was
+ * 1.6 while ebi rendered each document twice: the Flight payload, then the HTML from it.
  */
-export const serverCpuVsBest = 1.6;
+export const serverCpuVsBest = 1.2;
 
 /**
  * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of
