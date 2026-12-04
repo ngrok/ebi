@@ -247,6 +247,16 @@ describe("site", () => {
 		expect(html).toContain("Loading prices");
 	});
 
+	it("a document request renders its server components one time", async () => {
+		async function renders(): Promise<number> {
+			const html = await (await fetch(`${base("site")}/renders`)).text();
+			return Number(/<p id="renders">(?<count>\d+)<\/p>/u.exec(html)?.groups?.count);
+		}
+		const first = await renders();
+
+		await expect(renders()).resolves.toBe(first + 1);
+	});
+
 	it("a form works with no JavaScript", async () => {
 		const invalid = await fetch(`${base("site")}/contact`, {
 			method: "POST",
