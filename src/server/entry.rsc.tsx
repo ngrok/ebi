@@ -99,45 +99,62 @@ export type PprManifest = Record<
 >;
 
 /**
- * What the `meta` of each rendered segment returned. Why apart from the segment: Flight sends each
- * field of a segment, and a segment holds its JSON-LD only as an element. The map keeps an entry
- * only as long as its segment.
+ * The text of each JSON-LD script of a rendered segment. Why apart from the segment: Flight sends
+ * each field of a segment, and a segment holds its JSON-LD only as an element. The map keeps an
+ * entry only as long as its segment.
  */
-const segmentMeta = new WeakMap<Segment, readonly MetaDescriptor[]>();
+const segmentJsonLd = new WeakMap<Segment, readonly string[]>();
 
 /**
- * Whether the JSON of a value shows each difference that its tag can show. Not for a `bigint`,
- * which JSON does not hold, or for a `Date` or `NaN`, which React writes as other text than JSON.
- * Why `undefined` is safe: React and JSON leave it out, each as the other does.
+ * The value of a tag's attribute as its type and its text. `null` for no value: React leaves the
+ * attribute out. `false` when the value is not a primitive. Why the type: `JSON.stringify` cannot
+ * write a `bigint` or `NaN`.
  */
-function isPlain(value: unknown): boolean {
-	if (value == null || typeof value === "string" || typeof value === "boolean") {
-		return true;
+function valueText(value: unknown): readonly [string, string] | null | false {
+	if (value == null) {
+		return null;
 	}
-	if (typeof value === "number") {
-		return Number.isFinite(value);
+	if (
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean" ||
+		typeof value === "bigint"
+	) {
+		return [typeof value, String(value)];
 	}
-	if (typeof value !== "object") {
-		return false;
-	}
-	if (Array.isArray(value)) {
-		return value.every((item) => isPlain(item));
-	}
-	const prototype: unknown = Object.getPrototypeOf(value);
-	return (
-		(prototype == null || prototype === Object.prototype) &&
-		Object.values(value).every((item) => isPlain(item))
-	);
+	return false;
 }
 
 /**
  * The tags of each segment of a document as text, which a request compares with the build's. Why:
- * a PPR shell holds the tags of the build in its HTML. `undefined` when the text cannot show each
- * difference between two tags: see `isPlain`.
+ * a PPR shell holds the tags of the build in its HTML.
+ *
+ * Why from `head` and the scripts' text, not from what `meta` returned: they are what the document
+ * renders, and the app can change its own objects after it returns them. `undefined` when a tag has
+ * a value that is not a primitive, such as an object: the app can change it before the render.
  */
 function metaText(payload: Payload): string | undefined {
-	const tags = payload.segments.map((segment) => segmentMeta.get(segment) ?? null);
-	return isPlain(tags) ? JSON.stringify(tags) : undefined;
+	const tags: unknown[] = [];
+	for (const segment of payload.segments) {
+		for (const descriptor of segment.head ?? []) {
+			for (const [name, value] of Object.entries(descriptor)) {
+				const text = valueText(value);
+				if (text === false) {
+					return undefined;
+				}
+				// Why no name for no value: each attribute is then three strings, so no two lists of tags
+				// give the same text.
+				if (text != null) {
+					tags.push(name, ...text);
+				}
+			}
+			// The end of a tag.
+			tags.push(0);
+		}
+		// The end of a segment's tags, then its scripts.
+		tags.push(1, segmentJsonLd.get(segment) ?? 0);
+	}
+	return JSON.stringify(tags);
 }
 
 /**
@@ -162,21 +179,36 @@ const findMatches = compileRoutes(routes);
 const QUERY_BUDGET_MS = 300;
 
 /**
- * A JSON-LD descriptor as a script in the page. Why here: the router renders each other `meta` tag
- * into the head, and React puts no `<script>` in the head.
+ * The JSON-LD descriptors of a `meta` list as the text of their scripts, each with its place in the
+ * list. Why text, made here: the segment renders later, and the app can change its objects by then.
  */
-function jsonLdElement(descriptor: MetaDescriptor, index: number): ReactElement | null {
-	if (!("script:ld+json" in descriptor)) {
-		return null;
-	}
+function jsonLdTexts(
+	meta: readonly MetaDescriptor[] | undefined,
+): readonly { index: number; text: string }[] {
+	return (meta ?? []).flatMap((descriptor, index) =>
+		"script:ld+json" in descriptor
+			? [
+					{
+						index,
+						// `JSON.stringify` output holds no markup that could close the tag except `</`.
+						text: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
+					},
+				]
+			: [],
+	);
+}
+
+/**
+ * A JSON-LD script in the page. Why here: the router renders each other `meta` tag into the head,
+ * and React puts no `<script>` in the head.
+ */
+function jsonLdElement({ index, text }: { index: number; text: string }): ReactElement {
 	return (
 		<script
 			key={index}
 			type="application/ld+json"
-			// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON; `JSON.stringify` output holds no markup that could close the tag except `</`, which we escape.
-			dangerouslySetInnerHTML={{
-				__html: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
-			}}
+			// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON, and `jsonLdTexts` escapes `</`.
+			dangerouslySetInnerHTML={{ __html: text }}
 		/>
 	);
 }
@@ -316,6 +348,7 @@ async function renderSegment({
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
 	const Component = module.default as ServerComponent;
+	const jsonLd = jsonLdTexts(meta);
 	const segment: Segment = {
 		id: route.id,
 		key,
@@ -328,13 +361,16 @@ async function renderSegment({
 			.map((descriptor) => Object.fromEntries(Object.entries(descriptor))),
 		element: (
 			<RouteData id={route.id} loaderData={loaderData} actionData={actionData}>
-				{meta?.map((descriptor, index) => jsonLdElement(descriptor, index))}
+				{jsonLd.map((script) => jsonLdElement(script))}
 				<Component params={params} loaderData={loaderData} actionData={actionData} />
 			</RouteData>
 		),
 	};
-	if (meta != null) {
-		segmentMeta.set(segment, meta);
+	if (jsonLd.length > 0) {
+		segmentJsonLd.set(
+			segment,
+			jsonLd.map((script) => script.text),
+		);
 	}
 	return segment;
 }
@@ -1249,7 +1285,7 @@ function buildToken(): string {
 
 /**
  * The shell of a page with holes. `null`, with a notice, when a request cannot tell whether its tags
- * are the tags in the shell: see `metaText`.
+ * are the tags in the shell (see `metaText`).
  */
 function shellOf({
 	path,
@@ -1268,7 +1304,7 @@ function shellOf({
 	if (meta == null) {
 		// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
 		console.warn(
-			`[ebi] ${path}: a \`meta\` tag has a value that is not plain JSON, such as a \`bigint\`, so each request renders the page (no PPR).`,
+			`[ebi] ${path}: a \`meta\` tag has a value that is not a string, a number, or a boolean, so each request renders the page (no PPR).`,
 		);
 		return null;
 	}

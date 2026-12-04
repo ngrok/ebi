@@ -378,31 +378,45 @@ describe("site", () => {
 	it.each([
 		{
 			tag: "another tag of a layout than the shell's",
-			search: "?preview",
-			name: "robots",
-			content: "noindex",
+			path: "/pricing?preview",
+			pattern: /<meta name="robots"[^>]*>/gu,
+			tags: ['<meta name="robots" content="noindex"/>'],
 		},
 		{
 			tag: "another tag of the page than the shell's",
-			search: "?plan=pro",
-			name: "plan",
-			content: "pro",
+			path: "/pricing?plan=pro",
+			pattern: /<meta name="plan"[^>]*>/gu,
+			tags: ['<meta name="plan" content="pro"/>'],
 		},
-		{ tag: "a tag whose value JSON does not hold", search: "?big", name: "rank", content: "2" },
-	])("a request with $tag gets a new render, not the shell", async ({ search, name, content }) => {
-		const response = await fetch(`${base("site")}/pricing${search}`, {
-			headers: { "x-region": "eu" },
-		});
+		{
+			tag: "a tag whose value JSON does not hold",
+			path: "/pricing?big",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="2"/>'],
+		},
+		{
+			tag: "a tag whose value is an object that holds itself",
+			path: "/pricing?loop",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="[object Object]"/>'],
+		},
+		{
+			tag: "other JSON-LD than the shell's, in a property that `JSON.stringify` does not show",
+			path: "/items/7?offer=sale",
+			pattern: /<script type="application\/ld\+json">[^<]*/gu,
+			tags: ['<script type="application/ld+json">{"offer":"sale"}'],
+		},
+	])("a request with $tag gets a new render, not the shell", async ({ path, pattern, tags }) => {
+		const response = await fetch(`${base("site")}${path}`, { headers: { "x-region": "eu" } });
 		const html = await response.text();
 
 		expect(response.status).toBe(200);
 		expect(response.headers.get("x-ebi")).toBeNull();
 		// Why the HTML and each copy of the tag: a crawler reads the HTML, and the shell holds the
 		// build's tag.
-		expect(html.match(new RegExp(`<meta name="${name}"[^>]*>`, "gu"))).toStrictEqual([
-			`<meta name="${name}" content="${content}"/>`,
-		]);
-		expect(html).toMatch(/Prices for (?:<!-- -->)?eu/u);
+		expect(html.match(pattern)).toStrictEqual(tags);
+		// The page's hole renders for the request too.
+		expect(html).toMatch(/Prices for (?:<!-- -->)?eu|Item (?:<!-- -->)?7/u);
 	});
 
 	it("a request with the tags of the shell resumes the shell", async () => {

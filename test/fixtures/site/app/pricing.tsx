@@ -4,11 +4,21 @@ import type { ReactNode } from "react";
 import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { dynamic, nonce, request } from "../../../../dist/server/index.js";
 
-/** `?plan` and `?big` give a request other tags than the build's. JSON does not hold a `bigint`. */
+/** `?big` gives a value that JSON does not hold. `?loop` gives an object that holds itself. */
+function rank(url: URL): unknown {
+	if (url.searchParams.has("big")) {
+		return 2n;
+	}
+	const loop: { self?: unknown } = {};
+	loop.self = loop;
+	return url.searchParams.has("loop") ? loop : 1;
+}
+
+/** `?plan`, `?big`, and `?loop` give a request other tags than the build's. */
 export function meta({ url }: { url: URL }): MetaDescriptor[] {
 	return [
 		{ name: "plan", content: url.searchParams.get("plan") ?? "all" },
-		{ name: "rank", content: url.searchParams.has("big") ? 2n : 1 },
+		{ name: "rank", content: rank(url) },
 	];
 }
 
