@@ -93,9 +93,20 @@ export type PprManifest = Record<
 	{ prelude: string; postponed: string; placeholder: string } | null
 >;
 
-// Why when the module loads: the build loads this entry to prerender, so a bad route table stops the
-// build. In development, the check runs again after each edit to the routes file.
-validateRoutes(routes);
+/**
+ * The error of a bad route table, in development. Why not thrown there: the handler renders it as a
+ * page that reloads after the fix. In a build, the plugin loads this entry to prerender, so the
+ * throw stops the build.
+ */
+let tableError: EbiError | undefined;
+try {
+	validateRoutes(routes);
+} catch (error) {
+	if (!import.meta.env.DEV || !(error instanceof EbiError)) {
+		throw error;
+	}
+	tableError = error;
+}
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
@@ -759,6 +770,9 @@ async function handler(
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
 	try {
+		if (tableError != null) {
+			throw tableError;
+		}
 		const collected = { headers: new Headers() };
 		const response = await scope.run({ request, nonce, response: collected }, async () => {
 			try {

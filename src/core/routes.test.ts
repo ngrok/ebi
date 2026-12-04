@@ -289,6 +289,19 @@ describe("validateRoutes", () => {
 		);
 	});
 
+	it("rejects a layout with no server module", () => {
+		const bad = [layout("root", {}, [route("home", "/", { server })])];
+
+		expect(() => {
+			validateRoutes(bad);
+		}).toThrow(
+			expect.objectContaining({
+				code: "EBI_ROUTE_NO_MODULE",
+				message: expect.stringContaining("layout `root`"),
+			}),
+		);
+	});
+
 	it("rejects a duplicate id", () => {
 		const bad = [route("a", "/a", { server }), route("a", "/b", { server })];
 

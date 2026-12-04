@@ -34,6 +34,9 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 				if (item.client != null) {
 					throw new EbiError({ code: "EBI_LAYOUT_CLIENT", detail: `layout \`${item.id}\`` });
 				}
+				if (item.server == null) {
+					throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `layout \`${item.id}\`` });
+				}
 				visit(item.children);
 			} else if (item.server == null && item.client == null) {
 				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${item.id}\`` });

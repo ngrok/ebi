@@ -16,7 +16,7 @@ Parse untrusted input once, where it enters: the URL path and search params, for
 
 **In this repo:**
 
-- The rsc entry in `src/server` checks the route table when it loads. A bad table stops `vite build` and `vite dev` with an error code.
+- The rsc entry in `src/server` checks the route table when it loads. A bad table stops `vite build` with an error code. In `vite dev`, each request answers with the error until an edit fixes the table.
 - `src/core` parses the params of a route match one time, and each loader, action, and `prefetch` gets the parsed values.
 - `src/server` parses an action's form data before the action runs.
 
