@@ -15,7 +15,12 @@ import { gzipSync } from "node:zlib";
 import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
-import { budgets, chainBudgetMs, serverCpuVsBest } from "./bench-budgets.ts";
+import {
+	budgets,
+	chainBudgetMs,
+	noShellFirstByteBudgetMs,
+	serverCpuVsBest,
+} from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
 import { buildFixture, serveFixture } from "./harness.ts";
 import type { Served } from "./harness.ts";
@@ -334,6 +339,37 @@ for (const variant of variants) {
 await buildFixture("held");
 const served = await Promise.all(variants.map(async (variant) => serveFixture(variant.fixture)));
 const heldServer = await serveFixture("held");
+await buildFixture("site");
+
+/**
+ * The time to the first byte of a document with no PPR shell, whose one boundary takes 1 s: the
+ * site fixture's `/pricing` with `?__noppr`, from a browser. The shell must not wait for the boundary.
+ */
+async function noShellFirstByteMs(url: string): Promise<number> {
+	const started = performance.now();
+	const response = await fetch(`${url}/pricing?__noppr`, {
+		headers: {
+			"user-agent":
+				"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+			"x-hole-delay": "1000",
+		},
+	});
+	const reader = response.body?.getReader();
+	await reader?.read();
+	const elapsed = performance.now() - started;
+	await reader?.cancel();
+	return elapsed;
+}
+const site = await serveFixture("site");
+const noShellSamples: number[] = [];
+try {
+	for (let round = 0; round < rounds; round += 1) {
+		// oxlint-disable-next-line no-await-in-loop -- one request at a time, so each time is its own.
+		noShellSamples.push(await noShellFirstByteMs(site.url));
+	}
+} finally {
+	site.close();
+}
 const browser = await chromium.launch(
 	process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 );
@@ -418,6 +454,8 @@ const hydratingMs = Math.round(
 const hydratingRuns = samples.filter(
 	(sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs),
 ).length;
+const noShellMs = Math.round(median(noShellSamples));
+const noShellMiss = noShellMs > noShellFirstByteBudgetMs;
 function tableRow(cells: string[]): string {
 	return `| ${cells.join(" | ")} |`;
 }
@@ -448,6 +486,8 @@ process.stdout.write(
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
 		"",
+		`ebi: a document with no PPR shell and a boundary of 1 s (the site fixture's \`/pricing?__noppr\`) sends its first byte in ${String(noShellMs)} ms; the budget is ${String(noShellFirstByteBudgetMs)} ms${noShellMiss ? " ❌" : ""}.`,
+		"",
 		...(servers.length === 0
 			? []
 			: [
@@ -473,8 +513,11 @@ process.stdout.write(
 	].join("\n"),
 );
 if (values.json != null) {
-	writeFileSync(values.json, JSON.stringify({ profile, rounds, rows, servers, samples }, null, 2));
+	writeFileSync(
+		values.json,
+		JSON.stringify({ profile, rounds, rows, servers, samples, noShellSamples }, null, 2),
+	);
 }
-if (values.check && (misses.length > 0 || cpuMiss || chainMiss)) {
+if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
 	process.exitCode = 1;
 }

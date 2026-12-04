@@ -185,6 +185,13 @@ export async function action({ request, params }) {
 - A page with no params and no dynamic hole becomes a static HTML file and a static segment file. A CDN serves both.
 - A page with params, or with a [dynamic hole](./data-and-queries.md#dynamic-holes), gets a partial prerender (PPR) shell. A request sends the shell at once and streams only the holes.
 
+A page that is not prerendered also streams. The server sends the page up to its first `Suspense` fallback at once, then each boundary when it settles. Two kinds of request wait for the whole page instead, because only JavaScript shows a streamed boundary:
+
+- A document `POST`: a form that submits with no JavaScript.
+- A crawler, as `isbot` reads the `User-Agent`.
+
+A component that throws in a streamed boundary after the first byte cannot change the status. The response keeps its status, and the browser renders the route's `ErrorBoundary` in place of the boundary.
+
 A prerendered route with params cannot read its params in a `loader` (`EBI_PRERENDER_PARAMS_LOADER`), because one shell serves each URL. Read them in a dynamic hole or in a client route.
 
 ## Inspect the table

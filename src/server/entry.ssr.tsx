@@ -98,7 +98,7 @@ export async function renderHtml(
 	const html = await renderToReadableStream(root(forHtml), {
 		bootstrapScriptContent: bootstrapScriptContent(),
 		nonce,
-		// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
+		// A no-JS form POST and a crawler wait for the whole page, so no content sits in hidden segments.
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
 		onError(error, info) {
 			const digest = onError(error);

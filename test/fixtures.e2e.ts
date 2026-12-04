@@ -342,6 +342,36 @@ describe("site", () => {
 		expect(html).toContain("Loading prices");
 	});
 
+	it("a document with no PPR shell streams its shell before a slow boundary, and a bot gets the whole page", async () => {
+		/** The first chunk of `/pricing` with no PPR shell and a hole that takes 1 s. */
+		async function firstChunk(userAgent: string): Promise<string> {
+			const response = await fetch(`${base("site")}/pricing?__noppr`, {
+				headers: { "user-agent": userAgent, "x-hole-delay": "1000" },
+			});
+			const reader = response.body?.getReader();
+			const chunk = await reader?.read();
+			await reader?.cancel();
+			return new TextDecoder().decode(chunk?.value);
+		}
+		const visitor = await firstChunk(
+			"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+		);
+		const bot = await (
+			await fetch(`${base("site")}/pricing?__noppr`, {
+				headers: {
+					"user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+					"x-hole-delay": "1000",
+				},
+			})
+		).text();
+
+		expect(visitor).toContain("<h1>Pricing</h1>");
+		expect(visitor).not.toMatch(/Prices for/u);
+		// The bot's page holds the hole in place, with no fallback for a script to replace.
+		expect(bot).toMatch(/Prices for/u);
+		expect(bot).not.toContain('<p id="region">Loading prices');
+	});
+
 	it("a document request renders its server components one time", async () => {
 		async function renders(): Promise<number> {
 			const html = await (await fetch(`${base("site")}/renders`)).text();

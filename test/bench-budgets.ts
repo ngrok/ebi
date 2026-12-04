@@ -86,3 +86,11 @@ export const serverCpuVsBest = 1.6;
  * waits for the one before it, and the mobile click took 657 ms in place of 198 ms.
  */
 export const chainBudgetMs: Record<"desktop" | "mobile", number> = { desktop: 60, mobile: 300 };
+
+/**
+ * The most time to the first byte of a document with no PPR shell, whose one boundary takes 1 s. Why:
+ * the shell goes out before its boundaries settle. When a document waited for the whole page, this
+ * took 1,010 ms. Why one budget for both profiles: the server sends it, and the mobile profile
+ * throttles only the browser.
+ */
+export const noShellFirstByteBudgetMs = 100;
