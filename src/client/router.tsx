@@ -367,8 +367,8 @@ async function fetchDynamic(
 	keys: readonly string[],
 	signal?: AbortSignal,
 ): Promise<Loaded> {
-	const query = keys.map((key) => encodeURIComponent(key)).join(",");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
+	const query = keys.map((key) => `&key=${encodeURIComponent(key)}`).join("");
+	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}${query}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
 		headers: { accept: "text/x-component" },

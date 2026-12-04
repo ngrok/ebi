@@ -418,6 +418,10 @@ function redirectPayload(value: unknown): Response | null {
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
 	const target = new URL(url.searchParams.get("path") ?? "/", url);
+	// Why: a loader builds links and redirects from its `url`, so that URL must be on this origin.
+	if (target.origin !== url.origin) {
+		return new Response("Bad Request", { status: 400, headers: { "cache-control": "no-store" } });
+	}
 	const matches = findMatches(target.pathname + target.search);
 	if (matches == null) {
 		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
@@ -426,7 +430,8 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	if (matches.at(-1)?.route.kind === "resource") {
 		return flightResponse({ segments: [], redirect: target.pathname + target.search });
 	}
-	const keys = new Set(url.searchParams.get("keys")?.split(","));
+	// Why one param for each key: a key holds its path, and a path can hold a comma.
+	const keys = new Set(url.searchParams.getAll("key"));
 	const wanted = matches.filter(
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
 	);

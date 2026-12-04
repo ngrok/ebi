@@ -315,7 +315,7 @@ describe("site", () => {
 		});
 
 		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing",
+			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
 		]);
 
@@ -368,6 +368,37 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("navigates on the client to a path that holds a comma", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = document.createElement("a");
+			anchor.href = "/tags/a,b";
+			anchor.textContent = "Tag";
+			document.body.prepend(anchor);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/tags/a,b");
+			await page.waitForSelector("h1:text('Tag a,b')");
+		});
+
+		// One payload for the page's own segment, and no document load.
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb"]);
+
+		await page.close();
+	});
+
+	it("refuses a navigation payload for a path on another origin", async () => {
+		const answer = async (path: string): Promise<number> =>
+			(await fetch(`${base("site")}/_ebi/rsc?path=${encodeURIComponent(path)}`)).status;
+
+		expect({
+			other: await answer("https://other.example/contact"),
+			schemeRelative: await answer("//other.example/contact"),
+			sameOrigin: await answer(`${base("site")}/contact`),
+			path: await answer("/contact"),
+		}).toStrictEqual({ other: 400, schemeRelative: 400, sameOrigin: 200, path: 200 });
+	});
+
 	it("back after an action fetches the page again and shows the new data", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await coldClick(page, "/contact");
@@ -380,7 +411,7 @@ describe("site", () => {
 			await page.waitForSelector("#subscribed:text-is('subscribed')");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact"]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact"]);
 
 		await page.close();
 	});
@@ -659,7 +690,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&key=usage%40%2Fusage"]);
 		await expect(page.locator("#crumbs").count()).resolves.toBe(0);
 
 		await page.close();
@@ -701,7 +732,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&key=usage%40%2Fusage"]);
 
 		await page.close();
 	});
@@ -889,7 +920,7 @@ describe("errors", () => {
 		});
 
 		expect(during).toStrictEqual([
-			"/_ebi/rsc?path=%2Fdocs%2Fmissing&keys=missing%40%2Fdocs%2Fmissing",
+			"/_ebi/rsc?path=%2Fdocs%2Fmissing&key=missing%40%2Fdocs%2Fmissing",
 		]);
 
 		await coldClick(page, "/docs");
@@ -1029,7 +1060,7 @@ describe("site on app-server", () => {
 			staticPage: await cacheControl("/about"),
 			pprPage: await cacheControl("/pricing"),
 			renderedPage: await cacheControl("/contact"),
-			navigationPayload: await cacheControl("/_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact"),
+			navigationPayload: await cacheControl("/_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact"),
 			actionPayload: await cacheControl("/contact", {
 				method: "POST",
 				headers: { origin: at, "x-ebi": "action" },
@@ -1082,7 +1113,7 @@ describe("site on app-server", () => {
 
 		expect({
 			document: await answer("/gone"),
-			navigation: await answer("/_ebi/rsc?path=%2Fgone&keys=gone%40%2Fgone"),
+			navigation: await answer("/_ebi/rsc?path=%2Fgone&key=gone%40%2Fgone"),
 		}).toStrictEqual({
 			document: "410 private, no-store",
 			// The navigation answer carries the error segment, which the router renders.
@@ -1269,7 +1300,7 @@ describe("auth on app-server", () => {
 		}, action);
 	}
 
-	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact fetch";
+	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact fetch";
 
 	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
 		const { page, requests } = await openWatched("/");
@@ -1319,7 +1350,7 @@ describe("auth on app-server", () => {
 		// The file gets the redirect, so the router asks the server; it follows neither redirect.
 		expect(requests()).toStrictEqual([
 			expect.stringMatching(/^GET \/assets\/ebi\/\w+\/about~40~2Fabout\.rsc fetch$/u),
-			"GET /_ebi/rsc?path=%2Fabout&keys=about%40%2Fabout fetch",
+			"GET /_ebi/rsc?path=%2Fabout&key=about%40%2Fabout fetch",
 		]);
 
 		await page.close();
@@ -1380,7 +1411,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/");
 		await addLink(page, "/sign-in");
 		await prefetch(page, "/sign-in", /\/_ebi\/rsc\?path=%2Fsign-in&/u);
-		const payload = "GET /_ebi/rsc?path=%2Fsign-in&keys=sign-in%40%2Fsign-in fetch";
+		const payload = "GET /_ebi/rsc?path=%2Fsign-in&key=sign-in%40%2Fsign-in fetch";
 
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -1397,7 +1428,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/");
 		await addLink(page, "/leave");
 		await prefetch(page, "/leave", /\/_ebi\/rsc\?path=%2Fleave&/u);
-		const payload = "GET /_ebi/rsc?path=%2Fleave&keys=leave%40%2Fleave fetch";
+		const payload = "GET /_ebi/rsc?path=%2Fleave&key=leave%40%2Fleave fetch";
 
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -1466,7 +1497,7 @@ describe("site on Vercel", () => {
 		]);
 		expect(during).toStrictEqual([]);
 		expect(answeredBy.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing function",
+			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing function",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
 		]);
 	});

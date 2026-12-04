@@ -14,6 +14,7 @@ export default [
 		resource("echo", "/echo/:name", { server: () => import("./app/echo.ts") }),
 		route("sign-in", "/sign-in", { server: () => import("./app/sign-in.tsx") }),
 		route("leave", "/leave", { server: () => import("./app/leave.tsx") }),
+		route("tag", "/tags/:tag", { server: () => import("./app/tag.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 	]),
 ];
