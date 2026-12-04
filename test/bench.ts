@@ -307,23 +307,58 @@ async function hammer(url: string, ms: number): Promise<number[]> {
 	return latencies;
 }
 
-/** The requests per second of one server after a warm-up, with the median and the p99 latency. */
-async function throughput(variant: string, server: Served): Promise<Throughput> {
-	const { url, pid } = server;
-	await hammer(url, 1000);
-	const seconds = 5;
-	const before = cpuMs(pid);
-	const latencies = (await hammer(url, seconds * 1000)).toSorted((a, b) => a - b);
-	const cpu = cpuMs(pid) - before;
-	const at = (share: number): number =>
-		Math.round(latencies[Math.floor((latencies.length - 1) * share)] ?? Number.NaN);
-	return {
-		variant,
-		rps: Math.round(latencies.length / seconds),
-		p50Ms: at(0.5),
-		p99Ms: at(0.99),
-		cpuMsPerRequest: Math.round((cpu / latencies.length) * 100) / 100,
-	};
+/** The rounds of the throughput run. Each round loads each server for `ROUND_MS`, one at a time. */
+const CPU_ROUNDS = 7;
+const ROUND_MS = 1000;
+
+type Rounds = { rows: Throughput[]; reference: string; cpuRatios: number[] };
+
+/**
+ * Loads each server in turn for `CPU_ROUNDS` rounds. Returns each server's throughput, and for each
+ * round the ratio of ebi's CPU per request to the reference's: the other variant whose median is
+ * the lowest. Why rounds: one 5 s sample of each server, one after the other, put noise of its own
+ * in each sample. A low sample of the reference made a high ratio, and the ratio moved from 1.16 to
+ * 1.60 between runs with no change in the code. In a round, ebi and the reference load within
+ * seconds of each other, and the median of the rounds' ratios drops a round that other work hit.
+ */
+async function throughput(names: string[], servers: Served[]): Promise<Rounds> {
+	for (const { url } of servers) {
+		// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
+		await hammer(url, 1000);
+	}
+	const latencies = servers.map((): number[] => []);
+	const cpu = servers.map((): number[] => []);
+	for (let round = 0; round < CPU_ROUNDS; round += 1) {
+		for (let step = 0; step < servers.length; step += 1) {
+			// Why the rotation: a server does not always load just after the same one.
+			const index = (round + step) % servers.length;
+			const { url, pid } = servers[index] ?? { url: "", pid: 0 };
+			const before = cpuMs(pid);
+			// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
+			const times = await hammer(url, ROUND_MS);
+			latencies[index]?.push(...times);
+			cpu[index]?.push((cpuMs(pid) - before) / times.length);
+		}
+	}
+	const medians = cpu.map((perRound) => median(perRound));
+	const others = medians.slice(1);
+	const reference = 1 + others.indexOf(Math.min(...others));
+	const rows = names.map((variant, index) => {
+		const sorted = (latencies[index] ?? []).toSorted((a, b) => a - b);
+		const at = (share: number): number =>
+			Math.round(sorted[Math.floor((sorted.length - 1) * share)] ?? Number.NaN);
+		return {
+			variant,
+			rps: Math.round(sorted.length / ((CPU_ROUNDS * ROUND_MS) / 1000)),
+			p50Ms: at(0.5),
+			p99Ms: at(0.99),
+			cpuMsPerRequest: Math.round((medians[index] ?? Number.NaN) * 100) / 100,
+		};
+	});
+	const cpuRatios = (cpu[0] ?? []).map(
+		(ebi, round) => ebi / (cpu[reference]?.[round] ?? Number.NaN),
+	);
+	return { rows, reference: names[reference] ?? "", cpuRatios };
 }
 
 function median(numbers: number[]): number {
@@ -373,7 +408,9 @@ const browser = await chromium.launch(
 	process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 );
 const samples: Sample[] = [];
-const servers: Throughput[] = [];
+let servers: Throughput[] = [];
+let cpuRatios: number[] = [];
+let cpuReference = "";
 try {
 	for (let round = 0; round < rounds; round += 1) {
 		for (const [index, variant] of variants.entries()) {
@@ -385,10 +422,14 @@ try {
 	}
 	// Why desktop only: the mobile profile throttles the browser, not the server.
 	if (!values.slow) {
-		for (const [index, server] of served.entries()) {
-			// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-			servers.push(await throughput(variants[index]?.name ?? "", server));
-		}
+		({
+			rows: servers,
+			reference: cpuReference,
+			cpuRatios,
+		} = await throughput(
+			variants.map((variant) => variant.name),
+			served,
+		));
 	}
 } finally {
 	await browser.close();
@@ -435,9 +476,7 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
-const [ebiServer, ...otherServers] = servers;
-const bestCpu = Math.min(...otherServers.map((row) => row.cpuMsPerRequest));
-const cpuRatio = ebiServer == null ? Number.NaN : ebiServer.cpuMsPerRequest / bestCpu;
+const cpuRatio = median(cpuRatios);
 const cpuMiss = cpuRatio > serverCpuVsBest;
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
@@ -490,7 +529,7 @@ process.stdout.write(
 		...(servers.length === 0
 			? []
 			: [
-					`### Server throughput, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)} for 5 s`,
+					`### Server throughput, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}, ${String(CPU_ROUNDS)} rounds of ${String(ROUND_MS / 1000)} s`,
 					"",
 					"Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render.",
 					"",
@@ -506,7 +545,7 @@ process.stdout.write(
 						]),
 					),
 					"",
-					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of the best other variant; the budget is ${String(serverCpuVsBest)}×${cpuMiss ? " ❌" : ""}.`,
+					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpuReference}, the median of ${String(cpuRatios.length)} rounds (${cpuRatios.map((ratio) => ratio.toFixed(2)).join(", ")}); the budget is ${String(serverCpuVsBest)}×${cpuMiss ? " ❌" : ""}.`,
 					"",
 				]),
 	].join("\n"),
@@ -514,7 +553,7 @@ process.stdout.write(
 if (values.json != null) {
 	writeFileSync(
 		values.json,
-		JSON.stringify({ profile, rounds, rows, servers, samples, noShellSamples }, null, 2),
+		JSON.stringify({ profile, rounds, rows, servers, cpuRatios, samples, noShellSamples }, null, 2),
 	);
 }
 if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
