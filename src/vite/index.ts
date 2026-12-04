@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
-import { isRunnableDevEnvironment, loadEnv } from "vite";
+import { isRunnableDevEnvironment, loadEnv, normalizePath } from "vite";
 import type { Plugin } from "vite";
 
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
@@ -178,6 +178,7 @@ export function ebi({
 }): Plugin[] {
 	assertAllowedOrigins(allowedActionOrigins);
 	let routesFile = "";
+	let routesIds = new Set<string>();
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
@@ -249,6 +250,8 @@ export function ebi({
 			configResolved(config) {
 				appRoot = config.root;
 				routesFile = path.resolve(config.root, routes);
+				// Why both: Vite names a module by its real path, and a routes path can be a symlink.
+				routesIds = new Set([routesFile, realPath(routesFile)].map((file) => normalizePath(file)));
 				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
 				// from `process.env`. Without the `.env` files, a static page drops what they configure.
 				// A value that the environment already sets wins.
@@ -329,7 +332,19 @@ export function ebi({
 						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
 						`export const allowedActionOrigins = ${JSON.stringify(allowedActionOrigins)};`,
 					];
-					if (this.environment.name !== "client" || this.environment.mode !== "dev") {
+					if (this.environment.name !== "client") {
+						// Why only on the server: the ssr build drops what the client build drops, so a module
+						// that reaches the browser fails here first, with no bytes for the browser.
+						const side = this.environment.name === "rsc" ? "client" : "server";
+						const check = JSON.stringify(packageFile("core/manifest"));
+						return [
+							...lines,
+							`import { assertDropped } from ${check};`,
+							`assertDropped(app.default, ${JSON.stringify(side)});`,
+							"export default app.default;",
+						].join("\n");
+					}
+					if (this.environment.mode !== "dev") {
 						return [...lines, "export default app.default;"].join("\n");
 					}
 					// Why: an edit to the routes file swaps the table in place and tells the router, so the
@@ -360,19 +375,18 @@ export function ebi({
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
-			transform: {
-				// Why first: the error names a line of the routes file as the author wrote it, before a
-				// TypeScript transform moves it.
-				order: "pre",
-				handler(code, id) {
-					if (id !== routesFile) {
-						return null;
-					}
-					return dropRouteImports(code, {
-						drop: this.environment.name === "rsc" ? "client" : "server",
-						filename: id,
-					});
-				},
+			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
+			// TypeScript transform runs first, so `as` and `satisfies` are gone.
+			transform(code, id) {
+				if (!routesIds.has(id.replace(/\?.*$/su, ""))) {
+					return null;
+				}
+				const out = dropRouteImports(code, {
+					drop: this.environment.name === "rsc" ? "client" : "server",
+					filename: id,
+				});
+				// Why no map: each replacement keeps the length and line breaks of what it replaces.
+				return out === code ? null : { code: out, map: null };
 			},
 			renderChunk(code, chunk) {
 				if (!code.includes(PPR)) {

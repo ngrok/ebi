@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EbiError } from "./errors.js";
-import { routeManifest, validateRoutes } from "./manifest.js";
+import { assertDropped, routeManifest, validateRoutes } from "./manifest.js";
 import {
 	compileRoutes,
 	layout,
@@ -230,6 +230,25 @@ describe("segmentFile", () => {
 
 		expect(one.slice(directory.length).length).toBeLessThanOrEqual(255);
 		expect(one).not.toBe(two);
+	});
+});
+
+describe("assertDropped", () => {
+	const load = async () => ({ default: () => null });
+	const table: RouteDef[] = [
+		{ id: "root", server: true, children: [{ id: "page", path: "/", client: load }] },
+	];
+
+	it("throws for a module the build must drop, at any depth", () => {
+		expect(() => {
+			assertDropped(table, "client");
+		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`page`/u);
+	});
+
+	it("passes a table whose dropped side is `true`", () => {
+		expect(() => {
+			assertDropped(table, "server");
+		}).not.toThrow();
 	});
 });
 

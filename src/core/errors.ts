@@ -25,8 +25,8 @@ export const errors = {
 	},
 	EBI_ROUTE_IMPORT_FORM: {
 		cause:
-			"A route's `server` or `client` is not `() => import(\"./file\")`, so the build cannot keep that module out of the other side's bundle.",
-		fix: 'Write the import inline, as `server: () => import("./home.tsx")`, with no block body, variable, or wrapper function.',
+			"A route's `server` or `client` is not `() => import(\"./file\")` in the routes file, so the build cannot keep that module out of the other side's bundle.",
+		fix: 'Write each `server` and `client` in the routes file as `() => import("./file.tsx")`, in the options object of `route()`, `layout()`, or `resource()`. Do not pass them in a variable, a spread, a wrapper function, or a block body.',
 	},
 	EBI_RESOURCE_CLIENT: {
 		cause: "A resource route has a `client` module.",
