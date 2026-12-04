@@ -52,10 +52,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3:
-		// `useRevalidator` and the revalidation after an action add 1 KB (12,029 → 13,027 bytes of router), so a page's
-		// layouts show the data that its action changed, as in React Router. Most of it orders reads and
-		// commits, so an older answer never replaces newer data, and commits a POST to another page at
-		// its URL.
+		// `useRevalidator` and the revalidation after an action add 0.9 KB (12,029 → 12,936 bytes of router), so a page's
+		// layouts show the data that its action changed, as in React Router. A revalidation is a quiet
+		// navigation, so the router's one navigation order decides which answer shows, and a POST to
+		// another page commits at its URL.
 		jsGzipKB: 96.3,
 		coldMs: 60,
 		coldRequests: 2,
@@ -97,10 +97,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3:
-		// `useRevalidator` and the revalidation after an action add 1 KB (12,029 → 13,027 bytes of router), so a page's
-		// layouts show the data that its action changed, as in React Router. Most of it orders reads and
-		// commits, so an older answer never replaces newer data, and commits a POST to another page at
-		// its URL.
+		// `useRevalidator` and the revalidation after an action add 0.9 KB (12,029 → 12,936 bytes of router), so a page's
+		// layouts show the data that its action changed, as in React Router. A revalidation is a quiet
+		// navigation, so the router's one navigation order decides which answer shows, and a POST to
+		// another page commits at its URL.
 		jsGzipKB: 96.3,
 		coldMs: 250,
 		coldRequests: 2,

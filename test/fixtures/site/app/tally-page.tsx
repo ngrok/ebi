@@ -6,7 +6,7 @@ import { TallyTools } from "./tally-tools.tsx";
 import { tally } from "./tally-store.ts";
 
 /**
- * Adds one. Each field asks for another answer: `fail` a 422 that changes nothing, `next` a redirect,
+ * Adds one. Each field asks for another answer: `fail` a 422 that changes nothing, `next` a redirect, `done` a redirect to a fragment,
  * `raw` a bare 204, `headers` a 201 with a header and a cookie, and `theme` a cookie for the layout.
  */
 export function action({ formData }: { formData: FormData }): unknown {
@@ -14,6 +14,9 @@ export function action({ formData }: { formData: FormData }): unknown {
 		return data({ error: "Invalid" }, { status: 422 });
 	}
 	tally.count += 1;
+	if (formData.has("done")) {
+		return redirect("/tally#done", 303);
+	}
 	if (formData.has("next")) {
 		return redirect("/tally?next", 303);
 	}

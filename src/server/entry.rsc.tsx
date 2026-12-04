@@ -800,14 +800,16 @@ function setCookieOf(
 				: [attribute.slice(0, split).trim().toLowerCase(), attribute.slice(split + 1).trim()];
 		}),
 	);
-	const maxAge = options.get("max-age");
+	// Why the check: a browser ignores a `Max-Age` that is not a number, and reads `Expires` instead.
+	const raw = options.get("max-age");
+	const maxAge = raw != null && /^-?\d+$/u.test(raw) ? Number(raw) : undefined;
 	const expires = options.get("expires");
 	return {
 		name: pair.slice(0, at).trim(),
 		value: pair.slice(at + 1).trim(),
 		path: options.get("path") || undefined,
 		gone:
-			(maxAge != null && Number(maxAge) <= 0) ||
+			(maxAge != null && maxAge <= 0) ||
 			(maxAge == null && expires != null && Date.parse(expires) <= Date.now()),
 	};
 }
@@ -820,27 +822,28 @@ function afterAction(request: Request, url: URL, set: Headers): Request {
 	const headers = new Headers(request.headers);
 	headers.delete("content-type");
 	headers.delete("content-length");
-	const jar = new Map<string, string>();
-	for (const pair of (request.headers.get("cookie") ?? "").split(";")) {
-		const at = pair.indexOf("=");
-		if (at > 0) {
-			jar.set(pair.slice(0, at).trim(), pair.slice(at + 1).trim());
-		}
-	}
+	// Why a list in the request's order: two cookies can share a name with different paths, and the
+	// browser sends the more specific one first.
+	let jar = (request.headers.get("cookie") ?? "")
+		.split(";")
+		.map((pair) => pair.trim())
+		.filter((pair) => pair.indexOf("=") > 0);
 	for (const line of set.getSetCookie()) {
 		const cookie = setCookieOf(line);
-		// A cookie for another path does not reach this page.
-		if (cookie != null && (cookie.path == null || url.pathname.startsWith(cookie.path))) {
-			if (cookie.gone) {
-				jar.delete(cookie.name);
-			} else {
-				jar.set(cookie.name, cookie.value);
+		const path = cookie?.path ?? "/";
+		// A cookie for another path does not reach this page. Why the slash: `/tal` does not match `/tally`.
+		const reaches =
+			url.pathname === path || url.pathname.startsWith(path.endsWith("/") ? path : `${path}/`);
+		if (cookie != null && reaches) {
+			jar = jar.filter((pair) => pair.slice(0, pair.indexOf("=")) !== cookie.name);
+			if (!cookie.gone) {
+				jar.push(`${cookie.name}=${cookie.value}`);
 			}
 		}
 	}
 	headers.delete("cookie");
-	if (jar.size > 0) {
-		headers.set("cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
+	if (jar.length > 0) {
+		headers.set("cookie", jar.join("; "));
 	}
 	return new Request(url, { headers });
 }
@@ -849,7 +852,7 @@ function afterAction(request: Request, url: URL, set: Headers): Request {
  * The answer to a client submit with no redirect. Why each server segment after a success: the
  * action can change what a layout shows, such as a name in the header or a session that its loader
  * checks. Why only the leaf after an error or a 4xx or 5xx: the action changed nothing, as React
- * Router's default assumes. A POST from another page asks for each segment, since it shows none.
+ * Router's default assumes.
  */
 async function actionAnswer({
 	request,
@@ -875,6 +878,7 @@ async function actionAnswer({
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		return flightResponse({ segments: [], actionData, ...(changed && { revalidate: true }) });
 	}
+	// A POST from another page asks for each segment, since it shows none of them.
 	const all = changed || request.headers.get("x-ebi-page") === "all";
 	const read = changed ? afterAction(request, url, actionInit.headers) : request;
 	const render = async (): Promise<Segment[]> =>
@@ -890,11 +894,12 @@ async function actionAnswer({
 				return renderSegment({ match, url, request: read, actionData, actionError });
 			},
 		);
+	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
+	// it streams, and must see the same request as the loaders.
+	const answer = async (): Promise<Response> =>
+		flightResponse({ segments: await render(), ...(actionError == null && { actionData }) });
 	const store = scope.getStore();
-	const segments = await (store == null
-		? render()
-		: scope.run({ ...store, request: read }, render));
-	return flightResponse({ segments, ...(actionError == null && { actionData }) });
+	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
 
 /** A page's document, or its action's answer. */

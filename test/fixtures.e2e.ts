@@ -1872,6 +1872,117 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("an older form answer does not drop a newer form's 422", async () => {
+		const { page } = await openPage("site", "/tally");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/tally",
+			async (route) => {
+				if (route.request().method() !== "POST" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-add");
+		await sent.promise;
+		await page.click("#tally-fail");
+		await page.waitForSelector("#tally-action:text('Invalid')");
+
+		held.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#tally-action")).resolves.toContain("Invalid");
+
+		await page.close();
+	});
+
+	it("a form submit wins over a navigation on its way", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdPayload(page, "/contact");
+		await coldClick(page, "/contact");
+		await hold.sent;
+
+		await page.click("#tally-add");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		hold.release();
+		await settle(page);
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/tally");
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("revalidate() after a move to a fragment loads the page", async () => {
+		const { page } = await openPage("site", "/tally");
+		await page.click("#tally-fragment");
+		await page.waitForFunction(() => location.hash === "#review");
+		const { count } = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return body as { count: number };
+		});
+
+		await page.click("#tally-revalidate");
+		await page.waitForSelector(`#tally-page:text("Page ${count}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+
+		await page.close();
+	});
+
+	it("revalidate() on the old page while the next page's render suspends makes no request", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.evaluate((now) => {
+			const gate = Promise.withResolvers<undefined>();
+			Reflect.set(globalThis, "tallyGate", {
+				count: now,
+				promise: gate.promise,
+				open: gate.resolve,
+			});
+		}, count);
+		await coldClick(page, "/tally?other");
+		await page.waitForResponse((response) => new URL(response.url()).pathname === "/tally/_ebi");
+		await settle(page);
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-revalidate");
+			await settle(page);
+		});
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "tallyGate") as { open: () => void }).open();
+		});
+		await page.waitForFunction(() => location.search === "?other");
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a fetcher's redirect to a fragment of the page loads the page again", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-fetch-done");
+		await page.waitForFunction(() => location.hash === "#done");
+
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
 	it("a PPR fill that answers after a revalidation does not replace the newer data", async () => {
 		const { page } = await openPage("site", "/about");
 		const held = Promise.withResolvers<undefined>();
