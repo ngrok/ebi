@@ -8708,6 +8708,24 @@ describe("mantle", () => {
 		await page.context().close();
 	});
 
+	it("a server page renders a mantle Label that works before React runs", async () => {
+		const { page, logged } = await openDark("/account");
+
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+
+		// Why no JavaScript: the server HTML alone must hold the label and tie it to its input.
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const noScript = await context.newPage();
+		await noScript.goto(`${base("mantle")}/account`);
+		await noScript.click("label[for=email]");
+
+		await expect(noScript.evaluate(() => document.activeElement?.id)).resolves.toBe("email");
+
+		await context.close();
+	});
+
 	it("a prerendered page paints the cookie's theme before first paint", async () => {
 		const response = await fetch(`${base("mantle")}/`);
 

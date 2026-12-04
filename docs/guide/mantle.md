@@ -101,36 +101,6 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 
 To pin a layout to one theme, such as a dark brand page, pass `forceTheme="dark"` to `getInitialHtmlThemeProps`, `PreventWrongThemeFlashScript`, and `ThemeProvider`. That layout reads no cookie, so its pages can stay static HTML.
 
-### Before mantle releases `getInitialHtmlThemeProps`
-
-`@ngrok/mantle` 0.100.4 has only the hook `useInitialHtmlThemeProps`, and a server component cannot call a hook. Until the next release, render `<html>` in a small client component, and use it in the root layout in place of `<html>`:
-
-```tsx
-// app/document.tsx
-"use client";
-
-import { useInitialHtmlThemeProps } from "@ngrok/mantle/theme";
-import type { ReactNode } from "react";
-
-export function Document({
-	ssrCookie,
-	children,
-}: {
-	ssrCookie: string | undefined;
-	children: ReactNode;
-}) {
-	return (
-		<html
-			lang="en"
-			{...useInitialHtmlThemeProps({ className: "h-full", ssrCookie })}
-			suppressHydrationWarning
-		>
-			{children}
-		</html>
-	);
-}
-```
-
 ## Use icons
 
 In a server component, import Phosphor icons from the `dist/ssr` entry. The package root uses a React context, which a server component cannot read.
