@@ -11,6 +11,8 @@ export type LinkProps<Path extends RoutePath> = Omit<ComponentProps<"a">, "href"
 		to: Path;
 		/** Load the target as a document, with no client navigation. */
 		reloadDocument?: boolean;
+		/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
+		preventScrollReset?: boolean;
 	};
 
 /**
@@ -25,8 +27,16 @@ export function Link<const Path extends RoutePath>({
 	search,
 	hash,
 	reloadDocument = false,
+	preventScrollReset = false,
 	...rest
 }: LinkProps<Path>): ReactNode {
 	const url = buildHref(to, { params, search, hash });
-	return <a href={url} data-reload={reloadDocument ? "" : undefined} {...rest} />;
+	return (
+		<a
+			href={url}
+			data-reload={reloadDocument ? "" : undefined}
+			data-keep-scroll={preventScrollReset ? "" : undefined}
+			{...rest}
+		/>
+	);
 }

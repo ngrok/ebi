@@ -4,7 +4,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 
-import { useLocation } from "../../../../dist/client/index.js";
+import { useLocation, useNavigate } from "../../../../dist/client/index.js";
 
 export function NavSheet(): ReactNode {
 	const location = useLocation();
@@ -14,5 +14,20 @@ export function NavSheet(): ReactNode {
 		setPrevious(location);
 		setNavigations(navigations + 1);
 	}
-	return <span id="navigations">{navigations}</span>;
+	const navigate = useNavigate();
+	return (
+		<>
+			<span id="navigations">{navigations}</span>{" "}
+			{/* The `preventScrollReset` check of `navigate()`, as a filter or a tab does it. */}
+			<button
+				type="button"
+				id="keep-scroll-navigate"
+				onClick={() => {
+					navigate("/pricing", { preventScrollReset: true });
+				}}
+			>
+				Pricing, same offset
+			</button>
+		</>
+	);
 }

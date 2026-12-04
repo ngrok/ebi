@@ -16,6 +16,7 @@ export default [
 		route("sign-in", "/sign-in", { server: () => import("./app/sign-in.tsx") }),
 		route("leave", "/leave", { server: () => import("./app/leave.tsx") }),
 		route("tag", "/tags/:tag", { server: () => import("./app/tag.tsx") }),
+		route("moved", "/moved", { server: () => import("./app/moved.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 	]),
 ];
