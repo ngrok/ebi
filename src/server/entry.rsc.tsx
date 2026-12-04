@@ -474,34 +474,54 @@ function withResponseInit(
 	return new Response(response.body, { status, statusText: response.statusText, headers });
 }
 
-/** Whether a `Set-Cookie` value has no `Path` attribute. */
-function pathless(cookie: string): boolean {
-	return !cookie
-		.split(";")
-		.slice(1)
-		.some((part) => part.split("=", 1)[0]?.trim().toLowerCase() === "path");
+/**
+ * Whether the browser gives a `Set-Cookie` value the default path of the URL that it asked: its
+ * last `Path` is missing, empty, or does not start with `/`. A `__Host-` cookie stays as it is, so
+ * the browser refuses it on the payload as it does on the document.
+ */
+function takesDefaultPath(cookie: string): boolean {
+	if (/^\s*__host-/iu.test(cookie)) {
+		return false;
+	}
+	let path: string | undefined;
+	for (const part of cookie.split(";").slice(1)) {
+		const at = part.indexOf("=");
+		if ((at === -1 ? part : part.slice(0, at)).trim().toLowerCase() === "path") {
+			path = at === -1 ? "" : part.slice(at + 1).trim();
+		}
+	}
+	return path?.startsWith("/") !== true;
 }
 
 /**
- * Gives each cookie of a payload answer with no `Path` the path that the page's document would give
- * it. Why: the browser takes a cookie's default path from the URL that it asked, and the payload URL
- * is one segment below the page. So `/settings/theme/_ebi` would scope it to `/settings/theme`, and
- * the document `/settings/theme` scopes it to `/settings`.
+ * The default cookie path (RFC 6265 §5.1.4) of a page's document: its path up to the last `/`, or
+ * `/`. `null` when a `Path` attribute cannot hold it: a `;` ends the attribute, and Chromium ignores
+ * a `Path` over 1024 bytes. The path of a parsed URL has no space or control character.
+ */
+function documentCookiePath(pathname: string): string | null {
+	const at = pathname.lastIndexOf("/");
+	const path = at <= 0 ? "/" : pathname.slice(0, at);
+	return path.includes(";") || path.length > 1024 ? null : path;
+}
+
+/**
+ * Gives each cookie of a payload answer that takes the default path the path that the page's
+ * document would give it. Why: the browser takes a cookie's default path from the URL that it asked,
+ * and the payload URL is one segment below the page. So `/settings/theme/_ebi` would scope it to
+ * `/settings/theme`, and the document `/settings/theme` scopes it to `/settings`. Why last: the
+ * browser uses a cookie's last `Path`.
  */
 function withPagePath(response: Response, url: URL): Response {
 	const cookies = response.headers.getSetCookie();
-	if (!cookies.some((cookie) => pathless(cookie))) {
+	const path = documentCookiePath(url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1));
+	if (path == null || !cookies.some((cookie) => takesDefaultPath(cookie))) {
 		return response;
 	}
-	// The default path of RFC 6265 §5.1.4 for the page: its path up to the last `/`, or `/`.
-	const page = url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1);
-	const at = page.lastIndexOf("/");
-	const path = at <= 0 ? "/" : page.slice(0, at);
 	// Why a copy: the headers of `Response.redirect()` are immutable.
 	const headers = new Headers(response.headers);
 	headers.delete("set-cookie");
 	for (const cookie of cookies) {
-		headers.append("set-cookie", pathless(cookie) ? `${cookie}; Path=${path}` : cookie);
+		headers.append("set-cookie", takesDefaultPath(cookie) ? `${cookie}; Path=${path}` : cookie);
 	}
 	return new Response(response.body, {
 		status: response.status,
@@ -562,6 +582,15 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	// A resource renders no segment. The client loads it as a document; a redirect to itself says so.
 	if (matches.at(-1)?.route.kind === "resource") {
 		return flightResponse({ segments: [], redirect: target.pathname + target.search });
+	}
+	// Why a document load before the loaders: a cookie they set with no `Path` must get the page's
+	// path, and no `Path` attribute can hold this one.
+	if (documentCookiePath(target.pathname) == null) {
+		return flightResponse({
+			segments: [],
+			redirect: target.pathname + target.search,
+			reload: true,
+		});
 	}
 	// Why one param for each key: a key holds its path, and a path can hold a comma.
 	const keys = new Set(url.searchParams.getAll(PAYLOAD_KEY));

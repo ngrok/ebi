@@ -193,7 +193,7 @@ A `Response` that an action returns and a redirect from a loader get `private, n
 
 The router keeps navigation payloads in memory, so the browser's HTTP cache needs none of them. `no-store` does not clear that memory: after a logout, go to the next page with a full document load, such as a redirect from a form with no JavaScript or `location.assign()`. The browser can also restore an earlier page from its back/forward cache with no request. On a page that shows private data, reload when a `pageshow` event has `persisted: true`.
 
-A navigation payload's URL is one segment below its page, so a cookie path can reach one and not the other. A cookie with `Path=/blog/` reaches `/blog/_ebi` and not `/blog`, so give a cookie that a loader reads a `Path` with no trailing slash, such as `Path=/blog`. A cookie with no `Path` that a payload answer sets gets the path that the page's document would give it, such as `/settings` for `/settings/theme`.
+A navigation payload's URL is one segment below its page, so a cookie path can reach one and not the other. A cookie with `Path=/blog/` reaches `/blog/_ebi` and not `/blog`, so give a cookie that a loader reads a `Path` with no trailing slash, such as `Path=/blog`. A cookie with no `Path` that ebi's payload answer sets gets the path that the page's document would give it, such as `/settings` for `/settings/theme`. A page whose path above the last `/` has a `;` or is over 1024 bytes loads as a document, because no `Path` can hold it. An answer that host middleware makes, such as a 401 from app-server, does not pass through ebi, so give its cookies an explicit `Path`.
 
 ## Actions and cross-site requests
 
