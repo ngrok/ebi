@@ -1046,6 +1046,27 @@ function searchOrNull(route: RouteDef, query: string): unknown {
 	}
 }
 
+/**
+ * Loads each route's `prefetch` chunk once the browser is idle after hydration. Why: a click with no
+ * hover runs `prefetch` at once, so the page's data request does not wait for its chunk. Why not
+ * before hydration: the server sent the page's data, and the chunks can hold a large API client.
+ * The build gives each moved `prefetch` a `load` function.
+ */
+function loadPrefetchChunks(): void {
+	for (const route of walkRoutes(routes)) {
+		const prefetch: unknown = Reflect.get(route, "prefetch");
+		const load: unknown =
+			typeof prefetch === "function" ? Reflect.get(prefetch, "load") : undefined;
+		if (isLoader(load)) {
+			load().catch(ignore);
+		}
+	}
+}
+
+function isLoader(value: unknown): value is () => Promise<unknown> {
+	return typeof value === "function";
+}
+
 function prefetchQueries(path: string, client: QueryClient): void {
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
 	for (const match of findMatches(path) ?? []) {
@@ -1996,6 +2017,20 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			settleScroll();
 		};
 	}, [navigate, prefetch, request]);
+
+	useEffect(() => {
+		// Why the fallback: Safari has no `requestIdleCallback`.
+		if (typeof requestIdleCallback === "function") {
+			const id = requestIdleCallback(loadPrefetchChunks);
+			return () => {
+				cancelIdleCallback(id);
+			};
+		}
+		const timer = setTimeout(loadPrefetchChunks, 200);
+		return () => {
+			clearTimeout(timer);
+		};
+	}, []);
 
 	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
 	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
