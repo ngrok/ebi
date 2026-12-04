@@ -6,7 +6,7 @@ import { useFetcher } from "../../../../dist/compat/react-router.js";
 
 /** A fetcher that adds one, and a retry button, as login's email check polls. */
 export function TallyTools(): ReactNode {
-	const fetcher = useFetcher<{ added?: number }>();
+	const fetcher = useFetcher<{ added?: number; error?: string }>();
 	const revalidator = useRevalidator();
 	return (
 		<>
@@ -28,6 +28,16 @@ export function TallyTools(): ReactNode {
 			>
 				Add with a bare answer
 			</button>
+			<button
+				type="button"
+				id="tally-fetch-fail"
+				onClick={() => {
+					fetcher.submit({ fail: "1" }, { action: "/tally" });
+				}}
+			>
+				Fail with a fetcher
+			</button>
+			<p id="tally-fetcher-error">{fetcher.data?.error}</p>
 			<p id="tally-fetcher">
 				{fetcher.state} {fetcher.data?.added}
 			</p>

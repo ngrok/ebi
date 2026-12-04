@@ -1872,6 +1872,126 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a PPR fill that answers after a revalidation does not replace the newer data", async () => {
+		const { page } = await openPage("site", "/about");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let calls = 0;
+		await page.route(
+			(url) => url.pathname === "/tally-shell/_ebi",
+			async (route) => {
+				calls += 1;
+				const first = calls === 1;
+				const response = await route.fetch({
+					headers: { ...route.request().headers(), "x-region": first ? "old" : "fresh" },
+				});
+				if (first) {
+					sent.resolve(undefined);
+					await held.promise;
+				}
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/tally-shell";
+			link.textContent = "Shell";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/tally-shell");
+		await sent.promise;
+		await page.waitForSelector("#shell-region:text('Loading region')");
+
+		await page.click("#tally-revalidate");
+		await page.waitForSelector("#shell-region:text('Region fresh')");
+		held.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#shell-region")).resolves.toBe("Region fresh");
+
+		await page.close();
+	});
+
+	it("a fetcher stays loading until the page with the new data commits", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.evaluate((next) => {
+			const gate = Promise.withResolvers<undefined>();
+			Reflect.set(globalThis, "tallyGate", {
+				count: next,
+				promise: gate.promise,
+				open: gate.resolve,
+			});
+		}, count + 1);
+		const reloaded = page.waitForResponse((response) =>
+			PAYLOAD.test(new URL(response.url()).pathname + new URL(response.url()).search),
+		);
+
+		await page.click("#tally-fetch");
+		await reloaded;
+		await settle(page);
+
+		await expect(page.textContent("#tally-fetcher")).resolves.toBe(`loading ${count + 1}`);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count}`);
+
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "tallyGate") as { open: () => void }).open();
+		});
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a fetcher's successful action that a newer submit replaced still reloads the page", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/tally",
+			async (route) => {
+				if (route.request().method() !== "POST" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-fetch");
+		await sent.promise;
+		await page.click("#tally-fetch-fail");
+		await page.waitForSelector("#tally-fetcher-error:text('Invalid')");
+
+		held.resolve(undefined);
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+		await expect(page.textContent("#tally-fetcher-error")).resolves.toBe("Invalid");
+
+		await page.close();
+	});
+
+	it("a revalidation of a client page whose layout id is its key keeps the page", async () => {
+		const { page } = await openPage("site", "/collision");
+		await page.fill("#collision-draft", "kept");
+
+		await page.click("#collision-revalidate");
+		await page.waitForSelector("#collision-state:text('idle')");
+		await settle(page);
+
+		await expect(page.locator(".collision-layout").count()).resolves.toBe(1);
+		await expect(page.inputValue("#collision-draft")).resolves.toBe("kept");
+
+		await page.close();
+	});
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {

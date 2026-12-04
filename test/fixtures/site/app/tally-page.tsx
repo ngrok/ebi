@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { data, redirect } from "../../../../dist/server/index.js";
+import { TallyGate } from "./tally-gate.tsx";
 import { TallyTools } from "./tally-tools.tsx";
 import { tally } from "./tally-store.ts";
 
@@ -57,6 +58,7 @@ export default function TallyPage({
 	return (
 		<>
 			<p id="tally-page">Page {loaderData.count}</p>
+			<TallyGate count={loaderData.count} />
 			<Post id="tally-add" />
 			<Post id="tally-fail" name="fail" />
 			<Post id="tally-next" name="next" />
