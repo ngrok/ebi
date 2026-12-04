@@ -159,11 +159,14 @@ async function renderSegment({
 	url,
 	request,
 	actionData,
+	actionError,
 }: {
 	match: Match;
 	url: URL;
 	request: Request;
 	actionData?: unknown;
+	/** What the action threw, other than a redirect. The segment renders it as its error. */
+	actionError?: { thrown: unknown } | undefined;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -203,6 +206,9 @@ async function renderSegment({
 			error: error.kind === "error" ? { ...error, digest: logServerError(thrown) } : error,
 		};
 	};
+	if (actionError != null) {
+		return failed(actionError.thrown);
+	}
 	let loaderData: unknown;
 	try {
 		loaderData = await module.loader?.({
@@ -291,6 +297,7 @@ async function documentPayload({
 	matches,
 	leaf,
 	actionData,
+	actionError,
 	prerendering = false,
 }: {
 	url: URL;
@@ -298,6 +305,7 @@ async function documentPayload({
 	matches: readonly Match[];
 	leaf: Match;
 	actionData?: unknown;
+	actionError?: { thrown: unknown } | undefined;
 	prerendering?: boolean;
 }): Promise<Payload> {
 	return {
@@ -307,7 +315,7 @@ async function documentPayload({
 					match,
 					url,
 					request,
-					actionData: match === leaf ? actionData : undefined,
+					...(match === leaf && { actionData, actionError }),
 				}),
 			),
 		),
@@ -466,7 +474,10 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 /** A content type that `Request.formData()` parses. */
 const FORM_BODY = /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-data)\s*(?:;|$)/iu;
 
-/** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
+/**
+ * Runs the leaf route's action. Returns its data, the `Response` it returned, or the redirect it
+ * threw. Each other thrown value goes to the caller, which renders it as the leaf's error.
+ */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
 	const module =
 		typeof leaf.route.server === "function" ? await serverModule(leaf.route.server) : undefined;
@@ -486,11 +497,10 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 		}
 		return result;
 	} catch (error) {
-		if (!(error instanceof Response)) {
-			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows the error as action data.
-			console.error("[ebi] action failed", error);
+		if (isRedirect(error)) {
+			return error;
 		}
-		return error;
+		throw error;
 	}
 }
 
@@ -593,6 +603,7 @@ async function pageResponse({
 	leaf: Match;
 }): Promise<Response> {
 	let actionData: unknown;
+	let actionError: { thrown: unknown } | undefined;
 	if (request.method === "POST") {
 		// Why before the action: a form on another site can POST here with the visitor's cookies (CSRF).
 		const refused = foreignOrigin(request, url);
@@ -608,13 +619,23 @@ async function pageResponse({
 					headers: { "cache-control": "no-store" },
 				});
 			}
-			throw error;
+			// As with a loader: the nearest `ErrorBoundary` renders it with its status, such as a 500.
+			actionError = { thrown: error };
 		}
 		// A submit from the client router: answer with the leaf segment, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
 			const redirect = redirectPayload(actionData);
 			if (redirect != null) {
 				return redirect;
+			}
+			if (actionError != null) {
+				return flightResponse({
+					segments: [await renderSegment({ match: leaf, url, request, actionError })],
+				});
+			}
+			// A `Response` is not Flight data; the client handles its status as it does middleware's.
+			if (actionData instanceof Response) {
+				return privateResponse(actionData);
 			}
 			const segment = await renderSegment({ match: leaf, url, request, actionData });
 			return flightResponse({ segments: [segment], actionData });
@@ -630,7 +651,7 @@ async function pageResponse({
 			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
-		const payload = await documentPayload({ url, request, matches, leaf, actionData });
+		const payload = await documentPayload({ url, request, matches, leaf, actionData, actionError });
 		const failed = payload.segments.find((segment) => segment.error != null)?.error;
 		if (failed != null) {
 			return await renderDocument(payload);

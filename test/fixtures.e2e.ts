@@ -1365,6 +1365,35 @@ describe("errors", () => {
 		expect(html).not.toContain("the docs database is down");
 	});
 
+	it("an action that throws sends a 500 with the boundary and hides its message", async () => {
+		const response = await fetch(`${base("errors")}/docs/act`, {
+			method: "POST",
+			headers: { origin: base("errors") },
+			body: new URLSearchParams({ kind: "error" }),
+			redirect: "manual",
+		});
+		const html = await response.text();
+
+		expect(response.status).toBe(500);
+		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
+		expect(html).not.toContain("the mail server is down");
+	});
+
+	it("an action that throws shows the boundary on a client submit", async () => {
+		for (const [form, text] of [
+			["#error", "error Unexpected Server Error"],
+			["#forbidden", "403 Forbidden"],
+		] as const) {
+			const { page } = await openPage("errors", "/docs/act");
+			await page.click(`${form} button`);
+			await page.waitForSelector(`#docs-error:text('${text}')`);
+
+			await expect(page.content()).resolves.not.toContain("the mail server is down");
+
+			await page.close();
+		}
+	});
+
 	it("a route's own boundary renders inside its layout", async () => {
 		const { status, html } = await load("/docs/own");
 
