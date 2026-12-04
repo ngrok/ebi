@@ -147,6 +147,27 @@ describe("injectFlight", () => {
 		expect(out.endsWith("</script></body></html>")).toBe(true);
 	});
 
+	it("gives the host no chunk that another document uses", async () => {
+		const chunks = async (): Promise<Uint8Array[]> => {
+			const read: Uint8Array[] = [];
+			for await (const chunk of streamOf(html).pipeThrough(injectFlight(streamOf(flight)))) {
+				read.push(chunk);
+			}
+			return read;
+		};
+		const first = await chunks();
+		const expected = first.map((chunk) => Buffer.from(chunk).toString());
+		// As a host that transfers each chunk to another thread: the chunk's memory is then detached.
+		for (const chunk of first) {
+			structuredClone(chunk, { transfer: [chunk.buffer] });
+		}
+
+		const again = (await chunks()).map((chunk) => Buffer.from(chunk).toString());
+
+		expect(again.at(-1)).toBe("</body></html>");
+		expect(again).toStrictEqual(expected);
+	});
+
 	it("writes the Flight data of an HTML stream with no chunk", async () => {
 		const out = await text(streamOf([]).pipeThrough(injectFlight(streamOf(["1:{}\n"]))));
 

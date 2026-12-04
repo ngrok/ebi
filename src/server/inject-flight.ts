@@ -173,7 +173,8 @@ export function injectFlight(
 			flushBatch(controller);
 			flightDone ??= writeFlight(flight, controller, nonce);
 			await flightDone;
-			controller.enqueue(TRAILER);
+			// Why a copy: a host can transfer a chunk, and that detaches its memory for each later document.
+			controller.enqueue(new Uint8Array(TRAILER));
 		},
 	});
 }
