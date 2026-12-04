@@ -29,7 +29,7 @@ export default function Contact({ actionData }) {
 ```
 
 - The form is a plain `<form method="post">`. It posts to the current URL, so the page's own `action` handles it.
-- The action gets `params`, `request`, `url`, and `formData`.
+- The action gets `params`, `request`, `url`, and `formData`. `formData` is the parsed body of a form post (`application/x-www-form-urlencoded` or `multipart/form-data`). For another body, such as JSON, it is empty, and the action reads the body from `request`.
 - Return data to render the page again with `actionData`. Use this for validation errors.
 - Return or throw `redirect(to, 303)` to go to another page after a success.
 - The query string of the page stays on the POST, so tracking params such as `utm_source` reach the action.
