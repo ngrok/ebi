@@ -1613,8 +1613,55 @@ describe("site", () => {
 		});
 
 		expect(hovered).toStrictEqual([]);
-		expect(clicked.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+		// Why the whole list: a failed payload falls back to a document load, which shows the same page.
+		expect(clicked).toHaveLength(1);
+		expect(clicked[0]).toMatch(PAYLOAD);
 		await expect(page.textContent("#quiet")).resolves.toBe("Quiet quiet");
+
+		await page.close();
+	});
+
+	it("a hover on an intent: false link replaces the prefetch of another page", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/quiet";
+			link.textContent = "Quiet";
+			document.body.prepend(link);
+		});
+		await hover(page, "/contact");
+		await hover(page, "/quiet");
+		await page.context().addCookies([{ name: "subscribed", value: "1", url: base("site") }]);
+
+		const clicked = await requestsDuring(requests, async () => {
+			await coldClick(page, "/contact");
+			await page.waitForSelector("#subscribed");
+		});
+
+		expect(clicked.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+		await expect(page.textContent("#subscribed")).resolves.toBe("subscribed");
+
+		await page.close();
+	});
+
+	it("a link that loses its href during the intent dwell prefetches nothing and throws nothing", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+
+		const during = await requestsDuring(requests, async () => {
+			await page.evaluate(async () => {
+				const link = document.querySelector<HTMLAnchorElement>('a[href="/contact"]');
+				link?.focus();
+				link?.removeAttribute("href");
+				await new Promise((resolve) => {
+					setTimeout(resolve, 100);
+				});
+			});
+		});
+
+		expect(during).toStrictEqual([]);
+		expect(errors).toStrictEqual([]);
 
 		await page.close();
 	});

@@ -116,6 +116,8 @@ export type RouteOptions<Path extends string, Schema> = CommonOptions &
 
 /** The options of `layout()`. A layout has no params and no search schema of its own. */
 export type LayoutOptions = CommonOptions & {
+	/** Pages only. Why `never`: a spread object must not set it on a layout either. */
+	intent?: never;
 	prefetch?: (args: PrefetchArgs<Record<string, never>, SearchRecord>) => void;
 };
 
@@ -183,7 +185,12 @@ export type ResourceRoute<Id extends string, Path extends string> = RouteDef & {
 export function resource<const Id extends string, const Path extends string>(
 	id: Id,
 	path: Path,
-	options: { server: () => Promise<ResourceModule<PathParams<Path>>>; prerender?: boolean },
+	options: {
+		server: () => Promise<ResourceModule<PathParams<Path>>>;
+		prerender?: boolean;
+		/** Pages only. */
+		intent?: never;
+	},
 ): ResourceRoute<Id, Path> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the module type keeps the typed params; `RouteDef` widens them at run time only.
 	return { id, path, kind: "resource", ...options } as unknown as ResourceRoute<Id, Path>;

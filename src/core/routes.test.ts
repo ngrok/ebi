@@ -302,6 +302,17 @@ describe("validateRoutes", () => {
 		);
 	});
 
+	it("takes intent: false on a page only, also from a spread object", () => {
+		const off = { intent: false } as const;
+		// @ts-expect-error -- a layout takes no intent.
+		const group = layout("group", { ...off, server }, []);
+		// @ts-expect-error -- a resource takes no intent.
+		const feed = resource("feed", "/feed", { ...off, server: async () => ({}) });
+
+		expect([group.id, feed.id]).toStrictEqual(["group", "feed"]);
+		expect(route("report", "/report", { ...off, server }).intent).toBe(false);
+	});
+
 	it("rejects a layout with no server module", () => {
 		const bad = [layout("root", {}, [route("home", "/", { server })])];
 
