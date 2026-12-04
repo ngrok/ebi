@@ -599,9 +599,9 @@ async function pageResponse({
 		if (failed != null) {
 			return await renderDocument(payload);
 		}
-		const flight = renderToReadableStream(payload, flightOptions);
-		const html = await ssr();
 		if (shell != null) {
+			const flight = renderToReadableStream(payload, flightOptions);
+			const html = await ssr();
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
 			return new Response(
