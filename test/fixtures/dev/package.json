@@ -1,0 +1,13 @@
+{
+  "name": "ebi-fixture-dev",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@tanstack/react-query": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "engines": {
+    "node": "^26.0.0"
+  }
+}
