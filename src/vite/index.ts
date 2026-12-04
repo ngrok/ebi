@@ -63,6 +63,9 @@ const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
 const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
+/** The dev warning for an app's Query client whose default `staleTime` is 0. */
+const STALE_TIME_WARNING =
+	"[ebi] The default `staleTime` of the Query client from `ebi({ query: { client } })` is 0. A prefetched or server-sent query with no `staleTime` of its own is stale at once, so its page fetches it again on mount. Set `defaultOptions.queries.staleTime`, such as 30_000.";
 /** A React Query module, which needs the provider that the stub does not give. */
 const REACT_QUERY_MODULE = /[\\/]@tanstack[\\/]react-query[\\/]/u;
 /**
@@ -90,6 +93,8 @@ function resolveSource(base: string): string | undefined {
 	return [
 		...SOURCE_SUFFIXES.map((suffix) => base + suffix),
 		typed,
+		// Why: TypeScript and Vite also resolve a `.js` path to a `.tsx` file.
+		base.replace(/\.js$/u, ".tsx"),
 		...INDEX_FILES.map((index) => base + index),
 	].find((candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() === true);
 }
@@ -250,7 +255,9 @@ async function prerenderInWorker(entry: string): ReturnType<typeof build> {
  *
  * `query` turns TanStack Query on or off. By default it is on only when the routes file declares a
  * route `prefetch`. When it is off, the browser loads no Query code, and app code that imports
- * `@tanstack/react-query` stops the build with `EBI_QUERY_OFF`.
+ * `@tanstack/react-query` stops the build with `EBI_QUERY_OFF`. `query: { client }` names a module
+ * whose default export makes the app's `QueryClient`. The router calls it once in the browser and
+ * once for each server request, and uses its options as they are.
  *
  * @example
  * plugins: [ebi({ routes: "./app/routes.ts" })]
@@ -263,8 +270,12 @@ export function ebi({
 }: {
 	routes: string;
 	outDir?: string;
-	/** TanStack Query on or off. Default: on only when a route declares `prefetch`. */
-	query?: boolean;
+	/**
+	 * TanStack Query on or off. Default: on only when a route declares `prefetch`. `{ client }` turns
+	 * Query on with the app's own client: a path from the Vite root to a module whose default export
+	 * makes a `QueryClient`.
+	 */
+	query?: boolean | { client: string };
 	/**
 	 * `Origin` hosts besides the request's own that may run an action, such as `example.com` or
 	 * `*.previews.example.com` (one label). Use it behind a proxy that changes the host.
@@ -326,7 +337,7 @@ export function ebi({
 	 */
 	function queryOn(): boolean {
 		if (query != null) {
-			return query;
+			return query !== false;
 		}
 		const found = routesSources(routesFile, appRoot);
 		// Why keep earlier files: an editor can delete a file and write it again, and the new file
@@ -335,6 +346,8 @@ export function ebi({
 		return [...found.values()].some((text) => PREFETCH.test(text)) && hasReactQuery(appRoot);
 	}
 	let withQuery = true;
+	/** The app's client module from `query.client`, resolved in `configResolved`. */
+	let clientModule: string | undefined;
 	return [
 		{
 			name: "ebi",
@@ -402,6 +415,12 @@ export function ebi({
 				}
 				segmentDirectory = `${assetsPath === "/" ? "/assets/" : assetsPath}ebi/${config.command === "build" ? buildId : "dev"}/`;
 				withQuery = queryOn();
+				if (query != null && typeof query === "object") {
+					clientModule = resolveSource(path.resolve(config.root, query.client));
+					if (clientModule == null) {
+						throw new EbiError({ code: "EBI_QUERY_CLIENT", detail: JSON.stringify(query.client) });
+					}
+				}
 			},
 			// Why: the first request loads React's server code in the rsc and ssr environments, which
 			// takes about a second. The server loads it as soon as it listens, so the first page a person
@@ -583,8 +602,35 @@ export function ebi({
 					].join("\n");
 				}
 				if (id === `\0${QUERY}`) {
-					const from = withQuery ? TANSTACK_QUERY : packageFile("query/off");
-					return `export { QueryClient, QueryClientProvider, useQueryClient } from ${JSON.stringify(from)};`;
+					if (!withQuery) {
+						return `export { QueryClient, QueryClientProvider, useQueryClient, createQueryClient } from ${JSON.stringify(packageFile("query/off"))};`;
+					}
+					// Why here and not in a file of ebi: a bare import in a virtual module resolves from the
+					// app's root, where the app installed Query. ebi's own directory may have none, as when ebi
+					// is linked. Why the warning only in the browser in dev: a `staleTime` of 0 makes each
+					// prefetched or server-sent query that inherits it fetch again on mount.
+					return [
+						`export { QueryClient, QueryClientProvider, useQueryClient } from ${JSON.stringify(TANSTACK_QUERY)};`,
+						clientModule == null
+							? [
+									`import { QueryClient } from ${JSON.stringify(TANSTACK_QUERY)};`,
+									"export function createQueryClient() {",
+									"\treturn new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } });",
+									"}",
+								].join("\n")
+							: [
+									`import create from ${JSON.stringify(normalizePath(clientModule))};`,
+									"let warned = false;",
+									"export function createQueryClient() {",
+									"\tconst client = create();",
+									'\tif (import.meta.env.DEV && typeof window !== "undefined" && !warned && (client.getDefaultOptions().queries?.staleTime ?? 0) === 0) {',
+									"\t\twarned = true;",
+									`\t\tconsole.warn(${JSON.stringify(STALE_TIME_WARNING)});`,
+									"\t}",
+									"\treturn client;",
+									"}",
+								].join("\n"),
+					].join("\n");
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},

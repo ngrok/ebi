@@ -2,7 +2,8 @@
 // The client router: segment owners, intent prefetch, TanStack Query seeding, and form submits.
 // It also renders on the server (ssr environment) for the first HTML.
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
-import { QueryClient, QueryClientProvider } from "virtual:ebi/query";
+import type { QueryClient } from "virtual:ebi/query";
+import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
@@ -1133,8 +1134,13 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
 			client.setQueryData(entry.key, entry.data, { updatedAt: entry.at });
 		} else if (entry.late != null && isBrowser) {
 			// Missed the server's time budget: resume the server's own request instead of starting another.
+			// Why `staleTime: 0`: the app's client can hold fresh `initialData` for the key, and the server's
+			// result is newer. Why `retry: false`: a retry would run this function again, which gives the same
+			// failed promise, and the app's default policy must not override the query's own.
 			const { late } = entry;
-			warm(client, { queryKey: entry.key, queryFn: async () => late });
+			void client
+				.query({ queryKey: entry.key, queryFn: async () => late, staleTime: 0, retry: false })
+				.catch(ignore);
 		}
 	}
 }
@@ -1273,16 +1279,13 @@ function boundaryOf(segment: Segment): unknown {
 	return Reflect.get(loading, "status") === "rejected" ? undefined : use(loading).ErrorBoundary;
 }
 
-function createQueryClient(): QueryClient {
-	return new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } });
-}
-
 /**
  * The browser's one Query client: the document owns it. Why not `useState`: a query that suspends
  * with no `Suspense` boundary above it suspends the root, so React drops the root's state and
  * renders it again. A client in that state would be new on each retry, and each new client would
  * start the query again, in a loop. The server makes a client for each request instead, because a
- * client shared between requests would give one visitor's data to another.
+ * client shared between requests would give one visitor's data to another. The client comes from
+ * the app's `ebi({ query: { client } })` module, or ebi's default.
  */
 let browserQueryClient: QueryClient | undefined;
 

@@ -26,6 +26,11 @@ export function QueryClientProvider({
 	return children;
 }
 
+/** Gives the one stub client. */
+export function createQueryClient(): QueryClient {
+	return client;
+}
+
 export function useQueryClient(): QueryClient {
 	return client;
 }

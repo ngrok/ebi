@@ -46,7 +46,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
 		// Why 95.2: `useBlocker` adds 0.5 KB to the router, so a blocked link, `navigate()`, submit, or
 		// back keeps the page and its history entry.
-		jsGzipKB: 95.2,
+		// Why 95.4: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
+		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
+		// client and makes one for each request. ebi's own code is the same size.
+		jsGzipKB: 95.4,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -81,7 +84,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
 		// Why 95.2: `useBlocker` adds 0.5 KB to the router, so a blocked link, `navigate()`, submit, or
 		// back keeps the page and its history entry.
-		jsGzipKB: 95.2,
+		// Why 95.4: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
+		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
+		// client and makes one for each request. ebi's own code is the same size.
+		jsGzipKB: 95.4,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

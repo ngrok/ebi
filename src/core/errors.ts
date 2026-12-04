@@ -131,6 +131,10 @@ export const errors = {
 			"App code uses TanStack Query, but ebi built the app with Query off. Query is on only when a route declares `prefetch`, or with `query: true`.",
 		fix: "Declare the page's queries with the route's `prefetch`, or pass `query: true` to the `ebi()` Vite plugin. With `query: false`, remove each route `prefetch`. Install `@tanstack/react-query` if the app does not have it.",
 	},
+	EBI_QUERY_CLIENT: {
+		cause: "The `client` path in `ebi({ query: { client } })` names no file.",
+		fix: 'Give a path from the Vite root to a module whose default export makes a `QueryClient`, such as `"./app/query-client.ts"`.',
+	},
 	EBI_COMPILER_IN_RSC: {
 		cause:
 			"The React Compiler compiled a module for the server components environment. A server component renders once, so the memo cache gains nothing, and React 19's `react/compiler-runtime` reads client internals that the server components build does not have.",

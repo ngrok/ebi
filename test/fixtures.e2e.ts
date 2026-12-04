@@ -9,10 +9,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { chromium } from "playwright";
-import { createServer as createViteServer } from "vite";
+import { createServer as createViteServer, resolveConfig } from "vite";
 import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { ebi } from "../src/vite/index.ts";
 import { buildFixture, fixturesDirectory, serveFixture } from "./harness.ts";
 import type { Served } from "./harness.ts";
 
@@ -2098,6 +2099,61 @@ describe("app", () => {
 		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
 
 		await page.close();
+	});
+
+	it("the app's Query client sees the errors of a query that a route `prefetch` started", async () => {
+		const { page } = await openPage("app", "/endpoints");
+		await page.evaluate(() => {
+			const link = Object.assign(document.createElement("a"), {
+				href: "/endpoints/ep_9999",
+				textContent: "missing",
+			});
+			document.querySelector("h1")?.append(link);
+		});
+		await page.hover('a[href="/endpoints/ep_9999"]');
+		// Why an endpoint that does not exist: its API answers 404, so the hover's prefetch fails, and
+		// the app's cache records it. Why wait on the result: the failure comes after the hover.
+		await page.waitForFunction(() => Reflect.get(globalThis, "failedQueries") != null, null, {
+			timeout: 5000,
+		});
+
+		await expect(
+			page.evaluate(() => Reflect.get(globalThis, "failedQueries") as unknown),
+		).resolves.toStrictEqual([["endpoints", "ep_9999"]]);
+
+		await page.close();
+	});
+
+	it("each server request gets its own Query client", async () => {
+		const [ada = "", bob = ""] = await Promise.all(
+			// Why odd names: a plain word such as "ada" is part of other text in the page, such as "readable".
+			["ada-7f3q", "bob-9c1x"].map(async (name) =>
+				(await fetch(`${base("app")}/who/${name}`)).text(),
+			),
+		);
+		const client = (html: string): string | undefined =>
+			/id="who" data-client="(?<id>\d+)"/u.exec(html)?.groups?.id;
+
+		expect([ada.includes(">ada-7f3q<"), bob.includes(">bob-9c1x<")]).toStrictEqual([true, true]);
+		expect([ada.includes("bob-9c1x"), bob.includes("ada-7f3q")]).toStrictEqual([false, false]);
+		expect([client(ada), client(bob)]).toStrictEqual([
+			expect.stringMatching(/^\d+$/u),
+			expect.stringMatching(/^\d+$/u),
+		]);
+		expect(client(ada)).not.toBe(client(bob));
+	});
+
+	it("a bad path in `query.client` stops the build", async () => {
+		await expect(
+			resolveConfig(
+				{
+					root: join(fixturesDirectory, "app"),
+					logLevel: "silent",
+					plugins: [ebi({ routes: "./routes.ts", query: { client: "./app/missing.ts" } })],
+				},
+				"build",
+			),
+		).rejects.toThrow(/EBI_QUERY_CLIENT.*missing\.ts/u);
 	});
 
 	it("a prefetched navigation to a client route makes no request", async () => {

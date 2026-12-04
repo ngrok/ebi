@@ -8,6 +8,9 @@ async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
 		return (await serve(path)) as T;
 	}
 	const response = await fetch(path, { signal });
+	if (!response.ok) {
+		throw new Error(`${path} answered ${response.status}`);
+	}
 	return (await response.json()) as T;
 }
 
@@ -26,5 +29,13 @@ export const endpointQueries = {
 		queryKey: ["slow"],
 		queryFn: async ({ signal }: { signal: AbortSignal }) =>
 			getJson<{ message: string }>("/api/slow", signal),
+	}),
+};
+
+export const whoQueries = {
+	get: (name: string) => ({
+		queryKey: ["who", name],
+		queryFn: async ({ signal }: { signal: AbortSignal }) =>
+			getJson<{ name: string }>(`/api/who/${encodeURIComponent(name)}`, signal),
 	}),
 };

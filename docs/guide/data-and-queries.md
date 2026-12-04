@@ -88,6 +88,32 @@ One declaration drives three things:
 
 The router provides the `QueryClient`. Its default `staleTime` is 30 seconds.
 
+### The app's own client
+
+An app with its own client options, such as a retry policy or a `QueryCache` `onError` hook, names a module that makes the client:
+
+```ts
+// vite.config.ts
+ebi({ routes: "./app/routes.ts", query: { client: "./app/query-client.ts" } });
+```
+
+```ts
+// app/query-client.ts
+import { QueryClient } from "@tanstack/react-query";
+
+export default function createQueryClient(): QueryClient {
+	return new QueryClient({ defaultOptions: { queries: { staleTime: 30_000 } } });
+}
+```
+
+- The router calls the function once in the browser and once for each server request. Two requests never share a client.
+- The router uses the client as it is. The browser's intent prefetch and each page's hooks use it, so its `QueryCache` hooks see each query that they start.
+- On a document load, the server calls each declared query's own `queryFn`, not the client. So each query that a route `prefetch` declares needs its own `queryFn`. A result in the time budget goes into the client with `setQueryData`, which runs no `QueryCache` `onSuccess`. A result that misses the budget resolves through the client in the browser, which runs it.
+- On the server, TanStack keeps a query's cache with no timer by default. A finite `gcTime` in the client's options keeps each request's cache in memory for that long. Set `gcTime` only in the browser, such as with `typeof window === "undefined" ? {} : { gcTime: 300_000 }`.
+- Render no second `QueryClientProvider` in the app. A page under it reads the other client, and a prefetched query fetches again.
+- Setting `client` turns Query on. A path that names no file stops the build with `EBI_QUERY_CLIENT`.
+- **Set a `staleTime` above 0.** With TanStack's default of 0, a query that the server sent or that a hover prefetched is stale at once, so the page fetches it again on mount, and a prefetched navigation makes requests again. In dev, the browser console shows one warning when the client's default `staleTime` is 0. A query with its own `staleTime` is not affected.
+
 ## The query time budget
 
 On a document load, the server waits `queryTimeoutMs` (default 300) for the route's queries. A query that settles in time is in the first HTML. A query that misses the budget streams later in the same response, and the browser takes the server's result. It does not start the request again.
