@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EbiError } from "./errors.js";
-import { routeManifest, validateRoutes } from "./manifest.js";
+import { assertDropped, routeManifest, validateRoutes } from "./manifest.js";
 import {
 	compileRoutes,
 	layout,
@@ -230,6 +230,48 @@ describe("segmentFile", () => {
 
 		expect(one.slice(directory.length).length).toBeLessThanOrEqual(255);
 		expect(one).not.toBe(two);
+	});
+});
+
+describe("assertDropped", () => {
+	const load = async () => ({ default: () => null });
+
+	it("throws for a module the build must drop, at any depth", () => {
+		const table: RouteDef[] = [
+			{ id: "root", server: load, children: [{ id: "page", path: "/", client: load }] },
+		];
+
+		expect(() => {
+			assertDropped(table, "client");
+		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`page`/u);
+	});
+
+	it("passes a table whose dropped side is `true`", () => {
+		const table: RouteDef[] = [
+			{ id: "root", server: true, children: [{ id: "page", path: "/", client: load }] },
+		];
+
+		expect(() => {
+			assertDropped(table, "server");
+		}).not.toThrow();
+	});
+
+	it("throws for an eager import promise on the dropped side", () => {
+		const table: RouteDef[] = [
+			{ id: "page", path: "/", client: load, server: Promise.resolve() as never },
+		];
+
+		expect(() => {
+			assertDropped(table, "server");
+		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`page`/u);
+	});
+
+	it("throws for a `true` that the app wrote on the kept side", () => {
+		const table: RouteDef[] = [{ id: "root", server: true, children: [] }];
+
+		expect(() => {
+			assertDropped(table, "client");
+		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`root`: its `server` option/u);
 	});
 });
 

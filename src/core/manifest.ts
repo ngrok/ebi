@@ -58,6 +58,39 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 }
 
 /**
+ * Checks that the build dropped each route module of the other side: the rsc build keeps `server`
+ * and drops `client`, and the ssr and client builds do the opposite. Why at load and not only in
+ * the Vite plugin: the plugin rewrites only the options that the routes file spells out, and an
+ * options object from another module, a spread, or a plugin's generated code passes it.
+ *
+ * @example
+ * assertDropped([route("home", "/", { server: () => import("./home.tsx") })], "server"); // throws EBI_ROUTE_IMPORT_FORM
+ */
+export function assertDropped(routes: readonly RouteDef[], side: "server" | "client"): void {
+	const kept = side === "server" ? "client" : "server";
+	for (const item of routes) {
+		// Why not only a function: an eager `import()` promise also loads the module.
+		if (item[side] != null && item[side] !== true) {
+			throw new EbiError({
+				code: "EBI_ROUTE_IMPORT_FORM",
+				detail: `route \`${item.id}\`: its \`${side}\` module reached a build that must not load it`,
+			});
+		}
+		// Why: only the build writes `true`, so a `true` on the kept side came from the app, and the
+		// build has no module to load.
+		if (item[kept] != null && typeof item[kept] !== "function") {
+			throw new EbiError({
+				code: "EBI_ROUTE_IMPORT_FORM",
+				detail: `route \`${item.id}\`: its \`${kept}\` option is not \`() => import("./file")\``,
+			});
+		}
+		if (item.children != null) {
+			assertDropped(item.children, side);
+		}
+	}
+}
+
+/**
  * The route table as JSON, in definition order.
  *
  * @example

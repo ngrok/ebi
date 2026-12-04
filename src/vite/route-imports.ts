@@ -1,0 +1,354 @@
+// Drops the route modules of the other side from the routes file, so they never reach a bundle.
+// The rsc build keeps `server` imports and drops `client` imports; the ssr and client builds do the
+// opposite. `true` keeps the fact that the route has that module.
+//
+// Why a syntax tree and not a regex: an import path can hold `)`, as in `routes/_void(0)/x.tsx`,
+// and a regex that stops at the first `)` cuts the call in half.
+// Why each `server: () => import(...)` in the file, and not only those in route options: options
+// can come from a defaults object, a spread, or a call this file names in another way, and its
+// import must not reach the other side's bundle either. A `server` or `client` with another value,
+// such as a label, stays as it is.
+// Why the form check only in the options of `route`, `layout`, and `resource` from ebi: those are
+// the objects that are certainly routes. A form this file cannot see, or a call it does not
+// recognize, passes here, and `assertDropped` checks the loaded table in the server environments.
+// The limit: only this file is rewritten, by the path in `ebi({ routes })`. An import in options from another module stays in each
+// bundle, and `assertDropped` sees it only if its route is in the table when the server loads it,
+// not when a flag leaves the route out. So `EBI_ROUTE_IMPORT_FORM` asks for inline options.
+import path from "node:path";
+
+import { parseSync } from "vite";
+
+import { EbiError } from "../core/errors.js";
+
+type Node = Record<string, unknown> & { type: string; start: number; end: number };
+
+/**
+ * The parser language of each module type or extension. Why `jsx` for JavaScript: it also reads
+ * plain JavaScript, and a later plugin can compile the JSX.
+ */
+const LANGS: Record<string, "jsx" | "ts" | "tsx"> = {
+	js: "jsx",
+	mjs: "jsx",
+	jsx: "jsx",
+	ts: "ts",
+	mts: "ts",
+	tsx: "tsx",
+};
+
+/** The index of the options argument of each route function. */
+const OPTIONS_ARGUMENT: Record<string, number> = { route: 2, layout: 1, resource: 2 };
+
+function isNode(value: unknown): value is Node {
+	return (
+		typeof value === "object" && value != null && typeof Reflect.get(value, "type") === "string"
+	);
+}
+
+/** The expression inside parentheses and TypeScript-only wrappers, such as `as` and `satisfies`. */
+function unwrap(node: unknown): unknown {
+	let current = node;
+	while (
+		isNode(current) &&
+		(current.type === "ParenthesizedExpression" ||
+			current.type === "TSAsExpression" ||
+			current.type === "TSSatisfiesExpression" ||
+			current.type === "TSNonNullExpression" ||
+			current.type === "TSTypeAssertion")
+	) {
+		current = current.expression;
+	}
+	return current;
+}
+
+/** A string that the source spells out: a string literal, or a template with no `${}`. */
+function staticString(node: unknown): string | undefined {
+	if (!isNode(node)) {
+		return undefined;
+	}
+	if (node.type === "Literal" && typeof node.value === "string") {
+		return node.value;
+	}
+	if (
+		node.type === "TemplateLiteral" &&
+		Array.isArray(node.expressions) &&
+		node.expressions.length === 0 &&
+		Array.isArray(node.quasis)
+	) {
+		const quasi: unknown = node.quasis[0];
+		const value: unknown = isNode(quasi) ? quasi.value : undefined;
+		const cooked: unknown =
+			typeof value === "object" && value != null ? Reflect.get(value, "cooked") : undefined;
+		return typeof cooked === "string" ? cooked : undefined;
+	}
+	return undefined;
+}
+
+/** Whether a node is `() => import("./file")`: no params, and an import of a file the source names. */
+function isLazyImport(node: unknown): boolean {
+	const arrow = unwrap(node);
+	if (!isNode(arrow) || arrow.type !== "ArrowFunctionExpression") {
+		return false;
+	}
+	const body = unwrap(arrow.body);
+	return (
+		Array.isArray(arrow.params) &&
+		arrow.params.length === 0 &&
+		isNode(body) &&
+		body.type === "ImportExpression" &&
+		staticString(unwrap(body.source)) != null
+	);
+}
+
+/** The key of a property, or `null` for a computed key that the source does not spell out. */
+function keyName(property: Node): string | null {
+	const key = unwrap(property.key);
+	if (property.computed !== true && isNode(key) && key.type === "Identifier") {
+		return typeof key.name === "string" ? key.name : null;
+	}
+	if (
+		isNode(key) &&
+		key.type === "Literal" &&
+		(typeof key.value === "number" || typeof key.value === "bigint")
+	) {
+		return String(key.value);
+	}
+	return staticString(key) ?? null;
+}
+
+type Functions = {
+	/** The index of the options argument of each local name of `route`, `layout`, and `resource`. */
+	names: Map<string, number>;
+	/** The local names of namespace imports, such as `ebi` in `import * as ebi`. */
+	namespaces: Set<string>;
+};
+
+/**
+ * The local names that an import declaration gives `route`, `layout`, or `resource` (with the index
+ * of the options argument), or a namespace (with `undefined`).
+ */
+function importedFunctions(statement: Node): [local: string, index: number | undefined][] {
+	const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
+	return specifiers.flatMap((specifier): [string, number | undefined][] => {
+		const local = isNode(specifier) && isNode(specifier.local) ? specifier.local.name : undefined;
+		if (!isNode(specifier) || typeof local !== "string") {
+			return [];
+		}
+		if (specifier.type === "ImportNamespaceSpecifier") {
+			return [[local, undefined]];
+		}
+		const imported = isNode(specifier.imported)
+			? (Reflect.get(specifier.imported, "name") ?? staticString(specifier.imported))
+			: undefined;
+		const index = typeof imported === "string" ? OPTIONS_ARGUMENT[imported] : undefined;
+		return specifier.type === "ImportSpecifier" && index != null ? [[local, index]] : [];
+	});
+}
+
+/**
+ * The local names of `route`, `layout`, and `resource` and of namespace imports, from the imports
+ * whose source `isEbi` accepts. Why the source: another module can export a function with the same
+ * name, and its options are not route options.
+ */
+function routeFunctions(program: Node, isEbi: (source: string) => boolean): Functions {
+	const functions: Functions = { names: new Map(), namespaces: new Set() };
+	const statements: unknown[] = Array.isArray(program.body) ? program.body : [];
+	const imports = statements.filter(
+		(statement): statement is Node => isNode(statement) && statement.type === "ImportDeclaration",
+	);
+	for (const statement of imports) {
+		const from = staticString(statement.source);
+		const found = importedFunctions(statement);
+		if (from != null && found.length > 0 && isEbi(from)) {
+			for (const [local, index] of found) {
+				if (index == null) {
+					functions.namespaces.add(local);
+				} else {
+					functions.names.set(local, index);
+				}
+			}
+		}
+	}
+	return functions;
+}
+
+/** The options index of a call to a route function: `route(...)` or `ebi.route(...)`. */
+function optionsIndex(node: unknown, functions: Functions): number | undefined {
+	const callee = unwrap(node);
+	if (isNode(callee) && callee.type === "Identifier") {
+		return functions.names.get(String(callee.name));
+	}
+	const receiver = isNode(callee) ? unwrap(callee.object) : undefined;
+	if (
+		!isNode(callee) ||
+		callee.type !== "MemberExpression" ||
+		!isNode(receiver) ||
+		receiver.type !== "Identifier" ||
+		!functions.namespaces.has(String(receiver.name))
+	) {
+		return undefined;
+	}
+	// Why `keyName`: `ebi["route"]` names the same export as `ebi.route`.
+	const name = isNode(callee.property) ? keyName({ ...callee, key: callee.property }) : undefined;
+	return name == null ? undefined : OPTIONS_ARGUMENT[name];
+}
+
+type Walk = { code: string; filename: string; drop: string; functions: Functions };
+
+function fail(walk: Walk, node: Node, why: string): never {
+	throw new EbiError({
+		code: "EBI_ROUTE_IMPORT_FORM",
+		detail: `${walk.filename}: ${why}: \`${walk.code.slice(node.start, node.end)}\``,
+	});
+}
+
+/** Checks the form of `server` and `client` in one route options object. */
+function checkOptions(options: Node, walk: Walk): void {
+	const all: unknown[] = Array.isArray(options.properties) ? options.properties : [];
+	// Why a spread passes: a value in it can be replaced by a later key, and `assertDropped` checks
+	// what reaches the table at load. An import in an arm that is not taken stays, as on main.
+	const properties = all.filter(
+		(property): property is Node => isNode(property) && property.type === "Property",
+	);
+	for (const property of properties) {
+		const name = keyName(property);
+		if (name == null) {
+			fail(walk, property, "a computed key in route options");
+		}
+		if (name === "server" || name === "client") {
+			const { value } = property;
+			if (!isNode(value) || !isLazyImport(value)) {
+				fail(
+					walk,
+					isNode(value) ? value : property,
+					`\`${name}\` is not \`() => import("./file")\``,
+				);
+			}
+		}
+	}
+}
+
+/** The object literals that options can be, also in each arm of `? :`, `||`, `&&`, and `??`. */
+function optionObjects(node: unknown): Node[] {
+	const current = unwrap(node);
+	if (!isNode(current)) {
+		return [];
+	}
+	if (current.type === "ObjectExpression") {
+		return [current];
+	}
+	if (current.type === "ConditionalExpression") {
+		return [...optionObjects(current.consequent), ...optionObjects(current.alternate)];
+	}
+	if (current.type !== "LogicalExpression") {
+		return [];
+	}
+	// Why not the left of `&&`: it is truthy when the right is the result, so it is a guard.
+	const right = optionObjects(current.right);
+	return current.operator === "&&" ? right : [...optionObjects(current.left), ...right];
+}
+
+function visit(node: unknown, walk: Walk, ranges: Node[]): void {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			visit(child, walk, ranges);
+		}
+		return;
+	}
+	if (!isNode(node)) {
+		return;
+	}
+	if (node.type === "CallExpression") {
+		const index = optionsIndex(node.callee, walk.functions);
+		const all: unknown[] = Array.isArray(node.arguments) ? node.arguments : [];
+		const argument = index == null ? undefined : all[index];
+		for (const options of optionObjects(argument)) {
+			checkOptions(options, walk);
+		}
+	}
+	const { value } = node;
+	if (
+		node.type === "Property" &&
+		isNode(value) &&
+		keyName(node) === walk.drop &&
+		isLazyImport(value)
+	) {
+		ranges.push(value);
+	}
+	for (const [field, child] of Object.entries(node)) {
+		if (field !== "type" && typeof child === "object") {
+			visit(child, walk, ranges);
+		}
+	}
+}
+
+/**
+ * The code that replaces an import: `true`, padded with spaces to the import's length. It keeps each
+ * line break and each UTF-16 code unit's column, so the positions of all other code stay the same
+ * and the file needs no new source map. `true` goes in the first run of four units with no line
+ * break; `() => import("")` always has one.
+ */
+const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
+
+function marker(original: string): string {
+	// Why indexes and not a `u` regex: a regex with `u` reads a surrogate pair as one character.
+	const blank = Array.from({ length: original.length }, (_, index) =>
+		LINE_TERMINATORS.has(original[index] ?? "") ? original[index] : " ",
+	).join("");
+	const at = blank.search(/ {4}/u);
+	return `${blank.slice(0, at)}true${blank.slice(at + 4)}`;
+}
+
+/**
+ * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. Throws
+ * `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` of another form in the options of a route
+ * function: one that the file imports from a source that `isEbi` accepts. Each replacement keeps
+ * the positions of all other code, so the file needs no new source map.
+ *
+ * @example
+ * dropRouteImports('import { route } from "@ngrok/ebi";\nroute("a", "/a", { client: () => import("./a(1).tsx") })', { drop: "client", filename: "routes.ts", isEbi: (source) => source === "@ngrok/ebi" });
+ * // => the same code with `client: true` and spaces where the import was
+ */
+export function dropRouteImports(
+	code: string,
+	{
+		drop,
+		filename,
+		isEbi,
+		moduleType,
+	}: {
+		drop: "server" | "client";
+		filename: string;
+		isEbi: (source: string) => boolean;
+		/** The module type that the bundler gives, such as `ts` for a virtual module. */
+		moduleType?: string | undefined;
+	},
+): string {
+	const file = filename.replace(/\?.*$/su, "");
+	const lang = LANGS[moduleType ?? path.extname(file).slice(1)] ?? "jsx";
+	const parsed = parseSync(filename, code, { lang });
+	const [error] = parsed.errors;
+	if (error != null) {
+		throw new SyntaxError(`${filename}: ${error.codeframe ?? error.message}`);
+	}
+	const { program } = parsed;
+	if (!isNode(program)) {
+		return code;
+	}
+	const functions = routeFunctions(program, isEbi);
+	const ranges: Node[] = [];
+	visit(program, { code, filename, drop, functions }, ranges);
+	if (ranges.length === 0) {
+		return code;
+	}
+	const parts: string[] = [];
+	let at = 0;
+	for (const { start, end } of ranges.toSorted((first, second) => first.start - second.start)) {
+		// Why: an import inside a dropped import goes with it.
+		if (start >= at) {
+			parts.push(code.slice(at, start), marker(code.slice(start, end)));
+			at = end;
+		}
+	}
+	parts.push(code.slice(at));
+	return parts.join("");
+}

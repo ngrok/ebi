@@ -4,13 +4,14 @@ import { pathToFileURL } from "node:url";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
-import { isRunnableDevEnvironment, loadEnv } from "vite";
+import { isRunnableDevEnvironment, loadEnv, normalizePath } from "vite";
 import type { Plugin } from "vite";
 
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
+import { dropRouteImports } from "./route-imports.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
 setErrorCatalog(errors);
@@ -28,13 +29,28 @@ function realPath(file: string): string {
 	}
 }
 
-function packageFile(name: string): string {
-	const extension = import.meta.filename.endsWith(".ts") ? ".tsx" : ".js";
+/** A file of this package: `dist/<name>.js`, or `src/<name>` with `sourceExtension` in the tests. */
+function packageFile(name: string, sourceExtension: ".ts" | ".tsx" = ".tsx"): string {
+	const extension = import.meta.filename.endsWith(".ts") ? sourceExtension : ".js";
 	return path.join(import.meta.dirname, "..", `${name}${extension}`);
 }
 
 /** This package's `dist` (or `src` in the tests). */
 const ownDirectory = path.join(import.meta.dirname, "..");
+
+/**
+ * Whether a module is a file of this package's `dist` (or `src`). Why a miss is safe: the rewrite
+ * drops the other side's imports in any case, and only skips the form check of that call.
+ */
+function isOwnFile(id: string): boolean {
+	// Why the real path: pnpm links the package, and `resolve.preserveSymlinks` keeps the link.
+	const relative = path.relative(ownDirectory, realPath(id.replace(/\?.*$/su, "")));
+	return (
+		!relative.startsWith("..") &&
+		!path.isAbsolute(relative) &&
+		!relative.toLowerCase().split(/[/\\]/u).includes("node_modules")
+	);
+}
 
 const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
@@ -142,14 +158,6 @@ function appImporter(
 /** The window event that the routes module sends in development after the routes file changes. */
 const ROUTES_EVENT = "ebi:routes";
 
-/**
- * Why a text rewrite of the routes file: in each build, the route modules of the other side must not
- * reach the bundle. The rsc build keeps `server` imports and drops `client` imports; the ssr and
- * client builds do the opposite. `true` keeps the fact that the route has that module.
- */
-const CLIENT_IMPORT = /client:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
-const SERVER_IMPORT = /server:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
-
 /** The server environments and their entries, which the dev server loads before the first request. */
 const serverEntries = [
 	["rsc", "server/entry.rsc"],
@@ -185,6 +193,28 @@ export function ebi({
 }): Plugin[] {
 	assertAllowedOrigins(allowedActionOrigins);
 	let routesFile = "";
+	/** The configured routes file, by its path and its real path. */
+	let configuredIds = new Set<string>();
+	/**
+	 * Whether a module is the configured routes file: its exact ID, or a file with no query whose
+	 * real path is the routes file's. Why the real path at transform time: a link can be made after
+	 * the config loads, and `resolve.preserveSymlinks` keeps a second link's own path. Why no other
+	 * query or module type: `?raw`, `?worker_file`, and a text import must keep the source as it is.
+	 */
+	function isRoutesFile(id: string, moduleType: string | undefined): boolean {
+		if (moduleType != null && !["js", "jsx", "ts", "tsx"].includes(moduleType)) {
+			return false;
+		}
+		if (configuredIds.has(id)) {
+			return true;
+		}
+		const configured = routesFile.replace(/\?.*$/su, "");
+		return (
+			!id.includes("?") &&
+			path.basename(id) === path.basename(configured) &&
+			normalizePath(realPath(id)) === normalizePath(realPath(configured))
+		);
+	}
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
@@ -256,6 +286,8 @@ export function ebi({
 			configResolved(config) {
 				appRoot = config.root;
 				routesFile = path.resolve(config.root, routes);
+				// Why the exact path: Vite gives a configured query back as it is.
+				configuredIds = new Set([normalizePath(routesFile)]);
 				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
 				// from `process.env`. Without the `.env` files, a static page drops what they configure.
 				// A value that the environment already sets wins.
@@ -336,7 +368,26 @@ export function ebi({
 						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
 						`export const allowedActionOrigins = ${JSON.stringify(allowedActionOrigins)};`,
 					];
-					if (this.environment.name !== "client" || this.environment.mode !== "dev") {
+					if (this.environment.name !== "client") {
+						// Why only on the server: the ssr build drops what the client build drops, and each
+						// build loads the ssr entry after the client output, so a server module that reaches
+						// the client output fails the build before a deploy. A plugin that changes only the
+						// client environment's routes file is not covered; it must keep the same route options.
+						// Why the catalog here: this module loads before the entry that sets it, and the error
+						// shows its fix.
+						const side = this.environment.name === "rsc" ? "client" : "server";
+						const check = JSON.stringify(packageFile("core/manifest", ".ts"));
+						const catalog = JSON.stringify(packageFile("core/errors", ".ts"));
+						return [
+							...lines,
+							`import { assertDropped } from ${check};`,
+							`import { errors, setErrorCatalog } from ${catalog};`,
+							"setErrorCatalog(errors);",
+							`assertDropped(app.default, ${JSON.stringify(side)});`,
+							"export default app.default;",
+						].join("\n");
+					}
+					if (this.environment.mode !== "dev") {
 						return [...lines, "export default app.default;"].join("\n");
 					}
 					// Why: an edit to the routes file swaps the table in place and tells the router, so the
@@ -367,13 +418,30 @@ export function ebi({
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
-			transform(code, id) {
-				if (id !== routesFile) {
+			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
+			// TypeScript transform runs first, so `as` and `satisfies` are gone.
+			// Why only the configured file, by its path and real path, with no query or lookup: each
+			// import of the file then gets the same rewritten module. A routes path that Vite resolves to
+			// another file, such as `./routes.js` for `routes.ts`, is not rewritten, and the load check
+			// fails with a fix that says to name the file itself.
+			transform(code, id, options) {
+				if (!isRoutesFile(id, options?.moduleType)) {
 					return null;
 				}
-				return this.environment.name === "rsc"
-					? code.replaceAll(CLIENT_IMPORT, "client: true")
-					: code.replaceAll(SERVER_IMPORT, "server: true");
+				const out = dropRouteImports(code, {
+					drop: this.environment.name === "rsc" ? "client" : "server",
+					filename: id,
+					moduleType: options?.moduleType,
+					// Why no resolve: a lookup in a transform can wait on this module. A name or a path that
+					// this test misses only skips the form check.
+					isEbi: (source) =>
+						source === "@ngrok/ebi" ||
+						source.startsWith("@ngrok/ebi/") ||
+						(source.startsWith(".") &&
+							isOwnFile(path.resolve(path.dirname(id.replace(/\?.*$/su, "")), source))),
+				});
+				// Why no map: each replacement keeps the length and line breaks of what it replaces.
+				return out === code ? null : { code: out, map: null };
 			},
 			renderChunk(code, chunk) {
 				if (!code.includes(PPR)) {

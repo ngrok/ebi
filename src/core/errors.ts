@@ -23,6 +23,11 @@ export const errors = {
 		cause: "A prerendered route with params has a loader that reads its params.",
 		fix: "Read params in a dynamic hole (after `await dynamic()`) or in a client route, so the shell stays the same for each URL.",
 	},
+	EBI_ROUTE_IMPORT_FORM: {
+		cause:
+			"A route's `server` or `client` is not `() => import(\"./file\")` in the routes file, so the build cannot keep that module out of the other side's bundle.",
+		fix: 'Write each `server` and `client` in the routes file as `() => import("./file.tsx")`, in the options object of `route()`, `layout()`, or `resource()`. Do not pass them in a variable, a spread, a wrapper function, or a block body. Name the routes file itself in `ebi({ routes })`, with its own extension, such as `./app/routes.ts`.',
+	},
 	EBI_RESOURCE_CLIENT: {
 		cause: "A resource route has a `client` module.",
 		fix: "Give it `server: () => import(...)`. A resource route answers on the server with a `Response`.",
