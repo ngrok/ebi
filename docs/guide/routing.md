@@ -153,6 +153,7 @@ export function meta({ loaderData }) {
 - The server renders the tags, so they are in the HTML with no JavaScript. After a navigation, the head holds the tags of the new page only.
 - A layout stays on screen across a navigation, and so do its tags. Put a tag that depends on the URL, such as a canonical link, in the page's `meta`.
 - A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
+- A PPR shell holds the tags of the build. When `meta` returns other tags for a request, such as a `robots` tag for one search param, the server renders the whole page and sends no shell. Keep the tags of a prerendered page the same for each request to keep its shell.
 - Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Errors and not-found pages

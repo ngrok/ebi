@@ -1,7 +1,16 @@
 import { Suspense } from "react";
 import type { ReactNode } from "react";
 
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { dynamic, nonce, request } from "../../../../dist/server/index.js";
+
+/** `?plan` and `?big` give a request other tags than the build's. JSON does not hold a `bigint`. */
+export function meta({ url }: { url: URL }): MetaDescriptor[] {
+	return [
+		{ name: "plan", content: url.searchParams.get("plan") ?? "all" },
+		{ name: "rank", content: url.searchParams.has("big") ? 2n : 1 },
+	];
+}
 
 /** The dynamic hole: it reads the request, so the build leaves its fallback in the static shell. */
 async function Region(): Promise<ReactNode> {

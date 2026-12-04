@@ -89,13 +89,56 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
 }
 
 /**
- * `placeholder` stands in for the nonce in `prelude`: each request puts its own nonce there. `null`
- * for a page with holes and no shell: each request renders it.
+ * `placeholder` stands in for the nonce in `prelude`: each request puts its own nonce there. `meta`
+ * is the `metaText` of the render that made `prelude`. `null` for a page with holes and no shell:
+ * each request renders it.
  */
 export type PprManifest = Record<
 	string,
-	{ prelude: string; postponed: string; placeholder: string } | null
+	{ prelude: string; postponed: string; placeholder: string; meta: string } | null
 >;
+
+/**
+ * What the `meta` of each rendered segment returned. Why apart from the segment: Flight sends each
+ * field of a segment, and a segment holds its JSON-LD only as an element. The map keeps an entry
+ * only as long as its segment.
+ */
+const segmentMeta = new WeakMap<Segment, readonly MetaDescriptor[]>();
+
+/**
+ * Whether the JSON of a value shows each difference that its tag can show. Not for a `bigint`,
+ * which JSON does not hold, or for a `Date` or `NaN`, which React writes as other text than JSON.
+ * Why `undefined` is safe: React and JSON leave it out, each as the other does.
+ */
+function isPlain(value: unknown): boolean {
+	if (value == null || typeof value === "string" || typeof value === "boolean") {
+		return true;
+	}
+	if (typeof value === "number") {
+		return Number.isFinite(value);
+	}
+	if (typeof value !== "object") {
+		return false;
+	}
+	if (Array.isArray(value)) {
+		return value.every((item) => isPlain(item));
+	}
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return (
+		(prototype == null || prototype === Object.prototype) &&
+		Object.values(value).every((item) => isPlain(item))
+	);
+}
+
+/**
+ * The tags of each segment of a document as text, which a request compares with the build's. Why:
+ * a PPR shell holds the tags of the build in its HTML. `undefined` when the text cannot show each
+ * difference between two tags: see `isPlain`.
+ */
+function metaText(payload: Payload): string | undefined {
+	const tags = payload.segments.map((segment) => segmentMeta.get(segment) ?? null);
+	return isPlain(tags) ? JSON.stringify(tags) : undefined;
+}
 
 /**
  * The error of a bad route table, in development. Why not thrown there: the handler renders it as a
@@ -273,7 +316,7 @@ async function renderSegment({
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
 	const Component = module.default as ServerComponent;
-	return {
+	const segment: Segment = {
 		id: route.id,
 		key,
 		boundary,
@@ -290,6 +333,10 @@ async function renderSegment({
 			</RouteData>
 		),
 	};
+	if (meta != null) {
+		segmentMeta.set(segment, meta);
+	}
+	return segment;
 }
 
 /** The page's declared queries, with the route's time budget. In a prerender they are a dynamic hole. */
@@ -858,6 +905,11 @@ async function pageResponse({
 		if (failed != null) {
 			return await renderDocument({ ...payload, shell: false });
 		}
+		// Why: the HTML of the shell holds the tags of the build, and a crawler reads the HTML, not the
+		// tags that the browser sets after hydration. An example is a `robots` tag for one URL.
+		if (shell != null && metaText(payload) !== shell.meta) {
+			return await renderDocument({ ...payload, shell: false });
+		}
 		if (shell != null) {
 			const flight = renderToReadableStream(payload, flightOptions);
 			const html = await ssr();
@@ -1042,16 +1094,19 @@ export default server;
 /** How long a prerender keeps running after its last `dynamic()` before it cuts off the holes. */
 const FLIGHT_CUTOFF_MS = 250;
 
-/** Runs a Flight prerender. A render that reaches `dynamic()` is cut off once the rest settles: a partial prelude. */
-async function prerenderPayload({
+/**
+ * Runs a Flight prerender. A render that reaches `dynamic()` is cut off once the rest settles: a
+ * partial prelude. `value` is what `render` returned.
+ */
+async function prerenderPayload<Value>({
 	render,
 	request,
 	nonce,
 }: {
-	render: () => Promise<unknown>;
+	render: () => Promise<Value>;
 	request: Request;
 	nonce: string;
-}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
+}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean; value: Value }> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
@@ -1067,10 +1122,11 @@ async function prerenderPayload({
 	};
 	// Why: an `EbiError` in a prerender, such as `EBI_REQUEST_AT_BUILD`, fails the build.
 	let failure: EbiError | undefined;
-	let result: Awaited<ReturnType<typeof prerenderFlight>>;
+	let result: { value: Value; flight: Awaited<ReturnType<typeof prerenderFlight>> };
 	try {
-		result = await scope.run({ request, prerender }, async () =>
-			prerenderFlight(await render(), {
+		result = await scope.run({ request, prerender }, async () => {
+			const value = await render();
+			const flight = await prerenderFlight(value, {
 				signal: controller.signal,
 				onError: (error: unknown) => {
 					if (error instanceof EbiError) {
@@ -1080,8 +1136,9 @@ async function prerenderPayload({
 						console.error(error);
 					}
 				},
-			}),
-		);
+			});
+			return { value, flight };
+		});
 	} catch (error) {
 		// Why the recorded error first: the app can catch the error of `request()` or of a param read,
 		// and then fail in another way, such as a redirect.
@@ -1097,8 +1154,8 @@ async function prerenderPayload({
 	if (failure != null) {
 		throw failure;
 	}
-	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
-	return { bytes, partial: prerender.dynamicReached };
+	const bytes = new Uint8Array(await new Response(result.flight.prelude).arrayBuffer());
+	return { bytes, partial: prerender.dynamicReached, value: result.value };
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
@@ -1188,6 +1245,34 @@ function isOneUrl(leaf: Match, sampleOf: RouteDef | undefined): boolean {
 function buildToken(): string {
 	const [random = 0n] = crypto.getRandomValues(new BigUint64Array(1));
 	return String(100_000_000_000_000n + (random % 900_000_000_000_000n));
+}
+
+/**
+ * The shell of a page with holes. `null`, with a notice, when a request cannot tell whether its tags
+ * are the tags in the shell: see `metaText`.
+ */
+function shellOf({
+	path,
+	prelude,
+	postponed,
+	placeholder,
+	payload,
+}: {
+	path: string;
+	prelude: string;
+	postponed: PostponedState;
+	placeholder: string;
+	payload: Payload;
+}): PprManifest[string] {
+	const meta = metaText(payload);
+	if (meta == null) {
+		// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+		console.warn(
+			`[ebi] ${path}: a \`meta\` tag has a value that is not plain JSON, such as a \`bigint\`, so each request renders the page (no PPR).`,
+		);
+		return null;
+	}
+	return { prelude, postponed: JSON.stringify(postponed), placeholder, meta };
 }
 
 /**
@@ -1285,11 +1370,13 @@ export async function build(): Promise<{
 			ppr[leaf.route.id] = null;
 		} else if (page.postponed != null) {
 			checkStatic(page.prelude, leaf.route);
-			ppr[leaf.route.id] = {
+			ppr[leaf.route.id] = shellOf({
+				path,
 				prelude: page.prelude,
-				postponed: JSON.stringify(page.postponed),
+				postponed: page.postponed,
 				placeholder,
-			};
+				payload: flight.value,
+			});
 		} else if (!isParam) {
 			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
 			// UTF-8 is base64 there.
