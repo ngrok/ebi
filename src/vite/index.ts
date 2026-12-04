@@ -64,6 +64,14 @@ const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
 /** A React Query module, which needs the provider that the stub does not give. */
 const REACT_QUERY_MODULE = /[\\/]@tanstack[\\/]react-query[\\/]/u;
+/**
+ * An import or a `require` of the React Compiler runtime. Compiler targets 17 and 18 import
+ * `react-compiler-runtime`.
+ * Vite dev rewrites the specifier to a file, such as `/node_modules/react/compiler-runtime.js?v=1`, or
+ * a pre-bundled `react_compiler-runtime.js`.
+ */
+const COMPILER_RUNTIME =
+	/(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'][^"'\n]*react[\\/_-]compiler-runtime(?:\.[cm]?js)?(?:\?[^"'\n]*)?["']/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
 /** A static import or re-export of a relative path: `from "./x"` or `import "./x"`. */
@@ -132,6 +140,15 @@ function routesSources(file: string, appRoot: string): Map<string, string> {
 /** Whether a module id is app code, not a package or ebi itself. */
 function isAppModule(id: string): boolean {
 	return !id.startsWith("\0") && !id.includes("/node_modules/") && !id.startsWith(ownDirectory);
+}
+
+/** The text of a module's file, or `undefined` for a module with no file, such as a virtual one. */
+function readSource(id: string): string | undefined {
+	try {
+		return fs.readFileSync(id.split("?")[0] ?? id, "utf8");
+	} catch {
+		return undefined;
+	}
 }
 
 /** The first app module that imports a module, through other modules too, or a package's name. */
@@ -655,5 +672,24 @@ export function ebi({
 		...rsc(rscOptions),
 		// Why: React Fast Refresh. An edit to a client component keeps its state instead of reloading the page.
 		...react(),
+		{
+			// Why: a compiled server component fails only when it renders. Why the code after the other
+			// plugins: an alias hides the import from a resolver, and plugin-rsc replaces a compiled
+			// `"use client"` module with a reference, which is safe to render. Why the file on disk: a module
+			// that ships compiled, such as a linked package, is not the app compiler's work.
+			name: "ebi:compiler-in-rsc",
+			applyToEnvironment: (environment) => environment.name === "rsc",
+			transform: {
+				order: "post",
+				filter: { code: COMPILER_RUNTIME },
+				handler(_code, id) {
+					const source = readSource(id);
+					if (source != null && !COMPILER_RUNTIME.test(source)) {
+						throw new EbiError({ code: "EBI_COMPILER_IN_RSC", detail: `in ${id}` });
+					}
+					return null;
+				},
+			},
+		},
 	];
 }

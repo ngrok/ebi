@@ -35,6 +35,7 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestora
 1. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`.
 1. Move each `handle.prefetch` to the route's `prefetch`. Remove the `IntentPrefetchListener`: the router prefetches on intent.
 1. Mark the interactive components of server routes with `"use client"`.
+1. If the app uses the React Compiler, skip the `rsc` environment in its Vite plugin, as with `applyToEnvironment: (env) => env.name !== "rsc"`. If the plugin has its own `applyToEnvironment`, such as `@rolldown/plugin-babel`, call it too. The compiler's memo cache does not run in server components, and the build stops with `EBI_COMPILER_IN_RSC` until you do.
 1. Move each server route's `handle` into a `"use client"` module, as in [Route handles](#route-handles).
 1. Run `ebi routes` to check the table, then `vite build`. Each error has a code: run `ebi explain <code>` for its fix.
 1. Serve with app-server and `ebiAdapter()`, as in [Deployment](./deployment.md).
