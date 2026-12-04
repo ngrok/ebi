@@ -599,7 +599,7 @@ describe("app", () => {
 		await page.close();
 	});
 
-	it("an instant navigation keeps an input in a boundary that has not hydrated", async () => {
+	it("a navigation leaves a boundary that has not hydrated in place", async () => {
 		const page = await browser.newPage();
 		// The note suspends until the test opens this gate, so its boundary stays dehydrated.
 		await page.addInitScript(() => {
@@ -615,14 +615,17 @@ describe("app", () => {
 		await page.fill("#note", "kept");
 		await hover(page, "/hydrate/two");
 		await page.click('a[href="/hydrate/two"]');
+		await page.waitForSelector("#hydrate-page:text('Page two')");
+
+		// Why the check runs before the gate opens: a transition leaves the boundary's server HTML on
+		// screen, and an urgent update replaces it at once. When the boundary hydrates after the
+		// commit, React renders it again on the client, on any path, so its value is not checked then.
+		await expect(page.inputValue("#note")).resolves.toBe("kept");
+
 		await page.evaluate(() => {
 			(Reflect.get(globalThis, "ebiOpenNote") as () => void)();
 		});
-		await page.waitForSelector("#hydrate-page:text('Page two')");
 		await page.waitForSelector("label:text('/hydrate/two')");
-
-		await expect(page.inputValue("#note")).resolves.toBe("kept");
-
 		await page.close();
 	});
 
