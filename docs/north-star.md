@@ -6,7 +6,7 @@ The goals have no order. They work together: a change that meets five goals and 
 
 ## How to use the goals
 
-- **Before you design:** for each goal, ask what the change does to it. Choose the design that meets all six. The [principles](./principles/README.md) are the methods that get you there.
+- **Before you design:** for each goal, ask what the change does to it. Choose the design that meets all nine. The [principles](./principles/README.md) are the methods that get you there.
 - **Before you finish:** do a north-star pass. For each goal, say in one line how the change meets it. Put the pass in the pull request (PR) description. The [PR template](../.github/pull_request_template.md) has a section for it.
 - **When two goals pull apart:** find a design that meets both. If you cannot, say the trade-off and the reason in the PR. Never trade **Correct**. Never make the trade without a word in the PR.
 - **In review:** a goal that a change fails is a blocking finding, as a failed test is.
@@ -20,7 +20,7 @@ Each page is right in site mode and in app mode, on the server and after hydrati
 
 ## Least surprising
 
-The framework does what an app developer expects from the name of an export and from the docs. A route module, a loader, an action, and a hook act as their React and React Router namesakes do, unless the docs say why they differ. A safe default is on, and a feature that can change who sees which data, such as a shared prerendered shell, is off for a route until the app turns it on. One job has one way to do it. An upgrade never changes the behavior of an app with no word in the changeset, and a breaking change gets a `minor` bump. A change is breaking when an app that worked must change its code, its config, or a route file to work as before. A new build error for a route that built before, a renamed error code, and a removed export are breaking. A fix of a wrong answer is not, but its changeset says what changes.
+The framework does what an app developer expects from the name of an export and from the docs. A route module, a loader, an action, and a hook act as their React and React Router namesakes do, unless the docs say why they differ. A safe default is on, and a feature that can change who sees which data, such as a shared prerendered shell, is off for a route until the app turns it on. One job has one way to do it. An upgrade never changes the behavior of an app with no word in the changeset, and a breaking change gets a `minor` bump. A change is breaking when an app that worked must change its code, its config, or a route file to work as before. A new build error for a route that built before, a renamed error code, and a removed export are breaking. A fix of a wrong answer is not, but its changeset says what changes. A breaking change that serves the other goals is welcome: make it outright, with no deprecation and no compat shim. Its changeset is the word that keeps it from being a surprise.
 
 - **Served by:** [experience first](./principles/experience-first.md), [one pipeline](./principles/one-pipeline.md), [stay close to Vite](./principles/stay-close-to-vite.md), [migrate callers, then delete](./principles/migrate-callers-then-delete.md), and [derive, don't sync](./principles/derive-dont-sync.md).
 - **Signs you missed it:** two exports that do the same job but act differently, a hook that acts in a different way in site mode and in app mode with no word in the docs, a new build error with a `patch` bump, or a changeset that a developer must read twice.
@@ -46,6 +46,27 @@ The visitor gets a page that paints at once, a navigation that feels instant, an
 - **Served by:** [experience first](./principles/experience-first.md), [agent first](./principles/agent-first.md), and [minimize reader load](./principles/minimize-reader-load.md).
 - **Signs you missed it:** a step that each app must remember, a silent failure, an error with no code, or a doc that an agent must guess from.
 
+## Typesafe
+
+The route table is the one source of types. A link, a `navigate` call, a redirect, and a `useParams` or `useSearch` call get their path, params, and search params from it, and a typo is a type error. Loader data and action results flow to the component with no annotation and no cast. A search param has one codec, so a route reads, writes, and spreads it as typed values. A type that the compiler cannot check, such as a string path or an `any`, is a gap that the docs name.
+
+- **Served by:** [make illegal states unrepresentable](./principles/make-illegal-states-unrepresentable.md), [derive, don't sync](./principles/derive-dont-sync.md), [validate at the boundary](./principles/validate-at-the-boundary.md), and [name the arguments](./principles/name-the-arguments.md).
+- **Signs you missed it:** a cast at a call site, a path written as a plain string, a generic that each app must pass by hand, or a type test that does not fail on a wrong path.
+
+## Rich and featureful
+
+An app can do each routing and data job that React Router 8, TanStack Start, and Next.js do, without code of its own around ebi: loaders, actions, fetchers, revalidation, blockers, error boundaries, typed search params, prefetch on intent, partial prerendering, streaming, and TanStack Query. The [parity matrix](https://ampcode.com/artifacts/ebi-feature-parity-matrix-react-router-8-tanstack-start-next-faa4cc77-8885-423a-917f-537795c03f43) tracks each job. A feature is built in once and works in site mode and app mode, with RSC on or off. Rich does not mean many options: one well-chosen default beats a prop for each case.
+
+- **Served by:** [experience first](./principles/experience-first.md), [reuse before you build](./principles/reuse-before-you-build.md), and [migrate callers, then delete](./principles/migrate-callers-then-delete.md).
+- **Signs you missed it:** a row of the parity matrix that ebi cannot do, a wrapper that the frontend port had to write, or a feature that works only with RSC on.
+
+## Far ahead of the competition
+
+ebi exists because the frameworks that we compared do not meet these goals. So each measured number in [Fast](#fast), each first-load byte count, and each row of the parity matrix is compared with React Router 8, TanStack Start, and Next.js. ebi leads on each one, or the PR says why it does not and what would close the gap. Equal is not the goal.
+
+- **Served by:** [explain the number](./principles/explain-the-number.md), [prove it works](./principles/prove-it-works.md), [add no round trips to a navigation](./principles/zero-round-trip-navigation.md), and [ship no unused JavaScript](./principles/ship-no-unused-js.md).
+- **Signs you missed it:** a number that a competitor beats with no word in the PR, a benchmark that runs ebi only, or a feature copied from a competitor with no step past it.
+
 ## Clean
 
 The change is the smallest that meets the task, and each part reads in one pass. Each export is API that the project keeps. The core stays pure, and the server, the client, and the Vite plugin hold the effects.
@@ -53,9 +74,9 @@ The change is the smallest that meets the task, and each part reads in one pass.
 - **Served by:** [write less code](./principles/write-less-code.md), [subtract before you add](./principles/subtract-before-you-add.md), [reuse before you build](./principles/reuse-before-you-build.md), [minimize reader load](./principles/minimize-reader-load.md), and [pure core, effects at the edges](./principles/pure-core-effects-at-the-edges.md).
 - **Signs you missed it:** a helper that already exists in `src/core`, React, TanStack Query, or `@vitejs/plugin-rsc`, an option that no app asked for, or a second path for one job.
 
-## Efficient
+## Efficient and lightweight
 
-The framework uses few resources outside the navigation too: memory in the browser and on the server, the bytes that it sends, the size of the deploy, the build time, and the context window of the next agent. A cost that grows with the app, such as with each route, each segment, or each prerendered page, has a measured limit.
+The framework is small: a small client runtime, few dependencies, and no code that an app does not use. It uses few resources outside the navigation too: memory in the browser and on the server, the bytes that it sends, the size of the deploy, the build time, and the context window of the next agent. A cost that grows with the app, such as with each route, each segment, or each prerendered page, has a measured limit.
 
 - **Served by:** [ship no unused JavaScript](./principles/ship-no-unused-js.md), [keep the hot path lean](./principles/keep-the-hot-path-lean.md), [stream, don't buffer](./principles/stream-dont-buffer.md), [redesign before you cache](./principles/redesign-before-you-cache.md), [explain the number](./principles/explain-the-number.md), and [guard the context window](./principles/guard-the-context-window.md).
-- **Signs you missed it:** a client segment cache with no size limit, a route manifest that each page downloads in full, a build step that runs work twice, or a doc that each task loads but few tasks need.
+- **Signs you missed it:** a new runtime dependency that a few lines of code could replace, a client segment cache with no size limit, a route manifest that each page downloads in full, a build step that runs work twice, or a doc that each task loads but few tasks need.

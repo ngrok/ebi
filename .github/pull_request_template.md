@@ -14,5 +14,8 @@
 - **Least surprising:**
 - **Fast:**
 - **Delightful:**
+- **Typesafe:**
+- **Rich and featureful:**
+- **Far ahead of the competition:**
 - **Clean:**
-- **Efficient:**
+- **Efficient and lightweight:**
