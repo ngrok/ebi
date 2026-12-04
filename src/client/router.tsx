@@ -1947,8 +1947,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		function commitTarget(
 			action: URL,
 			matches: readonly Match[],
-			fresh: readonly Segment[],
-			op: number,
+			{ fresh, op }: { fresh: readonly Segment[]; op: number },
 		): void {
 			const found = matches.map(
 				(match) =>
@@ -2064,7 +2063,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			forgetPages();
 			settleAt = op;
 			if (crossPage != null) {
-				commitTarget(action, crossPage, payload.segments, op);
+				commitTarget(action, crossPage, { fresh: payload.segments, op });
 				return;
 			}
 			startTransition(() => {
