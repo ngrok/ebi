@@ -635,7 +635,8 @@ async function fillHoles(
 	try {
 		filled = await fetchDynamic(path, keys);
 	} catch {
-		return { to: path, document: true };
+		// Why the origin: a path that starts with `//` would name a host.
+		return { to: location.origin + path, document: true };
 	}
 	if (!Array.isArray(filled)) {
 		return filled;

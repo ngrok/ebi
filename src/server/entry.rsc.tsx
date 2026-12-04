@@ -432,10 +432,12 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 		return flightResponse({ segments: [], redirect: target.pathname + target.search });
 	}
 	// Why one param for each key: a key holds its path, and a path can hold a comma. Why `keys` too:
-	// a tab that loaded before a deploy sends it, and with no filter each loader runs again.
+	// a tab that loaded before a deploy sends it, and with no filter each loader runs again. It
+	// escaped each key and joined them with a literal comma, so split the raw value, then decode.
+	const legacy = /[?&]keys=(?<keys>[^&]*)/u.exec(url.search)?.groups?.keys?.split(",") ?? [];
 	const keys = new Set([
 		...url.searchParams.getAll("key"),
-		...(url.searchParams.get("keys")?.split(",") ?? []),
+		...legacy.map((key) => new URLSearchParams(`k=${key}`).get("k")),
 	]);
 	const wanted = matches.filter(
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),

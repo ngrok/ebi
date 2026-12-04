@@ -407,7 +407,11 @@ describe("site", () => {
 			legacy: legacy.includes("About") && !legacy.includes("Pricing"),
 			two: await pair("key=root&key=index%40%2Fdocs"),
 			twoLegacy: await pair("keys=root,index%40%2Fdocs"),
-		}).toStrictEqual({ comma: true, legacy: true, two: true, twoLegacy: true });
+			// The old client escaped a comma inside a key.
+			commaLegacy: (await payload("path=%2Ftags%2Fa%2Cb&keys=tag%40%2Ftags%2Fa%2Cb")).includes(
+				"tag@/tags/a,b",
+			),
+		}).toStrictEqual({ comma: true, legacy: true, two: true, twoLegacy: true, commaLegacy: true });
 	});
 
 	it("refuses a navigation payload for a path on another origin", async () => {
