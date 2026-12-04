@@ -1,0 +1,51 @@
+import { Suspense } from "react";
+import type { ReactNode } from "react";
+
+import { Outlet } from "../../../../dist/client/index.js";
+import {
+	ClientBoundary,
+	Controls,
+	DataNote,
+	FormNote,
+	Guard,
+	PlainNote,
+	QueryNote,
+	UrlNote,
+} from "./held-note.tsx";
+
+/**
+ * A layout for the checks of an island that hydrates after a navigation (#76). A check holds an
+ * island's gate, so its Suspense boundary stays dehydrated while the visitor navigates.
+ */
+export default function Held(): ReactNode {
+	return (
+		<div>
+			<nav>
+				<a href="/held/one">One</a> <a href="/held/two">Two</a>
+			</nav>
+			<Controls />
+			<Suspense fallback={null}>
+				<PlainNote />
+			</Suspense>
+			<Suspense fallback={null}>
+				<UrlNote />
+			</Suspense>
+			<ClientBoundary />
+			<Suspense fallback={null}>
+				<QueryNote />
+			</Suspense>
+			<Suspense fallback={null}>
+				<FormNote />
+			</Suspense>
+			<Suspense fallback={null}>
+				<Guard />
+			</Suspense>
+			<Suspense fallback={null}>
+				<DataNote />
+			</Suspense>
+			<Suspense fallback={<p id="held-loading">Loading</p>}>
+				<Outlet />
+			</Suspense>
+		</div>
+	);
+}
