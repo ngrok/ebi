@@ -417,11 +417,10 @@ function redirectPayload(value: unknown): Response | null {
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
-	const path = url.searchParams.get("path") ?? "/";
-	// Why the origin first for a path: a pathname can start with `//`, and it is not a host.
-	const target = path.startsWith("/") ? URL.parse(url.origin + path) : URL.parse(path);
+	const target = URL.parse(url.searchParams.get("path") ?? "/", url);
 	// Why: a loader builds links and redirects from its `url`, so that URL must be on this origin.
-	if (target?.origin !== url.origin) {
+	// Why the href and not the origin: `Request` refuses a URL with a user name.
+	if (target?.href.startsWith(`${url.origin}/`) !== true) {
 		return new Response("Bad Request", { status: 400, headers: { "cache-control": "no-store" } });
 	}
 	const matches = findMatches(target.pathname + target.search);

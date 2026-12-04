@@ -394,11 +394,20 @@ describe("site", () => {
 		const comma = await payload("path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb");
 		// A tab from before the deploy sends one `keys` param.
 		const legacy = await payload("path=%2Fabout&keys=about%40%2Fabout");
+		// Two of the three segments of `/docs`: the root layout and the page, with no docs layout.
+		const pair = async (query: string): Promise<boolean> => {
+			const text = await (await fetch(`${base("errors")}/_ebi/rsc?path=%2Fdocs&${query}`)).text();
+			return (
+				text.includes("Shaky") && text.includes("index@/docs") && !text.includes("docs layout")
+			);
+		};
 
 		expect({
 			comma: comma.includes("Tag") && !comma.includes("Pricing"),
 			legacy: legacy.includes("About") && !legacy.includes("Pricing"),
-		}).toStrictEqual({ comma: true, legacy: true });
+			two: await pair("key=root&key=index%40%2Fdocs"),
+			twoLegacy: await pair("keys=root,index%40%2Fdocs"),
+		}).toStrictEqual({ comma: true, legacy: true, two: true, twoLegacy: true });
 	});
 
 	it("refuses a navigation payload for a path on another origin", async () => {
@@ -412,14 +421,15 @@ describe("site", () => {
 			unparseable: await answer("https://other.example:port/contact"),
 			sameOrigin: await answer(`${base("site")}/contact`),
 			path: await answer("/contact"),
-			// A pathname that starts with `//` is a path on this origin, not a host.
-			doubleSlash: await answer("//tags/a,b"),
+			schemeRelative: await answer("//other.example/contact"),
+			userName: await answer(`${base("site").replace("://", "://name@")}/contact`),
 		}).toStrictEqual({
 			other: "400 no-store",
 			unparseable: "400 no-store",
 			sameOrigin: "200 private, no-store",
 			path: "200 private, no-store",
-			doubleSlash: "200 private, no-store",
+			schemeRelative: "400 no-store",
+			userName: "400 no-store",
 		});
 	});
 
