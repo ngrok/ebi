@@ -3051,6 +3051,30 @@ describe("errors", () => {
 		}
 	});
 
+	it("a prerendered page whose loader redirects stops the build with the route and target", async () => {
+		const root = join(fixturesDirectory, ".prerender-redirect");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				'import("./app/old.tsx") }',
+				'import("./app/old.tsx"), prerender: true }',
+			),
+		);
+		try {
+			await expect(buildFixture(".prerender-redirect")).rejects.toThrow(
+				"route `old` redirected to `/docs` at build time",
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a route table with two routes of one id stops the build", async () => {
 		const root = join(fixturesDirectory, ".routes-fail");
 		rmSync(root, { recursive: true, force: true });

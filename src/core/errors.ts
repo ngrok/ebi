@@ -159,7 +159,7 @@ export const errors = {
 		fix: "Make an absolute URL from the site's origin in the app's configuration, such as an environment value. Or read the origin in a component after `await dynamic()`, or remove `prerender: true` from the route.",
 	},
 	EBI_PRERENDER_ROUTE_ERROR: {
-		cause: "A prerendered route's loader threw or returned an error at build time.",
+		cause: "A prerendered route's loader threw or returned an error or a redirect at build time.",
 		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",
 	},
 	EBI_DEV_NEEDS_APP_SERVER: {

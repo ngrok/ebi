@@ -247,7 +247,7 @@ async function renderSegment({
 	} catch (error) {
 		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
 		if (isRedirect(error)) {
-			throw error;
+			throw buildRedirect(error, route);
 		}
 		return failed(error);
 	}
@@ -260,7 +260,7 @@ async function renderSegment({
 			return failed(loaderData);
 		}
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
-		throw loaderData;
+		throw buildRedirect(loaderData, route);
 	}
 	const meta = module.meta?.({
 		loaderData,
@@ -362,6 +362,20 @@ async function documentPayload({
 		segmentDirectory,
 		shell: prerendering || resuming,
 	};
+}
+
+/**
+ * A loader's redirect, or the build error for it in a prerender. Why: the build has no handler to send
+ * the redirect, and a `Response` that reaches Vite prints as `[object Response]`, with no route.
+ */
+function buildRedirect(redirect: Response, route: RouteDef): unknown {
+	if (!isPrerendering()) {
+		return redirect;
+	}
+	return new EbiError({
+		code: "EBI_PRERENDER_ROUTE_ERROR",
+		detail: `route \`${route.id}\` redirected to \`${redirect.headers.get("location") ?? ""}\` at build time`,
+	});
 }
 
 /**
