@@ -18,7 +18,7 @@ import {
 	useSyncExternalStore,
 } from "react";
 import type { ComponentProps, ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
-import routes, { segmentDirectory } from "virtual:ebi/routes";
+import routes from "virtual:ebi/routes";
 
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
@@ -585,6 +585,9 @@ function formTarget(
 /** The number of dev updates so far. A response to a request from before the last update is dropped. */
 let generation = 0;
 
+/** Where the static segment files are. The document's payload sets it. */
+let segmentDirectory = "";
+
 async function fetchStatic(key: string, signal: AbortSignal | undefined): Promise<Segment | null> {
 	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
 	const response = await fetch(segmentFile(key, { directory: segmentDirectory }), {
@@ -1102,6 +1105,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}, ignore);
 		}
 		if (isBrowser) {
+			segmentDirectory = initial.segmentDirectory;
 			shown = initial.segments;
 			currentEntry = entryOf(history.state) ?? nextEntry++;
 			currentIndex = indexOf(history.state) ?? history.length - 1;

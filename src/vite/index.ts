@@ -481,9 +481,14 @@ export function ebi({
 			load(id) {
 				if (id === `\0${ROUTES}`) {
 					const file = JSON.stringify(routesFile);
+					// Why no segment directory in the client: it has the build's id, so each client chunk
+					// that imports this module would get a new name on each build. The document's payload
+					// carries it.
 					const lines = [
 						`import * as app from ${file};`,
-						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
+						...(this.environment.name === "client"
+							? []
+							: [`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`]),
 						`export const allowedActionOrigins = ${JSON.stringify(allowedActionOrigins)};`,
 					];
 					if (this.environment.name !== "client") {

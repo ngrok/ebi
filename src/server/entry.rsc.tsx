@@ -331,6 +331,7 @@ async function documentPayload({
 		// Why none after an action's error: the page does not render, so its queries must not run.
 		queries: actionError == null ? serverQueries(leaf, { prerendering, search: url.search }) : null,
 		url: url.pathname + url.search,
+		segmentDirectory,
 	};
 }
 
@@ -800,6 +801,7 @@ async function notFoundPayload({ url, request }: { url: URL; request: Request })
 		segments: [...layoutSegment, { id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error }],
 		leaf: { id: NOT_FOUND_ID, params: {} },
 		url: url.pathname + url.search,
+		segmentDirectory,
 	};
 }
 

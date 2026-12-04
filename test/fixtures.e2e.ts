@@ -211,6 +211,19 @@ describe("site", () => {
 		expect(code).not.toContain("Missing queryFn");
 	});
 
+	it("no client chunk holds the build's id, so a chunk keeps its name when its code is the same", () => {
+		const assets = join(fixturesDirectory, "site", "build", "client", "assets");
+		const [id = "none"] = readdirSync(join(assets, "ebi"));
+		const holders = readdirSync(assets).filter(
+			(file) => file.endsWith(".js") && readFileSync(join(assets, file), "utf8").includes(id),
+		);
+
+		expect({ id, holders }).toStrictEqual({
+			id: expect.stringMatching(/^[\da-f]{16}$/u),
+			holders: [],
+		});
+	});
+
 	it("a static page comes from the client build", async () => {
 		const response = await fetch(`${base("site")}/`);
 

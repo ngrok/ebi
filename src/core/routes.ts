@@ -605,4 +605,10 @@ export type Payload = NavPayload & {
 	url: string;
 	/** The page's streamed queries. In a PPR shell this never resolves, so it is a dynamic hole. */
 	queries?: Promise<QueryEntry[]> | null;
+	/**
+	 * Where the browser fetches static segment files: the build's own directory. Why in the payload
+	 * and not in the client code: the directory changes on each build, and a client chunk that held it
+	 * would get a new hash on each build, with each chunk that imports it.
+	 */
+	segmentDirectory: string;
 };
