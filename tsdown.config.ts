@@ -9,11 +9,14 @@ export default defineConfig({
 	deps: {
 		neverBundle: [
 			//,
+			"@mdx-js/rollup",
 			"@ngrok/app-server",
 			"@tanstack/react-query",
 			"@vitejs/plugin-rsc",
 			"react",
 			"react-dom",
+			"remark-frontmatter",
+			"remark-mdx-frontmatter",
 			"rsc-html-stream",
 			"vite",
 			/^virtual:ebi\//u,

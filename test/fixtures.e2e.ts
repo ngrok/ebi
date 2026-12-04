@@ -30,7 +30,8 @@ beforeAll(async () => {
 	await buildFixture("site-vercel");
 	await buildFixture("mantle");
 	await buildFixture("held");
-	const [site, app, onAppServer, errors, onVercel, mantle, held] = await Promise.all([
+	await buildFixture("mdx");
+	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx] = await Promise.all([
 		serveFixture("site"),
 		serveFixture("app"),
 		serveFixture("site-app-server"),
@@ -38,11 +39,13 @@ beforeAll(async () => {
 		serveFixture("site-vercel"),
 		serveFixture("mantle"),
 		serveFixture("held"),
+		serveFixture("mdx"),
 	]);
 	servers.held = held;
 	servers.site = site;
 	servers.errors = errors;
 	servers.mantle = mantle;
+	servers.mdx = mdx;
 	servers["site-app-server"] = onAppServer;
 	servers["site-vercel"] = onVercel;
 	servers.app = app;
@@ -72,7 +75,15 @@ afterAll(async () => {
 	loginHost.close();
 });
 
-type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel" | "mantle" | "held";
+type Fixture =
+	| "site"
+	| "app"
+	| "site-app-server"
+	| "errors"
+	| "site-vercel"
+	| "mantle"
+	| "held"
+	| "mdx";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -2169,5 +2180,47 @@ describe("mantle", () => {
 		expect(logged).toStrictEqual([]);
 
 		await page.context().close();
+	});
+});
+
+describe("mdx", () => {
+	it("a .mdx route and a .mdx import ship none of their content in a script", () => {
+		const assets = join(fixturesDirectory, "mdx", "build", "client", "assets");
+		const code = readdirSync(assets)
+			.filter((file) => file.endsWith(".js"))
+			.map((file) => readFileSync(join(assets, file), "utf8"))
+			.join("\n");
+
+		expect(code).not.toContain("This sentence renders on the server");
+		expect(code).not.toContain("An imported MDX file");
+	});
+
+	it("meta reads the frontmatter, and the map's server component renders the heading", async () => {
+		const { page } = await openPage("mdx", "/post");
+
+		await expect(page.title()).resolves.toBe("Release notes");
+		await expect(page.getAttribute('meta[name="description"]', "content")).resolves.toBe(
+			"What changed this week",
+		);
+		await expect(page.textContent("h1.mdx-heading")).resolves.toBe("Release notes");
+
+		await page.close();
+	});
+
+	it("a client component in the map hydrates", async () => {
+		const { page } = await openPage("mdx", "/post");
+		await page.click("#counter");
+
+		await expect(page.textContent("#counter")).resolves.toBe("count 1");
+
+		await page.close();
+	});
+
+	it("a .mdx import renders on a dynamic page, with the same map", async () => {
+		const { page } = await openPage("mdx", "/");
+
+		await expect(page.textContent("h1.mdx-heading")).resolves.toBe("Home");
+
+		await page.close();
 	});
 });
