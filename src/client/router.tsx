@@ -618,6 +618,18 @@ let settleAt: number | null = null;
 const opOf = new WeakMap<Navigation, number>();
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
+/** The last navigation whose page committed. A navigation is on its way while it differs from `latestNavigation`. */
+let committedNavigation = 0;
+/**
+ * The number of page reads so far: a form submit or a revalidation. Why: only the newest read commits
+ * its page, so an older answer cannot show data from before a newer mutation.
+ */
+let latestRead = 0;
+/**
+ * False after an action redirects: the layouts on screen are from before it, so the next navigation
+ * fetches them with its page. A navigation that commits sets it again.
+ */
+let reuseShown = true;
 /** The navigation that waits for its page's read, if one does. */
 let readingNavigation: number | undefined;
 /**
@@ -813,7 +825,7 @@ function reuse(match: Match, leaf: Match | undefined): Segment | undefined {
 	if (match.route.client != null) {
 		return clientSegment(match);
 	}
-	return match === leaf
+	return match === leaf || !reuseShown
 		? undefined
 		: shown.find((segment) => segment.key === match.key && segment.error == null);
 }
@@ -929,11 +941,26 @@ function forgetPages(): void {
  * route's segment has no payload, so the answer holds only the server segments.
  */
 function withFresh(segments: readonly Segment[], fresh: readonly Segment[]): Segment[] {
-	return segments.map((segment) => fresh.find(({ key }) => key === segment.key) ?? segment);
+	// Why the id too: a layout id can equal a client page's key, as `page@/path`.
+	return segments.map(
+		(segment) => fresh.find(({ key, id }) => key === segment.key && id === segment.id) ?? segment,
+	);
 }
 
 /** The request of the revalidation on its way. Why: a newer one aborts it, as in React Router. */
 let revalidateAbort: AbortController | undefined;
+
+/** Revalidations that wait for their page to commit, oldest first. */
+const commitWaiters: { fresh: readonly Segment[]; navigation: number; resolve: () => void }[] = [];
+
+/** Rejects when the signal aborts. Why: a dev update drops an older answer, which then never settles. */
+async function whenAborted(signal: AbortSignal): Promise<never> {
+	return new Promise((_resolve, reject) => {
+		signal.addEventListener("abort", () => {
+			reject(new DOMException("The read was aborted.", "AbortError"));
+		});
+	});
+}
 
 /** Keeps the page on screen for its history entry. The oldest kept page goes past the cap. */
 function keepShown(): void {
@@ -1122,12 +1149,21 @@ async function fillHoles(
 	if (keys.length === 0) {
 		return undefined;
 	}
+	// Why the instances: a revalidation can replace the shells, and its data is newer than the fill.
+	const pending = (): boolean =>
+		shown.some((segment) => shells.has(segment) && page.includes(segment));
 	let filled: Loaded;
 	try {
 		filled = await fetchDynamic(path, keys);
 	} catch {
+		if (!pending()) {
+			return undefined;
+		}
 		// Why the origin: a path that starts with `//` would name a host.
 		return { to: location.origin + path, document: true, reload: true };
+	}
+	if (!pending()) {
+		return undefined;
 	}
 	if (!Array.isArray(filled)) {
 		return filled;
@@ -1137,8 +1173,10 @@ async function fillHoles(
 			if (current.url !== path) {
 				return current;
 			}
-			const segments = current.segments.map(
-				(segment) => filled.find((next) => next.key === segment.key) ?? segment,
+			const segments = current.segments.map((segment) =>
+				shells.has(segment) && page.includes(segment)
+					? (filled.find((next) => next.key === segment.key) ?? segment)
+					: segment,
 			);
 			shown = segments;
 			return { ...current, segments };
@@ -1593,6 +1631,19 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			settleAt = null;
 			setStore(navigation, IDLE);
 		}
+		// A revalidation ends when its page is on screen, or when a navigation took the page over.
+		let last = -1;
+		for (const [index, waiter] of commitWaiters.entries()) {
+			if (
+				waiter.navigation !== latestNavigation ||
+				waiter.fresh.some((segment) => state.segments.includes(segment))
+			) {
+				last = index;
+			}
+		}
+		for (const waiter of commitWaiters.splice(0, last + 1)) {
+			waiter.resolve();
+		}
 	}, [state, navigation]);
 
 	const navigate = useCallback(
@@ -1664,6 +1715,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const committed = loaded;
 			shown = committed;
 			shownIsCurrent = true;
+			reuseShown = true;
+			committedNavigation = id;
 			const at = entryNow();
 			settleAt = op;
 			startTransition(() => {
@@ -1744,8 +1797,23 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	);
 
 	const [revalidation] = useState(() => createStore<"idle" | "loading">("idle"));
-	/** Loads the server segments of the page on screen again, in one request, and keeps its client segments. */
+	/** Ends the revalidation on its way, if any: a newer read or a dev update owns the page now. */
+	const cancelRevalidation = useCallback((): void => {
+		if (revalidateAbort != null) {
+			revalidateAbort.abort();
+			revalidateAbort = undefined;
+			setStore(revalidation, "idle");
+		}
+	}, [revalidation]);
+	/**
+	 * Loads the server segments of the page on screen again, in one request, and keeps its client
+	 * segments. It settles when the page shows the new data.
+	 */
 	const revalidate = useCallback(async (): Promise<void> => {
+		// Why: a navigation on its way loads its own page, and it wins, as the guide says.
+		if (leaving || latestNavigation !== committedNavigation) {
+			return;
+		}
 		const path = location.pathname + location.search;
 		const keys = (findMatches(path) ?? [])
 			.filter((match) => match.route.client == null && match.route.kind !== "resource")
@@ -1756,54 +1824,74 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		revalidateAbort?.abort();
 		const abort = new AbortController();
 		revalidateAbort = abort;
+		const read = ++latestRead;
 		const sentAt = latestNavigation;
 		setStore(revalidation, "loading");
+		/** Whether this read still owns the page: no newer read, and no navigation since it started. */
+		const owns = (): boolean => read === latestRead && sentAt === latestNavigation;
+		const end = (): void => {
+			if (revalidateAbort === abort) {
+				revalidateAbort = undefined;
+				setStore(revalidation, "idle");
+			}
+		};
 		let loaded: Loaded;
 		try {
-			loaded = await fetchDynamic(path, keys, abort.signal);
+			loaded = await Promise.race([
+				fetchDynamic(path, keys, abort.signal),
+				whenAborted(abort.signal),
+			]);
 		} catch (error) {
+			// Who aborted the read owns the state.
 			if (abort.signal.aborted) {
 				return;
 			}
-			revalidateAbort = undefined;
-			setStore(revalidation, "idle");
+			end();
+			// Why no throw when the read lost the page: its caller, such as a fetcher, must not act on it.
+			if (!owns()) {
+				return;
+			}
 			// The session ended, or middleware answered: a document load shows the server's answer.
-			if (error instanceof NoPayloadError && sentAt === latestNavigation) {
+			if (error instanceof NoPayloadError) {
 				loadDocument(location.href, { replace: true });
 				return;
 			}
 			throw error;
 		}
-		if (abort !== revalidateAbort) {
+		if (abort.signal.aborted) {
 			return;
 		}
-		revalidateAbort = undefined;
-		setStore(revalidation, "idle");
-		// Why: a navigation started during the request, so the answer belongs to a page that is going.
-		if (sentAt !== latestNavigation) {
+		if (!owns()) {
+			end();
 			return;
 		}
-		if (handoff?.path === path) {
-			dropHandoff();
-		}
+		// Why: a prefetched or kept page holds layouts from before this read.
+		keptPages.clear();
+		dropHandoff();
 		if (!Array.isArray(loaded)) {
+			end();
 			if (loaded.document) {
 				loadDocument(loaded.to, { replace: true });
 			} else {
+				const to = loaded.to;
 				unguarded(() => {
-					void navigate(loaded.to, { replace: true });
+					void navigate(to, { replace: true });
 				});
 			}
 			return;
 		}
 		const fresh = loaded;
-		startTransition(() => {
-			setState((current) => {
-				const segments = withFresh(current.segments, fresh);
-				shown = segments;
-				return { ...current, segments };
+		await new Promise<void>((resolve) => {
+			commitWaiters.push({ fresh, navigation: sentAt, resolve });
+			startTransition(() => {
+				setState((current) => {
+					const segments = withFresh(current.segments, fresh);
+					shown = segments;
+					return { ...current, segments };
+				});
 			});
 		});
+		end();
 	}, [navigate, revalidation]);
 
 	useEffect(() => {
@@ -1852,17 +1940,65 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			request(anchor.href, { preventScrollReset: anchor.dataset.keepScroll != null });
 		};
+		/**
+		 * Commits the page of a POST to another page at its URL, as a navigation. Each segment is the
+		 * answer's, else a client route's own. A segment that the answer lacks loads the document.
+		 */
+		function commitTarget(
+			action: URL,
+			matches: readonly Match[],
+			fresh: readonly Segment[],
+			op: number,
+		): void {
+			const found = matches.map(
+				(match) =>
+					fresh.find((segment) => segment.key === match.key) ??
+					(match.route.client == null ? undefined : clientSegment(match)),
+			);
+			const leaf = matches.at(-1);
+			if (leaf == null || !found.every((segment) => segment != null)) {
+				loadDocument(action.href);
+				return;
+			}
+			const path = action.pathname + action.search;
+			prefetchQueries(path, client);
+			moveEntry({ pop: false, replace: false, href: action.href });
+			startScroll({ path, index: currentIndex, mode: scrollMode({ pop: false, keep: undefined }) });
+			shown = found;
+			reuseShown = true;
+			const at = entryNow();
+			startTransition(() => {
+				setState({
+					at,
+					url: path,
+					segments: found,
+					leaf: { id: leaf.route.id, params: leaf.params },
+					settles: op,
+				});
+			});
+		}
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
 			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
 			const op = pendingOps;
 			const sentAt = latestNavigation;
+			// Why: an older read must not commit its page after this action changed the data.
+			cancelRevalidation();
+			const read = ++latestRead;
+			// A POST to another page is a navigation to it, as in React Router: the answer holds each of
+			// its server segments, and the page commits at its URL.
+			const target = findMatches(action.pathname + action.search);
+			let crossPage =
+				// Why the page on screen: on back or forward, the address bar can show the next entry first.
+				action.pathname + action.search === (shownState?.url ?? location.pathname + location.search)
+					? undefined
+					: target;
 			let payload: NavPayload;
 			try {
 				payload = await fetchPayload(action, {
 					method: "POST",
 					body,
-					headers: { "x-ebi": "action" },
+					headers: { "x-ebi": "action", ...(crossPage != null && { "x-ebi-page": "all" }) },
 				});
 			} catch (error) {
 				// The session ended, or middleware redirected the POST, as to a login page: a document load
@@ -1885,9 +2021,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// action, so it must not count as current for back.
 				if (failed == null) {
 					setNavigation((current) => (current.state === "submitting" ? IDLE : current));
+					// Why: the action ran, so the page loads its data again, as in React Router.
+					if (sentAt === latestNavigation) {
+						void revalidate().catch(reportError);
+					}
 					return;
 				}
-				// An error status renders the leaf's boundary, as an action's thrown error does.
+				// An error status renders the leaf's boundary on screen, as an action's thrown error does.
+				crossPage = undefined;
 				const leaf = shown.at(-1);
 				payload = { segments: leaf == null ? [] : [{ ...leaf, element: null, error: failed }] };
 			}
@@ -1904,7 +2045,17 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					loadDocument(payload.redirect);
 					return;
 				}
+				// Why: the layouts on screen are from before the action, so the target loads them too.
+				reuseShown = false;
 				await navigate(payload.redirect);
+				return;
+			}
+			// A newer read owns the page: this answer can be older than its data. Load the page again so
+			// that it shows this action's change too.
+			if (read !== latestRead) {
+				forgetPages();
+				setNavigation((current) => (current.state === "submitting" ? IDLE : current));
+				void revalidate().catch(reportError);
 				return;
 			}
 			// Why the page on screen stays out of the kept pages (`forgetPages` marks it so): it shows the
@@ -1912,10 +2063,13 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// React Router.
 			forgetPages();
 			settleAt = op;
+			if (crossPage != null) {
+				commitTarget(action, crossPage, payload.segments, op);
+				return;
+			}
 			startTransition(() => {
 				setState((current) => {
-					// Why the leaf apart: the answer ends with the action's page, which replaces the leaf
-					// as before, also when the form posted to another page.
+					// Why the leaf apart: the answer ends with the action's page, which replaces the leaf.
 					const leaf = payload.segments.at(-1);
 					const layouts = withFresh(current.segments.slice(0, -1), payload.segments);
 					const segments = leaf == null ? current.segments : [...layouts, leaf];
@@ -1962,6 +2116,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				scrollOffsets = null;
 				history.scrollRestoration = "manual";
 				leaving = false;
+				// Why: the document load that `leaving` stood for did not happen, so no navigation is on its way.
+				committedNavigation = latestNavigation;
 				keepManualScroll = false;
 				guard?.reset();
 				setNavigation(IDLE);
@@ -2075,7 +2231,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			pendingScroll = null;
 			settleScroll();
 		};
-	}, [navigate, prefetch, request]);
+	}, [navigate, prefetch, request, revalidate, cancelRevalidation, client]);
 
 	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
 	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
@@ -2089,6 +2245,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why the prefetch too: a request that started before the edit has the old code's output. The
 			// generation drops its response, so the request itself can finish.
 			generation += 1;
+			cancelRevalidation();
 			keptPages.clear();
 			clearTimeout(handoff?.timer);
 			handoff = null;
@@ -2111,7 +2268,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			hot.off("rsc:update", refresh);
 			globalThis.removeEventListener("ebi:routes", swapRoutes);
 		};
-	}, [navigate]);
+	}, [navigate, cancelRevalidation]);
 
 	// Why an insertion effect: it runs before each layout effect of the page, so a navigation that a
 	// child starts there sees the page that it leaves.
@@ -2459,6 +2616,14 @@ export type Fetcher<T> = {
 export function useFetcher<T = unknown>(): Fetcher<T> {
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
+	/** Loads the page's data again. Its error goes to the console, not to the fetcher. */
+	const reload = useCallback(async (): Promise<void> => {
+		try {
+			await revalidate();
+		} catch (error) {
+			reportError(error);
+		}
+	}, [revalidate]);
 	// Why a ref: `Form` keeps one component type, so `submit` cannot depend on the page. It sends to
 	// the page that this component shows, which can differ from the address bar during a navigation.
 	const shownUrl = useRef(url);
@@ -2493,7 +2658,13 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			})
 				.then(async (payload) => {
 					forgetPages();
-					if (sent !== latest.current) {
+					const owns = sent === latest.current;
+					// Why before the check: a newer submit owns the fetcher's data, but this action changed
+					// the page all the same.
+					if (!owns) {
+						if (payload.revalidate === true && payload.redirect == null) {
+							await reload();
+						}
 						return null;
 					}
 					const failed = payload.segments.find((segment) => segment.error != null)?.error;
@@ -2507,6 +2678,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							loadDocument(payload.redirect);
 						} else {
 							const to = payload.redirect;
+							// Why: the layouts on screen are from before the action.
+							reuseShown = false;
 							unguarded(() => {
 								navigate(to);
 							});
@@ -2521,25 +2694,41 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					// Why `loading`, then the page's loaders again: the action can change what the page
 					// shows, and the fetcher is idle once the page shows it.
 					setState({ state: "loading", formAction, data: payload.actionData });
-					await revalidate();
+					await reload();
 					if (sent === latest.current) {
 						setState({ state: "idle", formAction, data: payload.actionData });
 					}
 					return null;
 				})
-				.catch((error: unknown) => {
+				.catch(async (error: unknown) => {
 					// Why forget, also for a submit that a newer one replaced: the action can have run.
 					if (error instanceof NoPayloadError) {
 						forgetPages();
 					}
-					if (sent !== latest.current) {
+					const owns = sent === latest.current;
+					if (!(error instanceof NoPayloadError)) {
+						if (owns) {
+							setState({ state: "idle", formAction });
+							reportError(error);
+						}
+						return;
+					}
+					// A 2xx with no Flight body, such as a 204: the action ran, so the page loads again.
+					const failed = statusError(error);
+					if (failed == null && !loadsDocument(error)) {
+						if (owns) {
+							setState((current) => ({ state: "loading", formAction, data: current.data }));
+						}
+						await reload();
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction });
+						}
+						return;
+					}
+					if (!owns) {
 						return;
 					}
 					setState({ state: "idle", formAction });
-					if (!(error instanceof NoPayloadError)) {
-						reportError(error);
-						return;
-					}
 					// The session ended, or middleware redirected: a document load of the action's target
 					// gets the server's answer, such as a redirect to its login page.
 					if (loadsDocument(error)) {
@@ -2547,13 +2736,12 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						return;
 					}
 					// An error status renders the nearest route boundary, as an action's thrown error does.
-					const failed = statusError(error);
 					if (failed != null) {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
 					}
 				});
 		},
-		[navigate, revalidate],
+		[navigate, reload],
 	);
 	const Form = useMemo(
 		() =>

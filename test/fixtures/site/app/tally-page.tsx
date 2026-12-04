@@ -1,20 +1,50 @@
 import type { ReactNode } from "react";
 
-import { data } from "../../../../dist/server/index.js";
+import { data, redirect } from "../../../../dist/server/index.js";
 import { TallyTools } from "./tally-tools.tsx";
 import { tally } from "./tally-store.ts";
 
-/** Adds one. With `fail`, answers a 422 and changes nothing, as a form with an invalid field. */
+/**
+ * Adds one. Each field asks for another answer: `fail` a 422 that changes nothing, `next` a redirect,
+ * `raw` a bare 204, `headers` a 201 with a header and a cookie, and `theme` a cookie for the layout.
+ */
 export function action({ formData }: { formData: FormData }): unknown {
 	if (formData.has("fail")) {
 		return data({ error: "Invalid" }, { status: 422 });
 	}
 	tally.count += 1;
+	if (formData.has("next")) {
+		return redirect("/tally?next", 303);
+	}
+	if (formData.has("raw")) {
+		return new Response(null, { status: 204 });
+	}
+	if (formData.has("headers")) {
+		return data(
+			{ added: tally.count },
+			{ status: 201, headers: { "x-tally": "action", "set-cookie": "tally-who=action; Path=/" } },
+		);
+	}
+	if (formData.has("theme")) {
+		return data({ added: tally.count }, { headers: { "set-cookie": "tally-theme=dark; Path=/" } });
+	}
 	return { added: tally.count };
 }
 
 export function loader(): { count: number } {
 	return { count: tally.count };
+}
+
+/** One form that posts a field to the page's action. */
+function Post({ id, name }: { id: string; name?: string }): ReactNode {
+	return (
+		<form method="post">
+			{name == null ? null : <input type="hidden" name={name} value="1" />}
+			<button type="submit" id={id}>
+				{id}
+			</button>
+		</form>
+	);
 }
 
 export default function TallyPage({
@@ -27,17 +57,10 @@ export default function TallyPage({
 	return (
 		<>
 			<p id="tally-page">Page {loaderData.count}</p>
-			<form method="post">
-				<button type="submit" id="tally-add">
-					Add
-				</button>
-			</form>
-			<form method="post">
-				<input type="hidden" name="fail" value="1" />
-				<button type="submit" id="tally-fail">
-					Fail
-				</button>
-			</form>
+			<Post id="tally-add" />
+			<Post id="tally-fail" name="fail" />
+			<Post id="tally-next" name="next" />
+			<Post id="tally-dark" name="theme" />
 			{actionData == null ? null : <p id="tally-action">{JSON.stringify(actionData)}</p>}
 			<TallyTools />
 		</>

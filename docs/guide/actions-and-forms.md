@@ -32,6 +32,8 @@ export default function Contact({ actionData }) {
 - The action gets `params`, `request`, `url`, and `formData`. `formData` is the parsed body of a form post (`application/x-www-form-urlencoded` or `multipart/form-data`). For another body, such as JSON, it is empty, and the action reads the body from `request`.
 - Return data to render the page again with `actionData`. After a success, each loader of the page runs again, its layouts' too, so a header that shows the changed data is current. For a validation error, return `data({ error }, { status: 422 })`: a 4xx or 5xx changes nothing, so only the page renders again, as in React Router.
 - Return or throw `redirect(to, 303)` to go to another page after a success.
+- A form that posts to another page goes to that page, as in React Router: the answer holds its page and its layouts, and the address bar shows its URL.
+- After a success, the loaders read the cookies that the action set. The action's status, headers, and cookies win over its layouts'.
 - The query string of the page stays on the POST, so tracking params such as `utm_source` reach the action.
 
 A POST to a route with no `action` fails with `EBI_ACTION_MISSING`.

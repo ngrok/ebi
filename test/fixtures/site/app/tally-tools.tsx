@@ -19,6 +19,15 @@ export function TallyTools(): ReactNode {
 			>
 				Add with a fetcher
 			</button>
+			<button
+				type="button"
+				id="tally-fetch-raw"
+				onClick={() => {
+					fetcher.submit({ raw: "1" }, { action: "/tally" });
+				}}
+			>
+				Add with a bare answer
+			</button>
 			<p id="tally-fetcher">
 				{fetcher.state} {fetcher.data?.added}
 			</p>
