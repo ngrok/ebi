@@ -78,6 +78,11 @@ const COMPILER_RUNTIME =
 	/(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'][^"'\n]*react[\\/_-]compiler-runtime(?:\.[cm]?js)?(?:\?[^"'\n]*)?["']/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
+/**
+ * How long after a watcher event the plugin reads the files that turn Query on. Why 20 ms: the
+ * watcher drops the events of a file for 5 ms after one, and a restart takes about a second.
+ */
+const SAVE_SETTLES_MS = 20;
 /** A static import or re-export of a relative path: `from "./x"` or `import "./x"`. */
 const RELATIVE_IMPORT =
 	/(?:\bfrom|^\s*import)(?:\s|\/\*[\s\S]*?\*\/)*["'](?<specifier>\.\.?\/[^"']+)["']/gmu;
@@ -446,9 +451,14 @@ export function ebi({
 						void server.restart();
 					}
 				}
+				// Why a check after the event and not at it: a save can empty the file and then write it.
+				// The watcher sends the first event and drops the events of the same file in the next
+				// 5 ms, so a check at the event can read the empty file and see no later event.
+				let settled: ReturnType<typeof setTimeout> | undefined;
 				server.watcher.on("all", (_event, file) => {
 					if (sources.has(path.resolve(file)) || sources.has(realPath(file))) {
-						check();
+						clearTimeout(settled);
+						settled = setTimeout(check, SAVE_SETTLES_MS);
 					}
 				});
 				check();
