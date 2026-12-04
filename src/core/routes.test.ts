@@ -235,20 +235,33 @@ describe("segmentFile", () => {
 
 describe("assertDropped", () => {
 	const load = async () => ({ default: () => null });
-	const table: RouteDef[] = [
-		{ id: "root", server: true, children: [{ id: "page", path: "/", client: load }] },
-	];
 
 	it("throws for a module the build must drop, at any depth", () => {
+		const table: RouteDef[] = [
+			{ id: "root", server: load, children: [{ id: "page", path: "/", client: load }] },
+		];
+
 		expect(() => {
 			assertDropped(table, "client");
 		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`page`/u);
 	});
 
 	it("passes a table whose dropped side is `true`", () => {
+		const table: RouteDef[] = [
+			{ id: "root", server: true, children: [{ id: "page", path: "/", client: load }] },
+		];
+
 		expect(() => {
 			assertDropped(table, "server");
 		}).not.toThrow();
+	});
+
+	it("throws for a `true` that the app wrote on the kept side", () => {
+		const table: RouteDef[] = [{ id: "root", server: true, children: [] }];
+
+		expect(() => {
+			assertDropped(table, "client");
+		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`root`: its `server` option/u);
 	});
 });
 

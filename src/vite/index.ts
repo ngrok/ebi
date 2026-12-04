@@ -29,13 +29,22 @@ function realPath(file: string): string {
 	}
 }
 
-function packageFile(name: string): string {
-	const extension = import.meta.filename.endsWith(".ts") ? ".tsx" : ".js";
+/** A file of this package: `dist/<name>.js`, or `src/<name>` with `sourceExtension` in the tests. */
+function packageFile(name: string, sourceExtension: ".ts" | ".tsx" = ".tsx"): string {
+	const extension = import.meta.filename.endsWith(".ts") ? sourceExtension : ".js";
 	return path.join(import.meta.dirname, "..", `${name}${extension}`);
 }
 
 /** This package's `dist` (or `src` in the tests). */
 const ownDirectory = path.join(import.meta.dirname, "..");
+
+/** Whether a module is a file of this package, in `dist` or `src`, and not one of its dependencies. */
+function isOwnFile(id: string): boolean {
+	const relative = path.relative(path.join(ownDirectory, ".."), id.replace(/\?.*$/su, ""));
+	return (
+		!relative.startsWith("..") && !path.isAbsolute(relative) && !relative.includes("node_modules")
+	);
+}
 
 const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
@@ -333,13 +342,20 @@ export function ebi({
 						`export const allowedActionOrigins = ${JSON.stringify(allowedActionOrigins)};`,
 					];
 					if (this.environment.name !== "client") {
-						// Why only on the server: the ssr build drops what the client build drops, so a module
-						// that reaches the browser fails here first, with no bytes for the browser.
+						// Why only on the server: the ssr build drops what the client build drops, and each
+						// build loads the ssr entry after the client output, so a server module that reaches
+						// the client output fails the build before a deploy. A plugin that changes only the
+						// client environment's routes file is not covered; it must keep the same route options.
+						// Why the catalog here: this module loads before the entry that sets it, and the error
+						// shows its fix.
 						const side = this.environment.name === "rsc" ? "client" : "server";
-						const check = JSON.stringify(packageFile("core/manifest"));
+						const check = JSON.stringify(packageFile("core/manifest", ".ts"));
+						const catalog = JSON.stringify(packageFile("core/errors", ".ts"));
 						return [
 							...lines,
 							`import { assertDropped } from ${check};`,
+							`import { errors, setErrorCatalog } from ${catalog};`,
+							"setErrorCatalog(errors);",
 							`assertDropped(app.default, ${JSON.stringify(side)});`,
 							"export default app.default;",
 						].join("\n");
@@ -377,13 +393,26 @@ export function ebi({
 			},
 			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
 			// TypeScript transform runs first, so `as` and `satisfies` are gone.
-			transform(code, id) {
+			// Why resolve: Vite can name the routes file by another path than the config gives, such as
+			// `routes.ts` for `./routes.js` or `./routes`.
+			async buildStart() {
+				const resolved = await this.resolve(routesFile);
+				if (resolved != null) {
+					routesIds.add(normalizePath(resolved.id));
+				}
+			},
+			async transform(code, id) {
 				if (!routesIds.has(id.replace(/\?.*$/su, ""))) {
 					return null;
 				}
-				const out = dropRouteImports(code, {
+				const out = await dropRouteImports(code, {
 					drop: this.environment.name === "rsc" ? "client" : "server",
 					filename: id,
+					// Why the resolved file: a test or a monorepo imports ebi by a relative path.
+					isEbi: async (source) => {
+						const resolved = await this.resolve(source, id);
+						return resolved != null && isOwnFile(resolved.id);
+					},
 				});
 				// Why no map: each replacement keeps the length and line breaks of what it replaces.
 				return out === code ? null : { code: out, map: null };
