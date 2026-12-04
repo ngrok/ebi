@@ -430,6 +430,61 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("the head has one title, of the deepest route, after each client navigation and back", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		const head = async (): Promise<{ titles: string[]; descriptions: number }> =>
+			page.evaluate(() => ({
+				titles: [...document.head.querySelectorAll("title")].map((title) => title.textContent),
+				descriptions: document.head.querySelectorAll('meta[name="description"]').length,
+			}));
+
+		await expect(head()).resolves.toStrictEqual({ titles: ["About"], descriptions: 1 });
+
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("h1:text('Pricing')");
+		});
+
+		// Why: a client navigation fetches a payload, and a document load would fetch the page.
+		expect(during.filter((path) => path === "/pricing")).toStrictEqual([]);
+		await expect(head()).resolves.toStrictEqual({ titles: ["ebi site fixture"], descriptions: 1 });
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(head()).resolves.toStrictEqual({ titles: ["About"], descriptions: 1 });
+		await expect(page.title()).resolves.toBe("About");
+
+		await page.close();
+	});
+
+	it("a prefetched click shows a page whose stylesheet follows its canonical link", async () => {
+		const { page } = await openPage("site", "/");
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await hover(page, "/about");
+		await page.click('a[href="/about"]');
+		await page.waitForSelector("h1:text('About')");
+
+		expect(errors).toStrictEqual([]);
+		await expect(
+			page.evaluate(() => document.head.querySelectorAll('link[rel="canonical"]').length),
+		).resolves.toBe(1);
+
+		await page.close();
+	});
+
+	it("a 404 page has only the error page's head tags", async () => {
+		const response = await fetch(`${base("site")}/no-such-page`);
+		// Why the head only: the Flight payload in the body still names the layout's tags.
+		const head = (await response.text()).split("</head>")[0] ?? "";
+
+		expect(response.status).toBe(404);
+		expect(head.match(/<title>[^<]*<\/title>/gu)).toStrictEqual(["<title>404 Not Found</title>"]);
+		expect(head).not.toContain('name="description"');
+		expect(head.match(/<meta name="robots"[^>]*>/gu)).toHaveLength(1);
+	});
+
 	it("a component that compares the location during render sees one change for each navigation", async () => {
 		const { page } = await openPage("site", "/");
 		const errors: string[] = [];
@@ -1029,6 +1084,102 @@ describe("app", () => {
 		});
 
 		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a page whose query misses the budget keeps its own title and robots tag in the server HTML", async () => {
+		const html = await (await fetch(`${base("app")}/slow/report`)).text();
+		const head = html.split("</head>")[0] ?? "";
+
+		expect(head.match(/<title>[^<]*<\/title>/gu)).toStrictEqual(["<title>Slow report</title>"]);
+		expect(head.match(/<meta name="robots"[^>]*>/gu)).toStrictEqual([
+			'<meta name="robots" content="noindex"/>',
+		]);
+	});
+
+	it("a page whose query misses the budget has one title after it renders in the browser", async () => {
+		const { page } = await openPage("app", "/slow/report");
+		await page.waitForSelector("#slow-report");
+
+		await expect(
+			page.evaluate(() =>
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+			),
+		).resolves.toStrictEqual(["Slow report"]);
+
+		await page.close();
+	});
+
+	it("a page that renders in the browser under a layout leaves its head tags behind after a click away", async () => {
+		const { page } = await openPage("app", "/slow/framed");
+		await page.waitForSelector("#slow-report");
+		const head = async (): Promise<string[][]> =>
+			page.evaluate(() => [
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+				...['meta[name="robots"]', 'meta[name="description"]', 'link[rel="canonical"]'].map(
+					(selector) =>
+						[...document.querySelectorAll(selector)].map(
+							(tag) => tag.getAttribute("content") ?? tag.getAttribute("href") ?? "",
+						),
+				),
+			]);
+
+		await expect(head()).resolves.toStrictEqual([
+			["Slow report"],
+			["noindex"],
+			["Reports"],
+			["/slow"],
+		]);
+
+		await hover(page, "/usage");
+		await page.click('a[href="/usage"]');
+		await page.waitForSelector("#usage");
+
+		await expect(head()).resolves.toStrictEqual([["Console"], ["index"], [], []]);
+
+		await page.goBack();
+		await page.waitForSelector("#slow-report");
+
+		await expect(head()).resolves.toStrictEqual([
+			["Slow report"],
+			["noindex"],
+			["Reports"],
+			["/slow"],
+		]);
+
+		await page.goForward();
+		await page.waitForSelector("#usage");
+
+		await expect(head()).resolves.toStrictEqual([["Console"], ["index"], [], []]);
+
+		await page.close();
+	});
+
+	it("a page that its boundary replaces in the browser leaves the layout's head tags", async () => {
+		const { page } = await openPage("app", "/slow/broken");
+		await page.waitForSelector("#report-error");
+		const head = async (): Promise<string[][]> =>
+			page.evaluate(() => [
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+				[...document.querySelectorAll('meta[name="robots"]')]
+					.map((meta) => meta.getAttribute("content") ?? "")
+					.toSorted(),
+			]);
+
+		// Why `noindex`: ebi marks each error page. The layout's tags stay, and the page's go.
+		await expect(head()).resolves.toStrictEqual([["Console"], ["index", "noindex"]]);
+
+		// Back renders the kept page again, and the page that works now sets its own tags again.
+		await page.evaluate(() => {
+			Reflect.set(globalThis, "ebiReportWorks", true);
+		});
+		await page.click('a[href="/usage"]');
+		await page.waitForFunction(() => location.pathname === "/usage");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Broken report')");
+
+		await expect(head()).resolves.toStrictEqual([["Broken report"], ["noindex"]]);
 
 		await page.close();
 	});

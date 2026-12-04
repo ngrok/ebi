@@ -20,6 +20,10 @@ export function loader({ request }: { request: Request }): { ssrCookie: string |
 	return { ssrCookie: extractThemeCookie(request.headers.get("cookie")) };
 }
 
+/** Why `meta`: a page replaces this title with its own. */
+export function meta() {
+	return [{ title: "ebi site" }];
+}
 export default function Root({ loaderData }: { loaderData: ReturnType<typeof loader> }): ReactNode {
 	const { ssrCookie } = loaderData;
 	return (
@@ -29,7 +33,6 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 				<meta name="viewport" content="width=device-width, initial-scale=1" />
 				<link rel="icon" href="data:," />
 				<PreventWrongThemeFlashScript nonce={nonce()} />
-				<title>ebi site</title>
 			</head>
 			<body className="bg-base text-body h-full">
 				<ThemeProvider ssrCookie={ssrCookie}>

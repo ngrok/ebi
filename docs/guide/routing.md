@@ -105,6 +105,30 @@ const { region } = useSearch<"/endpoints">();
 - A prerendered page and a client page ignore the query, so a filter change does not reload them. A client page reads the query in the browser with `useSearch`. A partial prerender has one shell for each path, so its dynamic holes must not read the query.
 - With no `Register`, `href` and `Link` take any string.
 
+## Head tags
+
+A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`.
+
+```tsx
+// app/endpoint.tsx
+export function meta({ loaderData }) {
+	return [
+		{ title: `${loaderData.name} · Endpoints` },
+		{ name: "description", content: loaderData.description },
+		{ property: "og:title", content: loaderData.name },
+		{ tagName: "link", rel: "canonical", href: `https://example.com/endpoints/${loaderData.id}` },
+		{ "script:ld+json": { "@context": "https://schema.org", "@type": "WebPage" } },
+	];
+}
+```
+
+- Tags have keys: the title, a `<meta>` by its `name`, `property`, or `httpEquiv`, and the canonical link. The deepest route that sets a key wins, so a page's title replaces its layout's. A tag that no deeper route sets stays, such as a layout's description.
+- One route can set a key more than once, such as one `og:image` for each image, but has one title and one canonical link: the last. Other links, such as `alternate`, and `itemProp` tags add up. An `itemProp` tag renders in place, in its microdata scope.
+- The server renders the tags, so they are in the HTML with no JavaScript. After a navigation, the head holds the tags of the new page only.
+- A layout stays on screen across a navigation, and so do its tags. Put a tag that depends on the URL, such as a canonical link, in the page's `meta`.
+- A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
+- Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
+
 ## Errors and not-found pages
 
 A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when its loader or component throws, or when a child with no boundary of its own throws.

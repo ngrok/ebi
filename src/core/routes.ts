@@ -595,6 +595,8 @@ export type Segment = {
 	error?: RouteErrorValue;
 	data?: unknown;
 	handle?: unknown;
+	/** The route's `meta` tags but JSON-LD. The router renders the page's tags into the head. */
+	head?: readonly MetaDescriptor[] | undefined;
 };
 
 export type QueryEntry =
@@ -623,4 +625,6 @@ export type Payload = NavPayload & {
 	 * would get a new hash on each build, with each chunk that imports it.
 	 */
 	segmentDirectory: string;
+	/** The document is a PPR shell, or the request that resumes one. */
+	shell?: boolean | undefined;
 };
