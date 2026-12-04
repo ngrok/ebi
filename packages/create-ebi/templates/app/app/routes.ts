@@ -1,4 +1,4 @@
-import { layout, route } from "@ngrok/ebi";
+import { layout, resource, route } from "@ngrok/ebi";
 
 import { projectQueries } from "./queries.ts";
 
@@ -19,6 +19,7 @@ const routes = [
 		}),
 		route("settings", "/settings", { server: () => import("./settings.tsx") }),
 	]),
+	resource("api", "/api/*", { server: () => import("./api.ts") }),
 ] as const;
 export default routes;
 
@@ -26,11 +27,4 @@ declare module "@ngrok/ebi" {
 	interface Register {
 		routes: typeof routes;
 	}
-}
-
-/** The app's API: the server calls it for each request under `/api/`. */
-export async function api(request: Request): Promise<Response | null> {
-	const { serve } = await import("./api.ts");
-	const body = await serve(new URL(request.url).pathname);
-	return body === undefined ? null : Response.json(body);
 }

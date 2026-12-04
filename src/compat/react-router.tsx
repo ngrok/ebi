@@ -6,6 +6,7 @@ import type { ComponentProps, ReactNode } from "react";
 import { matchPath as matchPattern, RELOAD_DOCUMENT_HEADER } from "../core/routes.js";
 import type { Params } from "../core/routes.js";
 
+export { data } from "../core/data.js";
 export {
 	Navigate,
 	NavLink,
@@ -110,11 +111,6 @@ export function redirectDocument(to: string, init: number | ResponseInit = 302):
 	const response = redirect(to, init);
 	response.headers.set(RELOAD_DOCUMENT_HEADER, "true");
 	return response;
-}
-
-/** React Router's `data()` wraps a value with headers; ebi sends loader data as is. */
-export function data<T>(value: T): T {
-	return value;
 }
 
 export function matchPath(

@@ -71,7 +71,13 @@ function toRequest(message: IncomingMessage, origin: string): Request {
 }
 
 async function send(response: Response, out: ServerResponse): Promise<void> {
-	out.writeHead(response.status, Object.fromEntries(response.headers));
+	// Why apart: `Object.fromEntries` keeps only the last of several `Set-Cookie` headers.
+	const headers: Record<string, string | string[]> = Object.fromEntries(response.headers);
+	const cookies = response.headers.getSetCookie();
+	if (cookies.length > 0) {
+		headers["set-cookie"] = cookies;
+	}
+	out.writeHead(response.status, headers);
 	if (response.body == null) {
 		out.end();
 		return;

@@ -9,6 +9,7 @@ import type { Plugin } from "vite";
 
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { assertAllowedOrigins } from "../core/origin.js";
+import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
@@ -331,7 +332,13 @@ export function ebi({
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
 					environments: {
-						client: { build: { outDir: `${outDir}/client` } },
+						client: {
+							build: { outDir: `${outDir}/client` },
+							// Only `vite dev` uses the prebundle, so a build skips the scan of the dependencies.
+							...(command === "serve" && {
+								optimizeDeps: clientPackageOptimizeDeps(path.resolve(userConfig.root ?? ".")),
+							}),
+						},
 						// Why rsc inside ssr: app-server's entry is in the ssr build, and a host such as
 						// `vercel()` deploys the directory of that entry. It must hold the rsc build too.
 						rsc: {

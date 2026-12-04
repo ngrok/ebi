@@ -3,6 +3,9 @@ import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
+// Why a static import: the build writes the manifest before the server starts, so the server reads it
+// once, when it loads. In development, the module is empty.
+import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
@@ -40,7 +43,8 @@ import { routeSearch } from "../core/href.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
-import { isPrerendering, neverResolves, scope } from "./request.js";
+import { addResponseInit, isPrerendering, neverResolves, scope } from "./request.js";
+import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
 
@@ -50,8 +54,33 @@ type Ssr = {
 	resumeHtml: typeof resumeHtml;
 	stitch: typeof stitch;
 };
+let ssrModule: Promise<Ssr> | undefined;
 async function ssr(): Promise<Ssr> {
-	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	// Why one load in production: each `import()` resolves its specifier again, also for a module that
+	// is already loaded. In development, the module can change after each save.
+	if (import.meta.env.DEV) {
+		return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	}
+	ssrModule ??= import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	return ssrModule;
+}
+
+const serverModules = new WeakMap<() => Promise<unknown>, Promise<unknown>>();
+/**
+ * The module of a route's `server` function, loaded once in production. Why: as for `ssr()`, each
+ * `import()` resolves its specifier again. In development, an edit gives a new module.
+ */
+async function serverModule<Module>(load: () => Promise<Module>): Promise<Module> {
+	if (import.meta.env.DEV) {
+		return load();
+	}
+	let module = serverModules.get(load);
+	if (module == null) {
+		module = load();
+		serverModules.set(load, module);
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map keys each promise by the function that made it.
+	return module as Promise<Module>;
 }
 
 /**
@@ -65,18 +94,6 @@ export type PprManifest = Record<
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
-
-let manifest: Promise<PprManifest> | undefined;
-async function pprManifest(): Promise<PprManifest> {
-	if (import.meta.env.DEV) {
-		return {};
-	}
-	manifest ??= import("virtual:ebi/ppr-manifest").then(
-		(module) => module.default,
-		() => ({}),
-	);
-	return manifest;
-}
 
 /** The server's default time budget for a page's streamed queries on a document load. */
 const QUERY_BUDGET_MS = 300;
@@ -167,7 +184,7 @@ async function renderSegment({
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
-	const module = await route.server();
+	const module = await serverModule(route.server);
 	checkServerModule(route, module);
 	const boundary = module.ErrorBoundary;
 	/** The segment for a loader error. It logs a server error, and it fails a build. */
@@ -200,6 +217,10 @@ async function renderSegment({
 			throw error;
 		}
 		return failed(error);
+	}
+	if (isData(loaderData)) {
+		addResponseInit(loaderData.init, `route \`${route.id}\``);
+		loaderData = loaderData.data;
 	}
 	if (loaderData instanceof Response) {
 		if (!isRedirect(loaderData)) {
@@ -334,6 +355,35 @@ function flightResponse(payload: NavPayload): Response {
 }
 
 /**
+ * Adds the status and headers that loaders and actions set with `data()` to a response. A response
+ * that sets a cookie must not be cached, so it gets `Cache-Control: private, no-store`.
+ */
+function withResponseInit(
+	response: Response,
+	init: { headers: Headers; status?: number },
+): Response {
+	const cookies = init.headers.getSetCookie();
+	if ([...init.headers.keys()].length === 0 && init.status == null) {
+		return response;
+	}
+	const headers = new Headers(response.headers);
+	for (const [name, value] of init.headers) {
+		if (name !== "set-cookie") {
+			headers.set(name, value);
+		}
+	}
+	for (const cookie of cookies) {
+		headers.append("set-cookie", cookie);
+	}
+	if (cookies.length > 0) {
+		headers.set("cache-control", "private, no-store");
+	}
+	// Why only over a 200: an error, a redirect, or a 404 keeps its own status.
+	const status = response.status === 200 && init.status != null ? init.status : response.status;
+	return new Response(response.body, { status, statusText: response.statusText, headers });
+}
+
+/**
  * An action's or loader's own `Response`, with `private, no-store` when it sets no cache header.
  * Why: it answers one visitor, such as a redirect after login.
  */
@@ -403,14 +453,20 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 
 /** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
-	const module = typeof leaf.route.server === "function" ? await leaf.route.server() : undefined;
+	const module =
+		typeof leaf.route.server === "function" ? await serverModule(leaf.route.server) : undefined;
 	if (module?.action == null) {
 		throw new EbiError({ code: "EBI_ACTION_MISSING", detail: `route \`${leaf.route.id}\`` });
 	}
 	// Why a clone: the action may read the body itself, as React Router's actions do.
 	const formData = await request.clone().formData();
 	try {
-		return await module.action({ params: leaf.params, request, formData, url });
+		const result = await module.action({ params: leaf.params, request, formData, url });
+		if (isData(result)) {
+			addResponseInit(result.init, `route \`${leaf.route.id}\``);
+			return result.data;
+		}
+		return result;
 	} catch (error) {
 		if (!(error instanceof Response)) {
 			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows the error as action data.
@@ -445,7 +501,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${match.route.id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `resource()` types its module; the table widens it.
-	const module = (await match.route.server()) as unknown as ResourceModule;
+	const module = (await serverModule(match.route.server)) as unknown as ResourceModule;
 	const isLoader = LOADER_METHODS.has(request.method);
 	const run = isLoader ? module.loader : module.action;
 	if (run == null) {
@@ -457,6 +513,14 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 			status: 405,
 			headers: { allow: allow.join(", ") },
 		});
+	}
+	// Why only with an `Origin`: a browser sends one on each cross-site POST, so a form on another
+	// site is refused. A server, such as a webhook sender, sends none, and the route checks its auth.
+	if (!isLoader && request.headers.has("origin")) {
+		const refused = foreignOrigin(request, url);
+		if (refused != null) {
+			return refused;
+		}
 	}
 	let response: unknown;
 	try {
@@ -575,7 +639,7 @@ async function pageResponse({
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
 	const shell =
 		request.method === "GET" && !whole && !url.searchParams.has("__noppr")
-			? (await pprManifest())[leaf.route.id]
+			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
 		const payload = await documentPayload({ url, request, matches, leaf, actionData });
@@ -583,9 +647,9 @@ async function pageResponse({
 		if (failed != null) {
 			return await renderDocument(payload);
 		}
-		const flight = renderToReadableStream(payload, flightOptions);
-		const html = await ssr();
 		if (shell != null) {
+			const flight = renderToReadableStream(payload, flightOptions);
+			const html = await ssr();
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
 			return new Response(
@@ -702,7 +766,8 @@ async function handler(
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
 	try {
-		return await scope.run({ request, nonce }, async () => {
+		const collected = { headers: new Headers() };
+		const response = await scope.run({ request, nonce, response: collected }, async () => {
 			try {
 				return await handle(request, url, nonce);
 			} catch (error) {
@@ -715,6 +780,7 @@ async function handler(
 				return redirect ?? privateResponse(error);
 			}
 		});
+		return withResponseInit(response, collected);
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			throw error;
@@ -753,12 +819,13 @@ function devErrorDocument(error: unknown, nonce: string | undefined): Response {
  * The pages with a static HTML file in the client build: each prerendered page with no params and
  * no dynamic hole. A page with a hole has a PPR shell, which the handler serves.
  */
-export async function prerenderedPaths(): Promise<string[]> {
-	const shells = await pprManifest();
+export function prerenderedPaths(): string[] {
 	return staticPaths(routes).filter((path) => {
 		const leaf = findMatches(path)?.at(-1);
 		// A prerendered resource is a file at its own path, which the host serves as an asset.
-		return leaf != null && leaf.route.kind !== "resource" && !Object.hasOwn(shells, leaf.route.id);
+		return (
+			leaf != null && leaf.route.kind !== "resource" && !Object.hasOwn(pprManifest, leaf.route.id)
+		);
 	});
 }
 

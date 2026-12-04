@@ -13,8 +13,9 @@ on:
 concurrency:
   # On pull_request, github.ref is refs/pull/<n>/merge (shared shape across PRs), so
   # key on the PR number; fall back to the ref for push/dispatch. Never cancel main so
-  # a post-merge run always completes.
-  group: vibe-check-${{ github.event.pull_request.number || github.ref }}
+  # a post-merge run always completes. Why the SHA on main: a group holds one pending
+  # run, and GitHub cancels the older pending run even with cancel-in-progress off.
+  group: vibe-check-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -139,7 +140,9 @@ jobs:
         run: pnpm run build
 
       - name: Install Chromium 🌐
-        run: pnpm exec playwright install --with-deps chromium
+        # Why no `--with-deps`: the runner image ships Google Chrome, so it has Chromium's system
+        # libraries. The apt mirror stalled this step until the job timed out on #44 and #64.
+        run: pnpm exec playwright install chromium
 
       - name: Fixture check 🧪
         run: pnpm run test:fixtures
@@ -180,7 +183,9 @@ jobs:
         run: pnpm --silent run bench:micro --check >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Chromium 🌐
-        run: pnpm exec playwright install --with-deps chromium
+        # Why no `--with-deps`: the runner image ships Google Chrome, so it has Chromium's system
+        # libraries. The apt mirror stalled this step until the job timed out on #44 and #64.
+        run: pnpm exec playwright install chromium
 
       - name: Benchmark 📊
         env:

@@ -3,6 +3,8 @@
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
 import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
@@ -14,6 +16,9 @@ import type { Served } from "./harness.ts";
 
 let browser: Browser;
 const servers: Record<string, Served> = {};
+/** The auth checks' login host. It takes each connection and never answers. */
+let loginHost: Server;
+const loginSockets: Socket[] = [];
 
 beforeAll(async () => {
 	// Why one at a time: the build prerenders in this process, and two React server renders that
@@ -38,9 +43,19 @@ beforeAll(async () => {
 	servers["site-app-server"] = onAppServer;
 	servers["site-vercel"] = onVercel;
 	servers.app = app;
-	browser = await chromium.launch(
-		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
-	);
+	loginHost = createServer((socket) => {
+		loginSockets.push(socket);
+	});
+	await new Promise<void>((resolve) => {
+		loginHost.listen(0, "127.0.0.1", resolve);
+	});
+	const { port } = loginHost.address() as AddressInfo;
+	browser = await chromium.launch({
+		...(process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME }),
+		// Why: the old page then stays open while the login page loads, as on a slow network, so the
+		// auth checks see each request that it still sends. A host that does not resolve ends it at once.
+		args: [`--host-resolver-rules=MAP login.example.test 127.0.0.1:${port}`],
+	});
 });
 
 afterAll(async () => {
@@ -48,6 +63,10 @@ afterAll(async () => {
 	for (const server of Object.values(servers)) {
 		server.close();
 	}
+	for (const socket of loginSockets) {
+		socket.destroy();
+	}
+	loginHost.close();
 });
 
 type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel" | "mantle";
@@ -187,6 +206,33 @@ describe("site", () => {
 		expect([thrown.status, thrown.headers.get("x-echo")]).toStrictEqual([409, "thrown"]);
 	});
 
+	it("a resource refuses a POST whose Origin is another site, before its action runs", async () => {
+		const response = await fetch(`${base("site")}/echo/ada`, {
+			method: "POST",
+			headers: { origin: "https://evil.example" },
+			body: new URLSearchParams({ a: "1" }),
+		});
+
+		expect(response.status).toBe(403);
+		await expect(response.text()).resolves.toContain("EBI_ACTION_ORIGIN");
+	});
+
+	it("a resource runs a POST with no Origin, as a webhook sends it", async () => {
+		const response = await fetch(`${base("site")}/echo/ada`, { method: "POST", body: "event" });
+
+		await expect(response.json()).resolves.toStrictEqual({ method: "POST", body: "event" });
+	});
+
+	it("a resource runs a POST from an origin in allowedActionOrigins", async () => {
+		const response = await fetch(`${base("site")}/echo/ada`, {
+			method: "POST",
+			headers: { origin: "https://partner.example" },
+			body: "event",
+		});
+
+		await expect(response.json()).resolves.toStrictEqual({ method: "POST", body: "event" });
+	});
+
 	it("a link to a resource loads a document, and a hover does not prefetch it", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await page.evaluate(() => Reflect.set(globalThis, "ebiKept", true));
@@ -218,6 +264,16 @@ describe("site", () => {
 		// The shell comes first, with the fallback, then the hole.
 		expect(hole).toBeGreaterThan(html.indexOf("<h1>Pricing</h1>"));
 		expect(html).toContain("Loading prices");
+	});
+
+	it("a document request renders its server components one time", async () => {
+		async function renders(): Promise<number> {
+			const html = await (await fetch(`${base("site")}/renders`)).text();
+			return Number(/<p id="renders">(?<count>\d+)<\/p>/u.exec(html)?.groups?.count);
+		}
+		const first = await renders();
+
+		await expect(renders()).resolves.toBe(first + 1);
 	});
 
 	it("a form works with no JavaScript", async () => {
@@ -302,6 +358,69 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("back to a partial prerender that the visitor left before its hole came fills the hole", async () => {
+		const { page } = await openPage("site", "/");
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="/contact">Contact</a>');
+		});
+		// Why the delay: the visitor must leave the page before its hole comes.
+		await page.route("**/_ebi/rsc?path=%2Fpricing*", async (route) => {
+			await page.waitForTimeout(300);
+			await route.continue();
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await coldClick(page, "/contact");
+		await page.waitForSelector("#subscribed");
+		// Why the wait: the hole comes while the visitor is away, so the page drops it.
+		await page.waitForTimeout(600);
+		await page.unroute("**/_ebi/rsc?path=%2Fpricing*");
+		await page.goBack();
+
+		await expect(
+			page.waitForSelector("#region:text('Prices for')", { timeout: 5000 }),
+		).resolves.not.toBeNull();
+
+		await page.close();
+	});
+
+	it("back and forward over a fragment link make no request", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="#end" id="end">End</a>');
+		});
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#end");
+			await page.waitForFunction(() => location.hash === "#end");
+			await page.goBack();
+			await page.waitForFunction(() => location.hash === "");
+			await page.goForward();
+			await page.waitForFunction(() => location.hash === "#end");
+			await page.waitForLoadState("networkidle");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("back after an action fetches the page again and shows the new data", async () => {
+		const { page, requests } = await openBooted("site");
+		await coldClick(page, "/contact");
+		await page.waitForSelector("#subscribed:text('not subscribed')");
+		await page.fill("input[name=email]", "a@example.com");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("h1:text('Thanks')");
+		const during = await requestsDuring(requests, async () => {
+			await page.goBack();
+			await page.waitForSelector("#subscribed:text-is('subscribed')");
+		});
+
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact"]);
+
+		await page.close();
+	});
+
 	it("a form with JavaScript submits in place, then follows the redirect", async () => {
 		const { page, requests } = await openPage("site", "/contact");
 		await page.fill("input[name=email]", "nobody");
@@ -316,6 +435,58 @@ describe("site", () => {
 		expect(requests.filter((path) => path === "/contact")).toHaveLength(3);
 
 		await page.close();
+	});
+
+	it("an action that redirects to the same path with a new query renders the loader's new data", async () => {
+		const { page } = await openPage("site", "/steps");
+		await page.waitForSelector("#step:text('Step: start')");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#step:text('Step: done')", { timeout: 5000 });
+
+		expect(new URL(page.url()).search).toBe("?step=done");
+
+		await page.close();
+	});
+
+	it("an action that answers after the visitor left the page changes nothing", async () => {
+		// The invalid email answers with the form's segments, and the valid one with a redirect.
+		for (const email of ["nobody", "a@example.com"]) {
+			const { page } = await openBooted("site");
+			await coldClick(page, "/contact");
+			await page.waitForSelector("input[name=email]");
+			let release = (): void => undefined;
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			await page.route("**/contact", async (route) => {
+				if (route.request().method() === "POST") {
+					await released;
+				}
+				await route.fallback();
+			});
+			await page.fill("input[name=email]", email);
+			const posted = page.waitForResponse((response) => response.request().method() === "POST");
+			await page.click("button[type=submit]");
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+			release();
+			await (await posted).finished();
+			// Why two frames: the router commits an action's answer in a transition.
+			await page.evaluate(
+				async () =>
+					new Promise((resolve) => {
+						requestAnimationFrame(() => {
+							requestAnimationFrame(resolve);
+						});
+					}),
+			);
+
+			expect(new URL(page.url()).pathname).toBe("/about");
+			await expect(page.locator("h1").textContent()).resolves.toBe("About");
+			await expect(page.locator("#error").count()).resolves.toBe(0);
+
+			await page.close();
+		}
 	});
 });
 
@@ -379,6 +550,68 @@ describe("app", () => {
 
 		expect(response.headers.get("x-ebi")).toBe("ppr");
 		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
+	});
+
+	it("a resumed PPR shell sends the Set-Cookie of its loaders", async () => {
+		const signedIn = await fetch(`${base("app")}/endpoints`, {
+			headers: { cookie: "session=abc" },
+		});
+		const signedOut = await fetch(`${base("app")}/endpoints`);
+
+		expect(signedIn.headers.get("x-ebi")).toBe("ppr");
+		expect(signedIn.headers.getSetCookie()).toStrictEqual(["session=abcx; Path=/; HttpOnly"]);
+		expect(signedIn.headers.get("cache-control")).toBe("private, no-store");
+		expect(signedOut.headers.get("x-ebi")).toBe("ppr");
+		expect(signedOut.headers.getSetCookie()).toStrictEqual([]);
+	});
+
+	it("a document keeps the Set-Cookie of each loader, layout first", async () => {
+		const response = await fetch(`${base("app")}/usage`, { headers: { cookie: "session=abc" } });
+
+		expect(response.status).toBe(200);
+		expect(response.headers.getSetCookie()).toStrictEqual([
+			"session=abcx; Path=/; HttpOnly",
+			"seen=usage; Path=/",
+		]);
+	});
+
+	it("a navigation payload sends loader cookies and is not cached", async () => {
+		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage`, {
+			headers: { cookie: "session=abc" },
+		});
+
+		expect(response.headers.get("content-type")).toContain("text/x-component");
+		expect(response.headers.getSetCookie()).toStrictEqual([
+			"session=abcx; Path=/; HttpOnly",
+			"seen=usage; Path=/",
+		]);
+		expect(response.headers.get("cache-control")).toBe("private, no-store");
+	});
+
+	it("a redirect in a navigation payload keeps its Set-Cookie", async () => {
+		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage%3Fleave`);
+
+		await expect(response.text()).resolves.toContain("/endpoints");
+		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
+	});
+
+	it("a prerendered route's loader that sets headers stops the build", async () => {
+		const root = join(fixturesDirectory, ".headers-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "app"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const shellFile = join(root, "app", "shell.tsx");
+		writeFileSync(
+			shellFile,
+			readFileSync(shellFile, "utf8").replace("return session == null", "return false"),
+		);
+		try {
+			await expect(buildFixture(".headers-fail")).rejects.toThrow("EBI_PRERENDER_HEADERS");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	it("a partial prerender shows its hole without React's 300 ms reveal hold", async () => {
@@ -475,6 +708,65 @@ describe("app", () => {
 
 		// A client route's handle comes from its module; the server route's is gone.
 		await expect(page.locator("#crumbs").textContent()).resolves.toBe("Client crumb");
+
+		await page.close();
+	});
+
+	it("a click on a link that is no longer the hovered one starts cold and shows only its page", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		// Why focus: the page boots React on wake, and this checks the React router's prefetch. Why the
+		// wait: React hydrates after the boot chunk loads, and a link added before that is a mismatch
+		// that React removes. The only sign of the hydration is React's own key on the node.
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForFunction(() => {
+			const nav = document.querySelector("nav");
+			return nav != null && Object.keys(nav).some((key) => key.startsWith("__reactFiber$"));
+		});
+		await page.evaluate(() => {
+			document
+				.querySelector("nav")
+				?.insertAdjacentHTML("beforeend", '<a href="/crumbs">Crumbs</a>');
+		});
+		await hover(page, "/usage");
+		await hover(page, "/crumbs");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/usage");
+			await page.waitForSelector("#usage");
+		});
+
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+		await expect(page.locator("#crumbs").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a click keeps the prefetch that it waits for when the pointer moves to another link", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		await page.evaluate(() => {
+			document
+				.querySelector("nav")
+				?.insertAdjacentHTML("beforeend", '<a href="/crumbs">Crumbs</a>');
+			Reflect.set(globalThis, "__sameDocument", true);
+		});
+		// Why the delay: the click must take the prefetch while its request is still open.
+		await page.route("**/_ebi/rsc?path=%2Fusage*", async (route) => {
+			await page.waitForTimeout(500);
+			await route.continue();
+		});
+		await page.hover('a[href="/usage"]');
+		await page.waitForTimeout(150);
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/usage");
+			await page.hover('a[href="/crumbs"]');
+			await page.waitForSelector("#usage");
+		});
+
+		expect(during.filter((url) => url.includes("usage"))).toStrictEqual([]);
+		await expect(
+			page.evaluate(() => Reflect.get(globalThis, "__sameDocument") === true),
+		).resolves.toBe(true);
 
 		await page.close();
 	});
@@ -689,6 +981,8 @@ describe("errors", () => {
 		await page.waitForURL(/\/docs$/u);
 		await page.waitForSelector("#index");
 		await coldClick(page, "/legacy");
+		// Why the idle wait: `#index` is on screen before the click, so it does not mark the end.
+		await page.waitForLoadState("networkidle");
 		await page.waitForSelector("#index");
 
 		expect(new URL(page.url()).pathname).toBe("/docs");
@@ -1066,6 +1360,14 @@ describe("auth on app-server", () => {
 	const login = "https://login.example.test/";
 	const toLogin = `GET ${login} document`;
 
+	/** The request that a redirect chain starts with. */
+	const first = (sent: Request): Request => {
+		const from = sent.redirectedFrom();
+		return from == null ? sent : first(from);
+	};
+	/** The path of the request that marks when the old page's timers ran. See `untilLogin`. */
+	const settled = "/settled";
+
 	/**
 	 * A fixture page, and a function that lists each request that it made since, on any origin, as
 	 * `METHOD where kind`. Why its own list: `openPage` records only the fixture's origin, and a login
@@ -1084,14 +1386,14 @@ describe("auth on app-server", () => {
 			sent.push(request);
 		});
 		// Why the filter: for a `redirect: "manual"` fetch, Chromium reports the redirect's target as a
-		// request that it aborts and never sends. A followed redirect fails on the login host's DNS.
+		// request that it aborts and never sends. A followed redirect waits on the login host, with no failure.
 		const unsent = (request: Request): boolean =>
 			!request.isNavigationRequest() &&
 			request.redirectedFrom() != null &&
 			request.failure()?.errorText === "net::ERR_ABORTED";
 		const requests = (): string[] =>
 			sent
-				.filter((request) => !unsent(request))
+				.filter((request) => !unsent(request) && new URL(first(request).url()).pathname !== settled)
 				.map((request) => {
 					const url = new URL(request.url());
 					const at = base("site-app-server");
@@ -1110,10 +1412,6 @@ describe("auth on app-server", () => {
 	/** Hovers a link, and waits until its prefetch request and each redirect after it settle. */
 	async function prefetch(page: Page, href: string, request: RegExp): Promise<void> {
 		// Why not `networkidle`: the network can look idle before a redirect is followed.
-		const first = (sent: Request): Request => {
-			const from = sent.redirectedFrom();
-			return from == null ? sent : first(from);
-		};
 		// Why the status: Chromium can report a redirect done before it starts the next request.
 		const last = async (sent: Request): Promise<boolean> => {
 			const status = (await sent.response())?.status() ?? 0;
@@ -1127,14 +1425,34 @@ describe("auth on app-server", () => {
 		await done;
 	}
 
-	/** Runs `action`, and waits until the browser asks for the login page as a document. */
-	async function untilLogin(page: Page, action: () => Promise<void>): Promise<void> {
-		// Why not `waitForURL`: the login host does not exist, so its page fails to load.
+	/**
+	 * Clicks `selector`, and waits until the browser asks for the login page as a document and
+	 * the old page's timers from the click ran. Why: a request that the old page sends after it starts
+	 * to leave, such as a prefetch after its intent delay (65 ms), must show. The click starts a timer
+	 * that requests `settled`, and the old page runs it after each earlier timer, at any CPU speed.
+	 * Why not `page.evaluate`: it waits for the pending navigation, and the login host never answers.
+	 */
+	async function untilLogin(page: Page, selector: string): Promise<void> {
+		await page.evaluate((marker) => {
+			const mark = (): void => {
+				setTimeout(() => {
+					void fetch(marker, { redirect: "manual" }).catch(() => null);
+				}, 100);
+			};
+			document.addEventListener("click", mark, { capture: true, once: true });
+		}, settled);
 		const asked = page.waitForRequest(
 			(request) => request.url() === login && request.isNavigationRequest(),
 		);
-		await action();
-		await asked;
+		const marked = page.waitForRequest((request) => new URL(request.url()).pathname === settled);
+		// Why the mouse: `page.click` waits for a document load that it starts, and the login host
+		// never answers.
+		const box = await page.locator(selector).boundingBox();
+		if (box == null) {
+			throw new Error(`no ${selector} to click`);
+		}
+		await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+		await Promise.all([asked, marked]);
 	}
 
 	/** Adds a link to a path that the fixture's pages do not link to. */
@@ -1186,9 +1504,7 @@ describe("auth on app-server", () => {
 			});
 			expect(page.url()).toBe(`${base("site-app-server")}/`);
 
-			await untilLogin(page, async () => {
-				await page.click('a[href="/contact"]');
-			});
+			await untilLogin(page, 'a[href="/contact"]');
 
 			expect(requests()).toStrictEqual([
 				`GET ${contactDocument} fetch`,
@@ -1204,9 +1520,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/contact", { boot: false });
 		await setSession(page, "ended");
 		await page.fill('input[name="email"]', "a@example.com");
-		await untilLogin(page, async () => {
-			await page.click('button[type="submit"]');
-		});
+		await untilLogin(page, 'button[type="submit"]');
 
 		expect(requests()).toStrictEqual(["POST /contact document", toLogin]);
 
@@ -1221,9 +1535,7 @@ describe("auth on app-server", () => {
 		expect(requests()).toStrictEqual([contactPayload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/store`);
 
-		await untilLogin(page, async () => {
-			await page.click('a[href="/contact"]');
-		});
+		await untilLogin(page, 'a[href="/contact"]');
 
 		// The click asks again, and the document load gets the login redirect.
 		expect(requests()).toStrictEqual([
@@ -1243,9 +1555,7 @@ describe("auth on app-server", () => {
 
 		expect(requests()).toStrictEqual([contactPayload]);
 
-		await untilLogin(page, async () => {
-			await page.click('a[href="/contact"]');
-		});
+		await untilLogin(page, 'a[href="/contact"]');
 
 		expect(requests()).toStrictEqual([
 			contactPayload,
@@ -1276,9 +1586,7 @@ describe("auth on app-server", () => {
 		await prefetch(page, "/pricing", /\/assets\/ebi\//u);
 		await setSession(page, "ended");
 		const start = requests().length;
-		await untilLogin(page, async () => {
-			await page.click('a[href="/pricing"]');
-		});
+		await untilLogin(page, 'a[href="/pricing"]');
 
 		expect(requests().slice(start)).toStrictEqual([
 			expect.stringMatching(/^GET \/_ebi\/rsc\?path=%2Fpricing&\S+ fetch$/u),
@@ -1293,9 +1601,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/store");
 		await addForm(page, "/contact");
 		await setSession(page, "ended");
-		await untilLogin(page, async () => {
-			await page.click("text=Post it");
-		});
+		await untilLogin(page, "text=Post it");
 
 		// The action did not run, and does not run again: the document load is a GET.
 		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
@@ -1308,9 +1614,7 @@ describe("auth on app-server", () => {
 		// Why an empty target: the form posts to the page's own URL, which has the fragment.
 		await addForm(page, "");
 		await setSession(page, "ended");
-		await untilLogin(page, async () => {
-			await page.click("text=Post it");
-		});
+		await untilLogin(page, "text=Post it");
 
 		expect(requests()).toStrictEqual(["POST /store fetch", "GET /store document", toLogin]);
 
@@ -1321,9 +1625,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/store");
 		await addForm(page, "/contact");
 		await setSession(page, "moved");
-		await untilLogin(page, async () => {
-			await page.click("text=Post it");
-		});
+		await untilLogin(page, "text=Post it");
 
 		// Why a GET: the redirect does not show that the action did not run, so it must not run again.
 		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
@@ -1340,9 +1642,7 @@ describe("auth on app-server", () => {
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/store`);
 
-		await untilLogin(page, async () => {
-			await page.click('a[href="/sign-in"]');
-		});
+		await untilLogin(page, 'a[href="/sign-in"]');
 
 		// The prefetch kept no redirect, so the click asks again.
 		expect(requests()).toStrictEqual([payload, payload, toLogin]);
@@ -1383,9 +1683,7 @@ describe("auth on app-server", () => {
 	it("sends an action's redirect to another origin to the document", async () => {
 		const { page, requests } = await openWatched("/store");
 		await addForm(page, "/sign-in");
-		await untilLogin(page, async () => {
-			await page.click("text=Post it");
-		});
+		await untilLogin(page, "text=Post it");
 
 		expect(requests()).toStrictEqual(["POST /sign-in fetch", toLogin]);
 

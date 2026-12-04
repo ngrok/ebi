@@ -1,3 +1,5 @@
+export { data } from "../core/data.js";
+export type { DataWithResponseInit } from "../core/data.js";
 export {
 	//,
 	dynamic,

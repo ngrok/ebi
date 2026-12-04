@@ -311,10 +311,9 @@ describe("vite dev", () => {
 			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
 		);
 
-		// Why an edit to the options module only: the plugin must follow the routes file's imports, and
-		// watch them.
-		// Why a new page: on the edit and the restart, Vite's client in the open page reloads it by
-		// itself, and that reload interrupts a `goto`.
+		// Why a new page: a restart makes Vite's client reload the old page, and that reload races the
+		// next `goto`. Why an edit to the options module only: the plugin must follow the routes file's
+		// imports, and watch them.
 		await page.close();
 		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
 		await restarted();
@@ -364,5 +363,162 @@ if (globalThis.process?.env.EBI_FAIL_ONCE === "1") {
 			await warm.close();
 			rmSync(warmRoot, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("vite dev with mantle", () => {
+	const mantleRoot = join(fixturesDirectory, ".dev-mantle");
+	let mantle: ViteDevServer | undefined;
+	let mantleBase = "";
+
+	beforeAll(async () => {
+		rmSync(mantleRoot, { recursive: true, force: true });
+		// Why skip `node_modules`: a parallel build of the mantle fixture writes temporary files there.
+		cpSync(join(fixturesDirectory, "mantle"), mantleRoot, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build") && !source.includes("node_modules"),
+		});
+		// A client island that imports mantle's DataTable, whose dependencies include a CommonJS module.
+		writeFileSync(
+			join(mantleRoot, "app/table-island.tsx"),
+			`"use client";
+import { DataTable } from "@ngrok/mantle/data-table";
+
+export function TableIsland() {
+	return <p id="table-island">{DataTable == null ? "missing" : "loaded"}</p>;
+}
+`,
+		);
+		// A client island with phosphor's icon context around one of mantle's icons. The icon reads the
+		// context only if mantle and the app share one copy of phosphor's `IconBase`.
+		writeFileSync(
+			join(mantleRoot, "app/icon-island.tsx"),
+			`"use client";
+import { Alert } from "@ngrok/mantle/alert";
+import { IconContext } from "@phosphor-icons/react";
+
+export function IconIsland() {
+	return (
+		<IconContext.Provider value={{ size: 20 }}>
+			<Alert.Root intent="info" id="icon-island">
+				<Alert.Icon />
+			</Alert.Root>
+		</IconContext.Provider>
+	);
+}
+`,
+		);
+		const homeFile = join(mantleRoot, "app/home.tsx");
+		writeFileSync(
+			homeFile,
+			readFileSync(homeFile, "utf8")
+				.replace(
+					'import { ThemeIsland } from "./theme-island.tsx";',
+					'import { IconIsland } from "./icon-island.tsx";\nimport { TableIsland } from "./table-island.tsx";\nimport { ThemeIsland } from "./theme-island.tsx";',
+				)
+				.replace("<ThemeIsland />", "<ThemeIsland />\n\t\t\t<TableIsland />\n\t\t\t<IconIsland />")
+				// Why no icon from the server: in development, React can send a server element in a
+				// prop as a lazy reference, and mantle's Button rejects it. That is a separate issue.
+				.replace('icon={<Globe id="icon" />}', ""),
+		);
+		mantle = await createServer({ root: mantleRoot, server: { port: 0, host: "127.0.0.1" } });
+		await mantle.listen();
+		mantleBase = mantle.resolvedUrls?.local[0]?.replace(/\/$/u, "") ?? "";
+	});
+
+	afterAll(async () => {
+		await mantle?.close();
+		rmSync(mantleRoot, { recursive: true, force: true });
+	});
+
+	/** Replaces text in a file of the mantle copy, as an editor save does. */
+	function editMantle(file: string, from: string, to: string): void {
+		const path = join(mantleRoot, file);
+		const before = readFileSync(path, "utf8");
+		if (!before.includes(from)) {
+			throw new Error(`${file} does not contain ${from}`);
+		}
+		writeFileSync(path, before.replace(from, to));
+	}
+
+	/**
+	 * A page with the dark theme that a click chose, which is client state. It records each frame
+	 * after the click where `<html>` does not have the dark theme, so a check can see a flash.
+	 */
+	async function openDarkPage(): Promise<Page> {
+		const page = await browser.newPage();
+		await page.goto(`${mantleBase}/`, { waitUntil: "networkidle" });
+		await page.click("#theme-dark");
+		await page.waitForFunction(() => document.documentElement.dataset.appliedTheme === "dark");
+		await page.waitForSelector("#table-island:text('loaded')");
+		// Why each frame: the browser paints only between frames, so a frame shows each theme a person sees.
+		await page.evaluate(() => {
+			const wrong: string[] = [];
+			Reflect.set(globalThis, "themeChanges", wrong);
+			Reflect.set(globalThis, "ebiKept", true);
+			const html = document.documentElement;
+			const sample = (): void => {
+				if (html.dataset.appliedTheme !== "dark" || !html.classList.contains("dark")) {
+					wrong.push(`${html.className} ${html.dataset.appliedTheme ?? ""}`);
+				}
+				requestAnimationFrame(sample);
+			};
+			requestAnimationFrame(sample);
+		});
+		return page;
+	}
+
+	/** The frames with the wrong theme, after the update and the work it starts have settled. */
+	async function themeChanges(page: Page): Promise<string[]> {
+		await page.waitForLoadState("networkidle");
+		return page.evaluate(async () => {
+			for (let frame = 0; frame < 3; frame++) {
+				await new Promise((resolve) => {
+					requestAnimationFrame(resolve);
+				});
+			}
+			return Reflect.get(globalThis, "themeChanges") as string[];
+		});
+	}
+
+	it("mantle's icons read the app's phosphor icon context", async () => {
+		const page = await browser.newPage();
+		await page.goto(`${mantleBase}/`, { waitUntil: "networkidle" });
+
+		await expect(page.locator("#icon-island svg").getAttribute("width")).resolves.toBe("20");
+
+		await page.close();
+	});
+
+	it("a CSS edit keeps the theme and client state, with no flash", async () => {
+		const page = await openDarkPage();
+		editMantle(
+			"app/app.css",
+			'@import "@ngrok/mantle/source-all.css";',
+			'@import "@ngrok/mantle/source-all.css";\n#title { color: rgb(255, 0, 0); }',
+		);
+		await page.waitForFunction(
+			() =>
+				getComputedStyle(document.querySelector("#title") ?? document.body).color ===
+				"rgb(255, 0, 0)",
+		);
+
+		await expect(kept(page)).resolves.toBe(true);
+		await expect(text(page, "#theme")).resolves.toBe("dark");
+		await expect(themeChanges(page)).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a server layout edit keeps the theme and client state, with no flash", async () => {
+		const page = await openDarkPage();
+		editMantle("app/root.tsx", '<a href="/account">Account</a>', '<a href="/account">Settings</a>');
+		await page.waitForSelector("nav a:text('Settings')");
+
+		await expect(kept(page)).resolves.toBe(true);
+		await expect(text(page, "#theme")).resolves.toBe("dark");
+		await expect(themeChanges(page)).resolves.toStrictEqual([]);
+
+		await page.close();
 	});
 });

@@ -9,7 +9,7 @@ A page ships only the client code that it runs. A server component costs 0 bytes
 **Signs you missed it:**
 
 - A `"use client"` boundary higher in the tree than the part that needs state, an effect, or an event handler.
-- A page in site mode that loads the client router, the segment cache, or TanStack Query with no client route on it.
+- A page in site mode that loads the client router, the segment owners, or TanStack Query with no client route on it.
 - A framework module that each page imports, such as the full route manifest or every route's code.
 - A dependency in the client bundle that only the server uses, such as a Markdown parser or a date library for formatted text.
 - A size change in a PR with no first-load number for each fixture page. See [explain the number](./explain-the-number.md).

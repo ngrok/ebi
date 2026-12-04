@@ -45,7 +45,7 @@ A link is a plain `<a href>`. The router enhances it from a document listener, s
 
 - Hover or focus on a link for 65 ms prefetches the next page's segments and its route queries. The click then renders from the cache, with no request.
 - `NavLink` from `@ngrok/ebi/client` adds `aria-current="page"` to the active link.
-- `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does.
+- `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does. The router keeps one prefetched page, so a new prefetch replaces the one before it.
 - `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
 - `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
 
@@ -97,7 +97,8 @@ const { region } = useSearch<"/endpoints">();
 - A path that no page has, a missing or misspelled param, and a search param of the wrong type fail the type check. At run time, a missing param throws `EBI_HREF_PARAM_MISSING`.
 - `Link` renders a plain `<a>`, so a server component can render it.
 - `search` takes any [Standard Schema](https://standardschema.dev), such as zod, valibot, or arktype. `prefetch`, `loader`, and `useSearch` get its output. A URL that does not match the schema throws `EBI_SEARCH_INVALID`, so give each param a default or make it optional. A schema must validate at once (`EBI_SEARCH_ASYNC`).
-- A page with a `search` schema caches one payload for each query string. Other pages ignore the query, so a filter change does not reload them.
+- A page with a `search` schema caches one payload for each query string. So does a server page that is not prerendered, because its `loader` gets the URL: a navigation that changes only the query runs the loader again.
+- A prerendered page and a client page ignore the query, so a filter change does not reload them. A client page reads the query in the browser with `useSearch`. A partial prerender has one shell for each path, so its dynamic holes must not read the query.
 - With no `Register`, `href` and `Link` take any string.
 
 ## Errors and not-found pages
@@ -171,6 +172,7 @@ export async function action({ request, params }) {
 - A resource is a leaf, like a page. The first route in the table that matches a URL answers it. A page and a resource at the same path fail the build with `EBI_RESOURCE_PAGE_CONFLICT`.
 - A resource can sit inside a layout. The layout gives it nothing but its place in the table.
 - The router loads a link to a resource as a document, and does not prefetch it.
+- A request to a resource's `action` that has an `Origin` header must come from the app's origin or a host in `allowedActionOrigins`, or it gets a 403 with `EBI_ACTION_ORIGIN`, as a page action does. A request with no `Origin`, such as a webhook from a server, reaches the action, which checks its own auth. See [Cross-site requests](./actions-and-forms.md#cross-site-requests).
 - With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file.
 
 ## Prerendering

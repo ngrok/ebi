@@ -57,6 +57,13 @@ function boot(): void {
 	});
 }
 
+/** The path and query of the page on show. A fragment does not change the page. */
+function pageOf(href: string): string {
+	const { pathname, search } = new URL(href);
+	return pathname + search;
+}
+let shown = pageOf(location.href);
+
 /** Boots React on the events that make TanStack Query refetch: focus, a visible tab, and reconnect. */
 function onWake(): void {
 	if (!navigating && bootMode() === 1 && document.visibilityState === "visible") {
@@ -84,7 +91,10 @@ function linkOf(event: Event): HTMLAnchorElement | null {
 	return anchor != null && navigable(anchor) ? anchor : null;
 }
 
-/** Whether the runtime navigates to the link itself: same origin, no target, not a resource. */
+/**
+ * Whether the runtime navigates to the link itself: same origin, no target, not a resource, and not
+ * a fragment of the page on show, which the browser scrolls to.
+ */
 function navigable(anchor: HTMLAnchorElement): boolean {
 	return !(
 		anchor.href === "" ||
@@ -92,7 +102,8 @@ function navigable(anchor: HTMLAnchorElement): boolean {
 		anchor.hasAttribute("download") ||
 		anchor.dataset.reload != null ||
 		new URL(anchor.href).origin !== location.origin ||
-		isResource(new URL(anchor.href).pathname)
+		isResource(new URL(anchor.href).pathname) ||
+		(anchor.hash !== "" && pageOf(anchor.href) === shown)
 	);
 }
 
@@ -426,6 +437,7 @@ function show({
 	for (const script of scripts) {
 		script.replaceWith(freshScript(script, nonce));
 	}
+	shown = pageOf(url);
 	const { hash } = new URL(url);
 	const anchor =
 		hash === ""
@@ -474,6 +486,13 @@ async function go(href: string): Promise<void> {
 /** Back or forward: the entry's own page, else the server's. */
 async function pop(): Promise<void> {
 	const target = entryOf(history.state);
+	// Why: a fragment link, and back and forward over it, stay on the same page, and the browser
+	// scrolls. The browser fires `popstate` for the link's new entry too, with no state, so that
+	// entry takes the page's.
+	if (target === entry || (target == null && pageOf(location.href) === shown)) {
+		history.replaceState({ ...history.state, ebi: entry }, "");
+		return;
+	}
 	const kept = target == null ? undefined : left.get(target);
 	if (kept == null || target == null) {
 		// An entry from before this runtime, or one past the cap: a document load restores it.
@@ -581,10 +600,6 @@ addEventListener("click", (event) => {
 		event.shiftKey ||
 		event.altKey
 	) {
-		return;
-	}
-	const url = new URL(anchor.href);
-	if (url.pathname === location.pathname && url.search === location.search && url.hash !== "") {
 		return;
 	}
 	event.preventDefault();

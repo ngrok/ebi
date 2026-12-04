@@ -85,7 +85,7 @@ describe("matchRoutes keys", () => {
 		);
 	});
 
-	it("ignores the query of a page with no search schema", () => {
+	it("ignores the query of a client page with no search schema", () => {
 		expect(matchRoutes(routes, "/files/a?x=1")?.at(-1)?.key).toBe("files@/files/a");
 	});
 });
