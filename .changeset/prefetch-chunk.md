@@ -22,4 +22,4 @@ route("endpoints", "/endpoints", {
 });
 ```
 
-A `prefetch` whose value is not a function, a method, or an import, such as `enabled ? plan : undefined` or `make()`, stays in the routes file and works as before. An import that only a moved `prefetch` reads no longer runs at startup, so code that needs that module's side effects must import it itself.
+A `prefetch` whose value is not a function, a method, or an import, such as `enabled ? plan : undefined`, `make()`, or `api.plan`, stays in the routes file and works as before, and so does an arrow that reads `this` of the code around it. An import that only a moved `prefetch` reads no longer runs at startup, so code that needs that module's side effects must import it itself.
