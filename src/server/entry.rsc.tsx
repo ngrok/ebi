@@ -88,8 +88,33 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
  */
 export type PprManifest = Record<
 	string,
-	{ prelude: string; postponed: string; placeholder: string } | null
+	{
+		prelude: string;
+		postponed: string;
+		placeholder: string;
+		/**
+		 * The base64 Flight bytes of the document at build time, when the ssr side can resume from them.
+		 * Each request then sends ssr only its leaf and queries, and ssr decodes no Flight. See
+		 * `reusesShell`.
+		 */
+		flight?: string;
+	} | null
 >;
+
+/**
+ * Whether ssr can resume this document from the build's Flight, with no Flight decode per request.
+ * Why each condition: the build stored the bytes only for a client page under layouts that read
+ * neither `dynamic()` nor `nonce()`. A layout whose loader returns data on this request could render
+ * it in a hole, so the request's segments must hold no loader data either.
+ */
+function reusesShell(
+	shell: NonNullable<PprManifest[string]>,
+	payload: Payload,
+): shell is NonNullable<PprManifest[string]> & { flight: string } {
+	return (
+		shell.flight != null && payload.segments.slice(0, -1).every((segment) => segment.data == null)
+	);
+}
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
@@ -621,12 +646,22 @@ async function pageResponse({
 			const html = await ssr();
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(
-				html.stitch(shell, html.resumeHtml(flight, { postponed, nonce }), { nonce }),
-				{
-					headers: { ...htmlHeaders, "x-ebi": "ppr" },
-				},
-			);
+			const rest = reusesShell(shell, payload)
+				? html.resumeHtml(flight, {
+						postponed,
+						nonce,
+						reuse: {
+							flight: shell.flight,
+							leaf: payload.leaf,
+							key: payload.segments.at(-1)?.key ?? "",
+							url: payload.url,
+							queries: payload.queries,
+						},
+					})
+				: html.resumeHtml(flight, { postponed, nonce });
+			return new Response(html.stitch(shell, rest, { nonce }), {
+				headers: { ...htmlHeaders, "x-ebi": "ppr" },
+			});
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -816,11 +851,13 @@ async function prerenderPayload({
 	render: () => Promise<unknown>;
 	request: Request;
 	nonce: string;
-}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
+}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean; reusable: boolean }> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
 		dynamicReached: false,
+		holeReached: false,
+		nonceRead: false,
 		nonce,
 		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
@@ -852,7 +889,13 @@ async function prerenderPayload({
 		throw failure;
 	}
 	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
-	return { bytes, partial: prerender.dynamicReached };
+	// Why not after `dynamic()` or `nonce()`: the hole is per request, and the nonce is the
+	// placeholder. Only the queries (`neverResolves`) may be pending.
+	return {
+		bytes,
+		partial: prerender.dynamicReached,
+		reusable: !prerender.holeReached && !prerender.nonceRead,
+	};
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
@@ -895,6 +938,28 @@ const PARAM_MARKER = "__ebi__";
  * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
  */
 /** `prefetch` is whether a route declares one, so the plugin can check that Query is on. */
+/**
+ * The build's document Flight for a PPR entry, when ssr can resume from it (see `reusesShell`): a
+ * client page, layouts with no loader data, and no `dynamic()` or `nonce()` in the prerender.
+ */
+function reusableFlight({
+	flight,
+	leaf,
+	built,
+}: {
+	flight: { bytes: Uint8Array<ArrayBuffer>; reusable: boolean };
+	leaf: Match;
+	built: Payload | undefined;
+}): { flight?: string } {
+	const layouts = built?.segments.slice(0, -1) ?? [];
+	return flight.reusable &&
+		leaf.route.client != null &&
+		built != null &&
+		layouts.every((segment) => segment.data == null)
+		? { flight: Buffer.from(flight.bytes).toString("base64") }
+		: {};
+}
+
 export async function build(): Promise<{
 	files: BuildFile[];
 	ppr: PprManifest;
@@ -941,8 +1006,12 @@ export async function build(): Promise<{
 		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
 		// each request's nonce. The build makes it after the content exists.
 		const placeholder = crypto.randomUUID();
+		let built: Payload | undefined;
 		const flight = await prerenderPayload({
-			render: async () => documentPayload({ url, request, matches, leaf, prerendering: true }),
+			render: async () => {
+				built = await documentPayload({ url, request, matches, leaf, prerendering: true });
+				return built;
+			},
 			request,
 			nonce: placeholder,
 		});
@@ -962,6 +1031,7 @@ export async function build(): Promise<{
 				prelude: page.prelude,
 				postponed: JSON.stringify(page.postponed),
 				placeholder,
+				...reusableFlight({ flight, leaf, built }),
 			};
 		} else if (!isParam) {
 			files.push({

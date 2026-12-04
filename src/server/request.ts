@@ -12,6 +12,10 @@ type Scope = {
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */
 	prerender?: {
 		dynamicReached: boolean;
+		/** A server component awaited `dynamic()`, so the page has a hole that is not its queries. */
+		holeReached?: boolean;
+		/** A server component read `nonce()`, so its output holds the placeholder. */
+		nonceRead?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
@@ -33,6 +37,7 @@ export async function dynamic(): Promise<void> {
 	const s = scope.getStore();
 	if (s?.prerender) {
 		s.prerender.dynamicReached = true;
+		s.prerender.holeReached = true;
 		s.prerender.onDynamic();
 		return never;
 	}
@@ -69,7 +74,11 @@ export function request(): Request {
  */
 export function nonce(): string | undefined {
 	const s = scope.getStore();
-	return s?.prerender == null ? s?.nonce : s.prerender.nonce;
+	if (s?.prerender == null) {
+		return s?.nonce;
+	}
+	s.prerender.nonceRead = true;
+	return s.prerender.nonce;
 }
 
 /**

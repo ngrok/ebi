@@ -6,10 +6,10 @@ import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
-import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, ClientRoute, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
-import type { Payload } from "../core/routes.js";
+import type { Payload, Segment } from "../core/routes.js";
 import { injectFlight } from "./inject-flight.js";
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
@@ -19,10 +19,10 @@ function bootstrapScriptContent(): string {
 	return `import(${JSON.stringify(getClientEntryUrl())})`;
 }
 
-function root(flight: ReadableStream<Uint8Array>): ReactNode {
+function root(flight: ReadableStream<Uint8Array> | Promise<Payload>): ReactNode {
 	let payload: Promise<Payload> | undefined;
 	function SsrRoot(): ReactNode {
-		payload ??= createFromReadableStream<Payload>(flight);
+		payload ??= flight instanceof Promise ? flight : createFromReadableStream<Payload>(flight);
 		return <Router initial={use(payload)} />;
 	}
 	return <SsrRoot />;
@@ -250,10 +250,77 @@ export async function prerenderHtml({
 	};
 }
 
+/** What a request sends to `resumeHtml` in place of Flight to decode. See `reusesShell` in the rsc entry. */
+export type Reuse = {
+	/** The base64 Flight bytes of the document at build time. */
+	flight: string;
+	leaf: Payload["leaf"];
+	/** The key of the leaf segment on this request. */
+	key: string;
+	url: string;
+	queries: Payload["queries"];
+};
+
+/**
+ * The layout segments of each reused document, decoded once. Why a map of strings: each key is a
+ * string of the PPR manifest, so it holds nothing new, and it has one entry for each PPR route.
+ */
+const layoutSegments = new Map<string, Promise<Segment[]>>();
+
+/**
+ * The layouts of a build-time document payload. Why held open: the payload's queries never resolve.
+ * Why the async function: the decoded payload is a Flight thenable, and its `then` returns nothing.
+ */
+async function decodeLayouts(flight: string): Promise<Segment[]> {
+	const payload = await createFromReadableStream<Payload>(
+		holdOpen(bytesStream(Uint8Array.from(Buffer.from(flight, "base64")))),
+	);
+	return payload.segments.slice(0, -1);
+}
+
+async function layoutsOf(flight: string): Promise<Segment[]> {
+	let segments = layoutSegments.get(flight);
+	if (segments == null) {
+		segments = decodeLayouts(flight);
+		layoutSegments.set(flight, segments);
+	}
+	return segments;
+}
+
+/**
+ * The payload that ssr renders from the build's layouts, this request's client page, and its queries.
+ * Why the page here: a client route's segment is only `ClientRoute`, which ssr renders as the browser does.
+ */
+async function reusedPayload({ flight, leaf, key, url, queries }: Reuse): Promise<Payload> {
+	const page: Segment = {
+		id: leaf.id,
+		key,
+		element: <ClientRoute id={leaf.id} params={leaf.params} />,
+	};
+	return {
+		segments: [...(await layoutsOf(flight)), page],
+		leaf,
+		url,
+		...(queries != null && { queries }),
+	};
+}
+
+/**
+ * Resumes the holes of a PPR shell. With `reuse`, ssr renders from the build's layouts and decodes no
+ * Flight, and `flight` goes only to the browser.
+ */
 export async function resumeHtml(
 	flight: ReadableStream<Uint8Array>,
-	{ postponed, nonce }: { postponed: PostponedState; nonce?: string | undefined },
+	{
+		postponed,
+		nonce,
+		reuse,
+	}: { postponed: PostponedState; nonce?: string | undefined; reuse?: Reuse },
 ): Promise<ReadableStream<Uint8Array>> {
+	if (reuse != null) {
+		const resumed = await resume(root(reusedPayload(reuse)), postponed, { nonce, onError });
+		return resumed.pipeThrough(injectFlight(flight, { nonce }));
+	}
 	const [forHtml, forBrowser] = flight.tee();
 	const resumed = await resume(root(forHtml), postponed, { nonce, onError });
 	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));

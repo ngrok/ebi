@@ -481,8 +481,13 @@ describe("app", () => {
 	it("the document carries the page's query data", async () => {
 		const response = await fetch(`${base("app")}/endpoints`);
 
+		const html = await response.text();
+
 		expect(response.headers.get("x-ebi")).toBe("ppr");
-		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
+		expect(html).toMatch(/https:\/\/app-19\.ngrok\.app/u);
+		// The server renders the rows into HTML. Flight holds the data too, so a hole that falls back to
+		// a client render still passes the check above.
+		expect(html.match(/href="\/endpoints\/ep_\d+"/gu)).toHaveLength(20);
 	});
 
 	it("a resumed PPR shell sends the Set-Cookie of its loaders", async () => {
