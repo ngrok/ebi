@@ -12,7 +12,18 @@ export function meta(): MetaDescriptor[] {
 
 /** Rotates the session cookie of a signed-in request, as the dashboard's auth layout does. The prerender has no cookie, so it sets none. */
 export async function loader({ request }: { request: Request }): Promise<unknown> {
-	const session = /session=(\w+)/u.exec(request.headers.get("cookie") ?? "")?.[1];
+	const cookie = request.headers.get("cookie") ?? "";
+	// Why: a check needs a layout that lets a shared cache keep the page, as a public section does.
+	if (cookie.includes("shared=1")) {
+		return data(null, {
+			headers: { "Cache-Control": "public, max-age=60", "Content-Type": "text/plain" },
+		});
+	}
+	const session = /session=(\w+)/u.exec(cookie)?.[1];
+	if (session != null) {
+		// Why: a real auth layout awaits its session store, so a leaf's redirect is often faster.
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
 	return session == null
 		? null
 		: data(null, { headers: { "Set-Cookie": `session=${session}x; Path=/; HttpOnly` } });

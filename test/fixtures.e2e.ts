@@ -1200,6 +1200,60 @@ describe("app", () => {
 		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
 	});
 
+	it("a redirect that sets a cookie is not cached, also under a layout with a public cache", async () => {
+		const response = await fetch(`${base("app")}/usage?leave`, {
+			headers: { cookie: "shared=1" },
+			redirect: "manual",
+		});
+
+		expect(response.status).toBe(302);
+		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
+		expect(response.headers.get("cache-control")).toBe("private, no-store");
+	});
+
+	it("a redirect keeps its own cache policy, and one that sets a cookie is never cached", async () => {
+		const answer = async (leave: string, cookie = ""): Promise<string> => {
+			const response = await fetch(`${base("app")}/usage?leave=${leave}`, {
+				headers: { cookie },
+				redirect: "manual",
+			});
+			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+		};
+
+		expect({
+			ownPublicWithCookie: await answer("public"),
+			ownPrivateUnderPublicLayout: await answer("private", "shared=1"),
+		}).toStrictEqual({
+			ownPublicWithCookie: "302 private, no-store",
+			ownPrivateUnderPublicLayout: "302 private, no-store",
+		});
+	});
+
+	it("a redirect sends its cookies after a slower layout's cookies", async () => {
+		const cookies = async (path: string): Promise<string[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "session=abc" },
+				redirect: "manual",
+			});
+			return response.headers.getSetCookie();
+		};
+		// The leaf clears the session last, so the browser drops it.
+		const order = ["session=abcx; Path=/; HttpOnly", "session=; Max-Age=0; Path=/"];
+
+		expect({
+			document: await cookies("/usage?leave=signout"),
+			navigation: await cookies("/usage/_ebi?leave=signout"),
+		}).toStrictEqual({ document: order, navigation: order });
+	});
+
+	it("a layout's Content-Type does not replace a navigation redirect's", async () => {
+		const response = await fetch(`${base("app")}/usage/_ebi?leave`, {
+			headers: { cookie: "shared=1" },
+		});
+
+		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
+	});
+
 	it("a prerendered route's loader that sets headers stops the build", async () => {
 		const root = join(fixturesDirectory, ".headers-fail");
 		rmSync(root, { recursive: true, force: true });
