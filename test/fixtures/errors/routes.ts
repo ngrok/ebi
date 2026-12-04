@@ -10,6 +10,7 @@ export default [
 			route("broken", "/docs/broken", { server: () => import("./app/broken.tsx") }),
 			route("own", "/docs/own", { server: () => import("./app/own.tsx") }),
 			route("gone", "/docs/gone", { server: () => import("./app/gone.tsx") }),
+			route("act", "/docs/act", { server: () => import("./app/act.tsx") }),
 			route("old", "/docs/old", { server: () => import("./app/old.tsx") }),
 			route("client", "/docs/client", {
 				client: () => import("./app/client.tsx"),

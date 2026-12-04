@@ -1455,6 +1455,66 @@ describe("errors", () => {
 		expect(html).not.toContain("the docs database is down");
 	});
 
+	it("an action that throws sends its status with the boundary and hides its message", async () => {
+		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
+			fetch(`${base("errors")}/docs/act`, {
+				method: "POST",
+				headers: { origin: base("errors"), ...headers },
+				body: new URLSearchParams({ kind }),
+				redirect: "manual",
+			});
+		const failed = await post("error");
+		const html = await failed.text();
+		const busy = await post("busy");
+		const created = await post("created", { "x-ebi": "action" });
+		const busyHtml = await busy.text();
+
+		expect(failed.status).toBe(500);
+		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
+		expect(html).not.toContain("the mail server is down");
+		expect({
+			// A thrown error `Response` keeps its headers on the error page.
+			busy: [
+				busy.status,
+				busy.headers.get("retry-after"),
+				busy.headers.get("cache-control"),
+				busy.headers.get("location"),
+				...busy.headers.getSetCookie(),
+			],
+			// The page's Flight data keeps no `Location` of the replaced body.
+			busyPage: /id="docs-error">429/u.test(busyHtml) && !busyHtml.includes("location"),
+			// A status with no body, and a 201 with a `Location`, go out as they are.
+			reset: (await post("reset")).status,
+			read: (await post("read")).status,
+			created: [created.status, created.headers.get("location")],
+		}).toStrictEqual({
+			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
+			busyPage: true,
+			reset: 205,
+			read: 422,
+			created: [201, "/docs/act/1"],
+		});
+	});
+
+	it("an action that throws shows the boundary on a client submit and from a fetcher", async () => {
+		for (const [form, text] of [
+			["#error", "error Unexpected Server Error"],
+			["#forbidden", "403 Forbidden"],
+			["#fetcher", "403 Forbidden"],
+		] as const) {
+			const { page } = await openPage("errors", "/docs/act");
+			const posted = page.waitForRequest((request) => request.method() === "POST");
+			await page.click(`${form} button`);
+			await page.waitForSelector(`#docs-error:text('${text}')`);
+
+			// The router sent the form, not the browser.
+			expect((await posted).headers()["x-ebi"]).toBe("action");
+			await expect(page.content()).resolves.not.toContain("the mail server is down");
+
+			await page.close();
+		}
+	});
+
 	it("a route's own boundary renders inside its layout", async () => {
 		const { status, html } = await load("/docs/own");
 

@@ -24,7 +24,13 @@ import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
-import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
+import {
+	errorPlan,
+	RenderBoundary,
+	RenderDefault,
+	RouteErrorBoundary,
+	toRouteError,
+} from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
 import type {
 	Match,
@@ -1497,7 +1503,13 @@ export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
 	return segments.find((segment) => segment.id === id)?.data as T | undefined;
 }
 
-type FetcherState = { state: "idle" | "submitting"; formAction?: string; data?: unknown };
+type FetcherState = {
+	state: "idle" | "submitting";
+	formAction?: string;
+	data?: unknown;
+	/** The route error of a failed action, which the nearest route boundary renders. */
+	error?: { value: unknown };
+};
 
 export type Fetcher<T> = {
 	state: "idle" | "submitting" | "loading";
@@ -1527,6 +1539,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		shownUrl.current = url;
 	}, [url]);
 	const [state, setState] = useState<FetcherState>({ state: "idle" });
+	// Why: a newer submit owns the fetcher, so the answer of an older one changes nothing.
+	const latest = useRef(0);
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
 			// Why the page as the base: a relative action belongs to the page that this component shows.
@@ -1539,10 +1553,21 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 				}
 			}
 			const formAction = action.pathname + action.search;
-			setState((current) => ({ ...current, state: "submitting", formAction }));
+			// Why not the error: a new submit starts over, so its answer decides what shows.
+			setState((current) => ({ state: "submitting", formAction, data: current.data }));
+			latest.current += 1;
+			const sent = latest.current;
 			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
 				.then((payload) => {
 					forgetPages();
+					if (sent !== latest.current) {
+						return null;
+					}
+					const failed = payload.segments.find((segment) => segment.error != null)?.error;
+					if (failed != null) {
+						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
+						return null;
+					}
 					setState({ state: "idle", formAction, data: payload.actionData });
 					if (payload.redirect != null) {
 						if (payload.reload === true) {
@@ -1554,6 +1579,9 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					return null;
 				})
 				.catch((error: unknown) => {
+					if (sent !== latest.current) {
+						return;
+					}
 					setState({ state: "idle", formAction });
 					// The session ended: a document load of the action's target gets the server's answer,
 					// such as a redirect to its login page.
@@ -1602,6 +1630,10 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			},
 		[submit],
 	);
+	// Why a throw: as in React Router, an action's error renders the nearest route boundary.
+	if (state.error != null) {
+		throw state.error.value;
+	}
 	return {
 		state: state.state,
 		formAction: state.formAction,

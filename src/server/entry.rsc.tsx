@@ -159,11 +159,14 @@ async function renderSegment({
 	url,
 	request,
 	actionData,
+	actionError,
 }: {
 	match: Match;
 	url: URL;
 	request: Request;
 	actionData?: unknown;
+	/** What the action threw, other than a redirect. The segment renders it as its error. */
+	actionError?: { thrown: unknown } | undefined;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -203,6 +206,16 @@ async function renderSegment({
 			error: error.kind === "error" ? { ...error, digest: logServerError(thrown) } : error,
 		};
 	};
+	if (actionError != null) {
+		const { thrown } = actionError;
+		if (!(thrown instanceof Response)) {
+			return failed(thrown);
+		}
+		// Why here: the leaf's headers then go out after its layouts' headers.
+		keepErrorHeaders(thrown, route);
+		// Why a new `Response`: the error keeps only the status, not a `Location` for another body.
+		return failed(new Response(null, { status: thrown.status, statusText: thrown.statusText }));
+	}
 	let loaderData: unknown;
 	try {
 		loaderData = await module.loader?.({
@@ -291,6 +304,7 @@ async function documentPayload({
 	matches,
 	leaf,
 	actionData,
+	actionError,
 	prerendering = false,
 }: {
 	url: URL;
@@ -298,6 +312,7 @@ async function documentPayload({
 	matches: readonly Match[];
 	leaf: Match;
 	actionData?: unknown;
+	actionError?: { thrown: unknown } | undefined;
 	prerendering?: boolean;
 }): Promise<Payload> {
 	return {
@@ -307,12 +322,13 @@ async function documentPayload({
 					match,
 					url,
 					request,
-					actionData: match === leaf ? actionData : undefined,
+					...(match === leaf && { actionData, actionError }),
 				}),
 			),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
-		queries: serverQueries(leaf, { prerendering, search: url.search }),
+		// Why none after an action's error: the page does not render, so its queries must not run.
+		queries: actionError == null ? serverQueries(leaf, { prerendering, search: url.search }) : null,
 		url: url.pathname + url.search,
 	};
 }
@@ -404,7 +420,8 @@ function privateResponse(response: Response): Response {
  */
 function redirectPayload(value: unknown): Response | null {
 	const location = value instanceof Response ? value.headers.get("location") : null;
-	if (!(value instanceof Response) || location == null) {
+	// Why the status check: a 201 has a `Location` too, and it is not a redirect.
+	if (!isRedirect(value) || location == null) {
 		return null;
 	}
 	// A `redirectDocument` response asks the client for a document load.
@@ -466,7 +483,10 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 /** A content type that `Request.formData()` parses. */
 const FORM_BODY = /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-data)\s*(?:;|$)/iu;
 
-/** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
+/**
+ * Runs the leaf route's action. Returns its data, the `Response` it returned, or the redirect it
+ * threw. Each other thrown value goes to the caller, which renders it as the leaf's error.
+ */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
 	const module =
 		typeof leaf.route.server === "function" ? await serverModule(leaf.route.server) : undefined;
@@ -486,12 +506,50 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 		}
 		return result;
 	} catch (error) {
-		if (!(error instanceof Response)) {
-			// oxlint-disable-next-line no-console -- the server has no other error sink yet; the page shows the error as action data.
-			console.error("[ebi] action failed", error);
+		if (isRedirect(error)) {
+			return error;
 		}
-		return error;
+		throw error;
 	}
+}
+
+/**
+ * Keeps the `Set-Cookie` and `Retry-After` headers of an action's thrown error `Response` for the
+ * error page that replaces it, and cancels its body, which no one reads. Why no other header: each
+ * other one, such as `Location`, `Cache-Control`, or `Content-Disposition`, is for the body that
+ * the page replaces.
+ */
+function keepErrorHeaders(response: Response, route: RouteDef): void {
+	const headers = new Headers();
+	for (const cookie of response.headers.getSetCookie()) {
+		headers.append("set-cookie", cookie);
+	}
+	const retryAfter = response.headers.get("retry-after");
+	if (retryAfter != null) {
+		headers.set("retry-after", retryAfter);
+	}
+	addResponseInit({ headers }, `route \`${route.id}\``);
+	// Why the catch: the action can have read the body, and a read body refuses to cancel.
+	response.body?.cancel().catch(() => undefined);
+}
+
+/**
+ * What a page answers for a value that its action threw: a response that ends the request, or the
+ * error of the leaf segment. As with a loader, the nearest `ErrorBoundary` renders the error with its
+ * status, such as a 500.
+ */
+function actionFailure(error: unknown): Response | { thrown: unknown } {
+	if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
+		return new Response("Method Not Allowed", {
+			status: 405,
+			headers: { "cache-control": "no-store" },
+		});
+	}
+	// A `Response` that is not an error, such as a 204, has no page to render.
+	if (error instanceof Response && error.status < 400) {
+		return privateResponse(error);
+	}
+	return { thrown: error };
 }
 
 /** The 403 for an action `POST` from another origin, or `null` when the origin may run it. */
@@ -593,6 +651,7 @@ async function pageResponse({
 	leaf: Match;
 }): Promise<Response> {
 	let actionData: unknown;
+	let actionError: { thrown: unknown } | undefined;
 	if (request.method === "POST") {
 		// Why before the action: a form on another site can POST here with the visitor's cookies (CSRF).
 		const refused = foreignOrigin(request, url);
@@ -602,19 +661,26 @@ async function pageResponse({
 		try {
 			actionData = await runAction(request, url, leaf);
 		} catch (error) {
-			if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
-				return new Response("Method Not Allowed", {
-					status: 405,
-					headers: { "cache-control": "no-store" },
-				});
+			const failure = actionFailure(error);
+			if (failure instanceof Response) {
+				return failure;
 			}
-			throw error;
+			actionError = failure;
 		}
 		// A submit from the client router: answer with the leaf segment, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
 			const redirect = redirectPayload(actionData);
 			if (redirect != null) {
 				return redirect;
+			}
+			if (actionError != null) {
+				return flightResponse({
+					segments: [await renderSegment({ match: leaf, url, request, actionError })],
+				});
+			}
+			// A `Response` is not Flight data; the client handles its status as it does middleware's.
+			if (actionData instanceof Response) {
+				return privateResponse(actionData);
 			}
 			const segment = await renderSegment({ match: leaf, url, request, actionData });
 			return flightResponse({ segments: [segment], actionData });
@@ -630,7 +696,7 @@ async function pageResponse({
 			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
-		const payload = await documentPayload({ url, request, matches, leaf, actionData });
+		const payload = await documentPayload({ url, request, matches, leaf, actionData, actionError });
 		const failed = payload.segments.find((segment) => segment.error != null)?.error;
 		if (failed != null) {
 			return await renderDocument(payload);
