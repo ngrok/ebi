@@ -146,16 +146,13 @@ describe("dropRouteImports", () => {
 		expect(out).toHaveLength(code.length);
 	});
 
-	it.each(["routes.jsx", "routes.tsx?view=routes", "routes.js"])(
-		"parses JSX in %s",
-		async (filename) => {
-			const code = `${head}export const icon = <i />;\npage("p", "/", { server: () => import("./p") });\n`;
+	it.each(["routes.jsx", "routes.js"])("parses JSX in %s", async (filename) => {
+		const code = `${head}export const icon = <i />;\npage("p", "/", { server: () => import("./p") });\n`;
 
-			expect(dropRouteImports(code, { drop: "server", filename, isEbi: () => true })).toMatch(
-				/server: true +\}/u,
-			);
-		},
-	);
+		expect(dropRouteImports(code, { drop: "server", filename, isEbi: () => true })).toMatch(
+			/server: true +\}/u,
+		);
+	});
 
 	it("reads a parenthesized literal key", async () => {
 		await expect(
@@ -183,5 +180,35 @@ describe("dropRouteImports", () => {
 				moduleType: "ts",
 			}),
 		).toMatch(/server: true/u);
+	});
+
+	it("parses TypeScript with JSX in a queried .tsx file", () => {
+		const code = `${head}export const icon = (<i />) as unknown;\npage("p", "/", { server: () => import("./p") });\n`;
+
+		expect(
+			dropRouteImports(code, {
+				drop: "server",
+				filename: "routes.tsx?view=routes",
+				isEbi: () => true,
+			}),
+		).toMatch(/server: true +\}/u);
+	});
+
+	it("checks each arm of conditional options, a parenthesized namespace, and reads a bigint key", async () => {
+		await expect(
+			drop(
+				`${head}page("p", "/", flag ? { server: () => { return import("./s.js"); } } : { client: () => import("./c.js") });`,
+				"client",
+			),
+		).rejects.toThrow(/EBI_ROUTE_IMPORT_FORM/u);
+		await expect(
+			drop(
+				'import * as ebi from "@ngrok/ebi";\n(ebi).route("p", "/", { server: () => { return import("./p.js"); } });\n',
+				"server",
+			),
+		).rejects.toThrow(/EBI_ROUTE_IMPORT_FORM/u);
+		await expect(
+			drop(`${head}page("p", "/", { 1n: "extra", server: () => import("./p.js") });`, "server"),
+		).resolves.toMatch(/server: true +\}/u);
 	});
 });

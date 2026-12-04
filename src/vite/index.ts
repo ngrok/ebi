@@ -195,6 +195,26 @@ export function ebi({
 	let routesFile = "";
 	/** The configured routes file, by its path and its real path. */
 	let configuredIds = new Set<string>();
+	/**
+	 * Whether a module is the configured routes file: its exact ID, or a file with no query whose
+	 * real path is the routes file's. Why the real path at transform time: a link can be made after
+	 * the config loads, and `resolve.preserveSymlinks` keeps a second link's own path. Why no other
+	 * query or module type: `?raw`, `?worker_file`, and a text import must keep the source as it is.
+	 */
+	function isRoutesFile(id: string, moduleType: string | undefined): boolean {
+		if (moduleType != null && !["js", "jsx", "ts", "tsx"].includes(moduleType)) {
+			return false;
+		}
+		if (configuredIds.has(id)) {
+			return true;
+		}
+		const configured = routesFile.replace(/\?.*$/su, "");
+		return (
+			!id.includes("?") &&
+			path.basename(id) === path.basename(configured) &&
+			normalizePath(realPath(id)) === normalizePath(realPath(configured))
+		);
+	}
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
@@ -266,10 +286,8 @@ export function ebi({
 			configResolved(config) {
 				appRoot = config.root;
 				routesFile = path.resolve(config.root, routes);
-				// Why both: Vite names a module by its real path, and a routes path can be a symlink.
-				configuredIds = new Set(
-					[routesFile, realPath(routesFile)].map((file) => normalizePath(file)),
-				);
+				// Why the exact path: Vite gives a configured query back as it is.
+				configuredIds = new Set([normalizePath(routesFile)]);
 				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
 				// from `process.env`. Without the `.env` files, a static page drops what they configure.
 				// A value that the environment already sets wins.
@@ -342,7 +360,7 @@ export function ebi({
 				}
 				return null;
 			},
-			async load(id) {
+			load(id) {
 				if (id === `\0${ROUTES}`) {
 					const file = JSON.stringify(routesFile);
 					const lines = [
@@ -407,8 +425,7 @@ export function ebi({
 			// another file, such as `./routes.js` for `routes.ts`, is not rewritten, and the load check
 			// fails with a fix that says to name the file itself.
 			transform(code, id, options) {
-				const file = id.replace(/\?.*$/su, "");
-				if (!configuredIds.has(file)) {
+				if (!isRoutesFile(id, options?.moduleType)) {
 					return null;
 				}
 				const out = dropRouteImports(code, {
@@ -420,7 +437,8 @@ export function ebi({
 					isEbi: (source) =>
 						source === "@ngrok/ebi" ||
 						source.startsWith("@ngrok/ebi/") ||
-						(source.startsWith(".") && isOwnFile(path.resolve(path.dirname(file), source))),
+						(source.startsWith(".") &&
+							isOwnFile(path.resolve(path.dirname(id.replace(/\?.*$/su, "")), source))),
 				});
 				// Why no map: each replacement keeps the length and line breaks of what it replaces.
 				return out === code ? null : { code: out, map: null };

@@ -105,7 +105,11 @@ function keyName(property: Node): string | null {
 	if (property.computed !== true && isNode(key) && key.type === "Identifier") {
 		return typeof key.name === "string" ? key.name : null;
 	}
-	if (isNode(key) && key.type === "Literal" && typeof key.value === "number") {
+	if (
+		isNode(key) &&
+		key.type === "Literal" &&
+		(typeof key.value === "number" || typeof key.value === "bigint")
+	) {
 		return String(key.value);
 	}
 	return staticString(key) ?? null;
@@ -173,12 +177,13 @@ function optionsIndex(node: unknown, functions: Functions): number | undefined {
 	if (isNode(callee) && callee.type === "Identifier") {
 		return functions.names.get(String(callee.name));
 	}
+	const receiver = isNode(callee) ? unwrap(callee.object) : undefined;
 	if (
 		!isNode(callee) ||
 		callee.type !== "MemberExpression" ||
-		!isNode(callee.object) ||
-		callee.object.type !== "Identifier" ||
-		!functions.namespaces.has(String(callee.object.name))
+		!isNode(receiver) ||
+		receiver.type !== "Identifier" ||
+		!functions.namespaces.has(String(receiver.name))
 	) {
 		return undefined;
 	}
@@ -221,6 +226,23 @@ function checkOptions(options: Node, walk: Walk): void {
 	}
 }
 
+/** The object literals that options can be, also in each arm of `? :`, `||`, `&&`, and `??`. */
+function optionObjects(node: unknown): Node[] {
+	const current = unwrap(node);
+	if (!isNode(current)) {
+		return [];
+	}
+	if (current.type === "ObjectExpression") {
+		return [current];
+	}
+	if (current.type === "ConditionalExpression") {
+		return [...optionObjects(current.consequent), ...optionObjects(current.alternate)];
+	}
+	return current.type === "LogicalExpression"
+		? [...optionObjects(current.left), ...optionObjects(current.right)]
+		: [];
+}
+
 function visit(node: unknown, walk: Walk, ranges: Node[]): void {
 	if (Array.isArray(node)) {
 		for (const child of node) {
@@ -233,9 +255,9 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
 	}
 	if (node.type === "CallExpression") {
 		const index = optionsIndex(node.callee, walk.functions);
-		const options =
-			index == null || !Array.isArray(node.arguments) ? undefined : unwrap(node.arguments[index]);
-		if (isNode(options) && options.type === "ObjectExpression") {
+		const all: unknown[] = Array.isArray(node.arguments) ? node.arguments : [];
+		const argument = index == null ? undefined : all[index];
+		for (const options of optionObjects(argument)) {
 			checkOptions(options, walk);
 		}
 	}

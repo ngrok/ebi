@@ -256,6 +256,16 @@ describe("assertDropped", () => {
 		}).not.toThrow();
 	});
 
+	it("throws for an eager import promise on the dropped side", () => {
+		const table: RouteDef[] = [
+			{ id: "page", path: "/", client: load, server: Promise.resolve() as never },
+		];
+
+		expect(() => {
+			assertDropped(table, "server");
+		}).toThrow(/EBI_ROUTE_IMPORT_FORM[^]*`page`/u);
+	});
+
 	it("throws for a `true` that the app wrote on the kept side", () => {
 		const table: RouteDef[] = [{ id: "root", server: true, children: [] }];
 
