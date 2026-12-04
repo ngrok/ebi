@@ -2210,6 +2210,40 @@ export type Location = {
 	readonly key: string;
 };
 
+/** The global that the bootstrap script sets to its own nonce, before it imports the client entry. */
+export const DOCUMENT_NONCE = "__ebiNonce";
+
+/** The nonce of the document on the server. The SSR entry provides it. */
+// Why pure: an app that never calls `useNonce` ships none of this.
+// oxlint-disable-next-line eslint/no-inline-comments -- the bundler reads this annotation only inline.
+export const NonceContext = /* @__PURE__ */ createContext<string | undefined>(undefined);
+
+/**
+ * The nonce of the document in the browser: the one that the bootstrap script stored before it
+ * imported the client entry. Not a query for any `script[nonce]`: raw HTML can put a script with
+ * another nonce before ebi's scripts. On the server the global is not set.
+ */
+function documentNonce(): string | undefined {
+	const value: unknown = Reflect.get(globalThis, DOCUMENT_NONCE);
+	return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/**
+ * The CSP nonce of the document, for an inline script that a client component renders, such as the
+ * theme script of a client root layout. It is the value of `nonce()` from `@ngrok/ebi/server`: in a
+ * prerender a placeholder that each request of a PPR shell fills in, and `undefined` when the host
+ * sends no nonce. In the browser it is the nonce of the document.
+ *
+ * Give it only to a `nonce` prop. Do not branch on it: in a prerender it is the placeholder, so a
+ * branch renders as with a nonce, also for a request that has none.
+ *
+ * @example
+ * <script nonce={useNonce()}>{themeScript}</script>
+ */
+export function useNonce(): string | undefined {
+	return use(NonceContext) ?? documentNonce();
+}
+
 /**
  * The current location. Why the router owns the object: it stays the same between renders of one
  * navigation, as in React Router, so a component can compare it with a stored location during render.

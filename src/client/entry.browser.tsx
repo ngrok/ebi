@@ -4,7 +4,6 @@ import { hydrateRoot } from "react-dom/client";
 import { rscStream } from "rsc-html-stream/client";
 
 import type { NavPayload, Payload, Segment } from "../core/routes.js";
-import { documentNonce, NonceContext } from "./nonce.js";
 import { CLIENT_RENDER_DIGEST, Router, setDecoder } from "./router.js";
 
 setDecoder({
@@ -25,16 +24,10 @@ function isHandoff(error: unknown): boolean {
 // oxlint-disable-next-line typescript/no-unsafe-assignment -- rsc-html-stream types its stream as `ReadableStream<any>`; it carries bytes.
 const stream: ReadableStream<Uint8Array> = rscStream;
 const initial = await createFromReadableStream<Payload>(stream);
-hydrateRoot(
-	document,
-	<NonceContext value={documentNonce()}>
-		<Router initial={initial} />
-	</NonceContext>,
-	{
-		onRecoverableError(error) {
-			if (!isHandoff(error)) {
-				reportError(error);
-			}
-		},
+hydrateRoot(document, <Router initial={initial} />, {
+	onRecoverableError(error) {
+		if (!isHandoff(error)) {
+			reportError(error);
+		}
 	},
-);
+});

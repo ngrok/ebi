@@ -6,8 +6,13 @@ import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
-import { DOCUMENT_NONCE, NonceContext } from "../client/nonce.js";
-import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
+import {
+	CLIENT_RENDER_DIGEST,
+	DOCUMENT_NONCE,
+	NonceContext,
+	Router,
+	SEGMENT_FRAME,
+} from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
