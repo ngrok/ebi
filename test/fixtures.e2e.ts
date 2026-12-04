@@ -187,6 +187,33 @@ describe("site", () => {
 		expect([thrown.status, thrown.headers.get("x-echo")]).toStrictEqual([409, "thrown"]);
 	});
 
+	it("a resource refuses a POST whose Origin is another site, before its action runs", async () => {
+		const response = await fetch(`${base("site")}/echo/ada`, {
+			method: "POST",
+			headers: { origin: "https://evil.example" },
+			body: new URLSearchParams({ a: "1" }),
+		});
+
+		expect(response.status).toBe(403);
+		await expect(response.text()).resolves.toContain("EBI_ACTION_ORIGIN");
+	});
+
+	it("a resource runs a POST with no Origin, as a webhook sends it", async () => {
+		const response = await fetch(`${base("site")}/echo/ada`, { method: "POST", body: "event" });
+
+		await expect(response.json()).resolves.toStrictEqual({ method: "POST", body: "event" });
+	});
+
+	it("a resource runs a POST from an origin in allowedActionOrigins", async () => {
+		const response = await fetch(`${base("site")}/echo/ada`, {
+			method: "POST",
+			headers: { origin: "https://partner.example" },
+			body: "event",
+		});
+
+		await expect(response.json()).resolves.toStrictEqual({ method: "POST", body: "event" });
+	});
+
 	it("a link to a resource loads a document, and a hover does not prefetch it", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await page.evaluate(() => Reflect.set(globalThis, "ebiKept", true));
