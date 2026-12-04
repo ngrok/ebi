@@ -1,4 +1,5 @@
 export { Link } from "./link.js";
+export { useNonce } from "./nonce.js";
 export type { LinkProps } from "./link.js";
 export { useBlocker } from "./blocker.js";
 export type {

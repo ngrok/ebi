@@ -3766,6 +3766,7 @@ describe("site on app-server", () => {
 	it("the CSP blocks only an untrusted script, on each kind of page and after a navigation", async () => {
 		const ran: Record<string, string> = {};
 		const themes: Record<string, string | undefined> = {};
+		const clientScripts: Record<string, string> = {};
 		for (const path of ["/", "/pricing", "/contact"]) {
 			const page = await browser.newPage();
 			const violations: string[] = [];
@@ -3787,6 +3788,9 @@ describe("site on app-server", () => {
 					`${String(Reflect.get(globalThis, "trustedRan"))} ${String(Reflect.get(globalThis, "rawRan"))}`,
 			);
 			themes[path] = await page.evaluate(() => document.documentElement.dataset.theme);
+			clientScripts[path] = await page.evaluate(() =>
+				String(Reflect.get(globalThis, "clientScriptRan")),
+			);
 			await hover(page, "/about");
 			await page.click('a[href="/about"]');
 			await page.waitForSelector("h1:text('About')");
@@ -3804,6 +3808,8 @@ describe("site on app-server", () => {
 		expect(ran["/pricing"]).toBe("true undefined");
 		// The root layout's theme script, as mantle's, ran on a static, a PPR, and a rendered page.
 		expect(themes).toStrictEqual({ "/": "light", "/pricing": "light", "/contact": "light" });
+		// A client component's script with `useNonce()` ran on each kind of page too.
+		expect(clientScripts).toStrictEqual({ "/": "true", "/pricing": "true", "/contact": "true" });
 	});
 
 	it("serves a static page from the client build, as brotli", async () => {
