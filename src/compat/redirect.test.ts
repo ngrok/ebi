@@ -26,6 +26,12 @@ describe("redirect", () => {
 		expect(redirect("/a", { status: 307 }).status).toBe(307);
 	});
 
+	it("keeps the status text of an init that is a `Response`", () => {
+		const init = new Response(null, { status: 307, statusText: "Return Later" });
+
+		expect(redirect("/a", init).statusText).toBe("Return Later");
+	});
+
 	it("sends its own location over a `Location` header of its init", () => {
 		const response = redirect("/a", { headers: { Location: "/b" } });
 

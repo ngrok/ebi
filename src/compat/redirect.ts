@@ -13,7 +13,12 @@ export function redirect(to: string, init: number | ResponseInit = 302): Respons
 	const responseInit = typeof init === "number" ? { status: init } : init;
 	const headers = new Headers(responseInit.headers);
 	headers.set("location", to);
-	return new Response(null, { ...responseInit, status: responseInit.status ?? 302, headers });
+	// Why each field by name: a `Response` can be the init, and a spread drops its getters.
+	return new Response(null, {
+		status: responseInit.status ?? 302,
+		...(responseInit.statusText != null && { statusText: responseInit.statusText }),
+		headers,
+	});
 }
 
 /**

@@ -411,20 +411,26 @@ function withResponseInit(
 	response: Response,
 	init: { headers: Headers; status?: number },
 ): Response {
-	const cookies = init.headers.getSetCookie();
-	if ([...init.headers.keys()].length === 0 && init.status == null) {
+	const own = response.headers.getSetCookie();
+	const isPrivate =
+		own.length === 0 || response.headers.get("cache-control") === "private, no-store";
+	if ([...init.headers.keys()].length === 0 && init.status == null && isPrivate) {
 		return response;
 	}
+	// Why a redirect keeps its own headers: they are for its target, such as a cache policy for one
+	// visitor. A rendered page takes the headers of its loaders over the defaults of the render.
+	const keepsOwn = isRedirect(response);
 	const headers = new Headers(response.headers);
+	headers.delete("set-cookie");
 	for (const [name, value] of init.headers) {
-		if (name !== "set-cookie") {
+		if (name !== "set-cookie" && !(keepsOwn && response.headers.has(name))) {
 			headers.set(name, value);
 		}
 	}
-	for (const cookie of cookies) {
+	// Why this order: the layouts' cookies first, so a leaf redirect that clears one wins.
+	for (const cookie of [...init.headers.getSetCookie(), ...own]) {
 		headers.append("set-cookie", cookie);
 	}
-	// Why the merged cookies: a redirect can set its own cookie under a layout with a public policy.
 	if (headers.getSetCookie().length > 0) {
 		headers.set("cache-control", "private, no-store");
 	}

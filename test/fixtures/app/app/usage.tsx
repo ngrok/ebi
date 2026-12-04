@@ -3,12 +3,18 @@ import type { ReactNode } from "react";
 import { data } from "../../../../dist/server/index.js";
 
 export async function loader({ request }: { request: Request }): Promise<unknown> {
-	if (new URL(request.url).searchParams.has("leave")) {
+	const leave = new URL(request.url).searchParams.get("leave");
+	if (leave != null) {
+		// Why the variants: checks of the headers that a redirect keeps beside a layout's headers.
+		const headers: Record<string, string> =
+			{
+				"": { "set-cookie": "left=usage; Path=/" },
+				public: { "set-cookie": "left=usage; Path=/", "cache-control": "public, max-age=60" },
+				private: { "cache-control": "private, no-store" },
+				signout: { "set-cookie": "session=; Max-Age=0; Path=/" },
+			}[leave] ?? {};
 		// oxlint-disable-next-line typescript/only-throw-error -- a thrown redirect, as in React Router.
-		throw new Response(null, {
-			status: 302,
-			headers: { location: "/endpoints", "set-cookie": "left=usage; Path=/" },
-		});
+		throw new Response(null, { status: 302, headers: { location: "/endpoints", ...headers } });
 	}
 	return data(
 		{ agent: request.headers.get("user-agent") ?? "unknown" },

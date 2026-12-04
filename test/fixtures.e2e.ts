@@ -1202,6 +1202,37 @@ describe("app", () => {
 		expect(response.headers.get("cache-control")).toBe("private, no-store");
 	});
 
+	it("a redirect keeps its own cache policy, and one that sets a cookie is never cached", async () => {
+		const answer = async (leave: string, cookie = ""): Promise<string> => {
+			const response = await fetch(`${base("app")}/usage?leave=${leave}`, {
+				headers: { cookie },
+				redirect: "manual",
+			});
+			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+		};
+
+		expect({
+			ownPublicWithCookie: await answer("public"),
+			ownPrivateUnderPublicLayout: await answer("private", "shared=1"),
+		}).toStrictEqual({
+			ownPublicWithCookie: "302 private, no-store",
+			ownPrivateUnderPublicLayout: "302 private, no-store",
+		});
+	});
+
+	it("a redirect sends its cookies after the layouts' cookies", async () => {
+		const response = await fetch(`${base("app")}/usage?leave=signout`, {
+			headers: { cookie: "session=abc" },
+			redirect: "manual",
+		});
+
+		// The leaf clears the session last, so the browser drops it.
+		expect(response.headers.getSetCookie()).toStrictEqual([
+			"session=abcx; Path=/; HttpOnly",
+			"session=; Max-Age=0; Path=/",
+		]);
+	});
+
 	it("a prerendered route's loader that sets headers stops the build", async () => {
 		const root = join(fixturesDirectory, ".headers-fail");
 		rmSync(root, { recursive: true, force: true });
