@@ -1,5 +1,5 @@
 import { layout, route } from "../../../dist/core/index.js";
-import { plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
+import { hintQuery, plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
 
 export default [
 	layout("root", { server: () => import("./app/root.tsx") }, [
@@ -36,6 +36,32 @@ export default [
 					prefetch(slowQuery);
 				},
 				queryTimeoutMs: 1,
+				prerender: true,
+			}),
+			// The data of the query holds a server component that asks for a preload.
+			route("hinted", "/hinted", {
+				client: () => import("./app/hinted.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(hintQuery);
+				},
+				prerender: true,
+			}),
+			// The page's `prefetch` throws for each request. The build runs no `prefetch`.
+			route("throws", "/throws", {
+				client: () => import("./app/plain.tsx"),
+				prefetch: () => {
+					throw new Error("declaring queries failed");
+				},
+				prerender: true,
+			}),
+		]),
+		// This layout reads `isPrerendering()`, so no request takes it from the build.
+		layout("stage", { server: () => import("./app/stage.tsx") }, [
+			route("staged", "/staged", {
+				client: () => import("./app/plain.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(plainQuery);
+				},
 				prerender: true,
 			}),
 		]),

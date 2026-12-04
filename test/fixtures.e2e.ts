@@ -3609,8 +3609,54 @@ describe("layouts", () => {
 				shape: "round",
 				items: "pear",
 				"loader-data": "null",
+				// Why: the server renders from the JSON text that the browser parses, so each gets a new object.
+				params: "open",
 			})),
 		);
+	});
+
+	it("the build's layouts and the page come before the script that starts the app", async () => {
+		const html = await (await fetch(`${base("layouts")}/plain`)).text();
+		// The last text is of the bootstrap script: it stores its nonce, then imports the app.
+		const places = ["self.__EBI_BUILT=", "self.__EBI_PAGE=", ".nonce;import("].map((text) =>
+			html.indexOf(text),
+		);
+
+		expect(places).not.toContain(-1);
+		// Why: the browser can run the app before the rest of the document arrives, and the app reads
+		// the two values when it starts.
+		expect(places).toStrictEqual(places.toSorted((a, b) => a - b));
+	});
+
+	it("a `prefetch` that throws in the first request of a server does not stop the server", async () => {
+		// Why a new server: its first request waits for the ssr module, which the fixture's Query client
+		// makes slow. The queries' promise had no rejection handler until that module loaded, and a
+		// rejection with no handler stops Node.
+		const server = await serveFixture("layouts");
+		const first = await fetch(`${server.url}/throws`);
+		await first.text();
+		const second = await fetch(`${server.url}/plain`).then(
+			(response) => response.status,
+			() => "no answer",
+		);
+		server.close();
+
+		expect([first.status, second]).toStrictEqual([200, 200]);
+	});
+
+	it("a layout that reads `isPrerendering()` renders for the request", async () => {
+		const html = await (await fetch(`${base("layouts")}/staged`)).text();
+
+		expect(html).not.toContain("__EBI_BUILT");
+		// The layout gives its page the value of a request, not the value of the build.
+		expect(texts(html).items).toBe("request");
+	});
+
+	it("a preload from the Flight data of a query reaches the HTML", async () => {
+		const html = await (await fetch(`${base("layouts")}/hinted`)).text();
+
+		expect(html).toContain("self.__EBI_PAGE.sent.push(0)");
+		expect(html).toContain('<link rel="preload" href="/photo.png" as="image"/>');
 	});
 
 	it("query data that JSON does not hold goes out as Flight data", async () => {

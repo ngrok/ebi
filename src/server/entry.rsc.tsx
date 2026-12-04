@@ -108,10 +108,10 @@ export type PprManifest = Record<
 		meta: string;
 		/**
 		 * The build's document, when a request can take its layouts from it: its Flight text, and the
-		 * `layoutData` of its render. `prelude` then ends with the script that gives the browser the
-		 * text. See `builtPage`.
+		 * `layoutData` of its render. `prelude` then holds the script that gives the browser the text,
+		 * and `at` is the place in `prelude` of the script with the request's page. See `builtPage`.
 		 */
-		built?: { flight: string; data: string } | undefined;
+		built?: { flight: string; data: string; at: number } | undefined;
 	} | null
 >;
 
@@ -197,8 +197,8 @@ function layoutData(payload: Payload): string {
  *
  * Why the build's layouts are correct: their Flight text is of the render that made the shell's
  * HTML, so the two hold the same output, such as each `useId`. The build kept the text only for a
- * client page whose layouts have no `dynamic()` hole, read no `nonce()`, and got no loader data, so
- * it holds no value of a request. Each loader and each `meta` still runs for the request. A layout
+ * client page whose layouts have no `dynamic()` hole, read no `nonce()` and no `isPrerendering()`,
+ * and got no loader data, so it holds no value of a request and none of the build alone. Each loader and each `meta` still runs for the request. A layout
  * that gets other data than at build time renders for the request.
  */
 function builtPage(
@@ -458,6 +458,10 @@ async function renderSegment({
 	return segment;
 }
 
+function ignoreRejection(): void {
+	// The reader of the promise gets its error.
+}
+
 /** The page's declared queries, with the route's time budget. */
 // oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
 function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | null {
@@ -472,7 +476,7 @@ function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | nul
 		// Invalid search params: the page's segment already carries the 400, so no query runs.
 		return null;
 	}
-	return routeQueries({
+	const queries = routeQueries({
 		prefetch: (args) => {
 			route.prefetch?.(args);
 		},
@@ -480,6 +484,10 @@ function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | nul
 		search: parsed,
 		budgetMs: leaf.route.queryTimeoutMs ?? QUERY_BUDGET_MS,
 	});
+	// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
+	// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
+	queries.catch(ignoreRejection);
+	return queries;
 }
 
 async function documentPayload({
@@ -1390,14 +1398,14 @@ async function shellDocument({
 		});
 	}
 	const body = html.resumeBuilt({
-					shell,
-					postponed,
-					nonce,
-					onServerError: report,
-					built: shell.built.flight,
-					page,
-					queries: payload.queries == null ? null : queryData(payload.queries),
-				});
+		shell,
+		postponed,
+		nonce,
+		onServerError: report,
+		built: shell.built,
+		page,
+		queries: payload.queries == null ? null : queryData(payload.queries),
+	});
 	return new Response(body, { headers: { ...htmlHeaders, "x-ebi": "ppr" } });
 }
 
@@ -1619,6 +1627,8 @@ async function prerenderPayload<Value>({
 	partial: boolean;
 	/** A server component read `nonce()`, so the data holds the placeholder. */
 	nonceRead: boolean;
+	/** The app read `isPrerendering()`, so the data can be for the build only. */
+	prerenderingRead: boolean;
 	value: Value;
 }> {
 	const controller = new AbortController();
@@ -1626,6 +1636,7 @@ async function prerenderPayload<Value>({
 	const prerender = {
 		dynamicReached: false,
 		nonceRead: false,
+		prerenderingRead: false,
 		nonce,
 		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
@@ -1674,6 +1685,7 @@ async function prerenderPayload<Value>({
 		bytes,
 		partial: prerender.dynamicReached,
 		nonceRead: prerender.nonceRead,
+		prerenderingRead: prerender.prerenderingRead,
 		value: result.value,
 	};
 }
@@ -1779,16 +1791,18 @@ function buildToken(): string {
  * Whether a request can take its layouts from a document of the build (see `builtPage`). Why only a
  * client page: the request then makes one segment, `ClientRoute`, with no render. Why `partial`
  * shows a hole of a layout: a client page renders nothing here, and the queries are not in this
- * render.
+ * render. Why not after a read of `isPrerendering()`: the app can render other output for a request
+ * than for the build, such as a value that a layout gives to its `Outlet`.
  */
 function isReusable(
 	leaf: Match,
-	flight: { partial: boolean; nonceRead: boolean; value: Payload },
+	flight: { partial: boolean; nonceRead: boolean; prerenderingRead: boolean; value: Payload },
 ): boolean {
 	return (
 		leaf.route.client != null &&
 		!flight.partial &&
 		!flight.nonceRead &&
+		!flight.prerenderingRead &&
 		!layoutData(flight.value).includes("d")
 	);
 }
@@ -1811,7 +1825,7 @@ function shellOf({
 	placeholder: string;
 	payload: Payload;
 	/** The build's document, when a request can take its layouts from it. */
-	built: { flight: string; script: string } | undefined;
+	built: { flight: string; script: string; at: number } | undefined;
 }): PprManifest[string] {
 	const meta = metaText(payload);
 	if (meta == null) {
@@ -1828,8 +1842,12 @@ function shellOf({
 		? shell
 		: {
 				...shell,
-				prelude: prelude + built.script,
-				built: { flight: built.flight, data: layoutData(payload) },
+				prelude: prelude.slice(0, built.at) + built.script + prelude.slice(built.at),
+				built: {
+					flight: built.flight,
+					data: layoutData(payload),
+					at: built.at + built.script.length,
+				},
 			};
 }
 

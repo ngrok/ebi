@@ -16,6 +16,16 @@ describe("isJson", () => {
 		["`undefined` in an array", [undefined]],
 		["a hole in an array", Object.assign([], { 0: 1, 2: 3 })],
 		["a property on an array", Object.assign([1], { extra: 1 })],
+		["a hole in an array with a property", Object.assign([], { 1: 1, extra: 1 })],
+		[
+			"a plain object that is an iterable",
+			{
+				*[Symbol.iterator](): Generator<number> {
+					yield 1;
+				},
+			},
+		],
+		["a symbol key on an array", Object.assign([1], { [Symbol("x")]: 1 })],
 		["`-0`", { value: -0 }],
 		["`NaN`", [Number.NaN]],
 		["a `bigint`", { value: 1n }],

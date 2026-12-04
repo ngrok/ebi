@@ -18,7 +18,7 @@ import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
 import type { BuiltPage, Payload, QueryEntry } from "../core/routes.js";
-import { escapeScript, injectFlight } from "./inject-flight.js";
+import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
 import { shellStream } from "./shell-stream.js";
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
@@ -246,10 +246,16 @@ function withoutPaintMark(prelude: string): string {
 		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
 }
 
-/** The queries of a page in a prerender: a hole that each request fills. */
-const QUERIES_HOLE = new Promise<never>(() => {
-	// Never settles: the hole stays open until the prerender aborts.
-});
+/**
+ * The queries of a page in a prerender: a hole that each request fills. Why a new promise for each
+ * prerender: React keeps each render that waits for a promise on the promise, with its Query
+ * client, so one promise for the module would keep each prerender of the build in memory.
+ */
+async function queriesHole(): Promise<never> {
+	return new Promise<never>(() => {
+		// Never settles: the hole stays open until the prerender aborts.
+	});
+}
 
 /** An inline script. Why `escapeScript`: the text can hold `</script`. */
 function inlineScript(code: string, nonce: string | undefined): string {
@@ -260,18 +266,31 @@ function inlineScript(code: string, nonce: string | undefined): string {
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
- * The Flight text of a build's document and the script that gives it to the browser, or `undefined`
- * when the data holds bytes that are not text.
+ * The Flight text of a build's document, the script that gives it to the browser, and the place of
+ * that script in the prelude: before the script that starts the app. Why there: the browser can run
+ * the app as soon as it has that script, and the app reads the text then. A script after it can
+ * arrive in a later packet.
+ *
+ * `undefined` when the data holds bytes that are not text, and when the prelude has no script that
+ * starts the app, such as an empty prelude: a script before the doctype puts the document in quirks
+ * mode.
  */
 function builtDocument(
+	prelude: string,
 	flight: Uint8Array,
 	placeholder: string,
-): { flight: string; script: string } | undefined {
+): { flight: string; script: string; at: number } | undefined {
+	const end = prelude.lastIndexOf(`${bootstrapScriptContent()}</script>`);
+	const at = end === -1 ? -1 : prelude.lastIndexOf("<script", end);
+	if (at === -1) {
+		return undefined;
+	}
 	try {
 		const text = utf8.decode(flight);
 		return {
 			flight: text,
 			script: inlineScript(`self.${BUILT_DOCUMENT}=${JSON.stringify(text)}`, placeholder),
+			at,
 		};
 	} catch {
 		return undefined;
@@ -305,13 +324,13 @@ export async function prerenderHtml({
 	prelude: string;
 	postponed: PostponedState | null;
 	/** The document for `resumeBuilt`, when `reusable` and the shell has HTML. */
-	built?: { flight: string; script: string } | undefined;
+	built?: { flight: string; script: string; at: number } | undefined;
 } | null> {
 	const controller = new AbortController();
 	const read = async (): Promise<Payload> => {
 		const stream = bytesStream(flight);
 		const payload = await createFromReadableStream<Payload>(partial ? holdOpen(stream) : stream);
-		return queries ? { ...payload, queries: QUERIES_HOLE } : payload;
+		return queries ? { ...payload, queries: queriesHole() } : payload;
 	};
 	const pending = prerender(root(read, placeholder), {
 		...PRERENDER_OPTIONS,
@@ -337,9 +356,7 @@ export async function prerenderHtml({
 		if (prelude == null) {
 			return null;
 		}
-		// Why not with an empty prelude: the script would go out before the doctype, which puts the
-		// document in quirks mode.
-		const built = reusable && prelude !== "" ? builtDocument(flight, placeholder) : undefined;
+		const built = reusable ? builtDocument(prelude, flight, placeholder) : undefined;
 		return { prelude, postponed: result.postponed, built };
 	}
 	// A static page carries its own Flight data for hydration.
@@ -373,14 +390,47 @@ export async function resumeHtml(
 
 const encoder = new TextEncoder();
 
+function ignore(): void {
+	// The render reads the promise, and gets its error then.
+}
+
+/** The queries of a `BuiltPage` for the two readers: their JSON text, or one Flight stream for each. */
+type SentQueries =
+	| { text: string }
+	| { forHtml: ReadableStream<Uint8Array>; forBrowser: ReadableStream<Uint8Array> };
+
+/**
+ * The scripts that give the queries of a `BuiltPage` to the browser.
+ *
+ * @yields The script that pushes to `sent`, then one script for each chunk of Flight data.
+ */
+async function* queryScripts(
+	sent: Promise<SentQueries>,
+	nonce: string | undefined,
+): AsyncGenerator<Uint8Array, void, undefined> {
+	const data = await sent;
+	if ("text" in data) {
+		yield encoder.encode(
+			inlineScript(`self.${BUILT_PAGE}.sent.push(${JSON.stringify(data.text)})`, nonce),
+		);
+		return;
+	}
+	// Why 0: the browser then reads the queries from the Flight data.
+	yield encoder.encode(inlineScript(`self.${BUILT_PAGE}.sent.push(0)`, nonce));
+	yield* flightScripts(data.forBrowser, nonce);
+}
+
 /**
  * The document of a PPR shell whose layouts are the build's (see `BuiltPage`): the prelude and the
- * page go out at once, and the queries and the resumed holes follow. The request renders no Flight.
+ * page go out at once, and the queries and the resumed holes follow, each when it is ready. The
+ * request renders no Flight.
  *
- * `built` is the Flight text of the build's document. Why a decode of it for each request: a decoded
- * value can hold state, such as an iterator that one render uses up. `queries` settles to the JSON
- * text of the page's queries, or to their Flight data when JSON cannot hold them. Why the render
- * parses the text: it then reads the values that the browser reads.
+ * `built` is the Flight text of the build's document, and the place of the page's script in the
+ * prelude: before the script that starts the app, which reads it. Why a decode of the text for each
+ * request: a decoded value can hold state, such as an iterator that one render uses up. `queries`
+ * settles to the JSON text of the page's queries, or to their Flight data when JSON cannot hold
+ * them. Why the render parses the text of the page and of the queries: it then reads the values
+ * that the browser reads.
  */
 export function resumeBuilt({
 	shell,
@@ -396,55 +446,54 @@ export function resumeBuilt({
 	nonce?: string | undefined;
 	/** Reports each error of the HTML render. No Flight render reports it first. */
 	onServerError?: (error: unknown) => void;
-	built: string;
+	built: { flight: string; at: number };
 	page: BuiltPage;
 	queries: Promise<string | ReadableStream<Uint8Array>> | null;
 }): ReadableStream<Uint8Array> {
+	const { placeholder } = shell;
+	const pageText = JSON.stringify(page);
+	// Why the nonce goes into each part apart: the text of the page must not get the nonce.
 	const head = encoder.encode(
-		withNonce(shell.prelude, { placeholder: shell.placeholder, nonce }) +
-			inlineScript(`self.${BUILT_PAGE}=JSON.parse(${JSON.stringify(JSON.stringify(page))})`, nonce),
+		withNonce(shell.prelude.slice(0, built.at), { placeholder, nonce }) +
+			inlineScript(`self.${BUILT_PAGE}=JSON.parse(${JSON.stringify(pageText)})`, nonce) +
+			withNonce(shell.prelude.slice(built.at), { placeholder, nonce }),
 	);
-	const sent = queries?.then((data) => {
+	const sent = queries?.then((data): SentQueries => {
 		if (typeof data === "string") {
-			return {
-				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
-				entries: JSON.parse(data) as QueryEntry[],
-				script: encoder.encode(
-					inlineScript(`self.${BUILT_PAGE}.sent.push(${JSON.stringify(data)})`, nonce),
-				),
-			};
+			return { text: data };
 		}
 		const [forHtml, forBrowser] = data.tee();
-		return {
-			entries: createFromReadableStream<QueryEntry[]>(forHtml),
-			// Why 0: the browser then reads the queries from the Flight data.
-			script: encoder.encode(inlineScript(`self.${BUILT_PAGE}.sent.push(0)`, nonce)),
-			flight: forBrowser,
-		};
+		return { forHtml, forBrowser };
 	});
-	const read = async (): Promise<Payload> =>
-		builtPayload({
-			built: await createFromReadableStream<Payload>(bytesStream(encoder.encode(built))),
-			page,
-			queries: sent == null ? null : sent.then(async (data) => data.entries),
+	const read = async (): Promise<Payload> => {
+		// Why here, in the render: the Flight client gives each preload of the data that it decodes
+		// to the render that is current, and a callback runs in the context that made it.
+		const entries = sent?.then(async (data) =>
+			"text" in data
+				? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
+					(JSON.parse(data.text) as QueryEntry[])
+				: createFromReadableStream<QueryEntry[]>(data.forHtml),
+		);
+		// Why: the page reads the queries only after the layouts decode, and a rejection with no
+		// handler until then stops Node.
+		entries?.catch(ignore);
+		return builtPayload({
+			built: await createFromReadableStream<Payload>(bytesStream(encoder.encode(built.flight))),
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the text is of a `BuiltPage`.
+			page: JSON.parse(pageText) as BuiltPage,
+			queries: entries ?? null,
 		});
-	// Why no wait for the render: the prelude leaves before the layouts decode.
+	};
 	const html = resume(root(read, nonce), postponed, {
 		nonce,
 		onError: (error) => onError(error, onServerError),
 	});
-	const rest = (async () => {
-		// Why `Promise.all`: a render that fails while the queries run must not reject with no handler.
-		const [data, resumed] = await Promise.all([sent, html]);
-		return {
-			script: data?.script,
-			html:
-				data != null && "flight" in data
-					? resumed.pipeThrough(injectFlight(data.flight, { nonce }))
-					: resumed,
-		};
-	})();
-	return shellStream(head, rest);
+	// Why: React can reject the resume before it calls `onError`, and the body then ends after the
+	// shell.
+	html.catch((error: unknown) => onServerError?.(error));
+	// Why no wait for the render or for the queries: the prelude leaves before the layouts decode,
+	// and a boundary that needs no query leaves before the queries settle.
+	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
 }
 
 /** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */

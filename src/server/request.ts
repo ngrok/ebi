@@ -21,6 +21,8 @@ export type Scope = {
 		dynamicReached: boolean;
 		/** A server component read `nonce()`, so its output holds the placeholder. */
 		nonceRead?: boolean;
+		/** The app read `isPrerendering()`, so its output can be for the build only. */
+		prerenderingRead?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
@@ -160,8 +162,17 @@ export function addResponseInit(
 	}
 }
 
+/**
+ * Whether the build renders the page now. Why the build records the read: a layout that reads it
+ * can render other output for a request, so no request takes that layout from the build.
+ */
 export function isPrerendering(): boolean {
-	return scope.getStore()?.prerender != null;
+	const prerender = scope.getStore()?.prerender;
+	if (prerender == null) {
+		return false;
+	}
+	prerender.prerenderingRead = true;
+	return true;
 }
 
 /** Throw it from a loader or action to redirect. */

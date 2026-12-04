@@ -1,4 +1,8 @@
 // Query options as plain objects, so the route table imports no React Query code.
+import { createElement } from "react";
+import type { ReactNode } from "react";
+
+import { Hint } from "./hint.tsx";
 
 /** Data that JSON holds, so the server sends it with no Flight render. */
 export const plainQuery = {
@@ -10,6 +14,12 @@ export const plainQuery = {
 export const shapeQuery = {
 	queryKey: ["shape"],
 	queryFn: async (): Promise<URLSearchParams> => Promise.resolve(new URLSearchParams("x=1")),
+};
+
+/** Why an element: JSON does not hold it, and its server component asks for a preload. */
+export const hintQuery = {
+	queryKey: ["hint"],
+	queryFn: async (): Promise<{ view: ReactNode }> => Promise.resolve({ view: createElement(Hint) }),
 };
 
 /** Slower than the budget of the `late` route, and than the wait of the build. */

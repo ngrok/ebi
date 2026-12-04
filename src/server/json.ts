@@ -1,7 +1,8 @@
 /**
  * Whether `JSON.parse(JSON.stringify(value))` gives the value back: a string, a boolean, a finite
  * number but `-0`, `null`, an array with no hole, or a plain object, with no cycle. Not a `bigint`,
- * a `Date`, a `Map`, `undefined`, or a class instance, which JSON changes or does not hold.
+ * a `Date`, a `Map`, `undefined`, a class instance, or an object with a symbol key, such as an
+ * iterable, which JSON changes or does not hold.
  *
  * @example
  * isJson({ id: "ep_1", tags: ["a"] }); // => true
@@ -30,8 +31,9 @@ export function isJson(
 	}
 	let items: unknown[];
 	if (Array.isArray(value)) {
-		// Why `Object.keys`: it skips a hole, which JSON writes as `null`.
-		if (Object.keys(value).length !== value.length) {
+		// Why each key: JSON writes a hole as `null`, and it drops a property that is not an index.
+		const keys = Object.keys(value);
+		if (keys.length !== value.length || keys.some((key, index) => key !== String(index))) {
 			return false;
 		}
 		items = value;
@@ -41,6 +43,10 @@ export function isJson(
 			return false;
 		}
 		items = Object.values(value);
+	}
+	// Why: JSON drops a symbol key, and Flight sends an object with `Symbol.iterator` as an array.
+	if (Object.getOwnPropertySymbols(value).length > 0) {
+		return false;
 	}
 	parents.add(value);
 	const plain = items.every((item) => isJson(item, parents));
