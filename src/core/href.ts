@@ -177,20 +177,21 @@ export function href<const Path extends RoutePath>(path: Path, ...rest: HrefRest
 	return buildHref(path, rest[0]);
 }
 
-/** Reads a query string as a `SearchRecord`: a param that repeats becomes an array. */
+/**
+ * Reads a query string as a `SearchRecord`: a param that repeats becomes an array. Why a `Map`
+ * first: a param can have the name of an `Object.prototype` member, such as `constructor` or
+ * `__proto__`, and a read of that name from an object gives the inherited member, not a value.
+ *
+ * @example
+ * searchRecord("?tag=a&tag=b&page=2"); // => { tag: ["a", "b"], page: "2" }
+ */
 export function searchRecord(search: string | URLSearchParams): SearchRecord {
-	const record: SearchRecord = {};
+	const found = new Map<string, string | string[]>();
 	for (const [name, value] of new URLSearchParams(search)) {
-		const previous = record[name];
-		if (previous == null) {
-			record[name] = value;
-		} else if (Array.isArray(previous)) {
-			previous.push(value);
-		} else {
-			record[name] = [previous, value];
-		}
+		const previous = found.get(name);
+		found.set(name, previous == null ? value : [previous, value].flat());
 	}
-	return record;
+	return Object.fromEntries(found);
 }
 
 /**
