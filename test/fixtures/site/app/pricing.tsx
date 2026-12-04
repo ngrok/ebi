@@ -11,7 +11,15 @@ async function Region(): Promise<ReactNode> {
 	await new Promise((resolve) => {
 		setTimeout(resolve, delay);
 	});
-	return <p id="region">Prices for {request().headers.get("x-region") ?? "everywhere"}</p>;
+	return (
+		<>
+			<p id="region">Prices for {request().headers.get("x-region") ?? "everywhere"}</p>
+			{/* Why: a link to a fragment that only the hole renders must scroll once the hole fills. */}
+			<p id="region-end" style={{ marginTop: 3000 }}>
+				End of prices
+			</p>
+		</>
+	);
 }
 
 export default function Pricing(): ReactNode {

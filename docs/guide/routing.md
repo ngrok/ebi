@@ -49,6 +49,7 @@ A link is a plain `<a href>`. The router enhances it from a document listener, s
 - `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
 - `useNavigation()` changes at once on a submit, and on a click that waits for the server. A component that reads it and also renders a Suspense boundary that has not hydrated renders that boundary again in the browser, as React does for each urgent update, and its typed input is lost. Read `useNavigation()` in a sibling or a child of the boundary, not in its owner.
 - An island that hydrates after a navigation shows the document's first page, then moves to the current page. If an island inside it has not hydrated when it moves, React renders that inner island again in the browser, and its typed input is lost.
+- A navigation opens the next page at the top, or at the element of its fragment, such as `/pricing#plans`. Back and forward restore the offset of each page, also when the router fetches the page again. You add no component for it.
 - `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
 
 ## Typed links and search params

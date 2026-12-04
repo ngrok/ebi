@@ -469,13 +469,39 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a link opens the next page at the top, and back and forward restore the offset of each page", async () => {
+		const { page } = await openPage("site", "/pricing");
+		await page.evaluate(() => {
+			globalThis.scrollTo(0, 1000);
+		});
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(0);
+
+		await page.evaluate(() => {
+			globalThis.scrollTo(0, 700);
+		});
+		await page.goBack();
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1000);
+
+		await page.goForward();
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(700);
+
+		await page.close();
+	});
+
 	it("a navigation payload holds only the segments that the client asks for", async () => {
 		const payload = async (query: string): Promise<string> =>
 			(await fetch(`${base("site")}/_ebi/rsc?${query}`)).text();
 		// The root layout's nav holds "Pricing"; the client has that segment already.
 		const comma = await payload("path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb");
 		// A tab from before the deploy sends one `keys` param.
-		const legacy = await payload("path=%2Fabout&keys=about%40%2Fabout");
+		const legacy = await payload("path=%2Fcontact&keys=contact%40%2Fcontact");
 		// Two of the three segments of `/docs`: the root layout and the page, with no docs layout.
 		const pair = async (query: string): Promise<boolean> => {
 			const text = await (await fetch(`${base("errors")}/_ebi/rsc?path=%2Fdocs&${query}`)).text();
@@ -486,7 +512,7 @@ describe("site", () => {
 
 		expect({
 			comma: comma.includes("Tag") && !comma.includes("Pricing"),
-			legacy: legacy.includes("About") && !legacy.includes("Pricing"),
+			legacy: legacy.includes("Contact") && !legacy.includes("Pricing"),
 			two: await pair("key=root&key=index%40%2Fdocs"),
 			twoLegacy: await pair("keys=root,index%40%2Fdocs"),
 			// The old client escaped a comma inside a key.
@@ -517,6 +543,143 @@ describe("site", () => {
 			schemeRelative: "400 no-store",
 			userName: "400 no-store",
 		});
+	});
+
+	it("back after a reload restores the offset of the page before it", async () => {
+		const { page } = await openPage("site", "/pricing");
+		await page.evaluate(() => {
+			globalThis.scrollTo(0, 1000);
+		});
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+		await page.reload({ waitUntil: "networkidle" });
+		await page.goBack();
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForFunction(() => globalThis.scrollY === 1000);
+
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1000);
+
+		await page.close();
+	});
+
+	it("back to an entry that an earlier ebi wrote, with no index, shows its page", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			history.replaceState({ ebi: Reflect.get(history.state as object, "ebi") }, "");
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+
+		await page.waitForSelector("h1:text('About')");
+
+		expect(new URL(page.url()).pathname).toBe("/about");
+
+		await page.close();
+	});
+
+	it("back to a page that the router must fetch again restores its offset", async () => {
+		const { page, requests } = await openPage("site", "/pricing");
+		await page.evaluate(() => {
+			globalThis.scrollTo(0, 1000);
+		});
+		await coldClick(page, "/contact");
+		await page.fill("input[name=email]", "a@example.com");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("h1:text('Thanks')");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Contact')");
+		// Why: the action forgot each kept page, so back to the pricing page fetches it.
+		const during = await requestsDuring(requests, async () => {
+			await page.goBack();
+			await page.waitForSelector("#region:text('Prices for')");
+		});
+
+		expect(during.toSorted()).toStrictEqual([
+			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing",
+			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
+		]);
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1000);
+
+		await page.close();
+	});
+
+	it("a link to a fragment of another page opens the page at the fragment's element", async () => {
+		const { page } = await openPage("site", "/");
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="/pricing#plans">Plans</a>');
+		});
+		await coldClick(page, "/pricing#plans");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		const { top, scrollY } = await page.evaluate(() => ({
+			top: document.querySelector("#plans")?.getBoundingClientRect().top,
+			scrollY: globalThis.scrollY,
+		}));
+
+		expect(scrollY).toBeGreaterThan(0);
+		expect(top).toBeCloseTo(0, 0);
+
+		await page.close();
+	});
+
+	it("a link to a fragment in a partial prerender's hole scrolls to it once the hole fills", async () => {
+		const { page } = await openPage("site", "/");
+		await page.setExtraHTTPHeaders({ "x-hole-delay": "300" });
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML("beforeend", '<a href="/pricing#region-end">End</a>');
+		});
+		await coldClick(page, "/pricing#region-end");
+		await page.waitForSelector("#region-end");
+		// Why in view and not at the top: the element ends the page, so the page cannot scroll it higher.
+		await page.waitForFunction(() => {
+			const top = document.querySelector("#region-end")?.getBoundingClientRect().top ?? -1;
+			return top >= 0 && top < globalThis.innerHeight;
+		});
+
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBeGreaterThan(2000);
+
+		await page.close();
+	});
+
+	it("back and forward over fragments restore the offset of each visit, also to one fragment twice", async () => {
+		const { page } = await openPage("site", "/about");
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML(
+				"beforeend",
+				'<a href="#plans" id="to-plans">Plans</a><a href="#region" id="to-region">Region</a>',
+			);
+			globalThis.scrollTo(0, 100);
+		});
+		const visit = async (link: string, offset: number): Promise<void> => {
+			await page.evaluate((selector) => {
+				document.querySelector<HTMLAnchorElement>(selector)?.click();
+			}, link);
+			await page.waitForFunction((hash) => location.hash === hash, link.replace("to-", ""));
+			await page.evaluate((y) => {
+				globalThis.scrollTo(0, y);
+			}, offset);
+		};
+		await visit("#to-plans", 600);
+		await visit("#to-region", 1200);
+		await visit("#to-plans", 1800);
+		const back = async (): Promise<number> => {
+			await page.goBack();
+			await page.waitForLoadState("networkidle");
+			return page.evaluate(() => globalThis.scrollY);
+		};
+
+		await expect(back()).resolves.toBe(1200);
+		await expect(back()).resolves.toBe(600);
+		await expect(back()).resolves.toBe(100);
+
+		await page.goForward();
+
+		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(600);
+
+		await page.close();
 	});
 
 	it("back after an action fetches the page again and shows the new data", async () => {
