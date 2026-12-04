@@ -2077,6 +2077,52 @@ describe("app", () => {
 		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
 	});
 
+	it("a PPR document of a client page takes its layouts from the build", async () => {
+		const response = await fetch(`${base("app")}/endpoints`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		// The request renders no layout: the layouts are the build's Flight text, and the payload
+		// holds only the page's segment.
+		expect(html).toContain("<script>self.__EBI_BUILT=[");
+		expect(html).toContain(String.raw`\"segments\":[{\"id\":\"endpoints\"`);
+		// The server renders the rows into HTML. Why: the Flight data holds them too, so a hole that
+		// falls back to a client render still has the data.
+		expect(html.match(/href="\/endpoints\/ep_\d+"/gu)).toHaveLength(20);
+	});
+
+	it("a layout whose tags differ from the build's renders for the request", async () => {
+		const response = await fetch(`${base("app")}/endpoints?noindex`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).not.toContain("__EBI_BUILT");
+		expect(html).toContain(String.raw`\"content\":\"noindex\"`);
+		expect(html.match(/href="\/endpoints\/ep_\d+"/gu)).toHaveLength(20);
+	});
+
+	it("a PPR page with layouts of the build hydrates with no error, and its links navigate", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		await page.goto(`${base("app")}/endpoints`, { waitUntil: "networkidle" });
+		const built = await page.evaluate(() => Array.isArray(Reflect.get(globalThis, "__EBI_BUILT")));
+		await page.click('a[href="/usage"]');
+		await page.waitForSelector("#usage");
+
+		expect(built).toBe(true);
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("a resumed PPR shell sends the Set-Cookie of its loaders", async () => {
 		const signedIn = await fetch(`${base("app")}/endpoints`, {
 			headers: { cookie: "session=abc" },

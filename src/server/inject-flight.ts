@@ -1,7 +1,8 @@
 // Puts a page's Flight data into its HTML stream as inline scripts, which `rsc-html-stream/client`
-// reads in the browser. It writes what `rsc-html-stream/server` writes, with two changes for each
-// document: a batch of HTML waits one turn of the event loop (`setImmediate`), not `setTimeout(0)`,
-// which is at least 1 ms in Node; and the HTML bytes pass through with no decode and encode.
+// reads in the browser. It writes the scripts that `rsc-html-stream/server` writes, with three
+// changes for each document: a batch of HTML waits one turn of the event loop (`setImmediate`), not
+// `setTimeout(0)`, which is at least 1 ms in Node; the HTML bytes pass through with no decode and
+// encode; and one stream reads both sources, with no `TransformStream` and no pipe between them.
 
 const encoder = new TextEncoder();
 const TRAILER = encoder.encode("</body></html>");
@@ -15,6 +16,11 @@ const nextTurn: (run: () => void) => void =
 		: (run) => {
 				setTimeout(run, 0);
 			};
+
+/** Runs a function after the timers that are due now, such as the one that React DOM renders in. */
+function afterTimerTurn(run: () => void): void {
+	setTimeout(run, 0);
+}
 
 /** A chunk with the document's closing tags cut off its end, or the chunk itself. */
 function withoutTrailer(chunk: Uint8Array): Uint8Array {
@@ -34,7 +40,7 @@ function withoutTrailer(chunk: Uint8Array): Uint8Array {
  * Escapes `<!--` and `</script` in script text. Why not `<\/script`: `0</script/` is valid JS (a
  * regular expression), and that escape would change it.
  */
-function escapeScript(code: string): string {
+export function escapeScript(code: string): string {
 	return code
 		.replaceAll("<!--", String.raw`<\!--`)
 		.replaceAll(/<\/(?<tag>script)/giu, String.raw`</\$<tag>`);
@@ -96,84 +102,235 @@ const NO_BYTES = new Uint8Array(0);
 // Why `ignoreBOM`: a byte order mark in the data is data, and the browser must get each byte.
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/**
- * Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. Why no
- * stream decoder: one that fails drops the bytes that it holds. So this function holds the start
- * of a character that the next chunk completes, and each call of `decode` gets whole characters.
- */
-async function writeFlight(
-	flight: ReadableStream<Uint8Array>,
-	controller: TransformStreamDefaultController<Uint8Array>,
-	nonce: string | undefined,
-): Promise<void> {
-	let held = NO_BYTES;
-	for await (const chunk of flight) {
-		const bytes = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
-		const end = bytes.length - heldCount(bytes);
-		let out: Uint8Array;
-		try {
-			out = script(JSON.stringify(decoder.decode(bytes.subarray(0, end))), nonce);
-			// Why a copy: the source can use the memory of its chunk again.
-			held = end < bytes.length ? new Uint8Array(bytes.subarray(end)) : NO_BYTES;
-		} catch {
-			out = bytesScript(bytes, nonce);
-			held = NO_BYTES;
-		}
-		controller.enqueue(out);
+function ignore(): void {
+	// A reader that is already closed or failed has nothing to cancel.
+}
+
+/** One array with the bytes of each chunk, in order. */
+function joined(chunks: Uint8Array[]): Uint8Array {
+	const [first] = chunks;
+	if (chunks.length === 1 && first != null) {
+		return first;
 	}
-	// A stream that ends inside a character: the bytes go out as they are.
-	if (held.length > 0) {
-		controller.enqueue(bytesScript(held, nonce));
+	let length = 0;
+	for (const chunk of chunks) {
+		length += chunk.length;
 	}
+	// Why not `Buffer.concat`: its result can share the pool's memory, and a host can transfer a chunk.
+	const out = new Uint8Array(length);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return out;
 }
 
 /**
- * A transform for an HTML stream that adds the Flight stream as scripts and ends with the closing
- * tags. Why batches: React can split a tag over two chunks that it writes in the same turn, so a
- * script goes only between batches.
+ * The HTML of a document, with its Flight data as inline scripts and the closing tags at the end.
+ * `head` goes out first, such as the prelude of a PPR shell. `scripts` go out before the first
+ * Flight script, such as the Flight data that the build stored.
+ *
+ * Why batches: React can split a tag over two chunks that it writes in the same turn, so a script
+ * goes only after a batch. A read that is still open one turn later shows that the batch is whole.
+ * The first script waits for the first batch, which holds the document's `<head>`. Why one chunk
+ * for each turn: the host makes one write for it, so the head leaves with the first scripts, one
+ * turn after the response starts. Why a read only after a pull: a client that stops reading stops
+ * the render's output.
  *
  * @example
- * html.pipeThrough(injectFlight(flight, { nonce }));
+ * withFlight({ html, flight, nonce });
  */
-export function injectFlight(
-	flight: ReadableStream<Uint8Array>,
-	{ nonce }: { nonce?: string | undefined } = {},
-): TransformStream<Uint8Array, Uint8Array> {
-	let batch: Uint8Array[] = [];
-	let scheduled = false;
-	let flightDone: Promise<void> | undefined;
-	function flushBatch(controller: TransformStreamDefaultController<Uint8Array>): void {
-		for (const chunk of batch) {
-			controller.enqueue(withoutTrailer(chunk));
-		}
-		batch = [];
-		scheduled = false;
+export function withFlight({
+	head,
+	html,
+	flight,
+	scripts = [],
+	nonce,
+}: {
+	head?: Uint8Array;
+	html: ReadableStream<Uint8Array> | Promise<ReadableStream<Uint8Array>>;
+	flight: ReadableStream<Uint8Array>;
+	scripts?: readonly Uint8Array[];
+	nonce?: string | undefined;
+}): ReadableStream<Uint8Array> {
+	type Out = ReadableStreamDefaultController<Uint8Array>;
+	const flightReader = flight.getReader();
+	let opening: Promise<ReadableStreamDefaultReader<Uint8Array>> | undefined;
+	let htmlReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+	async function openHtml(): Promise<ReadableStreamDefaultReader<Uint8Array>> {
+		opening ??= (async () => (await html).getReader())();
+		htmlReader = await opening;
+		return htmlReader;
 	}
-	return new TransformStream({
-		transform(chunk, controller) {
-			batch.push(chunk);
-			if (scheduled) {
-				return;
+	/** The HTML chunks of this turn. */
+	let batch: Uint8Array[] = head == null ? [] : [head];
+	/** The scripts that wait for the end of a batch. */
+	let waiting: Uint8Array[] = [...scripts];
+	/** The bytes of a character that the next Flight chunk completes. */
+	let held = NO_BYTES;
+	// A source is `reading` while one of its reads is not settled.
+	let htmlReading = false;
+	// Why a head counts: it is a whole batch, so the first scripts go out with no wait for the render.
+	let htmlStarted = head != null;
+	let htmlDone = false;
+	let flightReading = false;
+	let flightDone = false;
+	let scheduled = false;
+	/** The next flush runs after the timer that scripts with no HTML wait for. */
+	let afterTimer = false;
+	let ended = false;
+
+	function fail(out: Out, error: unknown): void {
+		if (ended) {
+			return;
+		}
+		ended = true;
+		out.error(error);
+		htmlReader?.cancel(error).catch(ignore);
+		flightReader.cancel(error).catch(ignore);
+	}
+
+	/** Runs `flush` in a later turn, and gives its error to the stream. */
+	function later(out: Out, wait: (run: () => void) => void): void {
+		scheduled = true;
+		wait(() => {
+			try {
+				flush(out);
+			} catch (error) {
+				fail(out, error);
 			}
-			scheduled = true;
-			nextTurn(() => {
-				try {
-					flushBatch(controller);
-				} catch (error) {
-					controller.error(error);
-					return;
+		});
+	}
+
+	/** Runs one turn after a read, so each chunk that a source wrote in that turn is here. */
+	function flush(out: Out): void {
+		scheduled = false;
+		if (ended) {
+			return;
+		}
+		// Why a timer for scripts with no HTML: Flight writes a value's row in the turn that the value
+		// settles, and React DOM writes the HTML that the value unblocks one timer later. After the
+		// wait, the row and its HTML leave in one chunk, HTML first.
+		if (!afterTimer && batch.length === 0 && waiting.length > 0 && !htmlDone) {
+			afterTimer = true;
+			later(out, afterTimerTurn);
+			return;
+		}
+		afterTimer = false;
+		const chunks = batch;
+		batch = [];
+		if ((htmlDone || (htmlStarted && htmlReading)) && waiting.length > 0) {
+			chunks.push(...waiting);
+			waiting = [];
+		}
+		if (htmlDone && flightDone) {
+			chunks.push(TRAILER);
+			ended = true;
+		}
+		if (chunks.length > 0) {
+			out.enqueue(joined(chunks));
+		}
+		if (ended) {
+			out.close();
+		}
+	}
+
+	function schedule(out: Out): void {
+		if (scheduled || ended) {
+			return;
+		}
+		later(out, nextTurn);
+	}
+
+	/** Whether the client asked for more than the stream holds. */
+	function wanted(out: Out): boolean {
+		return (out.desiredSize ?? 0) > 0;
+	}
+
+	function readHtml(out: Out): void {
+		if (htmlReading || htmlDone || ended) {
+			return;
+		}
+		htmlReading = true;
+		void (async () => {
+			const { done, value } = await (htmlReader ?? (await openHtml())).read();
+			htmlReading = false;
+			if (done) {
+				htmlDone = true;
+			} else {
+				htmlStarted = true;
+				batch.push(withoutTrailer(value));
+				// Why: the rest of this turn's batch is in the stream already.
+				if (wanted(out)) {
+					readHtml(out);
 				}
-				flightDone ??= writeFlight(flight, controller, nonce).catch((error: unknown) => {
-					controller.error(error);
-				});
-			});
+			}
+			schedule(out);
+		})().catch((error: unknown) => {
+			fail(out, error);
+		});
+	}
+
+	/**
+	 * Reads one Flight chunk into a script: text when it is UTF-8, else base64 bytes. Why no stream
+	 * decoder: one that fails drops the bytes that it holds. So `held` keeps the start of a character
+	 * that the next chunk completes, and each call of `decode` gets whole characters.
+	 */
+	function readFlight(out: Out): void {
+		if (flightReading || flightDone || ended) {
+			return;
+		}
+		flightReading = true;
+		void (async () => {
+			const { done, value } = await flightReader.read();
+			flightReading = false;
+			if (done) {
+				flightDone = true;
+				// A stream that ends inside a character: the bytes go out as they are.
+				if (held.length > 0) {
+					waiting.push(bytesScript(held, nonce));
+				}
+			} else {
+				const bytes = held.length > 0 ? Buffer.concat([held, value]) : value;
+				const end = bytes.length - heldCount(bytes);
+				try {
+					waiting.push(script(JSON.stringify(decoder.decode(bytes.subarray(0, end))), nonce));
+					// Why a copy: the source can use the memory of its chunk again.
+					held = end < bytes.length ? new Uint8Array(bytes.subarray(end)) : NO_BYTES;
+				} catch {
+					waiting.push(bytesScript(bytes, nonce));
+					held = NO_BYTES;
+				}
+				if (wanted(out)) {
+					readFlight(out);
+				}
+			}
+			schedule(out);
+		})().catch((error: unknown) => {
+			fail(out, error);
+		});
+	}
+
+	// Why: a render that fails before the first read must not reject with no handler.
+	if (html instanceof Promise) {
+		html.catch(ignore);
+	}
+	return new ReadableStream<Uint8Array>({
+		pull(out) {
+			readHtml(out);
+			readFlight(out);
+			// Why: a chunk that waited for this pull goes out one turn after the reads start.
+			if (batch.length > 0 || waiting.length > 0 || (htmlDone && flightDone)) {
+				schedule(out);
+			}
 		},
-		async flush(controller) {
-			// Why first: the HTML ended, so the batch is whole, and the scripts go after the first HTML.
-			flushBatch(controller);
-			flightDone ??= writeFlight(flight, controller, nonce);
-			await flightDone;
-			controller.enqueue(TRAILER);
+		async cancel(reason) {
+			ended = true;
+			await Promise.all([
+				openHtml().then(async (reader) => reader.cancel(reason), ignore),
+				flightReader.cancel(reason),
+			]);
 		},
 	});
 }

@@ -18,7 +18,7 @@ Before you make work faster, find out whether the response needs it. Remove each
 **In this repo:**
 
 - #55 removed the second Flight render of a document with no PPR shell.
-- The double-render plan removes the Flight round trip inside the server for prerendered segments.
+- A PPR document of a client page takes its layouts from the build. A request renders no layout to Flight, and the server decodes none. One stream reads the HTML and the Flight data, with no `tee` and no `TransformStream` between them.
 - [Subtract before you add](./subtract-before-you-add.md) removes a cause before it is guarded. This rule removes work before it is optimized.
 
 **Enforced by:** review of each profile in a performance PR, the server CPU budget in `test/bench-budgets.ts`, and fixture checks that count renders, such as `/renders` in the site fixture.

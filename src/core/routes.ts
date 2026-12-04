@@ -633,3 +633,10 @@ export type Payload = NavPayload & {
 	/** The document is a PPR shell, or the request that resumes one. */
 	shell?: boolean | undefined;
 };
+
+/**
+ * The name of the global that holds the build's Flight text of a document's layouts, in order. The
+ * payload's `segments` then holds only the page. Why a list apart from the document's Flight data:
+ * the server writes it with no render.
+ */
+export const BUILT_SEGMENTS = "__EBI_BUILT";

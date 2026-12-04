@@ -17,7 +17,7 @@ Pass the Flight stream and the HTML stream through as streams. Send each part as
 
 **In this repo:**
 
-- `src/server` pipes the Flight stream from the rsc entry into the ssr entry, and the ssr entry pipes the HTML to the response.
+- `src/server` reads the HTML and the Flight data of a document in one stream, `withFlight`. It reads a source only when the client pulls, and a cancel stops the render.
 - The build-time prerender keeps the postponed state of each shell, and a request resumes it with React DOM's `resume`, so the server sends only the holes.
 - The server prefetch in `src/query` streams each query result into the HTML when it is ready. A query that misses the time budget does not hold the page: the browser resumes it from the request that the server started.
 - `src/server` passes the request's abort signal to the render, so a closed connection stops the render.

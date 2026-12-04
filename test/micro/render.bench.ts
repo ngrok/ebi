@@ -7,7 +7,7 @@ import { createElement } from "react";
 import type { ReactNode } from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
 
-import { injectFlight } from "../../src/server/inject-flight.ts";
+import { withFlight } from "../../src/server/inject-flight.ts";
 import type { MicroCase } from "./run.ts";
 
 const rows = Array.from({ length: 50 }, (_, index) => ({
@@ -85,7 +85,7 @@ export const cases: MicroCase[] = [
 	},
 	{
 		name: "inject Flight data into the HTML stream",
-		run: async () => drain(streamOf(html).pipeThrough(injectFlight(streamOf(flight)))),
+		run: async () => drain(withFlight({ html: streamOf(html), flight: streamOf(flight) })),
 		budget: 600,
 	},
 ];

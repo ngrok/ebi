@@ -6,11 +6,12 @@ import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
-import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, ClientRoute, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
-import type { Payload } from "../core/routes.js";
-import { injectFlight } from "./inject-flight.js";
+import { BUILT_SEGMENTS } from "../core/routes.js";
+import type { Payload, Segment } from "../core/routes.js";
+import { escapeScript, withFlight } from "./inject-flight.js";
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
 setErrorCatalog(errors);
@@ -19,10 +20,11 @@ function bootstrapScriptContent(): string {
 	return `import(${JSON.stringify(getClientEntryUrl())})`;
 }
 
-function root(flight: ReadableStream<Uint8Array>): ReactNode {
+/** The router on a document's payload: its Flight stream, or the payload itself. */
+function root(source: ReadableStream<Uint8Array> | Promise<Payload>): ReactNode {
 	let payload: Promise<Payload> | undefined;
 	function SsrRoot(): ReactNode {
-		payload ??= createFromReadableStream<Payload>(flight);
+		payload ??= source instanceof Promise ? source : createFromReadableStream<Payload>(source);
 		return <Router initial={use(payload)} />;
 	}
 	return <SsrRoot />;
@@ -111,7 +113,7 @@ export async function renderHtml(
 	if (allReady) {
 		await html.allReady;
 	}
-	return html.pipeThrough(injectFlight(forBrowser, { nonce }));
+	return withFlight({ html, flight: forBrowser, nonce });
 }
 
 /** An inline script with no attribute, or only an `id`, and its text. */
@@ -242,7 +244,7 @@ export async function prerenderHtml({
 		return prelude == null ? null : { prelude, postponed: result.postponed };
 	}
 	// A static page carries its own Flight data for hydration.
-	const withData = result.prelude.pipeThrough(injectFlight(bytesStream(flight)));
+	const withData = withFlight({ html: result.prelude, flight: bytesStream(flight) });
 	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
 	return {
 		prelude: withNonce(await new Response(withData).text(), { placeholder, nonce: undefined }),
@@ -250,13 +252,79 @@ export async function prerenderHtml({
 	};
 }
 
-export async function resumeHtml(
-	flight: ReadableStream<Uint8Array>,
-	{ postponed, nonce }: { postponed: PostponedState; nonce?: string | undefined },
-): Promise<ReadableStream<Uint8Array>> {
-	const [forHtml, forBrowser] = flight.tee();
-	const resumed = await resume(root(forHtml), postponed, { nonce, onError });
-	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));
+const encoder = new TextEncoder();
+
+/** A segment that the build rendered, as its Flight text. It holds no value of a request. */
+export type BuiltSegment = { key: string; flight: string };
+
+/** A built segment as this environment uses it: its React element, and its text in a script. */
+type Decoded = { segment: Segment; text: Uint8Array };
+
+/**
+ * Each built segment that a document used, decoded one time. Why not a cache: it is output of the
+ * build, read on first use. It never changes, and it has at most one entry for each segment that the
+ * build stored.
+ */
+const decoded = new Map<string, Promise<Decoded>>();
+
+async function decode({ flight }: BuiltSegment): Promise<Decoded> {
+	// Why the `await`: the Flight client returns a thenable, and its `then` returns nothing.
+	const segment = await createFromReadableStream<Segment>(bytesStream(encoder.encode(flight)));
+	return { segment, text: encoder.encode(escapeScript(JSON.stringify(flight))) };
+}
+
+async function decodedSegment(built: BuiltSegment): Promise<Decoded> {
+	let ready = decoded.get(built.key);
+	if (ready == null) {
+		ready = decode(built);
+		decoded.set(built.key, ready);
+	}
+	return ready;
+}
+
+/** A promise that `use()` reads with no wait: React reads its `status` and `value`. */
+// oxlint-disable-next-line typescript/promise-function-async -- `use()` needs the fields on the promise itself.
+function fulfilled<T>(value: T): Promise<T> {
+	return Object.assign(Promise.resolve(value), { status: "fulfilled" as const, value });
+}
+
+/** The parts of the script that gives the browser the built segments of a document. */
+const BUILT_OPEN = encoder.encode(`self.${BUILT_SEGMENTS}=[`);
+const BUILT_NEXT = encoder.encode(",");
+const BUILT_CLOSE = encoder.encode("]</script>");
+
+/**
+ * A document's page when its layouts are the build's: the payload that the browser gets, with only
+ * the page's segment, and the built segment of each layout. See `builtPage` in the rsc entry.
+ */
+export type BuiltPage = { payload: Payload; layouts: BuiltSegment[] };
+
+/**
+ * The payload that this render reads, and the script that gives the browser the built layouts. Why
+ * a new segment for the page: the payload's own is an element of the rsc environment. A client
+ * page's segment is only `ClientRoute`, which this environment makes as the browser does.
+ */
+function withLayouts(
+	{ payload }: BuiltPage,
+	ready: readonly Decoded[],
+	nonce: string | undefined,
+): { payload: Payload; scripts: Uint8Array[] } {
+	const page = payload.segments.map((segment) => ({
+		id: segment.id,
+		key: segment.key,
+		element: <ClientRoute id={payload.leaf.id} params={payload.leaf.params} />,
+	}));
+	return {
+		payload: { ...payload, segments: [...ready.map((layout) => layout.segment), ...page] },
+		scripts: [
+			encoder.encode(`<script${nonce == null ? "" : ` nonce="${nonce}"`}>`),
+			BUILT_OPEN,
+			...ready.flatMap((layout, index) =>
+				index === 0 ? [layout.text] : [BUILT_NEXT, layout.text],
+			),
+			BUILT_CLOSE,
+		],
+	};
 }
 
 /** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */
@@ -267,18 +335,32 @@ function withNonce(
 	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
 }
 
-/** The prelude goes out at once; the resumed holes follow on the same response. */
-export function stitch(
-	{ prelude, placeholder }: { prelude: string; placeholder: string },
-	rest: Promise<ReadableStream<Uint8Array>>,
-	{ nonce }: { nonce?: string | undefined } = {},
-): ReadableStream<Uint8Array> {
-	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-	const writer = writable.getWriter();
-	void (async () => {
-		await writer.write(new TextEncoder().encode(withNonce(prelude, { placeholder, nonce })));
-		writer.releaseLock();
-		await (await rest).pipeTo(writable);
-	})().catch(async (error: unknown) => writable.abort(error));
-	return readable;
+/**
+ * The document of a PPR shell: the prelude goes out at once, and the resumed holes follow on the
+ * same response, with the Flight data. With `built`, the render reads the build's layouts and decodes
+ * no Flight, and `flight` holds only what the request adds.
+ */
+export async function resumeHtml({
+	shell,
+	postponed,
+	nonce,
+	flight,
+	built,
+}: {
+	shell: { prelude: string; placeholder: string };
+	postponed: PostponedState;
+	nonce?: string | undefined;
+	flight: ReadableStream<Uint8Array>;
+	built?: BuiltPage | undefined;
+}): Promise<ReadableStream<Uint8Array>> {
+	const head = encoder.encode(withNonce(shell.prelude, { placeholder: shell.placeholder, nonce }));
+	if (built == null) {
+		const [forHtml, forBrowser] = flight.tee();
+		const html = resume(root(forHtml), postponed, { nonce, onError });
+		return withFlight({ head, html, flight: forBrowser, nonce });
+	}
+	const layouts = await Promise.all(built.layouts.map(async (layout) => decodedSegment(layout)));
+	const page = withLayouts(built, layouts, nonce);
+	const html = resume(root(fulfilled(page.payload)), postponed, { nonce, onError });
+	return withFlight({ head, html, flight, scripts: page.scripts, nonce });
 }

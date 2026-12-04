@@ -47,7 +47,7 @@ import { validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
-import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
+import type { BuiltPage, prerenderHtml, renderHtml, resumeHtml } from "./entry.ssr.js";
 import { addResponseInit, isPrerendering, loaderParams, neverResolves, scope } from "./request.js";
 import { isData } from "../core/data.js";
 
@@ -57,7 +57,6 @@ type Ssr = {
 	renderHtml: typeof renderHtml;
 	prerenderHtml: typeof prerenderHtml;
 	resumeHtml: typeof resumeHtml;
-	stitch: typeof stitch;
 };
 let ssrModule: Promise<Ssr> | undefined;
 async function ssr(): Promise<Ssr> {
@@ -94,8 +93,65 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
  */
 export type PprManifest = Record<
 	string,
-	{ prelude: string; postponed: string; placeholder: string } | null
+	{
+		prelude: string;
+		postponed: string;
+		placeholder: string;
+		/**
+		 * The page's layouts as the build rendered them, when a request can use them as they are. See
+		 * `builtPage`.
+		 */
+		layouts?: BuiltLayout[];
+	} | null
 >;
+
+/** A layout segment of the build: its Flight text, and what its `meta` returned, as JSON. */
+type BuiltLayout = { key: string; flight: string; meta: string };
+
+/**
+ * What the `meta` of each rendered segment returned. Why apart from the segment: Flight sends each
+ * field of a segment, and a segment holds its JSON-LD only as an element. The map keeps an entry
+ * only as long as its segment.
+ */
+const segmentMeta = new WeakMap<Segment, readonly MetaDescriptor[]>();
+
+/** What a segment's `meta` returned, as the text that a request compares with the build's. */
+function metaText(segment: Segment): string {
+	return JSON.stringify(segmentMeta.get(segment) ?? null);
+}
+
+/**
+ * The document of a PPR page whose layouts are the build's, or `undefined` when the request must
+ * render its layouts. Then the request renders no layout to Flight, and the ssr side decodes none.
+ *
+ * Why it is correct: the shell's HTML is the build's, so each layout outside a hole must match the
+ * build, or hydration fails. The build stored only a layout with no `dynamic()` hole, no `nonce()`,
+ * and no loader data, so its output holds no value of a request. Its loader and its `meta` still run
+ * on each request. Why the checks here: a layout whose loader returns data on this request, or
+ * whose `meta` returns other tags for this URL, renders for this request.
+ */
+function builtPage(
+	shell: NonNullable<PprManifest[string]>,
+	payload: Payload,
+): BuiltPage | undefined {
+	const { layouts } = shell;
+	const page = payload.segments.at(-1);
+	if (layouts == null || page == null || payload.segments.length !== layouts.length + 1) {
+		return undefined;
+	}
+	for (const [index, layout] of layouts.entries()) {
+		const segment = payload.segments[index];
+		if (
+			segment == null ||
+			segment.key !== layout.key ||
+			segment.data != null ||
+			metaText(segment) !== layout.meta
+		) {
+			return undefined;
+		}
+	}
+	return { payload: { ...payload, segments: [page] }, layouts };
+}
 
 /**
  * The error of a bad route table, in development. Why not thrown there: the handler renders it as a
@@ -273,7 +329,7 @@ async function renderSegment({
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
 	const Component = module.default as ServerComponent;
-	return {
+	const segment: Segment = {
 		id: route.id,
 		key,
 		boundary,
@@ -290,6 +346,10 @@ async function renderSegment({
 			</RouteData>
 		),
 	};
+	if (meta != null) {
+		segmentMeta.set(segment, meta);
+	}
+	return segment;
 }
 
 /** The page's declared queries, with the route's time budget. In a prerender they are a dynamic hole. */
@@ -859,16 +919,15 @@ async function pageResponse({
 			return await renderDocument({ ...payload, shell: false });
 		}
 		if (shell != null) {
-			const flight = renderToReadableStream(payload, flightOptions);
+			const built = builtPage(shell, payload);
+			const flight = renderToReadableStream(built?.payload ?? payload, flightOptions);
 			const html = await ssr();
+			// Why a parse for each request: React writes to the state while it resumes.
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(
-				html.stitch(shell, html.resumeHtml(flight, { postponed, nonce }), { nonce }),
-				{
-					headers: { ...htmlHeaders, "x-ebi": "ppr" },
-				},
-			);
+			return new Response(await html.resumeHtml({ shell, postponed, nonce, flight, built }), {
+				headers: { ...htmlHeaders, "x-ebi": "ppr" },
+			});
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -1051,11 +1110,12 @@ async function prerenderPayload({
 	render: () => Promise<unknown>;
 	request: Request;
 	nonce: string;
-}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
+}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean; nonceRead: boolean }> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
 		dynamicReached: false,
+		nonceRead: false,
 		nonce,
 		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
@@ -1098,7 +1158,29 @@ async function prerenderPayload({
 		throw failure;
 	}
 	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
-	return { bytes, partial: prerender.dynamicReached };
+	return { bytes, partial: prerender.dynamicReached, nonceRead: prerender.nonceRead };
+}
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * A layout of the build for the PPR manifest, or `undefined` when each request must render it: its
+ * render reached `dynamic()` or read `nonce()`, its loader returned data, or its Flight holds bytes
+ * that are not text.
+ */
+function builtLayout(
+	key: string,
+	out: { bytes: Uint8Array; partial: boolean; nonceRead: boolean; segment: Segment | undefined },
+): BuiltLayout | undefined {
+	const { segment } = out;
+	if (out.partial || out.nonceRead || segment == null || segment.data != null) {
+		return undefined;
+	}
+	try {
+		return { key, flight: utf8.decode(out.bytes), meta: metaText(segment) };
+	} catch {
+		return undefined;
+	}
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
@@ -1204,6 +1286,8 @@ export async function build(): Promise<{
 }> {
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
+	/** Each layout that the build rendered, by its key. `undefined` for one that each request renders. */
+	const layoutsDone = new Map<string, BuiltLayout | undefined>();
 	const segmentsDone = new Set<string>();
 	// Why random: static output that holds one of these values took it from a build-time URL, and no
 	// page content holds it by chance. Why only digits: a change of case or of separators keeps them.
@@ -1223,6 +1307,51 @@ export async function build(): Promise<{
 		}
 		if (text.includes(originToken)) {
 			throw new EbiError({ code: "EBI_PRERENDER_ORIGIN", detail });
+		}
+	};
+	/** Writes the segment files of a page for client navigation from a CDN, and keeps its layouts. Client routes need none. */
+	const writeSegments = async ({
+		matches,
+		leaf,
+		url,
+		request,
+		placeholder,
+		isParam,
+	}: {
+		matches: readonly Match[];
+		leaf: Match;
+		url: URL;
+		request: Request;
+		placeholder: string;
+		isParam: boolean;
+	}): Promise<void> => {
+		const segments = matches.filter(
+			(match) =>
+				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
+		);
+		for (const match of segments) {
+			segmentsDone.add(match.key);
+			let segment: Segment | undefined;
+			const out = await prerenderPayload({
+				render: async () => {
+					segment = await renderSegment({ match, url, request });
+					return segment;
+				},
+				request,
+				nonce: placeholder,
+			});
+			checkStatic(out.bytes, match.route);
+			if (match !== leaf) {
+				layoutsDone.set(match.key, builtLayout(match.key, { ...out, segment }));
+			}
+			const data = new Uint8Array(out.bytes.length + 1);
+			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
+			data.set(out.bytes, 1);
+			files.push({
+				path: segmentFile(match.key, { directory: segmentDirectory }),
+				data,
+				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
+			});
 		}
 	};
 	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
@@ -1273,6 +1402,13 @@ export async function build(): Promise<{
 			partial: flight.partial,
 			placeholder,
 		});
+		await writeSegments({ matches, leaf, url, request, placeholder, isParam });
+		// Why only a client page: its segment is `ClientRoute`, which the ssr side and the browser make
+		// with no Flight. Why each layout: the document then holds no segment that a request rendered.
+		const layouts =
+			leaf.route.client == null
+				? []
+				: matches.slice(0, -1).flatMap((match) => layoutsDone.get(match.key) ?? []);
 		if (page == null) {
 			ppr[leaf.route.id] = null;
 			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
@@ -1289,6 +1425,7 @@ export async function build(): Promise<{
 				prelude: page.prelude,
 				postponed: JSON.stringify(page.postponed),
 				placeholder,
+				...(leaf.route.client != null && layouts.length === matches.length - 1 && { layouts }),
 			};
 		} else if (!isParam) {
 			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
@@ -1299,28 +1436,6 @@ export async function build(): Promise<{
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
 				log: `static html ${path}`,
-			});
-		}
-		// Segment files for client navigation from a CDN. Client routes need none.
-		const segments = matches.filter(
-			(match) =>
-				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
-		);
-		for (const match of segments) {
-			segmentsDone.add(match.key);
-			const out = await prerenderPayload({
-				render: async () => renderSegment({ match, url, request }),
-				request,
-				nonce: placeholder,
-			});
-			checkStatic(out.bytes, match.route);
-			const data = new Uint8Array(out.bytes.length + 1);
-			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
-			data.set(out.bytes, 1);
-			files.push({
-				path: segmentFile(match.key, { directory: segmentDirectory }),
-				data,
-				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
 			});
 		}
 	}

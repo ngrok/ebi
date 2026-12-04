@@ -5,9 +5,15 @@ import { Outlet } from "../../../../dist/client/index.js";
 import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { data } from "../../../../dist/server/index.js";
 
-/** Why: a page under the shell replaces this title, also when the page renders in the browser. */
-export function meta(): MetaDescriptor[] {
-	return [{ title: "Console" }, { name: "robots", content: "index" }];
+/**
+ * Why the title: a page under the shell replaces it, also when the page renders in the browser. Why
+ * `?noindex`: the tags then differ from the build's, so the request must render this layout.
+ */
+export function meta({ url }: { url: URL }): MetaDescriptor[] {
+	return [
+		{ title: "Console" },
+		{ name: "robots", content: url.searchParams.has("noindex") ? "noindex" : "index" },
+	];
 }
 
 /** Rotates the session cookie of a signed-in request, as the dashboard's auth layout does. The prerender has no cookie, so it sets none. */
