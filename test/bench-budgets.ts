@@ -42,7 +42,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// after each navigation, and a page whose query misses the budget keeps its title in the server
 		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
-		jsGzipKB: 94.6,
+		// Why 94.8: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
+		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
+		// client and makes one for each request. ebi's own code is the same size.
+		jsGzipKB: 94.8,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -73,7 +76,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// after each navigation, and a page whose query misses the budget keeps its title in the server
 		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
-		jsGzipKB: 94.6,
+		// Why 94.8: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
+		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
+		// client and makes one for each request. ebi's own code is the same size.
+		jsGzipKB: 94.8,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
