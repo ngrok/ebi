@@ -21,6 +21,7 @@ import {
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	compileRoutes,
+	hasParams,
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
@@ -45,7 +46,7 @@ import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
-import { addResponseInit, isPrerendering, neverResolves, scope } from "./request.js";
+import { addResponseInit, isPrerendering, loaderParams, neverResolves, scope } from "./request.js";
 import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
@@ -177,6 +178,7 @@ async function renderSegment({
 	request,
 	actionData,
 	actionError,
+	sample = false,
 }: {
 	match: Match;
 	url: URL;
@@ -184,6 +186,8 @@ async function renderSegment({
 	actionData?: unknown;
 	/** What the action threw, other than a redirect. The segment renders it as its error. */
 	actionError?: { thrown: unknown } | undefined;
+	/** Whether the params are stand-ins of the build. A loader that reads one fails the build. */
+	sample?: boolean;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -210,6 +214,10 @@ async function renderSegment({
 	/** The segment for a loader error. It logs a server error, and it fails a build. */
 	const failed = (thrown: unknown): Segment => {
 		if (isPrerendering()) {
+			// Why: an `EbiError` has its own cause and fix.
+			if (thrown instanceof EbiError) {
+				throw thrown;
+			}
 			// oxlint-disable-next-line no-console -- the cause of the build error.
 			console.error(thrown);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
@@ -236,7 +244,7 @@ async function renderSegment({
 	let loaderData: unknown;
 	try {
 		loaderData = await module.loader?.({
-			params,
+			params: sample ? loaderParams(params, route.id) : params,
 			search: routeSearch(route, url.search),
 			request,
 			url,
@@ -323,6 +331,7 @@ async function documentPayload({
 	actionData,
 	actionError,
 	prerendering = false,
+	sample = false,
 }: {
 	url: URL;
 	request: Request;
@@ -331,6 +340,8 @@ async function documentPayload({
 	actionData?: unknown;
 	actionError?: { thrown: unknown } | undefined;
 	prerendering?: boolean;
+	/** Whether the params of the leaf are stand-ins of the build. A layout has no params. */
+	sample?: boolean;
 }): Promise<Payload> {
 	return {
 		segments: await Promise.all(
@@ -340,6 +351,7 @@ async function documentPayload({
 					url,
 					request,
 					...(match === leaf && { actionData, actionError }),
+					sample: sample && match === leaf,
 				}),
 			),
 		),
@@ -927,22 +939,33 @@ async function prerenderPayload({
 	};
 	// Why: an `EbiError` in a prerender, such as `EBI_REQUEST_AT_BUILD`, fails the build.
 	let failure: EbiError | undefined;
-	const result = await scope.run({ request, prerender }, async () =>
-		prerenderFlight(await render(), {
-			signal: controller.signal,
-			onError: (error: unknown) => {
-				if (error instanceof EbiError) {
-					failure ??= error;
-				} else if (!controller.signal.aborted) {
-					// oxlint-disable-next-line no-console -- a build-time render error; Vite shows the console output.
-					console.error(error);
-				}
-			},
-		}),
-	);
-	clearTimeout(quiet);
-	// Why `prerender.failure` too: the app can catch the error that `request()` threw.
-	failure ??= prerender.failure;
+	let result: Awaited<ReturnType<typeof prerenderFlight>>;
+	try {
+		result = await scope.run({ request, prerender }, async () =>
+			prerenderFlight(await render(), {
+				signal: controller.signal,
+				onError: (error: unknown) => {
+					if (error instanceof EbiError) {
+						failure ??= error;
+					} else if (!controller.signal.aborted) {
+						// oxlint-disable-next-line no-console -- a build-time render error; Vite shows the console output.
+						console.error(error);
+					}
+				},
+			}),
+		);
+	} catch (error) {
+		// Why the recorded error first: the app can catch the error of `request()` or of a param read,
+		// and then fail in another way, such as a redirect.
+		if (prerender.failure != null) {
+			throw prerender.failure;
+		}
+		throw error;
+	} finally {
+		clearTimeout(quiet);
+	}
+	// Why `prerender.failure` first: the app can catch that error and then render with no error.
+	failure = prerender.failure ?? failure;
 	if (failure != null) {
 		throw failure;
 	}
@@ -980,8 +1003,64 @@ async function resourceFile({
 	return { path, data, log: `resource ${path} ${data.length} B` };
 }
 
-/** The marker that stands in for each param of a prerendered route with params. */
-const PARAM_MARKER = "__ebi__";
+/**
+ * The path of the build's URL for a route with params: the marker in place of each param and of a
+ * splat. Why `(?<=^|\/)`: only a `:` at the start of a part is a param, as in the matcher.
+ */
+function samplePath(path: string, marker: string): string {
+	return path.replaceAll(/(?<=^|\/):[^/]*/gu, marker).replace(/(?<=^|\/)\*\/*$/u, marker);
+}
+
+/**
+ * Whether the build's URL for a route with params reaches that route. Why not always: the build
+ * has one URL for the route, and an earlier route can answer it, such as `/docs/:name` before
+ * `/docs/*`.
+ */
+function reachesRoute({ path, sampleOf }: { path: string; sampleOf: RouteDef }): boolean {
+	const first = findMatches(path)?.at(-1)?.route.id;
+	if (first == null || first === sampleOf.id) {
+		return true;
+	}
+	// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+	console.warn(
+		`[ebi] ${sampleOf.path}: the route \`${first}\` answers the build's URL for this route, so each request renders the page (no PPR).`,
+	);
+	return false;
+}
+
+/** The build's URL path for each prerendered page with params, with the route that it stands for. */
+function samplePages(marker: string): { path: string; sampleOf: RouteDef }[] {
+	return (
+		[...walkRoutes(routes)]
+			.filter(
+				(route) =>
+					route.prerender === true &&
+					route.kind !== "resource" &&
+					route.path != null &&
+					hasParams(route.path),
+			)
+			// Why the splat too: it is a param, and the build has no value for it.
+			.map((route) => ({ path: samplePath(route.path ?? "", marker), sampleOf: route }))
+			.filter((page) => reachesRoute(page))
+	);
+}
+
+/**
+ * Whether a page of the build has the params of one URL: a concrete path that a route with params
+ * answers, such as `/a/b` after `/a/:x`. Its params are real, so its loader reads them.
+ */
+function isOneUrl(leaf: Match, sampleOf: RouteDef | undefined): boolean {
+	return sampleOf == null && Object.keys(leaf.params).length > 0;
+}
+
+/**
+ * Random digits that stand in for a value that the build does not have. Why 15 digits with no zero
+ * first: a route that reads the value as a number then writes the same digits.
+ */
+function buildToken(): string {
+	const [random = 0n] = crypto.getRandomValues(new BigUint64Array(1));
+	return String(100_000_000_000_000n + (random % 900_000_000_000_000n));
+}
 
 /**
  * Called by the Vite plugin after the build. Writes:
@@ -998,6 +1077,26 @@ export async function build(): Promise<{
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
+	// Why random: static output that holds one of these values took it from a build-time URL, and no
+	// page content holds it by chance. Why only digits: a change of case or of separators keeps them.
+	/** The marker that stands in for each param of a prerendered route with params. */
+	const marker = buildToken();
+	const originToken = buildToken();
+	/** The origin of each build-time URL. The build has no visitor, so it has no real origin. */
+	const origin = `http://${originToken}.ebi.local`;
+	/** Stops the build when static output of a route holds the marker or the origin. */
+	const checkStatic = (data: Uint8Array | string, route: RouteDef): void => {
+		// Why `Buffer`: it finds text in bytes with no copy of a large file as a string.
+		const text =
+			typeof data === "string" ? data : Buffer.from(data.buffer, data.byteOffset, data.length);
+		const detail = `route \`${route.id}\``;
+		if (text.includes(marker)) {
+			throw new EbiError({ code: "EBI_PRERENDER_PARAMS_LOADER", detail });
+		}
+		if (text.includes(originToken)) {
+			throw new EbiError({ code: "EBI_PRERENDER_ORIGIN", detail });
+		}
+	};
 	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
 	for (const route of walkRoutes(routes)) {
 		if (typeof route.server === "function") {
@@ -1006,38 +1105,38 @@ export async function build(): Promise<{
 	}
 	const html = await ssr();
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
-	const paths = [
-		...staticPaths(routes).filter((path) => findMatches(path)?.at(-1)?.route.kind !== "resource"),
-		...[...walkRoutes(routes)]
-			.filter(
-				(route) =>
-					route.prerender === true &&
-					route.kind !== "resource" &&
-					route.path?.includes(":") === true,
-			)
-			.map((route) => route.path?.replaceAll(/:[^/]+/gu, PARAM_MARKER) ?? ""),
+	// `sampleOf` is the route that a path with the marker stands for.
+	const pages: { path: string; sampleOf?: RouteDef }[] = [
+		...staticPaths(routes)
+			.filter((path) => findMatches(path)?.at(-1)?.route.kind !== "resource")
+			.map((path) => ({ path })),
+		...samplePages(marker),
 	];
 	for (const path of staticPaths(routes)) {
 		const leaf = findMatches(path)?.at(-1);
 		if (leaf?.route.kind === "resource") {
-			const url = new URL(path, "http://ebi.local");
-			files.push(await resourceFile({ path, url, request: new Request(url), leaf }));
+			const url = new URL(path, origin);
+			const file = await resourceFile({ path, url, request: new Request(url), leaf });
+			checkStatic(file.data, leaf.route);
+			files.push(file);
 		}
 	}
-	for (const path of paths) {
+	for (const { path, sampleOf } of pages) {
 		const matches = findMatches(path);
 		const leaf = matches?.at(-1);
 		if (matches == null || leaf == null) {
 			throw new EbiError({ code: "EBI_NOT_FOUND", detail: path });
 		}
-		const url = new URL(path, "http://ebi.local");
+		const url = new URL(path, origin);
 		const request = new Request(url);
-		const isParam = path.includes(PARAM_MARKER);
+		const isParam = sampleOf != null;
+		const oneUrl = isOneUrl(leaf, sampleOf);
 		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
 		// each request's nonce. The build makes it after the content exists.
 		const placeholder = crypto.randomUUID();
 		const flight = await prerenderPayload({
-			render: async () => documentPayload({ url, request, matches, leaf, prerendering: true }),
+			render: async () =>
+				documentPayload({ url, request, matches, leaf, prerendering: true, sample: isParam }),
 			request,
 			nonce: placeholder,
 		});
@@ -1052,13 +1151,22 @@ export async function build(): Promise<{
 			console.warn(
 				`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
 			);
+		} else if (oneUrl && page.postponed != null) {
+			// Why no shell: the manifest has one shell for each route, and this one holds the params of one
+			// URL. Each request renders the page, unless the route gets a shell of its own below.
+			ppr[leaf.route.id] = null;
 		} else if (page.postponed != null) {
+			checkStatic(page.prelude, leaf.route);
 			ppr[leaf.route.id] = {
 				prelude: page.prelude,
 				postponed: JSON.stringify(page.postponed),
 				placeholder,
 			};
 		} else if (!isParam) {
+			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
+			// UTF-8 is base64 there.
+			checkStatic(flight.bytes, leaf.route);
+			checkStatic(page.prelude, leaf.route);
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
@@ -1077,6 +1185,7 @@ export async function build(): Promise<{
 				request,
 				nonce: placeholder,
 			});
+			checkStatic(out.bytes, match.route);
 			const data = new Uint8Array(out.bytes.length + 1);
 			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
 			data.set(out.bytes, 1);

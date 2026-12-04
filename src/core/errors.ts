@@ -20,8 +20,9 @@ export const errors = {
 		fix: "Make the layout a server route. A client layout would have to load before any child could render.",
 	},
 	EBI_PRERENDER_PARAMS_LOADER: {
-		cause: "A prerendered route with params has a loader that reads its params.",
-		fix: "Read params in a dynamic hole (after `await dynamic()`) or in a client route, so the shell stays the same for each URL.",
+		cause:
+			"A prerendered route with params, or with a splat, reads a param at build time: in its loader, or in the static part of its shell.",
+		fix: "Read params only in a dynamic hole, so the shell stays the same for each URL: after `await dynamic()` in a server component, or in a client route that declares `prefetch`, which the build leaves open. Or remove `prerender: true` from the route.",
 	},
 	EBI_ROUTE_IMPORT_FORM: {
 		cause:
@@ -87,7 +88,7 @@ export const errors = {
 	},
 	EBI_REQUEST_AT_BUILD: {
 		cause: "A server component called `request()` while the build prerendered its page.",
-		fix: "In a loader, use its `url` argument. Read the session in a component after `await dynamic()`, in a `<Suspense>` hole that each request renders. Or do not prerender the route.",
+		fix: "In a loader, use the path and the search params of its `url` argument. Read the session in a component after `await dynamic()`, in a `<Suspense>` hole that each request renders. Or do not prerender the route.",
 	},
 	EBI_NOT_FOUND: {
 		cause: "No route matches the URL.",
@@ -132,6 +133,11 @@ export const errors = {
 		cause:
 			"A prerendered route's loader returned `data()` with headers at build time. A prerendered page has no response to carry them.",
 		fix: "Set the headers only when the request needs them, such as when it has a session cookie, or remove `prerender: true` from the route.",
+	},
+	EBI_PRERENDER_ORIGIN: {
+		cause:
+			"A prerendered route put the origin of its `url` or its `request` into static output. The build has no visitor, so that origin is not the site's.",
+		fix: "Make an absolute URL from the site's origin in the app's configuration, such as an environment value. Or read the origin in a component after `await dynamic()`, or remove `prerender: true` from the route.",
 	},
 	EBI_PRERENDER_ROUTE_ERROR: {
 		cause: "A prerendered route's loader threw or returned an error at build time.",

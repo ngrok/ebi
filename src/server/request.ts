@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { EbiError } from "../core/errors.js";
+import type { Params } from "../core/routes.js";
 
 type Scope = {
 	request: Request;
@@ -50,12 +51,54 @@ export function request(): Request {
 		throw new Error("request() outside a request");
 	}
 	if (s.prerender != null) {
-		// Why record it: the build fails even when the app catches the error.
-		const error = new EbiError({ code: "EBI_REQUEST_AT_BUILD" });
-		s.prerender.failure ??= error;
-		throw error;
+		failBuild(s.prerender, new EbiError({ code: "EBI_REQUEST_AT_BUILD" }));
 	}
 	return s.request;
+}
+
+/** Throws an error that fails the build. Why record it: the build fails even when the app catches the error. */
+function failBuild(prerender: NonNullable<Scope["prerender"]>, error: EbiError): never {
+	prerender.failure ??= error;
+	throw error;
+}
+
+/**
+ * The params for a loader when they are stand-ins of the build, not the values of a URL. A read of
+ * a param throws `EBI_PRERENDER_PARAMS_LOADER`, and the build fails. Why: the loader would put the
+ * result of a made-up value into the shell of each URL. Why accessors and no `Proxy`: a descriptor,
+ * a log, and a copy of the params then show no made-up value. A write works as on a request: it
+ * goes to `params` too, which `meta` and the component get.
+ */
+export function loaderParams(params: Params, routeId: string): Params {
+	const prerender = scope.getStore()?.prerender;
+	if (prerender == null) {
+		return params;
+	}
+	const guarded: Params = {};
+	for (const name of Object.keys(params)) {
+		Object.defineProperty(guarded, name, {
+			enumerable: true,
+			configurable: true,
+			get: () =>
+				failBuild(
+					prerender,
+					new EbiError({ code: "EBI_PRERENDER_PARAMS_LOADER", detail: `route \`${routeId}\`` }),
+				),
+			// Why `this`: a write to an object that inherits from the params makes a property of that object.
+			set(this: Params, value: string) {
+				Object.defineProperty(this, name, {
+					value,
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				});
+				if (this === guarded) {
+					params[name] = value;
+				}
+			},
+		});
+	}
+	return guarded;
 }
 
 /**

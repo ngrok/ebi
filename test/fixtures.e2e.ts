@@ -1635,6 +1635,264 @@ describe("errors", () => {
 		}
 	});
 
+	/** The outcome of a build with no error. */
+	const BUILT = "the build passed";
+	/** A dynamic hole for the build-value pages: it reads the params, which a hole may do. */
+	const buildValueHole = `import { Suspense } from "react";
+import { dynamic } from "../../../../dist/server/index.js";
+async function Hole({ params }) {
+	await dynamic();
+	return <p>hole {JSON.stringify(params)}</p>;
+}`;
+	/**
+	 * Builds a copy of the errors fixture with more routes, and gives the outcome to `check`: the
+	 * error of the build as text, or `BUILT`. Why a directory for each case: Node keeps the first
+	 * module that it loads from a file path, so a second build in one directory would run the rsc
+	 * entry of the first.
+	 */
+	async function buildValueFixture(
+		{
+			directory,
+			routes,
+			files,
+		}: { directory: string; routes: string; files: Record<string, string> },
+		check: (outcome: string, root: string) => void,
+	): Promise<void> {
+		const root = join(fixturesDirectory, directory);
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		for (const [name, source] of Object.entries(files)) {
+			writeFileSync(join(root, "app", name), source);
+		}
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8")
+				.replace("{ layout, route }", "{ layout, resource, route }")
+				.replace('layout("docs", ', `${routes}\n\t\tlayout("docs", `),
+		);
+		try {
+			check(await buildFixture(directory).then(() => BUILT, String), root);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	}
+	const buildValueRoute = (path: string): string =>
+		`route("build-value", "${path}", { server: () => import("./app/build-value.tsx"), prerender: true }),`;
+
+	it.each([
+		{
+			// Why the catch: the build must stop also when the app handles the error of the read.
+			name: "a loader that reads a param stops the build",
+			directory: ".build-value-loader",
+			code: "EBI_PRERENDER_PARAMS_LOADER",
+			routes: buildValueRoute("/items/:id"),
+			files: {
+				"build-value.tsx": `export function loader({ params }) {
+	try {
+		return params.id;
+	} catch {
+		return new Response(null, { status: 404 });
+	}
+}
+export default function Item({ loaderData }) {
+	return <h1>Item {loaderData}</h1>;
+}`,
+			},
+		},
+		{
+			name: "a shell that holds a param stops the build",
+			directory: ".build-value-shell",
+			code: "EBI_PRERENDER_PARAMS_LOADER",
+			routes: buildValueRoute("/items/:id"),
+			files: {
+				"build-value.tsx": `${buildValueHole}
+export default function Item({ params }) {
+	return (
+		<Suspense fallback={<h1>Item {params.id}</h1>}>
+			<Hole params={params} />
+		</Suspense>
+	);
+}`,
+			},
+		},
+		{
+			name: "a shell that holds a splat stops the build",
+			directory: ".build-value-splat",
+			code: "EBI_PRERENDER_PARAMS_LOADER",
+			routes: buildValueRoute("/files/*"),
+			files: {
+				"build-value.tsx": `${buildValueHole}
+export default function File({ params }) {
+	return (
+		<Suspense fallback={<h1>File {params["*"]}</h1>}>
+			<Hole params={params} />
+		</Suspense>
+	);
+}`,
+			},
+		},
+		{
+			// Why the redirect: it is not an error that the loader returns, and the build must stop also then.
+			name: "a loader that reads a param and then redirects stops the build",
+			directory: ".build-value-redirect",
+			code: "EBI_PRERENDER_PARAMS_LOADER",
+			routes: buildValueRoute("/items/:id"),
+			files: {
+				"build-value.tsx": `import { redirect } from "../../../../dist/server/index.js";
+export function loader({ params }) {
+	try {
+		return params.id;
+	} catch {
+		return redirect("/docs");
+	}
+}
+export default function Item({ loaderData }) {
+	return <h1>Item {loaderData}</h1>;
+}`,
+			},
+		},
+		{
+			name: "a shell that holds a param as a number stops the build",
+			directory: ".build-value-number",
+			code: "EBI_PRERENDER_PARAMS_LOADER",
+			routes: buildValueRoute("/items/:id"),
+			files: {
+				"build-value.tsx": `${buildValueHole}
+export default function Item({ params }) {
+	return (
+		<Suspense fallback={<h1>Item {Number(params.id)}</h1>}>
+			<Hole params={params} />
+		</Suspense>
+	);
+}`,
+			},
+		},
+		{
+			name: "a canonical link from the origin of its `url` stops the build",
+			directory: ".build-value-origin",
+			code: "EBI_PRERENDER_ORIGIN",
+			routes: buildValueRoute("/canonical"),
+			files: {
+				"build-value.tsx": `export function meta({ url }) {
+	return [{ tagName: "link", rel: "canonical", href: url.href }];
+}
+export default function Canonical() {
+	return <h1>Canonical</h1>;
+}`,
+			},
+		},
+		{
+			// Why a layout and two pages: the build writes the layout's segment file for the first page
+			// only, so only the document of the second page holds the origin. Why the byte: a Flight
+			// chunk that is not UTF-8 is base64 in the HTML, so the origin is not text there.
+			name: "the origin in the Flight data of a static page stops the build",
+			directory: ".build-value-flight",
+			code: "EBI_PRERENDER_ORIGIN",
+			routes: `layout("build-layout", { server: () => import("./app/build-layout.tsx") }, [
+			route("build-a", "/build/a", { server: () => import("./app/build-value.tsx"), prerender: true }),
+			route("build-b", "/build/b", { server: () => import("./app/build-value.tsx"), prerender: true }),
+		]),`,
+			files: {
+				"build-layout.tsx": `import { Outlet } from "../../../../dist/client/index.js";
+export function loader({ url }) {
+	return url.pathname === "/build/b" ? { thumb: Uint8Array.of(255), canonical: url.href } : null;
+}
+export default function Layout() {
+	return <Outlet />;
+}`,
+				"build-value.tsx": `export default function Page() {
+	return <h1>Page</h1>;
+}`,
+			},
+		},
+	])("a prerendered route with $name", async ({ directory, code, routes, files }) => {
+		await buildValueFixture({ directory, routes, files }, (outcome) => {
+			expect(outcome).toContain(code);
+		});
+	});
+
+	it("a prerendered route with a valid use of params builds, and gets the output of its own params", async () => {
+		// `build-value` has its params only in the hole. `pick` reads its param and answers the concrete
+		// path of `pick-b`, so the param is real. `hold` answers the concrete path of `hold-b` and has
+		// a hole, so its shell holds the params of one URL. `early` answers the build's URL for `late`.
+		// The loader of `write` writes its param before the shell reads it.
+		const routes = `${buildValueRoute("/items/:id")}
+		route("pick", "/pick/:x", { server: () => import("./app/build-pick.tsx") }),
+		route("pick-b", "/pick/b", { server: () => import("./app/build-pick.tsx"), prerender: true }),
+		route("hold", "/hold/:x", { server: () => import("./app/build-hold.tsx") }),
+		route("hold-b", "/hold/b", { server: () => import("./app/build-hold.tsx"), prerender: true }),
+		resource("early", "/early/:name", { server: () => import("./app/build-early.ts") }),
+		route("late", "/early/*", { server: () => import("./app/build-value.tsx"), prerender: true }),
+		route("write", "/write/:id", { server: () => import("./app/build-write.tsx"), prerender: true }),`;
+		const files = {
+			"build-value.tsx": `${buildValueHole}
+export default function Item({ params }) {
+	return (
+		<Suspense fallback={<h1>Item</h1>}>
+			<Hole params={params} />
+		</Suspense>
+	);
+}`,
+			"build-pick.tsx": `export function loader({ params }) {
+	return params.x;
+}
+export default function Pick({ loaderData }) {
+	return <h1>Pick {loaderData}</h1>;
+}`,
+			"build-hold.tsx": `${buildValueHole}
+export default function Hold({ params }) {
+	return (
+		<Suspense fallback={<h1>Hold {params.x}</h1>}>
+			<Hole params={params} />
+		</Suspense>
+	);
+}`,
+			"build-early.ts": `export function loader() {
+	return new Response("early");
+}`,
+			"build-write.tsx": `${buildValueHole}
+export function loader({ params }) {
+	params.id = "fixed";
+	return params.id;
+}
+export default function Write({ params, loaderData }) {
+	return (
+		<Suspense fallback={<h1>Write {params.id} {loaderData}</h1>}>
+			<Hole params={params} />
+		</Suspense>
+	);
+}`,
+		};
+		await buildValueFixture({ directory: ".build-value-valid", routes, files }, (outcome, root) => {
+			expect(outcome).toBe(BUILT);
+
+			const built = join(root, "build");
+			const shells = readFileSync(join(built, "server", "rsc", "__ebi_ppr.js"), "utf8");
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
+			const manifest = JSON.parse(shells.slice("export default ".length)) as Record<
+				string,
+				{ prelude: string } | null
+			>;
+
+			expect(readFileSync(join(built, "client", "pick", "b", "index.html"), "utf8")).toMatch(
+				/Pick (?:<!-- -->)?b/u,
+			);
+			expect(manifest["build-value"]?.prelude).toContain("<h1>Item</h1>");
+			expect(manifest.write?.prelude).toMatch(
+				/Write (?:<!-- -->)?fixed(?:<!-- -->)? (?:<!-- -->)?fixed/u,
+			);
+			// Why: a shell of `hold` would show the `b` of `/hold/b` for each URL, and `late` has no render.
+			expect({ hold: manifest.hold, late: manifest.late }).toStrictEqual({
+				hold: null,
+				late: undefined,
+			});
+		});
+	});
+
 	it("a server route's handle that is not a client reference stops the build", async () => {
 		const root = join(fixturesDirectory, ".handle-fail");
 		rmSync(root, { recursive: true, force: true });
