@@ -28,7 +28,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 30,
 		inpMs: 50,
-		// Why 3: the page has no event handler, so it loads only the runtime, about 1.5 KB.
+		// Why 3: the page has no event handler, so it loads only the runtime, about 2.9 KB.
 		jsGzipKB: 3,
 		coldMs: 60,
 		coldRequests: 1,
@@ -44,7 +44,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 80,
 		inpMs: 80,
-		// Why 3: the page has no event handler, so it loads only the runtime, about 1.5 KB.
+		// Why 3: the page has no event handler, so it loads only the runtime, about 2.9 KB.
 		jsGzipKB: 3,
 		coldMs: 250,
 		coldRequests: 1,

@@ -110,13 +110,19 @@ async function timeClick(page: Page, href: string, selector: string): Promise<nu
 			document.addEventListener(
 				"click",
 				(event) => {
+					// Why visible: a router can render the next page hidden before the click.
 					const observer = new MutationObserver(() => {
-						if (document.querySelector(wanted) != null) {
+						if (document.querySelector(wanted)?.checkVisibility() === true) {
 							observer.disconnect();
 							resolve(performance.now() - event.timeStamp);
 						}
 					});
-					observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+					observer.observe(document.body, {
+						childList: true,
+						subtree: true,
+						characterData: true,
+						attributeFilter: ["style", "hidden"],
+					});
 				},
 				{ capture: true, once: true },
 			);
