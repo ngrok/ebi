@@ -304,6 +304,144 @@ let currentEntry = 0;
 /** The id of the next history entry. Why the clock: an entry from an earlier document load must not match. */
 let nextEntry = Date.now();
 
+/**
+ * The scroll offset of each history entry when the visitor left it, by the entry's index in the
+ * tab's history. Why the index: each visit has its own, also two visits to one fragment, and a push
+ * after back reuses the indexes of the entries that the browser dropped, so the map stays as small
+ * as the history.
+ */
+let scrollOffsets: Map<number, readonly [number, number]> | null = null;
+/** The keys that scroll the page, so a scroll that waits for a hole must give way to them. */
+const SCROLL_KEYS = new Set([" ", "ArrowDown", "ArrowUp", "End", "Home", "PageDown", "PageUp"]);
+/** Why 50: Chrome keeps 50 history entries in a tab. */
+const SCROLL_ENTRIES_MAX = 50;
+/** Why a key in session storage: a reload, and a return from another document, start a new map. */
+const SCROLL_STORAGE_KEY = "ebi:scroll";
+/** The index of the history entry that `history.state` names. */
+let currentIndex = 0;
+/** The index of the entry whose page is on screen. It moves when React commits the page. */
+let shownIndex = 0;
+/**
+ * How the commit of `path` scrolls. Why kept past one commit: a PPR page can be too short for its
+ * offset, or lack its fragment, until a hole fills. Input from the visitor drops it.
+ */
+let pendingScroll: { path: string; index: number; restore: boolean } | null = null;
+
+/** Watches the page grow while a scroll waits, such as for a hole. Why one: it exists only then. */
+let scrollWatch: ResizeObserver | null = null;
+
+/**
+ * Scrolls for the committed page, now or each time the page grows. Why only the committed page: a
+ * navigation that has not committed scrolls in its own commit.
+ */
+function startScroll(next: NonNullable<typeof pendingScroll>): void {
+	// Why: the watcher of the scroll before must not apply this one to the old page.
+	scrollWatch?.disconnect();
+	scrollWatch = null;
+	pendingScroll = next;
+}
+
+function settleScroll(): void {
+	const waiting = pendingScroll?.index === shownIndex ? pendingScroll : null;
+	if (waiting != null && applyScroll(waiting)) {
+		pendingScroll = null;
+	}
+	if (waiting == null || pendingScroll == null) {
+		scrollWatch?.disconnect();
+		scrollWatch = null;
+	} else if (scrollWatch == null) {
+		scrollWatch = new ResizeObserver(settleScroll);
+		scrollWatch.observe(document.body);
+	}
+}
+
+function offsets(): Map<number, readonly [number, number]> {
+	if (scrollOffsets == null) {
+		scrollOffsets = new Map();
+		try {
+			// Why flat: `[index, x, y, index, x, y, …]` is the smallest form to write and to check.
+			// Why the top frame only: a same-origin frame shares the storage and has its own history.
+			const saved =
+				globalThis.top === globalThis.self ? sessionStorage.getItem(SCROLL_STORAGE_KEY) : null;
+			const stored: unknown = JSON.parse(saved ?? "[]");
+			const numbers: number[] = Array.isArray(stored)
+				? stored.filter((value): value is number => typeof value === "number")
+				: [];
+			for (let at = 0; at + 2 < numbers.length; at += 3) {
+				scrollOffsets.set(numbers[at] ?? 0, [numbers[at + 1] ?? 0, numbers[at + 2] ?? 0]);
+			}
+		} catch {
+			// Why: storage can be off or full. Restoration then lasts for this document only.
+		}
+	}
+	return scrollOffsets;
+}
+
+/** Saves the scroll offset of the entry on screen. The least recent offset goes past the cap. */
+function saveScroll(): void {
+	const map = offsets();
+	map.delete(shownIndex);
+	map.set(shownIndex, [globalThis.scrollX, globalThis.scrollY]);
+	if (map.size > SCROLL_ENTRIES_MAX) {
+		map.delete(map.keys().next().value ?? 0);
+	}
+}
+
+/**
+ * Scrolls the entry on screen as the browser does for a document: back and forward restore the saved
+ * offset, and else the page goes to the fragment's element, or to the top. Returns false when the
+ * page cannot show the offset or the element yet. Why instant: a CSS `scroll-behavior: smooth`
+ * would start an animation from the old page's offset.
+ */
+function applyScroll({ restore, index }: { restore: boolean; index: number }): boolean {
+	const saved = restore ? offsets().get(index) : undefined;
+	if (saved != null) {
+		globalThis.scrollTo({ left: saved[0], top: saved[1], behavior: "instant" });
+		return (
+			Math.abs(globalThis.scrollX - saved[0]) < 1 && Math.abs(globalThis.scrollY - saved[1]) < 1
+		);
+	}
+	const found = fragmentTarget(location.hash);
+	// Why: the hidden prefetched page can hold an element with the same id, and it has no box.
+	const target = found != null && found.getClientRects().length > 0 ? found : null;
+	if (target == null) {
+		globalThis.scrollTo({ left: 0, top: 0, behavior: "instant" });
+		// Why `#top`: HTML sends it to the top of the page when no element has that id.
+		return location.hash.length < 2 || location.hash.toLowerCase() === "#top";
+	}
+	target.scrollIntoView({ behavior: "instant" });
+	return true;
+}
+
+/** The element of a fragment: by id, then an `<a>` by `name`, first as written, then decoded. */
+function fragmentTarget(hash: string): Element | null {
+	if (hash.length < 2) {
+		return null;
+	}
+	const raw = hash.slice(1);
+	let decoded = raw;
+	try {
+		decoded = decodeURIComponent(raw);
+	} catch {
+		// Why: the browser looks only for the fragment as written when it does not decode.
+	}
+	for (const id of decoded === raw ? [raw] : [raw, decoded]) {
+		const escaped = CSS.escape(id);
+		const found =
+			document.querySelector(`#${escaped}`) ?? document.querySelector(`a[name="${escaped}"]`);
+		if (found != null) {
+			return found;
+		}
+	}
+	return null;
+}
+
+function indexOf(state: unknown): number | undefined {
+	const value: unknown =
+		typeof state === "object" && state != null ? Reflect.get(state, "idx") : undefined;
+	return typeof value === "number" ? value : undefined;
+}
+
 /** A page that `fetchView` loaded: its segments, and the keys of shells whose holes need a fetch. */
 /** A loader's redirect. `document`: load the target as a document, as `redirectDocument` asks. */
 type Redirect = { to: string; document: boolean };
@@ -641,8 +779,11 @@ function keepShown(): void {
  * out, since the page is on screen again.
  */
 function moveEntry({ pop, replace, href }: { pop: boolean; replace: boolean; href: string }): void {
+	// Why manual: the browser restores the offset before the router renders the entry's page, so the
+	// router restores it after the commit.
+	history.scrollRestoration = "manual";
 	if (replace) {
-		history.replaceState({ ebi: currentEntry }, "", href);
+		history.replaceState({ ebi: currentEntry, idx: currentIndex }, "", href);
 		return;
 	}
 	// Why not a page with an error: back must try it again.
@@ -655,8 +796,13 @@ function moveEntry({ pop, replace, href }: { pop: boolean; replace: boolean; hre
 		keptPages.delete(currentEntry);
 		return;
 	}
+	// Why the page on screen: a push before the last one committed leaves no page of its own.
+	saveScroll();
 	currentEntry = nextEntry++;
-	history.pushState({ ebi: currentEntry }, "", href);
+	currentIndex += 1;
+	// Why: a push after back reuses the index of an entry that the browser dropped.
+	offsets().delete(currentIndex);
+	history.pushState({ ebi: currentEntry, idx: currentIndex }, "", href);
 }
 
 /**
@@ -958,9 +1104,20 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		if (isBrowser) {
 			shown = initial.segments;
 			currentEntry = entryOf(history.state) ?? nextEntry++;
+			currentIndex = indexOf(history.state) ?? history.length - 1;
+			shownIndex = currentIndex;
+			// Why: a return from another document to an entry that the router left does not get the
+			// browser's restoration, so the router restores it.
+			if (history.scrollRestoration === "manual") {
+				pendingScroll = { path: initial.url, index: currentIndex, restore: true };
+			}
 			const existing: unknown = history.state;
 			history.replaceState(
-				{ ...(typeof existing === "object" ? existing : null), ebi: currentEntry },
+				{
+					...(typeof existing === "object" ? existing : null),
+					ebi: currentEntry,
+					idx: currentIndex,
+				},
 				"",
 			);
 		}
@@ -1039,6 +1196,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			pendingHref = null;
 			moveEntry({ pop, replace, href: target.href });
+			startScroll({ path, index: currentIndex, restore: pop });
 			const committed = loaded;
 			shown = committed;
 			settleAt = pendingOps;
@@ -1049,9 +1207,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					leaf: { id: leaf.route.id, params: leaf.params },
 				});
 			});
-			if (!pop) {
-				globalThis.scrollTo(0, 0);
-			}
 			const hole = await fillHoles(path, committed, setState);
 			if (hole != null && id === latestNavigation) {
 				await follow(hole);
@@ -1120,6 +1275,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			const url = new URL(anchor.href);
 			if (url.pathname === location.pathname && url.search === location.search && url.hash !== "") {
+				// Why: the browser scrolls to the fragment after this event, and back must return here.
+				pendingScroll = null;
+				saveScroll();
 				return;
 			}
 			event.preventDefault();
@@ -1205,6 +1363,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		// Why: the back/forward cache can restore the page as it was during a navigation or a submit.
 		const onPageShow = (event: PageTransitionEvent): void => {
 			if (event.persisted) {
+				// Why: another document of this origin can have written offsets while this one was frozen.
+				scrollOffsets = null;
+				history.scrollRestoration = "manual";
 				leaving = false;
 				setNavigation({ state: "idle" });
 			}
@@ -1212,13 +1373,64 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		const onPop = (): void => {
 			// Why: a fragment link adds an entry for the page on screen. It has no state until `onHash` gives
 			// it the page's id, and Chrome sends `popstate` for it before `hashchange`.
-			if ((entryOf(history.state) ?? currentEntry) !== currentEntry) {
-				void navigate(location.href, { pop: true });
+			const entry = entryOf(history.state);
+			const index = indexOf(history.state);
+			if (entry == null) {
+				return;
 			}
+			// Why now: the page on screen is still the one that the visitor leaves.
+			saveScroll();
+			// Why the fallback: an entry that an earlier ebi wrote has no index. Its page still loads.
+			currentIndex = index ?? currentIndex;
+			if (entry !== currentEntry) {
+				void navigate(location.href, { pop: true });
+				return;
+			}
+			// Back and forward between two fragments of the page on screen. With manual restoration, the
+			// browser does not scroll for them.
+			shownIndex = currentIndex;
+			if (history.scrollRestoration === "manual") {
+				startScroll({
+					path: location.pathname + location.search,
+					index: currentIndex,
+					restore: true,
+				});
+				settleScroll();
+			}
+		};
+		// Why auto: a reload gets the browser's own restoration. The map goes to session storage, so the
+		// next document can restore the entries before this one.
+		const onPageHide = (): void => {
+			saveScroll();
+			try {
+				if (globalThis.top === globalThis.self) {
+					sessionStorage.setItem(
+						SCROLL_STORAGE_KEY,
+						JSON.stringify([...offsets()].flatMap(([index, [x, y]]) => [index, x, y])),
+					);
+				}
+			} catch {
+				// Why: storage can be off or full.
+			}
+			history.scrollRestoration = "auto";
 		};
 		const onHash = (): void => {
 			if (history.state == null) {
-				history.replaceState({ ebi: currentEntry }, "");
+				currentIndex = shownIndex + 1;
+				shownIndex = currentIndex;
+				history.replaceState({ ebi: currentEntry, idx: currentIndex }, "");
+			}
+		};
+		// Why: once the visitor scrolls, a scroll that waits for a hole must not move the page.
+		const dropScroll = (): void => {
+			if (scrollWatch != null) {
+				pendingScroll = null;
+				settleScroll();
+			}
+		};
+		const dropScrollOnKey = (event: KeyboardEvent): void => {
+			if (SCROLL_KEYS.has(event.key)) {
+				dropScroll();
 			}
 		};
 		document.addEventListener("mouseover", arm, { passive: true });
@@ -1230,6 +1442,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		globalThis.addEventListener("popstate", onPop);
 		globalThis.addEventListener("hashchange", onHash);
 		globalThis.addEventListener("pageshow", onPageShow);
+		globalThis.addEventListener("pagehide", onPageHide);
+		globalThis.addEventListener("wheel", dropScroll, { passive: true });
+		globalThis.addEventListener("touchmove", dropScroll, { passive: true });
+		globalThis.addEventListener("keydown", dropScrollOnKey, { passive: true });
 		return () => {
 			document.removeEventListener("mouseover", arm);
 			document.removeEventListener("focusin", arm);
@@ -1240,6 +1456,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			globalThis.removeEventListener("popstate", onPop);
 			globalThis.removeEventListener("hashchange", onHash);
 			globalThis.removeEventListener("pageshow", onPageShow);
+			globalThis.removeEventListener("pagehide", onPageHide);
+			globalThis.removeEventListener("wheel", dropScroll);
+			globalThis.removeEventListener("touchmove", dropScroll);
+			globalThis.removeEventListener("keydown", dropScrollOnKey);
+			pendingScroll = null;
+			settleScroll();
 		};
 	}, [navigate, prefetch]);
 
@@ -1260,6 +1482,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			handoff = null;
 			shown = [];
 			shownIsCurrent = false;
+			saveScroll();
 			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));
 		};
 		const swapRoutes = (): void => {
@@ -1275,6 +1498,16 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			globalThis.removeEventListener("ebi:routes", swapRoutes);
 		};
 	}, [navigate]);
+
+	// Why a layout effect: the scroll moves before the browser paints the committed page.
+	// Why the path: a child's layout effect can start the next navigation before this effect runs.
+	useLayoutEffect(() => {
+		if (pendingScroll?.path !== state.url) {
+			return;
+		}
+		shownIndex = pendingScroll.index;
+		settleScroll();
+	}, [state]);
 
 	const plan = errorPlan(state.segments, boundaryOf);
 	const routeError = plan?.error;

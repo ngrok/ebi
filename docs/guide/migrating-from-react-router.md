@@ -25,14 +25,14 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 
 The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, or the hooks above builds with no edit. So you can move one app at a time while shared packages still serve React Router apps.
 
-These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself.
+These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself, and restores scroll on back and forward.
 
 ## Step by step
 
 1. Make the app ESM only on Node.js 26 LTS: `"type": "module"` and `"engines": { "node": "^26.0.0" }` in `package.json`, and no `.cjs` config files. See [Getting started](./getting-started.md#install).
 1. Install ebi and replace `@react-router/dev`'s plugin with `ebi({ routes: "./app/routes.ts" })` in `vite.config.ts`. Delete `react-router.config.ts`.
 1. Rewrite `app/routes.ts` with `layout` and `route`. Give each route an id. Choose `server` for a route with a `loader` or an `action`, and `client` for a route that loads its data with TanStack Query.
-1. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`.
+1. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`: the router restores scroll itself.
 1. Move each `handle.prefetch` to the route's `prefetch`. Remove the `IntentPrefetchListener`: the router prefetches on intent.
 1. Mark the interactive components of server routes with `"use client"`.
 1. If the app uses the React Compiler, skip the `rsc` environment in its Vite plugin, as with `applyToEnvironment: (env) => env.name !== "rsc"`. If the plugin has its own `applyToEnvironment`, such as `@rolldown/plugin-babel`, call it too. The compiler's memo cache does not run in server components, and the build stops with `EBI_COMPILER_IN_RSC` until you do.

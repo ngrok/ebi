@@ -34,8 +34,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
 		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 92.8: late
 		// hydration with the document's first page, the navigation store, and its settle at commit add
-		// 0.4 KB (#76), so an island keeps its typed input and a submit shows its pending state.
-		jsGzipKB: 92.8,
+		// 0.4 KB (#76), so an island keeps its typed input and a submit shows its pending state. Why
+		// 93.6: scroll restoration adds 0.8 KB, so back and forward restore each visit's offset, also
+		// after a reload, and a link opens at its fragment, also when a PPR hole renders it.
+		jsGzipKB: 93.6,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -58,8 +60,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
 		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 92.8: late
 		// hydration with the document's first page, the navigation store, and its settle at commit add
-		// 0.4 KB (#76), so an island keeps its typed input and a submit shows its pending state.
-		jsGzipKB: 92.8,
+		// 0.4 KB (#76), so an island keeps its typed input and a submit shows its pending state. Why
+		// 93.6: scroll restoration adds 0.8 KB, so back and forward restore each visit's offset, also
+		// after a reload, and a link opens at its fragment, also when a PPR hole renders it.
+		jsGzipKB: 93.6,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
