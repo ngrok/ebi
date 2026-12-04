@@ -33,7 +33,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
 		// data, a hover cannot cancel a click, and back fills a PPR page's holes.
-		jsGzipKB: 92.5,
+		// Why 92.6: a hook reads the first router while its boundary hydrates (+54 B gzip), so a
+		// navigation before hydration keeps the boundary's typed input (#76).
+		jsGzipKB: 92.6,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -55,7 +57,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
 		// data, a hover cannot cancel a click, and back fills a PPR page's holes.
-		jsGzipKB: 92.5,
+		// Why 92.6: a hook reads the first router while its boundary hydrates (+54 B gzip), so a
+		// navigation before hydration keeps the boundary's typed input (#76).
+		jsGzipKB: 92.6,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

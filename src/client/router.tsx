@@ -12,6 +12,7 @@ import {
 	useEffect,
 	useMemo,
 	useState,
+	useSyncExternalStore,
 } from "react";
 import type { ComponentProps, ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
 import routes, { segmentDirectory } from "virtual:ebi/routes";
@@ -129,11 +130,17 @@ function loadClient(id: string): Promise<ClientModule> {
 }
 
 const RouterContext = createContext<RouterApi | null>(null);
+/** The router of the document's first render: the values that the server HTML holds. It never changes. */
+const FirstRouterContext = createContext<RouterApi | null>(null);
+
+function subscribeToNothing(): () => void {
+	return () => {};
+}
 
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
 export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
 	const module = use(loadClient(id));
-	const resetKey = useContext(RouterContext)?.url.href ?? "";
+	const resetKey = useRouter().url.href;
 	const page = <module.default params={params} />;
 	return module.ErrorBoundary == null ? (
 		page
@@ -1169,28 +1176,44 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		[url, routerLocation, state.segments, state.leaf, navigation, navigate, prefetch],
 	);
 
+	const [first] = useState(api);
+
 	return (
-		<RouterContext value={api}>
-			<QueryClientProvider client={client}>
-				<OutletContext
-					value={{
-						segments: state.segments,
-						depth: 0,
-						queries: state.queries,
-						plan,
-					}}
-				>
-					<SegmentAt depth={0} />
-				</OutletContext>
-			</QueryClientProvider>
-		</RouterContext>
+		<FirstRouterContext value={first}>
+			<RouterContext value={api}>
+				<QueryClientProvider client={client}>
+					<OutletContext
+						value={{
+							segments: state.segments,
+							depth: 0,
+							queries: state.queries,
+							plan,
+						}}
+					>
+						<SegmentAt depth={0} />
+					</OutletContext>
+				</QueryClientProvider>
+			</RouterContext>
+		</FirstRouterContext>
 	);
 }
 
 // ---------- hooks (a React Router-shaped subset) ----------
 
+/**
+ * The router for a hook. Why the first router during hydration: a Suspense boundary can hydrate
+ * after a navigation. Its HTML holds the first URL, so a hook that read the new one would not match,
+ * and React would render the boundary again in the browser and lose its typed input (#76). React
+ * hydrates with the server snapshot, then renders the component again with the current router.
+ */
 function useRouter(): RouterApi {
-	const router = useContext(RouterContext);
+	const current = useContext(RouterContext);
+	const first = useContext(FirstRouterContext);
+	const router = useSyncExternalStore(
+		subscribeToNothing,
+		() => current,
+		() => first ?? current,
+	);
 	if (router == null) {
 		throw new EbiError({ code: "EBI_NO_ROUTER" });
 	}

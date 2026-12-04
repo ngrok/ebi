@@ -599,6 +599,49 @@ describe("app", () => {
 		await page.close();
 	});
 
+	it.each([
+		{ kind: "cold", prefetched: false },
+		{ kind: "prefetched", prefetched: true },
+	])(
+		"a $kind navigation keeps typed input in a boundary that hydrates after it (#76)",
+		async ({ prefetched }) => {
+			const page = await browser.newPage();
+			const errors: string[] = [];
+			page.on("pageerror", (error) => errors.push(error.message));
+			// Both notes suspend until the test opens this gate, so their boundaries stay dehydrated.
+			await page.addInitScript(() => {
+				Reflect.set(
+					globalThis,
+					"ebiNoteGate",
+					new Promise((resolve) => {
+						Reflect.set(globalThis, "ebiOpenNote", resolve);
+					}),
+				);
+			});
+			await page.goto(`${base("app")}/held/one`, { waitUntil: "networkidle" });
+			await page.fill("#note", "plain");
+			await page.fill("#url-note", "url");
+			if (prefetched) {
+				await hover(page, "/held/two");
+			}
+			// A real click also moves focus out of the input, an event inside the boundary.
+			await page.click('a[href="/held/two"]');
+			// The navigation does not wait for the boundaries.
+			await page.waitForSelector("#held-page:text('Page two')");
+			// Why after the commit: the order that the bug needs is fixed, not raced.
+			await page.evaluate(() => {
+				(Reflect.get(globalThis, "ebiOpenNote") as () => void)();
+			});
+			await page.waitForSelector("label:text('Note for /held/two')");
+
+			await expect(page.inputValue("#note")).resolves.toBe("plain");
+			await expect(page.inputValue("#url-note")).resolves.toBe("url");
+			expect(errors).toStrictEqual([]);
+
+			await page.close();
+		},
+	);
+
 	it("filters by a search param on a client navigation, with no request", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
 		await hover(page, "/endpoints?region=eu");

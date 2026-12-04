@@ -12,6 +12,10 @@ export default [
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `shell`: the root has no Suspense boundary, and this page must not need one.
 		route("live", "/live", { client: () => import("./app/live.tsx") }),
+		// A layout whose client island hydrates after a navigation, for the checks of issue #76.
+		layout("held", { server: () => import("./app/held.tsx") }, [
+			route("held-page", "/held/:page", { server: () => import("./app/held-page.tsx") }),
+		]),
 		layout("shell", { server: () => import("./app/shell.tsx") }, [
 			route("endpoints", "/endpoints", {
 				client: () => import("./app/endpoints.tsx"),
