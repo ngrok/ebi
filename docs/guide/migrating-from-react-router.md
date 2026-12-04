@@ -15,6 +15,7 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 | `<Outlet />`                                                                                                  | `Outlet` from `@ngrok/ebi/client`                                                                              |
 | `useLoaderData`, `useActionData`, `useNavigation`, `useNavigate`, `useLocation`, `useSearchParams`, `NavLink` | The same names from `@ngrok/ebi/client`                                                                        |
 | `redirect`                                                                                                    | `redirect` from `@ngrok/ebi/server`                                                                            |
+| `data(value, { headers })`, and the `headers` export                                                          | `data(value, { headers })` from `@ngrok/ebi/server`; move each `headers` export into its loader                |
 | `ErrorBoundary`, `useRouteError`, `isRouteErrorResponse`                                                      | The same names; the hooks come from `@ngrok/ebi/client`, and `notFound()` from `@ngrok/ebi/server` sends a 404 |
 | `<Link prefetch="intent">`                                                                                    | A plain `<a href>`, or a typed `Link` from `@ngrok/ebi/client`: every link prefetches on intent                |
 | `href()` from the route typegen                                                                               | `href()` from `@ngrok/ebi`, typed from the registered route table with no codegen                              |
@@ -41,6 +42,7 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestora
 ## What changes in behavior
 
 - A server route sends no route code to the browser. A component that uses state or effects must be in a `"use client"` module.
+- A route module's `headers` export does nothing. Return `data(value, { headers })` from the loader instead. Each `Set-Cookie` goes out, also on a navigation, and a response that sets one is `private, no-store`.
 - `clientLoader` and `clientAction` do not exist. A client route loads data with TanStack Query.
 - A prefetched navigation makes no request. React Router makes one for each navigation.
 - A URL with no route sends a 404 and renders the outer layout's `ErrorBoundary`. See [Routing](./routing.md#errors-and-not-found-pages).

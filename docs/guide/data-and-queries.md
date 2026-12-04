@@ -20,6 +20,26 @@ export default function Usage({ loaderData }) {
 - Throw or return `redirect("/login")` from `@ngrok/ebi/server` to redirect.
 - `useLoaderData()` from `@ngrok/ebi/client` reads the data in a client component below the route.
 
+### Response headers and cookies
+
+Return `data(value, init)` from `@ngrok/ebi/server` to set a status or response headers from a loader or an action. The page gets `value` as its loader data.
+
+```tsx
+import { data } from "@ngrok/ebi/server";
+
+export async function loader({ request }) {
+	const session = await refreshSession(request);
+	return data(session.user, { headers: { "Set-Cookie": session.cookie } });
+}
+```
+
+- Each `Set-Cookie` of each loader goes out: a layout's and its page's. For another header, the page's value wins over its layout's.
+- A response that sets a cookie gets `Cache-Control: private, no-store`, so no cache keeps it for another visitor.
+- The headers go on a document, on a resumed PPR shell, on a navigation payload, and on a redirect.
+- `status` replaces a 200 only. An error page, a 404, and a redirect keep their own status.
+- A prerendered route has no response at build time. A loader that sets headers there stops the build with `EBI_PRERENDER_HEADERS`. Set them only when the request needs them, such as when it has a session cookie.
+- To stop with an error status, throw a `Response`, such as `notFound()`. A thrown `data()` is not a route error response.
+
 A server component can also be `async` and await its data itself. Use a loader when a client component needs the data, or when `meta` needs it.
 
 ## Route queries in client routes

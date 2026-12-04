@@ -2,6 +2,15 @@ import { Suspense } from "react";
 import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
+import { data } from "../../../../dist/server/index.js";
+
+/** Rotates the session cookie of a signed-in request, as the dashboard's auth layout does. The prerender has no cookie, so it sets none. */
+export async function loader({ request }: { request: Request }): Promise<unknown> {
+	const session = /session=(\w+)/u.exec(request.headers.get("cookie") ?? "")?.[1];
+	return session == null
+		? null
+		: data(null, { headers: { "Set-Cookie": `session=${session}x; Path=/; HttpOnly` } });
+}
 
 /** The app chrome: a server layout, so it is in the static shell. The page under it is the dynamic hole. */
 export default function Shell(): ReactNode {

@@ -118,6 +118,11 @@ export const errors = {
 		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
 		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',
 	},
+	EBI_PRERENDER_HEADERS: {
+		cause:
+			"A prerendered route's loader returned `data()` with headers at build time. A prerendered page has no response to carry them.",
+		fix: "Set the headers only when the request needs them, such as when it has a session cookie, or remove `prerender: true` from the route.",
+	},
 	EBI_PRERENDER_ROUTE_ERROR: {
 		cause: "A prerendered route's loader threw or returned an error at build time.",
 		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",
