@@ -36,6 +36,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		jsGzipKB: 92.5,
 		coldMs: 60,
 		coldRequests: 2,
+		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
+		// hover and broke forms, styles, and hydration. A redo without that DOM lowers it again.
 		prefetchedMs: 30,
 		prefetchedRequests: 0,
 	},
@@ -56,6 +58,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		jsGzipKB: 92.5,
 		coldMs: 250,
 		coldRequests: 2,
+		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
 		prefetchedMs: 40,
 		prefetchedRequests: 0,
 	},
