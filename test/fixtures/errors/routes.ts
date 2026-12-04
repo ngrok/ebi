@@ -4,12 +4,17 @@ import type { HandleError } from "../../../dist/core/index.js";
 import { tabSearch } from "./app/search.ts";
 import { capture } from "./app/tracker/index.ts";
 
-export const handleError: HandleError = (error, info) => {
+export const handleError: HandleError = async (error, info) => {
 	capture(error, info);
+	// An async hook that rejects, as a tracker that is down does. The server must stay up.
+	if (new URL(info.request.url).searchParams.has("reject")) {
+		throw new Error("the tracker is down");
+	}
 };
 
 export default [
 	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
+	resource("boom", "/boom/:itemId", { server: () => import("./app/boom.ts") }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		layout("docs", { server: () => import("./app/docs.tsx") }, [
 			route("index", "/docs", { server: () => import("./app/index.tsx") }),

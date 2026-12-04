@@ -3675,10 +3675,18 @@ export default function Write({ params, loaderData }) {
 		await load("/docs/broken?probe=handle");
 		await load("/shaky?probe=handle");
 		await load("/docs/missing?probe=handle");
+		// The same error object on two requests, and a hook that rejects on the second one.
+		await load("/boom/42?probe=handle");
+		await load("/boom/42?reject&probe=handle");
 		const handled: { message: string; url: string; routeId?: string; digest?: string }[] = await (
 			await fetch(`${base("errors")}/handled`)
 		).json();
-		const probed = handled.filter((entry) => entry.url.endsWith("?probe=handle"));
+		const probed = handled.filter((entry) => entry.url.endsWith("probe=handle"));
+		const boom: unknown = expect.objectContaining({
+			message: "the item store is down",
+			routeId: "boom",
+			params: { itemId: "42" },
+		});
 
 		expect(probed).toStrictEqual([
 			expect.objectContaining({
@@ -3691,6 +3699,8 @@ export default function Write({ params, loaderData }) {
 				message: "the layout failed",
 				url: expect.stringContaining("/shaky?"),
 			}),
+			boom,
+			boom,
 		]);
 
 		const client = join(fixturesDirectory, "errors", "build", "client");

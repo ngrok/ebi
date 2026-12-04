@@ -61,6 +61,41 @@ describe("dropRouteImports", () => {
 		await expect(drop(code, "client")).resolves.toBe(code);
 	});
 
+	it("drops a private helper that only `handleError` reads, with the imports that only it reads", async () => {
+		const code = `${head}import { capture } from "tracker";\nfunction report(e) { capture(e); }\nexport const handleError = report;\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/tracker|capture|report/u);
+		expect(out).toContain("export default [];");
+	});
+
+	it("keeps an import whose name `handleError` only reads as a property key", async () => {
+		const code = `${head}import name from "setup";\nexport function handleError(e) { return e.name; }\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).toContain('import name from "setup";');
+		expect(out).not.toContain("handleError");
+	});
+
+	it("keeps the statements around a dropped `handleError` apart in a file with no semicolons", async () => {
+		const code = `${head}const routes = []\nexport function handleError() {}\n(() => {})()\nexport default routes\n`;
+		const out = await drop(code, "server");
+
+		expect(out).toMatch(/const routes = \[\]\n; +\n\(\(\) => \{\}\)\(\)/u);
+		expect(out).toHaveLength(code.length);
+	});
+
+	it.each([
+		["a re-export", 'export { capture as handleError } from "tracker";'],
+		["an export list", "const handleError = () => {};\nexport { handleError };"],
+		["an assignment after the declaration", "export let handleError;\nhandleError = () => {};"],
+		["two declarators", "export const handleError = () => {}, other = 1;"],
+	])("refuses `handleError` in %s, which the build cannot drop", async (_, statement) => {
+		const code = `${head}${statement}\nexport default [];\n`;
+
+		await expect(drop(code, "server")).rejects.toThrow("EBI_HANDLE_ERROR_FORM");
+	});
+
 	it("leaves a `server` or `client` with another value alone, and drops a lazy import anywhere", async () => {
 		const code = `${head}const labels = { server: "Server" };\nconst defaults = { client: () => import("./d.tsx") };\npage("x", "/", { ...defaults, client: () => import("./x.tsx") });\n`;
 		const out = await drop(code, "client");

@@ -31,10 +31,18 @@ function isEbiServerModule(value: unknown): value is EbiServerModule {
 	);
 }
 
+/** The error for app-server's sink. Why the catch: `String()` throws for an object with no prototype. */
 function asError(error: unknown): Error {
-	return error instanceof Error
-		? error
-		: new Error(`A non-Error value was thrown: ${String(error)}`, { cause: error });
+	if (error instanceof Error) {
+		return error;
+	}
+	let text: string;
+	try {
+		text = String(error);
+	} catch {
+		text = typeof error;
+	}
+	return new Error(`A non-Error value was thrown: ${text}`, { cause: error });
 }
 
 /**

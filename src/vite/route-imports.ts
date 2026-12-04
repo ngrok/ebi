@@ -281,33 +281,79 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
 	}
 }
 
-/** The name that a top-level statement exports: `export function name` or `export const name =`. */
-function exportedName(statement: Node): string | undefined {
-	const declaration = statement.declaration;
-	if (statement.type !== "ExportNamedDeclaration" || !isNode(declaration)) {
-		return undefined;
+/** The name of each binding that a top-level statement declares, or `undefined` for another form. */
+function declaredNames(statement: Node): string[] | undefined {
+	const declaration =
+		statement.type === "ExportNamedDeclaration" && isNode(statement.declaration)
+			? statement.declaration
+			: statement;
+	if (declaration.type === "ImportDeclaration") {
+		const specifiers: unknown[] = Array.isArray(declaration.specifiers)
+			? declaration.specifiers
+			: [];
+		const names = specifiers.map((specifier) =>
+			isNode(specifier) && isNode(specifier.local) ? specifier.local.name : undefined,
+		);
+		return names.length > 0 && names.every((name) => typeof name === "string")
+			? names.filter((name) => typeof name === "string")
+			: undefined;
 	}
-	const declarators: unknown[] = Array.isArray(declaration.declarations)
-		? declaration.declarations
-		: [];
-	const target = declaration.type === "FunctionDeclaration" ? declaration : declarators[0];
-	const id = isNode(target) ? target.id : undefined;
-	return declarators.length <= 1 && isNode(id) && typeof id.name === "string" ? id.name : undefined;
+	if (declaration.type === "FunctionDeclaration" || declaration.type === "ClassDeclaration") {
+		const id = declaration.id;
+		return isNode(id) && typeof id.name === "string" ? [id.name] : undefined;
+	}
+	if (declaration.type === "VariableDeclaration" && Array.isArray(declaration.declarations)) {
+		const names = declaration.declarations.map((declarator: unknown) =>
+			isNode(declarator) && isNode(declarator.id) ? declarator.id.name : undefined,
+		);
+		return names.every((name) => typeof name === "string")
+			? names.filter((name) => typeof name === "string")
+			: undefined;
+	}
+	return undefined;
 }
 
-/** Each identifier in a tree, with its position. */
-function identifiers(node: unknown, found: Node[]): Node[] {
+/** The field of each node type that names a property or a label, not a binding. */
+const KEY_FIELDS: Record<string, string> = {
+	MemberExpression: "property",
+	JSXMemberExpression: "property",
+	Property: "key",
+	MethodDefinition: "key",
+	PropertyDefinition: "key",
+	TSPropertySignature: "key",
+	LabeledStatement: "label",
+	BreakStatement: "label",
+	ContinueStatement: "label",
+	JSXAttribute: "name",
+	ImportSpecifier: "imported",
+	ExportSpecifier: "exported",
+};
+
+/** Whether the node in `field` of `parent` names a property or a label, not a binding. */
+function isKey(parent: Node | undefined, field: string): boolean {
+	return parent != null && KEY_FIELDS[parent.type] === field && parent.computed !== true;
+}
+
+/**
+ * Each identifier in a tree that can read a binding, with its position. A property key, such as
+ * `name` in `error.name`, is not one. Why no scope analysis: a name that a local shadows counts as
+ * a read, so the transform keeps more, never less.
+ */
+function references(node: unknown, found: Node[], at?: { parent: Node; field: string }): Node[] {
 	if (Array.isArray(node)) {
 		for (const child of node) {
-			identifiers(child, found);
+			references(child, found, at);
 		}
 	} else if (isNode(node)) {
-		if (node.type === "Identifier" || node.type === "JSXIdentifier") {
+		if (
+			(node.type === "Identifier" || node.type === "JSXIdentifier") &&
+			!isKey(at?.parent, at?.field ?? "")
+		) {
 			found.push(node);
 		}
 		for (const [field, child] of Object.entries(node)) {
 			if (field !== "type" && typeof child === "object") {
-				identifiers(child, found);
+				references(child, found, { parent: node, field });
 			}
 		}
 	}
@@ -315,42 +361,84 @@ function identifiers(node: unknown, found: Node[]): Node[] {
 }
 
 /**
- * The server-only statements of the routes file: the `handleError` export, and each import that
- * only it reads. Why the imports: an error tracker's server SDK must not reach the browser. An
- * import that another statement also reads, or that nothing reads, stays.
+ * The server-only statements of the routes file: the `handleError` export, and each import or
+ * private declaration that only the dropped statements read. Why: an error tracker's server SDK
+ * must not reach the browser. A statement that another one also reads, or that nothing reads,
+ * stays. Throws `EBI_HANDLE_ERROR_FORM` for a form of `handleError` that the build cannot drop.
  */
-function serverOnlyStatements(program: Node): Node[] {
+function serverOnlyStatements(program: Node, filename: string): Node[] {
 	const statements = (Array.isArray(program.body) ? program.body : []).filter((node) =>
 		isNode(node),
 	);
-	const hook = statements.find((statement) => exportedName(statement) === "handleError");
+	const refuse = (): never => {
+		throw new EbiError({ code: "EBI_HANDLE_ERROR_FORM", detail: filename });
+	};
+	const exportsHook = (statement: Node): boolean => {
+		const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
+		return specifiers.some(
+			(specifier) =>
+				isNode(specifier) &&
+				isNode(specifier.exported) &&
+				specifier.exported.name === "handleError",
+		);
+	};
+	const hook = statements.find(
+		(statement) =>
+			statement.type === "ExportNamedDeclaration" &&
+			declaredNames(statement)?.includes("handleError") === true,
+	);
+	if (statements.some((statement) => exportsHook(statement))) {
+		refuse();
+	}
 	if (hook == null) {
 		return [];
 	}
-	const imports = statements.filter((statement) => statement.type === "ImportDeclaration");
 	const inside = (node: Node, outer: Node): boolean =>
 		node.start >= outer.start && node.end <= outer.end;
-	const names = identifiers(program, []).filter(
-		(node) => !imports.some((statement) => inside(node, statement)),
+	const declaration = isNode(hook.declaration) ? hook.declaration : hook;
+	const declarators: unknown[] = Array.isArray(declaration.declarations)
+		? declaration.declarations
+		: [];
+	const declarator = declarators[0];
+	// One binding with its value in the declaration: a later assignment would stay in the bundle.
+	if (
+		declarators.length > 1 ||
+		(declaration.type === "VariableDeclaration" && (!isNode(declarator) || declarator.init == null))
+	) {
+		refuse();
+	}
+	const reads = references(program, []);
+	/** The reads of a name. Those inside the statement that declares it include its own name. */
+	const readsOf = (name: string): Node[] => reads.filter((node) => node.name === name);
+	if (readsOf("handleError").some((node) => !inside(node, hook))) {
+		refuse();
+	}
+	const dropped = [hook];
+	const candidates = statements.filter(
+		(statement) =>
+			statement.type === "ImportDeclaration" ||
+			statement.type === "FunctionDeclaration" ||
+			statement.type === "ClassDeclaration" ||
+			statement.type === "VariableDeclaration",
 	);
-	const onlyInHook = (local: string): boolean => {
-		const uses = names.filter((node) => node.name === local);
-		return uses.length > 0 && uses.every((node) => inside(node, hook));
-	};
-	const dropped = imports.filter((statement) => {
-		const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
-		return (
-			specifiers.length > 0 &&
-			specifiers.every(
-				(specifier) =>
-					isNode(specifier) &&
-					isNode(specifier.local) &&
-					typeof specifier.local.name === "string" &&
-					onlyInHook(specifier.local.name),
-			)
-		);
-	});
-	return [hook, ...dropped];
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const candidate of candidates.filter((statement) => !dropped.includes(statement))) {
+			const names = declaredNames(candidate) ?? [];
+			const outside = names
+				.flatMap((name) => readsOf(name))
+				.filter((node) => !inside(node, candidate));
+			if (
+				outside.length > 0 &&
+				outside.every((node) => dropped.some((statement) => inside(node, statement)))
+			) {
+				dropped.push(candidate);
+				grew = true;
+			}
+		}
+	}
+	return dropped;
 }
 
 export const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
@@ -416,7 +504,7 @@ export function dropRouteImports(
 	const ranges: Node[] = [];
 	visit(program, { code, filename, drop, functions }, ranges);
 	// Why with the server imports: the ssr and client builds drop each server-only part of the file.
-	const statements = drop === "server" ? serverOnlyStatements(program) : [];
+	const statements = drop === "server" ? serverOnlyStatements(program, filename) : [];
 	if (ranges.length === 0 && statements.length === 0) {
 		return code;
 	}
@@ -424,7 +512,11 @@ export function dropRouteImports(
 	let at = 0;
 	const all = [
 		...ranges.map((node) => ({ node, replace: marker })),
-		...statements.map((node) => ({ node, replace: blank })),
+		// Why the `;`: a file with no semicolons must not join the statements around the dropped one.
+		...statements.map((node) => ({
+			node,
+			replace: (original: string) => `;${blank(original.slice(1))}`,
+		})),
 	].toSorted((first, second) => first.node.start - second.node.start);
 	for (const {
 		node: { start, end },

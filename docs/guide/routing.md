@@ -233,8 +233,11 @@ export const handleError: HandleError = (error, { request, routeId, digest }) =>
 ```
 
 - `digest` is the id that `useRouteError()` returns in the browser as `error.digest`, so a user's report finds the server's.
-- The ssr and client builds drop `handleError` and each import that only it reads, so a tracker's server SDK does not reach the browser.
-- On `@ngrok/app-server`, each error also goes to the request's `frameworkErrors`, and app-server's `errors()` sink reports it with `source: "framework"`.
+- Each error goes to `handleError` once for each request. The hook can be async. If it throws or rejects, ebi logs both errors, and the response does not change.
+- The ssr and client builds drop `handleError`, with each import and private function that only it reads, so a tracker's server SDK does not reach the browser. Declare it as `export function handleError` or `export const handleError = ...`. Another form, such as `export { handleError }` or a re-export, stops the build with `EBI_HANDLE_ERROR_FORM`.
+- On `@ngrok/app-server`, each error also goes to the request's `frameworkErrors`. app-server's `errors()` sink reports it with `source: "framework"` only when the response is a 5xx, and only when the error comes before the response starts. A navigation payload that carries an error, or a PPR hole that fails after the shell goes out, answers 200, so only `handleError` gets that error.
+- In production, an error that ebi does not catch, such as one in a resource route, goes to `handleError` and then to the host. app-server's sink reports it as a host error, not with `source: "framework"`. An app that reports from both places gets that error twice, so report host errors from one of them.
+- A prerender error does not go to `handleError`. It stops the build, and the build log shows it.
 
 ## Resource routes
 

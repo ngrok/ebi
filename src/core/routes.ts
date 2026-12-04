@@ -41,7 +41,7 @@ export type HandleError = (
 		/** The id that the error's `digest` holds in the browser, as `useRouteError()` returns it. */
 		digest: string | undefined;
 	},
-) => void;
+) => void | Promise<void>;
 
 /** What a route's `prefetch` gets: the page's params and search params, and the function to declare a query. */
 export type PrefetchArgs<RouteParams = Params, Search = unknown> = {
