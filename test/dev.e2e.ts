@@ -311,15 +311,18 @@ describe("vite dev", () => {
 			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
 		);
 
-		// Why an edit to the options module only: the plugin must follow the routes file's imports, and
-		// watch them.
+		// Why a new page: a restart makes Vite's client reload the old page, and that reload races the
+		// next `goto`. Why an edit to the options module only: the plugin must follow the routes file's
+		// imports, and watch them.
+		await page.close();
 		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
 		await restarted();
-		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
+		const next = await browser.newPage();
+		await next.goto(`${base}/board`, { waitUntil: "networkidle" });
 
-		await expect.poll(async () => text(page, "#hits")).toMatch(/^hits \d+$/u);
+		await expect.poll(async () => text(next, "#hits")).toMatch(/^hits \d+$/u);
 
-		await page.close();
+		await next.close();
 	}, 60_000);
 });
 
