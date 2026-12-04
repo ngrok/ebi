@@ -4,10 +4,13 @@
 //
 // Why a syntax tree and not a regex: an import path can hold `)`, as in `routes/_void(0)/x.tsx`,
 // and a regex that stops at the first `)` cuts the call in half.
-// Why only the options of `route`, `layout`, and `resource` that the file imports from ebi: another
-// object in the file can have a `server` or `client` key, such as a label map, and it is not a route.
-// Why options that this file cannot see pass: a spread or an options variable from another module
-// has no syntax here. `assertDropped` checks the loaded table in the server environments instead.
+// Why each `server: () => import(...)` in the file, and not only those in route options: options
+// can come from a defaults object, a spread, or a call this file names in another way, and its
+// import must not reach the other side's bundle either. A `server` or `client` with another value,
+// such as a label, stays as it is.
+// Why the form check only in the options of `route`, `layout`, and `resource` from ebi: those are
+// the objects that are certainly routes. A form this file cannot see, or a call it does not
+// recognize, passes here, and `assertDropped` checks the loaded table in the server environments.
 import { parseSync } from "vite";
 
 import { EbiError } from "../core/errors.js";
@@ -73,7 +76,7 @@ function isLazyImport(node: unknown): boolean {
 		arrow.params.length === 0 &&
 		isNode(body) &&
 		body.type === "ImportExpression" &&
-		staticString(body.source) != null
+		staticString(unwrap(body.source)) != null
 	);
 }
 
@@ -145,22 +148,23 @@ async function routeFunctions(
 }
 
 /** The options index of a call to a route function: `route(...)` or `ebi.route(...)`. */
-function optionsIndex(callee: unknown, functions: Functions): number | undefined {
+function optionsIndex(node: unknown, functions: Functions): number | undefined {
+	const callee = unwrap(node);
 	if (isNode(callee) && callee.type === "Identifier") {
 		return functions.names.get(String(callee.name));
 	}
 	if (
-		isNode(callee) &&
-		callee.type === "MemberExpression" &&
-		callee.computed !== true &&
-		isNode(callee.object) &&
-		callee.object.type === "Identifier" &&
-		functions.namespaces.has(String(callee.object.name)) &&
-		isNode(callee.property)
+		!isNode(callee) ||
+		callee.type !== "MemberExpression" ||
+		!isNode(callee.object) ||
+		callee.object.type !== "Identifier" ||
+		!functions.namespaces.has(String(callee.object.name))
 	) {
-		return OPTIONS_ARGUMENT[String(callee.property.name)];
+		return undefined;
 	}
-	return undefined;
+	// Why `keyName`: `ebi["route"]` names the same export as `ebi.route`.
+	const name = isNode(callee.property) ? keyName({ ...callee, key: callee.property }) : undefined;
+	return name == null ? undefined : OPTIONS_ARGUMENT[name];
 }
 
 type Walk = { code: string; filename: string; drop: string; functions: Functions };
@@ -172,8 +176,8 @@ function fail(walk: Walk, node: Node, why: string): never {
 	});
 }
 
-/** Checks one options object, and collects the range of each import to drop. */
-function checkOptions(options: Node, walk: Walk, ranges: Node[]): void {
+/** Checks the form of `server` and `client` in one route options object. */
+function checkOptions(options: Node, walk: Walk): void {
 	const all: unknown[] = Array.isArray(options.properties) ? options.properties : [];
 	// Why a spread passes: this file has no syntax for it, and `assertDropped` checks it at load.
 	const properties = all.filter(
@@ -192,9 +196,6 @@ function checkOptions(options: Node, walk: Walk, ranges: Node[]): void {
 					isNode(value) ? value : property,
 					`\`${name}\` is not \`() => import("./file")\``,
 				);
-			}
-			if (name === walk.drop) {
-				ranges.push(value);
 			}
 		}
 	}
@@ -215,8 +216,17 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
 		const options =
 			index == null || !Array.isArray(node.arguments) ? undefined : unwrap(node.arguments[index]);
 		if (isNode(options) && options.type === "ObjectExpression") {
-			checkOptions(options, walk, ranges);
+			checkOptions(options, walk);
 		}
+	}
+	const { value } = node;
+	if (
+		node.type === "Property" &&
+		isNode(value) &&
+		keyName(node) === walk.drop &&
+		isLazyImport(value)
+	) {
+		ranges.push(value);
 	}
 	for (const [field, child] of Object.entries(node)) {
 		if (field !== "type" && typeof child === "object") {
@@ -231,23 +241,22 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
  * and the file needs no new source map. `true` goes in the first run of four units with no line
  * break; `() => import("")` always has one.
  */
+const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
+
 function marker(original: string): string {
 	// Why indexes and not a `u` regex: a regex with `u` reads a surrogate pair as one character.
 	const blank = Array.from({ length: original.length }, (_, index) =>
-		original[index] === "\n" || original[index] === "\r" ? original[index] : " ",
+		LINE_TERMINATORS.has(original[index] ?? "") ? original[index] : " ",
 	).join("");
 	const at = blank.search(/ {4}/u);
 	return `${blank.slice(0, at)}true${blank.slice(at + 4)}`;
 }
 
 /**
- * The routes file with each `drop: () => import(...)` in route options replaced by `drop: true`.
- * Throws `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` option of another form. A route function
- * is one that the file imports from a source that `isEbi` accepts. Each replacement keeps the
- * positions of all other code, so the file needs no new source map.
- *
- * Why a call through a local helper, a re-export, or a shadowing name passes: this file's syntax
- * does not show it, and `assertDropped` checks the loaded table in the server environments.
+ * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. Throws
+ * `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` of another form in the options of a route
+ * function: one that the file imports from a source that `isEbi` accepts. Each replacement keeps
+ * the positions of all other code, so the file needs no new source map.
  *
  * @example
  * await dropRouteImports('import { route } from "@ngrok/ebi";\nroute("a", "/a", { client: () => import("./a(1).tsx") })', { drop: "client", filename: "routes.ts", isEbi: async (source) => source === "@ngrok/ebi" });
@@ -275,9 +284,6 @@ export async function dropRouteImports(
 		return code;
 	}
 	const functions = await routeFunctions(program, isEbi);
-	if (functions.names.size === 0 && functions.namespaces.size === 0) {
-		return code;
-	}
 	const ranges: Node[] = [];
 	visit(program, { code, filename, drop, functions }, ranges);
 	if (ranges.length === 0) {
@@ -286,8 +292,11 @@ export async function dropRouteImports(
 	const parts: string[] = [];
 	let at = 0;
 	for (const { start, end } of ranges.toSorted((first, second) => first.start - second.start)) {
-		parts.push(code.slice(at, start), marker(code.slice(start, end)));
-		at = end;
+		// Why: an import inside a dropped import goes with it.
+		if (start >= at) {
+			parts.push(code.slice(at, start), marker(code.slice(start, end)));
+			at = end;
+		}
 	}
 	parts.push(code.slice(at));
 	return parts.join("");

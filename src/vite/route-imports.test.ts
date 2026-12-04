@@ -50,13 +50,13 @@ describe("dropRouteImports", () => {
 		expect(out.split("\n")[5]).toBe('throw new Error("later");');
 	});
 
-	it("leaves other objects alone, even with a `server` or `client` key", async () => {
-		const code = `${head}const labels = { server: "Server", client: () => import("./x.tsx") };\npage("x", "/", { client: () => import("./x.tsx") });\n`;
+	it("leaves a `server` or `client` with another value alone, and drops a lazy import anywhere", async () => {
+		const code = `${head}const labels = { server: "Server" };\nconst defaults = { client: () => import("./d.tsx") };\npage("x", "/", { ...defaults, client: () => import("./x.tsx") });\n`;
+		const out = await drop(code, "client");
 
+		expect(out).toContain('labels = { server: "Server" }');
+		expect(out).not.toMatch(/import\("\.\/[dx]\.tsx"\)/u);
 		await expect(drop(code, "server")).resolves.toBe(code);
-		await expect(drop(code, "client")).resolves.toContain(
-			'labels = { server: "Server", client: () => import("./x.tsx") }',
-		);
 	});
 
 	it("leaves options it cannot see to the load-time check", async () => {
@@ -92,9 +92,9 @@ describe("dropRouteImports", () => {
 		expect(out).toMatch(/\["server"\]: true +\}/u);
 	});
 
-	it("leaves a function of the same name from another module alone", async () => {
+	it("does not check the options of a function of the same name from another module", async () => {
 		const code =
-			'import { route as log } from "./telemetry.js";\nlog("event", "/", { client: "mobile", server: () => import("./x.tsx") });\n';
+			'import { route as log } from "./telemetry.js";\nlog("event", "/", { client: "mobile" });\n';
 
 		await expect(drop(code, "server")).resolves.toBe(code);
 	});
@@ -117,5 +117,32 @@ describe("dropRouteImports", () => {
 			code.split("\n").map((line) => line.length),
 		);
 		expect(out).toMatch(/server: +\ntrue +, prerender/u);
+	});
+
+	it("drops only the outer import when one holds another", async () => {
+		const code = `${head}page("a", "/", { server: () => import("./a", page("b", "/b", { server: () => import("./b") })) });\n`;
+		const out = await drop(code, "server");
+
+		expect(out.match(/true/gu)).toHaveLength(1);
+		expect(out).toHaveLength(code.length);
+	});
+
+	it("checks a call through a bracket member or parentheses, and a parenthesized path", async () => {
+		const code =
+			'import * as ebi from "@ngrok/ebi";\nebi["route"]("p", "/", { server: () => import(("./p.tsx")) });\n(ebi.route)("q", "/q", { client: lazy(() => import("./q.tsx")) });\n';
+
+		await expect(drop(code, "server")).rejects.toThrow(/EBI_ROUTE_IMPORT_FORM[^]*lazy/u);
+		await expect(drop(code.slice(0, code.lastIndexOf("(ebi.route)")), "server")).resolves.toMatch(
+			/server: true +\}/u,
+		);
+	});
+
+	it("keeps U+2028 and U+2029 line terminators", async () => {
+		const code = `${head}page("p", "/", { server: () =>\u2028import("./p")\u2029 });\n`;
+		const out = await drop(code, "server");
+
+		expect(out).toContain("\u2028");
+		expect(out).toContain("\u2029");
+		expect(out).toHaveLength(code.length);
 	});
 });

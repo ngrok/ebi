@@ -38,11 +38,17 @@ function packageFile(name: string, sourceExtension: ".ts" | ".tsx" = ".tsx"): st
 /** This package's `dist` (or `src` in the tests). */
 const ownDirectory = path.join(import.meta.dirname, "..");
 
-/** Whether a module is a file of this package, in `dist` or `src`, and not one of its dependencies. */
+/**
+ * Whether a module is a file of this package's `dist` (or `src`). Why a miss is safe: the rewrite
+ * drops the other side's imports in any case, and only skips the form check of that call.
+ */
 function isOwnFile(id: string): boolean {
-	const relative = path.relative(path.join(ownDirectory, ".."), id.replace(/\?.*$/su, ""));
+	// Why the real path: pnpm links the package, and `resolve.preserveSymlinks` keeps the link.
+	const relative = path.relative(ownDirectory, realPath(id.replace(/\?.*$/su, "")));
 	return (
-		!relative.startsWith("..") && !path.isAbsolute(relative) && !relative.includes("node_modules")
+		!relative.startsWith("..") &&
+		!path.isAbsolute(relative) &&
+		!relative.toLowerCase().split(/[/\\]/u).includes("node_modules")
 	);
 }
 
@@ -333,8 +339,14 @@ export function ebi({
 				}
 				return null;
 			},
-			load(id) {
+			async load(id) {
 				if (id === `\0${ROUTES}`) {
+					// Why resolve, in each environment before it imports the file: Vite can name the routes
+					// file by another path than the config gives, such as `routes.ts` for `./routes.js`.
+					const resolved = await this.resolve(routesFile);
+					if (resolved != null) {
+						routesIds.add(normalizePath(resolved.id.replace(/\?.*$/su, "")));
+					}
 					const file = JSON.stringify(routesFile);
 					const lines = [
 						`import * as app from ${file};`,
@@ -393,14 +405,6 @@ export function ebi({
 			},
 			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
 			// TypeScript transform runs first, so `as` and `satisfies` are gone.
-			// Why resolve: Vite can name the routes file by another path than the config gives, such as
-			// `routes.ts` for `./routes.js` or `./routes`.
-			async buildStart() {
-				const resolved = await this.resolve(routesFile);
-				if (resolved != null) {
-					routesIds.add(normalizePath(resolved.id));
-				}
-			},
 			async transform(code, id) {
 				if (!routesIds.has(id.replace(/\?.*$/su, ""))) {
 					return null;
@@ -409,7 +413,11 @@ export function ebi({
 					drop: this.environment.name === "rsc" ? "client" : "server",
 					filename: id,
 					// Why the resolved file: a test or a monorepo imports ebi by a relative path.
+					// Why the name first: an optimized or external dependency resolves to no file of ours.
 					isEbi: async (source) => {
+						if (source === "@ngrok/ebi") {
+							return true;
+						}
 						const resolved = await this.resolve(source, id);
 						return resolved != null && isOwnFile(resolved.id);
 					},
