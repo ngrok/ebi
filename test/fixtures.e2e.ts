@@ -1004,6 +1004,34 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a cookie with no Path from a redirect gets the same scope on a click as on a document load", async () => {
+		const scope = async (visit: (page: Page) => Promise<void>): Promise<string | null> => {
+			const { page } = await openPage("site", "/");
+			await page.evaluate(() => {
+				const anchor = document.createElement("a");
+				anchor.href = "/password/forgot";
+				anchor.textContent = "Forgot";
+				document.body.prepend(anchor);
+			});
+			await visit(page);
+			await page.waitForSelector("#reset");
+			const text = await page.textContent("#reset");
+			await page.context().clearCookies();
+			await page.close();
+			return text;
+		};
+
+		// The browser scopes `reset=1` to `/password` on the document, so `/password/reset` gets it.
+		expect({
+			document: await scope(async (page) => {
+				await page.goto(`${base("site")}/password/forgot`);
+			}),
+			navigation: await scope(async (page) => {
+				await coldClick(page, "/password/forgot");
+			}),
+		}).toStrictEqual({ document: "scoped cookie", navigation: "scoped cookie" });
+	});
+
 	it("a page URL with the reserved search param gets a 400, and a resource or a 404 does not", async () => {
 		const status = async (path: string): Promise<number> =>
 			(await fetch(`${base("site")}${path}?_ebi_key=x`)).status;

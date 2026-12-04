@@ -474,6 +474,42 @@ function withResponseInit(
 	return new Response(response.body, { status, statusText: response.statusText, headers });
 }
 
+/** Whether a `Set-Cookie` value has no `Path` attribute. */
+function pathless(cookie: string): boolean {
+	return !cookie
+		.split(";")
+		.slice(1)
+		.some((part) => part.split("=", 1)[0]?.trim().toLowerCase() === "path");
+}
+
+/**
+ * Gives each cookie of a payload answer with no `Path` the path that the page's document would give
+ * it. Why: the browser takes a cookie's default path from the URL that it asked, and the payload URL
+ * is one segment below the page. So `/settings/theme/_ebi` would scope it to `/settings/theme`, and
+ * the document `/settings/theme` scopes it to `/settings`.
+ */
+function withPagePath(response: Response, url: URL): Response {
+	const cookies = response.headers.getSetCookie();
+	if (!cookies.some((cookie) => pathless(cookie))) {
+		return response;
+	}
+	// The default path of RFC 6265 §5.1.4 for the page: its path up to the last `/`, or `/`.
+	const page = url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1);
+	const at = page.lastIndexOf("/");
+	const path = at <= 0 ? "/" : page.slice(0, at);
+	// Why a copy: the headers of `Response.redirect()` are immutable.
+	const headers = new Headers(response.headers);
+	headers.delete("set-cookie");
+	for (const cookie of cookies) {
+		headers.append("set-cookie", pathless(cookie) ? `${cookie}; Path=${path}` : cookie);
+	}
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
+}
+
 /**
  * An action's or loader's own `Response`, with `private, no-store` when it sets no cache header.
  * Why: it answers one visitor, such as a redirect after login.
@@ -942,7 +978,8 @@ async function handler(
 				return redirect ?? privateResponse(error);
 			}
 		});
-		return withResponseInit(response, collected);
+		const answer = withResponseInit(response, collected);
+		return url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`) ? withPagePath(answer, url) : answer;
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			throw error;
