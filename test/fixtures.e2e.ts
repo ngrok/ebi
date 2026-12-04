@@ -79,7 +79,10 @@ function base(name: Fixture): string {
 	return server.url;
 }
 
-/** A fresh page and a list of the paths that it requests from the fixture's origin. */
+/**
+ * A fresh page and a list of the paths that it requests from the fixture's origin. Why not a request
+ * with `Purpose: prefetch`: idle starts it on its own clock, and a check of it asserts it apart.
+ */
 async function openPage(
 	name: Fixture,
 	path: string,
@@ -94,7 +97,7 @@ async function openPage(
 	const requests: string[] = [];
 	page.on("request", (request) => {
 		const url = new URL(request.url());
-		if (url.origin === base(name)) {
+		if (url.origin === base(name) && request.headers().purpose !== "prefetch") {
 			requests.push(url.pathname + url.search);
 		}
 	});
@@ -1407,6 +1410,51 @@ describe("site on app-server", () => {
 		await page.close();
 	});
 
+	it("with React, idle loads the static pages in view, so a cold click makes no request, also after a click", async () => {
+		const { page, requests } = await openBooted("site-app-server");
+		await page.waitForLoadState("networkidle");
+		// Why this wait: idle runs again after the click, for the links of the new page.
+		const again = page.waitForRequest(
+			(request) =>
+				request.headers().purpose === "prefetch" && request.url().endsWith("dark~40~2Fdark.rsc"),
+		);
+		const first = await requestsDuring(requests, async () => {
+			await coldClick(page, "/about");
+			await page.waitForSelector("h1:text('About')");
+		});
+		await (await again).response();
+		const second = await requestsDuring(requests, async () => {
+			await coldClick(page, "/dark");
+			await page.waitForURL((url) => url.pathname === "/dark");
+			await page.waitForLoadState("networkidle");
+		});
+
+		expect({ first, second }).toStrictEqual({ first: [], second: [] });
+
+		await page.close();
+	});
+
+	it("with React, a press on a link with no click aborts its fetch and stays on the page", async () => {
+		const { page } = await openBooted("site-app-server");
+		const contact = (request: Request): boolean => request.url().includes("path=%2Fcontact&");
+		// Why no answer: a local server answers before the pointer moves, and then nothing is left to abort.
+		await page.route("**/_ebi/rsc?path=%2Fcontact*", async () => new Promise<void>(() => {}));
+		const started = page.waitForRequest(contact);
+		const aborted = page.waitForEvent("requestfailed", contact);
+		const box = await page.locator('a[href="/contact"]').boundingBox();
+		await page.mouse.move((box?.x ?? 0) + 2, (box?.y ?? 0) + 2);
+		await page.mouse.down();
+		await started;
+		// Why a move off the link: the release is not on it, so no click follows.
+		await page.mouse.move(5, 400);
+		await page.mouse.up();
+
+		await expect(aborted).resolves.toBeDefined();
+		expect(new URL(page.url()).pathname).toBe("/store");
+
+		await page.close();
+	});
+
 	it("with no React, marks the link of a navigation in flight, and back shows it at rest", async () => {
 		const { page } = await openPage("site-app-server", "/");
 		let release = (): void => undefined;
@@ -1448,16 +1496,21 @@ describe("site on app-server", () => {
 	});
 
 	it("sends a segment file with an immutable cache", async () => {
-		const { page, requests } = await openBooted("site-app-server");
-		const during = await requestsDuring(requests, async () => {
-			await coldClick(page, "/about");
-			await page.waitForSelector("h1:text('About')");
-		});
+		const { page } = await openBooted("site-app-server");
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+		// Why the resource list: idle may have fetched the file before the click.
+		const files = await page.evaluate(() =>
+			performance
+				.getEntriesByType("resource")
+				.map((entry) => new URL(entry.name).pathname)
+				.filter((path) => /^\/assets\/ebi\/[\da-f]{16}\/about/u.test(path)),
+		);
 		await page.close();
 
-		expect(during).toStrictEqual([expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about/u)]);
+		expect(files).toHaveLength(1);
 
-		const segment = await fetch(`${base("site-app-server")}${during[0] ?? ""}`);
+		const segment = await fetch(`${base("site-app-server")}${files[0] ?? ""}`);
 
 		expect(segment.status).toBe(200);
 		expect(segment.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
@@ -1730,22 +1783,40 @@ describe("auth on app-server", () => {
 	});
 
 	it("does not follow a redirect of a segment file in a prefetch", async () => {
-		const { page, requests } = await openWatched("/store");
-		await setSession(page, "moved");
-		await prefetch(page, "/about", /\/_ebi\/rsc\?path=%2Fabout&/u);
+		// Why the path: only the segment files get the redirect, so the page and its payloads load. Idle
+		// fetches the file of `/about`, which the viewport links to, and gets the redirect.
+		await browser.contexts()[0]?.clearCookies();
+		const page = await browser.newPage();
+		await page
+			.context()
+			.addCookies([{ name: "session", value: "moved", domain: "127.0.0.1", path: "/assets/ebi/" }]);
+		const files: string[] = [];
+		page.on("request", (request) => {
+			if (request.url().includes("/assets/ebi/") && request.url().includes("about")) {
+				files.push(request.url());
+			}
+		});
+		await page.goto(`${base("site-app-server")}/store`, { waitUntil: "networkidle" });
+		await page.waitForSelector("#stored-theme");
+		await page.waitForLoadState("networkidle");
+		const asked = page.waitForRequest((request) =>
+			request.url().includes("/_ebi/rsc?path=%2Fabout&"),
+		);
+		await page.hover('a[href="/about"]');
+		await asked;
 
-		// The file gets the redirect, so the router asks the server; it follows neither redirect.
-		expect(requests()).toStrictEqual([
-			expect.stringMatching(/^GET \/assets\/ebi\/\w+\/about~40~2Fabout\.rsc fetch$/u),
-			"GET /_ebi/rsc?path=%2Fabout&keys=about%40%2Fabout fetch",
-		]);
+		// The file got the redirect, so the hover asks the server; nothing follows the redirect.
+		expect(files.some((url) => url.startsWith(login))).toBe(false);
+		expect(files.filter((url) => url.endsWith("about~40~2Fabout.rsc"))).toHaveLength(1);
+		expect(page.url()).toBe(`${base("site-app-server")}/store`);
 
 		await page.close();
 	});
 
 	it("loads the document of a PPR page whose holes get a 401", async () => {
 		const { page, requests } = await openWatched("/store");
-		await prefetch(page, "/pricing", /\/assets\/ebi\//u);
+		// Why `hover`: idle may hold the shell's file already, so the hover can make no request.
+		await hover(page, "/pricing");
 		await setSession(page, "ended");
 		const start = requests().length;
 		await untilLogin(page, 'a[href="/pricing"]');
@@ -1865,9 +1936,17 @@ describe("site on Vercel", () => {
 	it("a prefetched navigation reaches only the CDN, and a cold PPR one calls the function for its hole", async () => {
 		const { page, requests } = await openBooted("site-vercel");
 		const answeredBy: string[] = [];
+		// Why after idle: idle loads the static files that the viewport links to, `/about` and `/pricing`
+		// among them, from the CDN.
+		await page.waitForLoadState("networkidle");
+		// Why not a prefetch: idle runs again after each click, for the new page's links.
 		page.on("response", (response) => {
 			const url = new URL(response.url());
-			answeredBy.push(`${url.pathname}${url.search} ${response.headers()["x-vercel-test"] ?? ""}`);
+			if (response.request().headers().purpose !== "prefetch") {
+				answeredBy.push(
+					`${url.pathname}${url.search} ${response.headers()["x-vercel-test"] ?? ""}`,
+				);
+			}
 		});
 		await hover(page, "/about");
 		const prefetched = answeredBy.splice(0);
@@ -1880,13 +1959,11 @@ describe("site on Vercel", () => {
 		await page.waitForLoadState("networkidle");
 		await page.close();
 
-		expect(prefetched).toStrictEqual([
-			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/about~40~2Fabout\.rsc cdn$/u),
-		]);
+		// The hover and the cold click reuse the files that idle loaded. Only the hole calls the function.
+		expect(prefetched).toStrictEqual([]);
 		expect(during).toStrictEqual([]);
 		expect(answeredBy.toSorted()).toStrictEqual([
 			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing function",
-			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
 		]);
 	});
 

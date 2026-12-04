@@ -328,19 +328,90 @@ function takeHandoff(path: string): NonNullable<typeof handoff> | undefined {
 	return held;
 }
 
-/** The page that a navigation waits for: the prefetch that it took, else a new fetch. */
-async function waitFor(path: string): Promise<Loaded | undefined> {
-	const taken = takeHandoff(path);
-	navigationAbort = taken?.abort ?? new AbortController();
-	return taken?.work ?? fetchView(path, navigationAbort.signal);
-}
-
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
 /** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
 let pendingHref: string | null = null;
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
 let leaving = false;
+
+/**
+ * A page that idle or a press started to load. Idle fills `files` and loads the route modules; a
+ * press also starts `work`, the whole page. Each fetch uses `abort`.
+ */
+type Ahead = {
+	abort: AbortController;
+	files: Map<string, Promise<Segment | null>>;
+	work?: Promise<Loaded | undefined>;
+};
+/** The pages that idle and a press started, by path. At most `AHEAD_MAX`; the oldest goes first. */
+const ahead = new Map<string, Ahead>();
+const AHEAD_MAX = 10;
+
+/** Aborts and forgets each page in `ahead`. A navigation, an action, and an update call it. */
+function dropAhead(): void {
+	for (const held of ahead.values()) {
+		held.abort.abort();
+	}
+	ahead.clear();
+}
+
+/**
+ * Starts to load a page into `ahead`. Idle (`whole: false`) fetches only the route modules and the
+ * static files, which are the same for each visitor. A press fetches the whole page, because a click
+ * follows it in about 100 ms. The hover prefetch owns its own page, so this skips it.
+ */
+function startAhead(path: string, { whole }: { whole: boolean }): void {
+	const matches = leaving || handoff?.path === path ? null : findMatches(path);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null || leaf.route.kind === "resource") {
+		return;
+	}
+	let held = ahead.get(path);
+	if (held == null) {
+		const abort = new AbortController();
+		const files = new Map<string, Promise<Segment | null>>();
+		for (const match of matches) {
+			if (match.route.client != null) {
+				void loadClient(match.route.id).catch(ignore);
+			} else if (hasFile(match, leaf) && reuse(match, leaf) == null) {
+				files.set(match.key, fetchStatic(match.key, abort.signal, { idle: true }).catch(ignore));
+			}
+		}
+		const oldest = ahead.size >= AHEAD_MAX ? ahead.keys().next().value : undefined;
+		if (oldest != null) {
+			ahead.get(oldest)?.abort.abort();
+			ahead.delete(oldest);
+		}
+		held = { abort, files };
+		ahead.set(path, held);
+	}
+	if (whole && held.work == null) {
+		held.work = fetchView(path, held.abort.signal, held.files).catch(() => undefined);
+	}
+}
+
+/** Ends a page that a press started and no click took. */
+function dropPressed(path: string): void {
+	const held = ahead.get(path);
+	if (held?.work != null) {
+		held.abort.abort();
+		ahead.delete(path);
+	}
+}
+
+/**
+ * The page that a navigation waits for: the hover's prefetch, else the page in `ahead`, else a new
+ * fetch. The navigation takes its own entry and aborts each other one.
+ */
+async function waitFor(path: string): Promise<Loaded | undefined> {
+	const taken = takeHandoff(path);
+	const held = taken == null ? ahead.get(path) : undefined;
+	ahead.delete(path);
+	dropAhead();
+	navigationAbort = taken?.abort ?? held?.abort ?? new AbortController();
+	return taken?.work ?? held?.work ?? fetchView(path, navigationAbort.signal, held?.files);
+}
 
 /** Loads a URL as a document, such as a login page, and ends the pending client navigation. */
 function loadDocument(href: string): void {
@@ -414,11 +485,18 @@ function formTarget(
 /** The number of dev updates so far. A response to a request from before the last update is dropped. */
 let generation = 0;
 
-async function fetchStatic(key: string, signal: AbortSignal | undefined): Promise<Segment | null> {
-	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
+async function fetchStatic(
+	key: string,
+	signal: AbortSignal | undefined,
+	{ idle = false }: { idle?: boolean } = {},
+): Promise<Segment | null> {
+	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page. Why
+	// `Purpose` at idle: a server and a check can tell a guess from a visit. A script cannot send
+	// `Sec-Purpose`.
 	const response = await fetch(segmentFile(key, { directory: segmentDirectory }), {
 		redirect: "manual",
 		signal: signal ?? null,
+		...(idle ? { headers: { purpose: "prefetch" } } : {}),
 	});
 	if (!response.ok) {
 		return null;
@@ -500,20 +578,28 @@ function viewNow(matches: readonly Match[]): Segment[] | undefined {
  * Loads the page for a path: the layouts on screen, a static file for each prerendered segment, and
  * one request for the rest. Starts the page's client modules too.
  */
-async function fetchView(path: string, signal?: AbortSignal): Promise<Loaded | undefined> {
+/** A prerendered page's layouts have static files; so does the page itself when it has no params. */
+function hasFile(match: Match, leaf: Match): boolean {
+	return (
+		leaf.route.prerender === true &&
+		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")))
+	);
+}
+
+async function fetchView(
+	path: string,
+	signal?: AbortSignal,
+	files?: ReadonlyMap<string, Promise<Segment | null>>,
+): Promise<Loaded | undefined> {
 	const matches = findMatches(path);
 	const leaf = matches?.at(-1);
 	// A resource has no segment, so a prefetch of it does nothing.
 	if (matches == null || leaf == null || leaf.route.kind === "resource") {
 		return undefined;
 	}
-	// A prerendered page's layouts have static files; so does the page itself when it has no params.
-	const hasFile = (match: Match): boolean =>
-		leaf.route.prerender === true &&
-		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
 	const found = new Map<string, Segment>();
-	const files: Promise<null>[] = [];
+	const reads: Promise<null>[] = [];
 	const dynamicKeys: string[] = [];
 	for (const match of matches) {
 		const reused = reuse(match, leaf);
@@ -522,9 +608,10 @@ async function fetchView(path: string, signal?: AbortSignal): Promise<Loaded | u
 		}
 		if (reused != null) {
 			found.set(match.key, reused);
-		} else if (hasFile(match)) {
-			files.push(
-				fetchStatic(match.key, signal).then((file) => {
+		} else if (hasFile(match, leaf)) {
+			// Why the idle fetch first: it already holds or awaits the same file.
+			reads.push(
+				(files?.get(match.key) ?? fetchStatic(match.key, signal)).then((file) => {
 					if (file == null) {
 						dynamicKeys.push(match.key);
 					} else {
@@ -537,7 +624,7 @@ async function fetchView(path: string, signal?: AbortSignal): Promise<Loaded | u
 			dynamicKeys.push(match.key);
 		}
 	}
-	await Promise.all(files);
+	await Promise.all(reads);
 	if (dynamicKeys.length > 0) {
 		const fetched = await fetchDynamic(path, dynamicKeys, signal);
 		if (!Array.isArray(fetched)) {
@@ -559,11 +646,21 @@ function startHandoff(path: string): void {
 	}
 	dropHandoff();
 	const abort = new AbortController();
+	// Why take the page from `ahead`: idle may hold its files already. The hover then owns their fetches.
+	const idle = ahead.get(path);
+	ahead.delete(path);
+	abort.signal.addEventListener(
+		"abort",
+		() => {
+			idle?.abort.abort();
+		},
+		{ once: true },
+	);
 	const held: NonNullable<typeof handoff> = {
 		path,
 		abort,
 		// A failed prefetch leaves the click to try again, so it ignores the error.
-		work: fetchView(path, abort.signal).catch(() => undefined),
+		work: idle?.work ?? fetchView(path, abort.signal, idle?.files).catch(() => undefined),
 		// Why from the start: the limit is on the age of the data, and a fetch takes far less time.
 		timer: setTimeout(dropHandoff, HANDOFF_MS),
 	};
@@ -595,6 +692,7 @@ function forgetPages(): void {
 	hiddenPath = null;
 	renderHidden?.(null);
 	dropHandoff();
+	dropAhead();
 	shownIsCurrent = false;
 }
 
@@ -941,6 +1039,60 @@ function sameOriginAnchor(target: EventTarget | null): HTMLAnchorElement | null 
 	return new URL(anchor.href).origin === location.origin ? anchor : null;
 }
 
+/**
+ * Whether the visitor or the network asks for fewer bytes: Save-Data, 2G, or `prefers-reduced-data`.
+ * Why a copy of the runtime's: a module that both import would be one more chunk on each page.
+ */
+function savesData(): boolean {
+	const connection: unknown = Reflect.get(navigator, "connection");
+	const saveData = connection != null && Reflect.get(connection, "saveData") === true;
+	const type: unknown = connection == null ? undefined : Reflect.get(connection, "effectiveType");
+	return (
+		saveData ||
+		type === "2g" ||
+		type === "slow-2g" ||
+		matchMedia("(prefers-reduced-data: reduce)").matches
+	);
+}
+
+/** Whether a link shows in the viewport. */
+function inView(anchor: HTMLAnchorElement): boolean {
+	const box = anchor.getBoundingClientRect();
+	return (
+		box.width > 0 &&
+		box.bottom > 0 &&
+		box.right > 0 &&
+		box.top < innerHeight &&
+		box.left < innerWidth
+	);
+}
+
+/**
+ * Starts `ahead` for the pages that the viewport links to, in page order, up to `AHEAD_MAX`. Why not
+ * under Save-Data, on 2G, or in a hidden tab: those visitors pay for each byte, or see no page.
+ */
+function prefetchInView(): void {
+	if (leaving || document.hidden || savesData()) {
+		return;
+	}
+	const here = location.pathname + location.search;
+	const paths = new Set<string>();
+	for (const element of document.querySelectorAll<HTMLAnchorElement>("a[href]")) {
+		if (paths.size >= AHEAD_MAX) {
+			break;
+		}
+		const anchor = sameOriginAnchor(element);
+		const url = anchor != null && inView(anchor) ? new URL(anchor.href) : null;
+		const path = url == null ? here : url.pathname + url.search;
+		if (path !== here && !isResource(path)) {
+			paths.add(path);
+		}
+	}
+	for (const path of paths) {
+		startAhead(path, { whole: false });
+	}
+}
+
 function isPlainClick(event: MouseEvent): boolean {
 	return (
 		!event.defaultPrevented &&
@@ -1077,6 +1229,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// The navigation needs no request, so the prefetch ends. Its hidden page goes on screen below.
 				hiddenPath = null;
 				dropHandoff(true);
+				dropAhead();
 			}
 			if (loaded == null) {
 				loadDocument(target.href);
@@ -1176,6 +1329,36 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			clearTimeout(pending.timer);
 			pending = null;
+		};
+		// A press of a mouse or pen starts the whole page about 100 ms before the click. Why not touch: a
+		// touch press starts each scroll, and `touchstart` already arms the intent. A press that ends with
+		// no click, such as a drag, aborts the fetch.
+		let pressed: string | null = null;
+		let release: ReturnType<typeof setTimeout> | undefined;
+		const onPointerDown = (event: PointerEvent): void => {
+			const anchor =
+				event.pointerType === "touch" || !isPlainClick(event)
+					? null
+					: sameOriginAnchor(event.target);
+			const url = anchor == null ? null : new URL(anchor.href);
+			const path = url == null ? null : url.pathname + url.search;
+			if (path == null || path === location.pathname + location.search || isResource(path)) {
+				return;
+			}
+			prefetchQueries(path, client);
+			startAhead(path, { whole: true });
+			pressed = path;
+		};
+		const unpress = (): void => {
+			if (pressed != null) {
+				dropPressed(pressed);
+				pressed = null;
+			}
+		};
+		// Why a timer: the click comes after `pointerup` in the same input, and takes the page first.
+		const onPointerUp = (): void => {
+			clearTimeout(release);
+			release = setTimeout(unpress, 0);
 		};
 		const onClick = (event: MouseEvent): void => {
 			const anchor = sameOriginAnchor(event.target);
@@ -1285,6 +1468,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		document.addEventListener("focusin", arm);
 		document.addEventListener("touchstart", arm, { passive: true });
 		document.addEventListener("mouseout", disarm, { passive: true });
+		document.addEventListener("pointerdown", onPointerDown, { passive: true });
+		document.addEventListener("pointerup", onPointerUp, { passive: true });
+		document.addEventListener("pointercancel", unpress);
+		document.addEventListener("dragstart", unpress);
 		document.addEventListener("click", onClick);
 		document.addEventListener("submit", onSubmit);
 		globalThis.addEventListener("popstate", onPop);
@@ -1295,13 +1482,34 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			document.removeEventListener("focusin", arm);
 			document.removeEventListener("touchstart", arm);
 			document.removeEventListener("mouseout", disarm);
+			document.removeEventListener("pointerdown", onPointerDown);
+			document.removeEventListener("pointerup", onPointerUp);
+			document.removeEventListener("pointercancel", unpress);
+			document.removeEventListener("dragstart", unpress);
+			clearTimeout(release);
+			unpress();
 			document.removeEventListener("click", onClick);
 			document.removeEventListener("submit", onSubmit);
 			globalThis.removeEventListener("popstate", onPop);
 			globalThis.removeEventListener("hashchange", onHash);
 			globalThis.removeEventListener("pageshow", onPageShow);
 		};
-	}, [navigate, prefetch]);
+	}, [client, navigate, prefetch]);
+
+	// Why after each commit: on an app, most navigations swap the page, and the new page has new
+	// links. Why at idle: the page's own work goes first. The next navigation drops what this starts.
+	useEffect(() => {
+		if (typeof requestIdleCallback !== "function") {
+			const timer = setTimeout(prefetchInView, 1);
+			return () => {
+				clearTimeout(timer);
+			};
+		}
+		const handle = requestIdleCallback(prefetchInView);
+		return () => {
+			cancelIdleCallback(handle);
+		};
+	}, [state.segments]);
 
 	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
 	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
@@ -1318,6 +1526,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			keptPages.clear();
 			clearTimeout(handoff?.timer);
 			handoff = null;
+			dropAhead();
 			shown = [];
 			shownIsCurrent = false;
 			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));
