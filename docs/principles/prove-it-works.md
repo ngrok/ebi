@@ -9,7 +9,7 @@ Before you report a change as done, run the checks that would catch it if it wer
 **Signs you missed it:**
 
 - "Should work" or "this fixes it" with no command output.
-- A change to the router, the segment cache, or prefetch that nobody ran in a real browser.
+- A change to the router, the segment owners, or prefetch that nobody ran in a real browser.
 - A change to a page that nobody saw in site mode and in app mode, or with JavaScript off.
 - A claim about a request count with no network log of the navigation.
 - A change to a stream or a prerendered shell that nobody saw on the built app.

@@ -45,7 +45,7 @@ A link is a plain `<a href>`. The router enhances it from a document listener, s
 
 - Hover or focus on a link for 65 ms prefetches the next page's segments and its route queries. The click then renders from the cache, with no request.
 - `NavLink` from `@ngrok/ebi/client` adds `aria-current="page"` to the active link.
-- `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does.
+- `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does. The router keeps one prefetched page, so a new prefetch replaces the one before it.
 - `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
 - `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
 

@@ -8,7 +8,7 @@ Assert what a visitor or a caller sees: the status, the HTML, the rendered text,
 
 **Signs you missed it:**
 
-- An assertion on an internal call count or a private variable, such as the size of the segment cache.
+- An assertion on an internal call count or a private variable, such as the number of kept pages in the router.
 - A mock of the router or of TanStack Query where a fixture can run the real one.
 - A constant asserted against a copy of itself.
 - A sleep that waits for a stream, a timer, or the prefetch dwell. Use fake timers or wait for the event.
