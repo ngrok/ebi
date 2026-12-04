@@ -53,8 +53,6 @@ function isOwnFile(id: string): boolean {
 }
 
 const ROUTES = "virtual:ebi/routes";
-/** The query on the routes module's import of the routes file, which marks it for the rewrite. */
-const ROUTES_QUERY = "ebi-routes";
 const APP_SERVER = "virtual:ebi/app-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
@@ -346,7 +344,7 @@ export function ebi({
 			},
 			async load(id) {
 				if (id === `\0${ROUTES}`) {
-					const file = JSON.stringify(`${routesFile}?${ROUTES_QUERY}`);
+					const file = JSON.stringify(routesFile);
 					const lines = [
 						`import * as app from ${file};`,
 						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
@@ -404,13 +402,13 @@ export function ebi({
 			},
 			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
 			// TypeScript transform runs first, so `as` and `satisfies` are gone.
-			// Why the query: the routes module imports the file with it, so the rewrite reaches the file
-			// that Vite resolves, whatever its path, before any transform, with no lookup of our own.
-			// Why also the configured path: another module can import the routes file.
+			// Why only the configured file, by its path and real path, with no query or lookup: each
+			// import of the file then gets the same rewritten module. A routes path that Vite resolves to
+			// another file, such as `./routes.js` for `routes.ts`, is not rewritten, and the load check
+			// fails with a fix that says to name the file itself.
 			transform(code, id, options) {
-				const search = new URLSearchParams(id.split("?")[1] ?? "");
 				const file = id.replace(/\?.*$/su, "");
-				if (!search.has(ROUTES_QUERY) && !configuredIds.has(id) && !configuredIds.has(file)) {
+				if (!configuredIds.has(file)) {
 					return null;
 				}
 				const out = dropRouteImports(code, {

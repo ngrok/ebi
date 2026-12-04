@@ -11,7 +11,7 @@
 // Why the form check only in the options of `route`, `layout`, and `resource` from ebi: those are
 // the objects that are certainly routes. A form this file cannot see, or a call it does not
 // recognize, passes here, and `assertDropped` checks the loaded table in the server environments.
-// The limit: only this file is rewritten. An import in options from another module stays in each
+// The limit: only this file is rewritten, by the path in `ebi({ routes })`. An import in options from another module stays in each
 // bundle, and `assertDropped` sees it only if its route is in the table when the server loads it,
 // not when a flag leaves the route out. So `EBI_ROUTE_IMPORT_FORM` asks for inline options.
 import path from "node:path";
