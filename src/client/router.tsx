@@ -475,8 +475,8 @@ async function fetchDynamic(
 	keys: readonly string[],
 	signal?: AbortSignal,
 ): Promise<Loaded> {
-	const query = keys.map((key) => encodeURIComponent(key)).join(",");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}&keys=${query}`;
+	const query = keys.map((key) => `&key=${encodeURIComponent(key)}`).join("");
+	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}${query}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
 		headers: { accept: "text/x-component" },
@@ -743,7 +743,8 @@ async function fillHoles(
 	try {
 		filled = await fetchDynamic(path, keys);
 	} catch {
-		return { to: path, document: true };
+		// Why the origin: a path that starts with `//` would name a host.
+		return { to: location.origin + path, document: true };
 	}
 	if (!Array.isArray(filled)) {
 		return filled;
