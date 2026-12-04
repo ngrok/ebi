@@ -32,6 +32,12 @@ export {
 	isRouteErrorResponse,
 	useRouteError,
 } from "../client/route-error.js";
+export { useBlocker } from "../client/blocker.js";
+export type {
+	//,
+	Blocker,
+	BlockerFunction,
+} from "../client/blocker.js";
 export type { UIMatch } from "../client/router.js";
 
 type To = string | { pathname?: string; search?: string; hash?: string };
@@ -130,7 +136,3 @@ export const Meta: () => null = Nothing;
 export const Links: () => null = Nothing;
 export const Scripts: () => null = Nothing;
 export const ScrollRestoration: () => null = Nothing;
-
-export function useBlocker(): { state: "unblocked"; proceed: undefined; reset: undefined } {
-	return { state: "unblocked", proceed: undefined, reset: undefined };
-}
