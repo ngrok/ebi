@@ -100,15 +100,19 @@ function kindOf(item: RouteDef): ManifestRoute["kind"] {
 	return item.client == null ? "server" : "client";
 }
 
-/** The param names of a path pattern, in order: each `:name`, and `*` for a splat at its end. */
+/**
+ * The param names of a path pattern, in order: each `:name`, and `*` for a splat at its end. Why a
+ * `Set`: a match has one value for each name, also when the pattern has the name two times.
+ */
 function paramNames(path: string): string[] {
 	const parts = path.split("/").filter((part) => part !== "");
-	return parts.flatMap((part, index) => {
+	const names = parts.flatMap((part, index) => {
 		if (part === "*" && index === parts.length - 1) {
 			return ["*"];
 		}
 		return part.startsWith(":") ? [part.slice(1)] : [];
 	});
+	return [...new Set(names)];
 }
 
 /**
@@ -125,7 +129,8 @@ export function routeManifest(routes: readonly RouteDef[]): ManifestRoute[] {
 				id: item.id,
 				path: item.path ?? null,
 				kind: kindOf(item),
-				params: paramNames(item.path ?? ""),
+				// Why only a page: the matcher reads no path of a layout, so a layout has no params.
+				params: item.children == null ? paramNames(item.path ?? "") : [],
 				parent,
 				prerender: item.prerender === true,
 				prefetch: item.prefetch != null,

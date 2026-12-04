@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { routeManifest } from "./manifest.js";
 import { compileRoutes, route } from "./routes.js";
+import type { RouteDef } from "./routes.js";
 
 describe("routeManifest params", () => {
 	const table = [
@@ -22,5 +23,26 @@ describe("routeManifest params", () => {
 			"*",
 		]);
 		expect(match("/a/*/b")?.at(-1)?.params).toStrictEqual({});
+	});
+
+	it("names a param one time when the path has its name two times", () => {
+		const twice = [route("file", "/:*/*", { server: true })];
+
+		expect(routeManifest(twice)[0]?.params).toStrictEqual(["*"]);
+		expect(compileRoutes(twice)("/head/tail")?.at(-1)?.params).toStrictEqual({ "*": "tail" });
+	});
+
+	it("gives a layout no params, also when it has a path", () => {
+		const withLayout: RouteDef[] = [
+			{
+				id: "shell",
+				server: true,
+				path: "/:team/*",
+				children: [route("home", "/", { server: true })],
+			},
+		];
+
+		expect(routeManifest(withLayout)[0]?.params).toStrictEqual([]);
+		expect(compileRoutes(withLayout)("/")?.[0]?.params).toStrictEqual({});
 	});
 });
