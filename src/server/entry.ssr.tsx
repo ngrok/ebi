@@ -6,7 +6,7 @@ import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
-import { NonceContext } from "../client/nonce.js";
+import { DOCUMENT_NONCE, NonceContext } from "../client/nonce.js";
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
@@ -16,8 +16,12 @@ import { injectFlight } from "./inject-flight.js";
 // Why: the router renders here too, and a server error message carries the cause and the fix.
 setErrorCatalog(errors);
 
+/**
+ * Why the nonce first: `useNonce()` in the browser reads the nonce of this script, which ebi wrote,
+ * not of any script on the page, which raw HTML can put first. `currentScript` is `null` in the module.
+ */
 function bootstrapScriptContent(): string {
-	return `import(${JSON.stringify(getClientEntryUrl())})`;
+	return `self.${DOCUMENT_NONCE}=document.currentScript.nonce;import(${JSON.stringify(getClientEntryUrl())})`;
 }
 
 /** The router for a Flight stream. `nonce` is what `useNonce()` returns: a request's, or the build's placeholder. */
