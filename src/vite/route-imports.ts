@@ -204,15 +204,8 @@ function fail(walk: Walk, node: Node, why: string): never {
 /** Checks the form of `server` and `client` in one route options object. */
 function checkOptions(options: Node, walk: Walk): void {
 	const all: unknown[] = Array.isArray(options.properties) ? options.properties : [];
-	// Why a spread of object literals is checked: they are options too. A spread of anything else
-	// has no syntax here, and `assertDropped` checks it at load.
-	for (const spread of all) {
-		if (isNode(spread) && spread.type === "SpreadElement") {
-			for (const inner of optionObjects(spread.argument)) {
-				checkOptions(inner, walk);
-			}
-		}
-	}
+	// Why a spread passes: a value in it can be replaced by a later key, and `assertDropped` checks
+	// what reaches the table at load. An import in an arm that is not taken stays, as on main.
 	const properties = all.filter(
 		(property): property is Node => isNode(property) && property.type === "Property",
 	);

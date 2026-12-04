@@ -212,13 +212,7 @@ describe("dropRouteImports", () => {
 		).resolves.toMatch(/server: true +\}/u);
 	});
 
-	it("checks options inside a spread, and does not check the guard on the left of &&", async () => {
-		await expect(
-			drop(
-				`${head}page("p", "/", { ...(flag ? { server: () => { return import("./s.js"); } } : { client: () => import("./c.js") }) });`,
-				"client",
-			),
-		).rejects.toThrow(/EBI_ROUTE_IMPORT_FORM/u);
+	it("does not check the guard on the left of &&", async () => {
 		await expect(
 			drop(
 				`${head}page("p", "/", ((flag ? { client: "web" } : null) && { server: () => import("./a.js") }) ?? { server: () => import("./b.js") });`,
