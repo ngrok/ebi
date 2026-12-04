@@ -2225,9 +2225,14 @@ export default function Write({ params, loaderData }) {
 			page.on("pageerror", (error) => errors.push(error.message));
 			// Why: a document load of the page would clear it.
 			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
-			const answered = page.waitForResponse((response) => response.request().method() === "POST");
+			const isPost = (request: Request): boolean => request.method() === "POST";
+			// Why both: the router cancels the body of an answer that is not Flight, so it can fail.
+			const settled = Promise.race([
+				page.waitForEvent("requestfinished", isPost),
+				page.waitForEvent("requestfailed", isPost),
+			]);
 			await page.click(`${form} button`);
-			await answered;
+			await settled;
 			if (text != null) {
 				await page.waitForSelector(`#docs-error:text('${text}')`);
 			}

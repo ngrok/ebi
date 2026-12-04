@@ -115,9 +115,9 @@ async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPa
 	// must not keep such a redirect for the next request.
 	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
 	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-	// Why the 401 first: the status says that the session ended, whatever the body is. Why the body:
-	// an answer with none, such as a 204, holds no payload, whatever its type says.
-	if (response.status === 401 || response.body == null || type !== "text/x-component") {
+	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
+	// 205, and 304: they have no body, whatever their type says.
+	if ([401, 204, 205, 304].includes(response.status) || type !== "text/x-component") {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
@@ -1483,18 +1483,16 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				if (!(error instanceof NoPayloadError)) {
 					throw error;
 				}
-				if (loadsDocument(error)) {
-					// Why idle: a document answer such as a 204 leaves this page in place.
-					setNavigation({ state: "idle" });
-					// Why the check: the visitor went to another page during the POST.
-					if (sentAt === latestNavigation) {
-						loadDocument(action.href);
-					}
-					return;
-				}
-				// Why forget, also for a page that is gone: the action can have run.
+				// Why forget, also for a page that is gone or a redirect: the action can have run.
 				forgetPages();
 				const failed = statusError(error);
+				// Why the check: the visitor went to another page during the POST.
+				if (loadsDocument(error) && sentAt === latestNavigation) {
+					// Why idle: a document answer such as a 204 leaves this page in place.
+					setNavigation({ state: "idle" });
+					loadDocument(action.href);
+					return;
+				}
 				// A 2xx leaves the page as it is. Why not commit it: the leaf on screen is from before the
 				// action, so it must not count as current for back.
 				if (failed == null) {
@@ -2047,9 +2045,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					return null;
 				})
 				.catch((error: unknown) => {
-					const ran = error instanceof NoPayloadError && !loadsDocument(error);
 					// Why forget, also for a submit that a newer one replaced: the action can have run.
-					if (ran) {
+					if (error instanceof NoPayloadError) {
 						forgetPages();
 					}
 					if (sent !== latest.current) {
@@ -2062,7 +2059,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					}
 					// The session ended, or middleware redirected: a document load of the action's target
 					// gets the server's answer, such as a redirect to its login page.
-					if (!ran) {
+					if (loadsDocument(error)) {
 						loadDocument(action.href);
 						return;
 					}
