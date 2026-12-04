@@ -50,6 +50,17 @@ describe("dropRouteImports", () => {
 		expect(out.split("\n")[5]).toBe('throw new Error("later");');
 	});
 
+	it("drops `handleError` and each import that only it reads for the ssr and client builds", async () => {
+		const code = `${head}import { capture } from "tracker";\nimport { both } from "shared";\nimport "side-effect";\nexport const handleError = (error) => { capture(error); both(); };\nexport default [page("p", "/", { prefetch: () => both() })];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/handleError|tracker|capture/u);
+		expect(out).toContain('import { both } from "shared";');
+		expect(out).toContain('import "side-effect";');
+		expect(out.indexOf("export default")).toBe(code.indexOf("export default"));
+		await expect(drop(code, "client")).resolves.toBe(code);
+	});
+
 	it("leaves a `server` or `client` with another value alone, and drops a lazy import anywhere", async () => {
 		const code = `${head}const labels = { server: "Server" };\nconst defaults = { client: () => import("./d.tsx") };\npage("x", "/", { ...defaults, client: () => import("./x.tsx") });\n`;
 		const out = await drop(code, "client");

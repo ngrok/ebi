@@ -2,7 +2,15 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
@@ -3661,6 +3669,38 @@ export default function Write({ params, loaderData }) {
 		expect(status).toBe(500);
 		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
 		expect(html).not.toContain("the docs database is down");
+	});
+
+	it("the routes file's handleError gets each server error, and the client build lacks it", async () => {
+		await load("/docs/broken?probe=handle");
+		await load("/shaky?probe=handle");
+		await load("/docs/missing?probe=handle");
+		const handled: { message: string; url: string; routeId?: string; digest?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const probed = handled.filter((entry) => entry.url.endsWith("?probe=handle"));
+
+		expect(probed).toStrictEqual([
+			expect.objectContaining({
+				message: "the docs database is down",
+				routeId: "broken",
+				digest: expect.stringMatching(/^ebi-server-error:/u),
+				params: {},
+			}),
+			expect.objectContaining({
+				message: "the layout failed",
+				url: expect.stringContaining("/shaky?"),
+			}),
+		]);
+
+		const client = join(fixturesDirectory, "errors", "build", "client");
+		const files = readdirSync(client, { recursive: true, encoding: "utf8" });
+		const leaked = files.filter((file) => {
+			const path = join(client, file);
+			return statSync(path).isFile() && readFileSync(path, "utf8").includes("ebi-tracker-sdk");
+		});
+
+		expect(leaked).toStrictEqual([]);
 	});
 
 	it("an action that throws sends its status with the boundary and hides its message", async () => {

@@ -1,8 +1,15 @@
-import { layout, route } from "../../../dist/core/index.js";
+import { layout, resource, route } from "../../../dist/core/index.js";
+import type { HandleError } from "../../../dist/core/index.js";
 
 import { tabSearch } from "./app/search.ts";
+import { capture } from "./app/tracker/index.ts";
+
+export const handleError: HandleError = (error, info) => {
+	capture(error, info);
+};
 
 export default [
+	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		layout("docs", { server: () => import("./app/docs.tsx") }, [
 			route("index", "/docs", { server: () => import("./app/index.tsx") }),

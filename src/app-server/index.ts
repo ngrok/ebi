@@ -9,7 +9,10 @@ setErrorCatalog(errors);
 /** What `virtual:ebi/app-server` exports. */
 type EbiServerModule = {
 	default: {
-		fetch: (request: Request, context?: { nonce?: string | undefined }) => Promise<Response>;
+		fetch: (
+			request: Request,
+			context?: { nonce?: string | undefined; onError?: (error: unknown) => void },
+		) => Promise<Response>;
 	};
 	/** The pages with a static HTML file in the client build. `undefined` in development. */
 	prerenderedPaths?: readonly string[];
@@ -28,6 +31,12 @@ function isEbiServerModule(value: unknown): value is EbiServerModule {
 	);
 }
 
+function asError(error: unknown): Error {
+	return error instanceof Error
+		? error
+		: new Error(`A non-Error value was thrown: ${String(error)}`, { cause: error });
+}
+
 /**
  * Makes the framework runtime of an ebi app for `@ngrok/app-server`.
  *
@@ -43,7 +52,18 @@ export function runtime(serverModule: unknown, _options: { mode: Mode }): Framew
 		name: "ebi",
 		// Why the nonce from the context: the rsc handler runs in another environment, so it gets the
 		// nonce as an argument. Not `cspNonce()`: it reads request storage, which a host can lack.
-		fetch: async (request, context) => fetch(request, { nonce: context.get("cspNonce") }),
+		// Why `frameworkErrors`: app-server's `errors()` sink reports each one with `source: "framework"`,
+		// as for React Router's `handleError`.
+		fetch: async (request, context) =>
+			fetch(request, {
+				nonce: context.get("cspNonce"),
+				onError: (error) => {
+					context.set("frameworkErrors", [
+						...(context.get("frameworkErrors") ?? []),
+						asError(error),
+					]);
+				},
+			}),
 		// Why: navigation payloads are per user, so they get `Cache-Control: private`, and the trailing
 		// slash plugin leaves their path as it is.
 		isDataRequest: (pathname) => pathname === "/_ebi" || pathname.endsWith("/_ebi"),

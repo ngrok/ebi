@@ -218,6 +218,24 @@ export async function loader({ params }) {
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.
 - A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200. A failure that is an `EbiError`, such as `EBI_SEARCH_INVALID` from the `search` schema of a server page with a loader, stops the build with its own code.
 
+### Report server errors
+
+The routes file can export `handleError`. It gets each server error that ebi catches: a loader, an action, a resource route, or a component that throws, also in a PPR hole after the first byte. It does not get a thrown `Response`, such as a redirect or `notFound()`. With no `handleError`, ebi logs each error.
+
+```ts
+// app/routes.ts
+import type { HandleError } from "@ngrok/ebi";
+import { captureException } from "./tracker.server";
+
+export const handleError: HandleError = (error, { request, routeId, digest }) => {
+	captureException(error, { url: request.url, routeId, digest });
+};
+```
+
+- `digest` is the id that `useRouteError()` returns in the browser as `error.digest`, so a user's report finds the server's.
+- The ssr and client builds drop `handleError` and each import that only it reads, so a tracker's server SDK does not reach the browser.
+- On `@ngrok/app-server`, each error also goes to the request's `frameworkErrors`, and app-server's `errors()` sink reports it with `source: "framework"`.
+
 ## Resource routes
 
 A resource route answers with a `Response` and renders nothing: a feed, a sitemap, a token endpoint, or an API proxy. `resource()` takes an id, a path, and a server module.

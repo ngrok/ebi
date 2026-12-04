@@ -8,6 +8,8 @@ type Scope = {
 	request: Request;
 	/** The CSP nonce of the document, from the host. */
 	nonce?: string | undefined;
+	/** Gives the host each server error that ebi catches, such as app-server's `frameworkErrors`. */
+	onError?: ((error: unknown) => void) | undefined;
 	/** The status and headers that loaders and actions set with `data()`, for the response. */
 	response?: { headers: Headers; status?: number };
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */

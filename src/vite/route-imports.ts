@@ -281,25 +281,103 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
 	}
 }
 
+/** The name that a top-level statement exports: `export function name` or `export const name =`. */
+function exportedName(statement: Node): string | undefined {
+	const declaration = statement.declaration;
+	if (statement.type !== "ExportNamedDeclaration" || !isNode(declaration)) {
+		return undefined;
+	}
+	const declarators: unknown[] = Array.isArray(declaration.declarations)
+		? declaration.declarations
+		: [];
+	const target = declaration.type === "FunctionDeclaration" ? declaration : declarators[0];
+	const id = isNode(target) ? target.id : undefined;
+	return declarators.length <= 1 && isNode(id) && typeof id.name === "string" ? id.name : undefined;
+}
+
+/** Each identifier in a tree, with its position. */
+function identifiers(node: unknown, found: Node[]): Node[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			identifiers(child, found);
+		}
+	} else if (isNode(node)) {
+		if (node.type === "Identifier" || node.type === "JSXIdentifier") {
+			found.push(node);
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				identifiers(child, found);
+			}
+		}
+	}
+	return found;
+}
+
+/**
+ * The server-only statements of the routes file: the `handleError` export, and each import that
+ * only it reads. Why the imports: an error tracker's server SDK must not reach the browser. An
+ * import that another statement also reads, or that nothing reads, stays.
+ */
+function serverOnlyStatements(program: Node): Node[] {
+	const statements = (Array.isArray(program.body) ? program.body : []).filter((node) =>
+		isNode(node),
+	);
+	const hook = statements.find((statement) => exportedName(statement) === "handleError");
+	if (hook == null) {
+		return [];
+	}
+	const imports = statements.filter((statement) => statement.type === "ImportDeclaration");
+	const inside = (node: Node, outer: Node): boolean =>
+		node.start >= outer.start && node.end <= outer.end;
+	const names = identifiers(program, []).filter(
+		(node) => !imports.some((statement) => inside(node, statement)),
+	);
+	const onlyInHook = (local: string): boolean => {
+		const uses = names.filter((node) => node.name === local);
+		return uses.length > 0 && uses.every((node) => inside(node, hook));
+	};
+	const dropped = imports.filter((statement) => {
+		const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
+		return (
+			specifiers.length > 0 &&
+			specifiers.every(
+				(specifier) =>
+					isNode(specifier) &&
+					isNode(specifier.local) &&
+					typeof specifier.local.name === "string" &&
+					onlyInHook(specifier.local.name),
+			)
+		);
+	});
+	return [hook, ...dropped];
+}
+
+export const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
+
+/** Spaces in place of the code, with each line break kept, so all other positions stay the same. */
+function blank(original: string): string {
+	return Array.from({ length: original.length }, (_, index) =>
+		LINE_TERMINATORS.has(original[index] ?? "") ? original[index] : " ",
+	).join("");
+}
+
 /**
  * The code that replaces an import: `true`, padded with spaces to the import's length. It keeps each
  * line break and each UTF-16 code unit's column, so the positions of all other code stay the same
  * and the file needs no new source map. `true` goes in the first run of four units with no line
  * break; `() => import("")` always has one.
  */
-export const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
-
 function marker(original: string): string {
 	// Why indexes and not a `u` regex: a regex with `u` reads a surrogate pair as one character.
-	const blank = Array.from({ length: original.length }, (_, index) =>
-		LINE_TERMINATORS.has(original[index] ?? "") ? original[index] : " ",
-	).join("");
-	const at = blank.search(/ {4}/u);
-	return `${blank.slice(0, at)}true${blank.slice(at + 4)}`;
+	const spaces = blank(original);
+	const at = spaces.search(/ {4}/u);
+	return `${spaces.slice(0, at)}true${spaces.slice(at + 4)}`;
 }
 
 /**
- * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. Throws
+ * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. With
+ * `drop: "server"`, the `handleError` export and each import that only it reads become spaces too. Throws
  * `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` of another form in the options of a route
  * function: one that the file imports from a source that `isEbi` accepts. Each replacement keeps
  * the positions of all other code, so the file needs no new source map.
@@ -337,15 +415,24 @@ export function dropRouteImports(
 	const functions = routeFunctions(program, isEbi);
 	const ranges: Node[] = [];
 	visit(program, { code, filename, drop, functions }, ranges);
-	if (ranges.length === 0) {
+	// Why with the server imports: the ssr and client builds drop each server-only part of the file.
+	const statements = drop === "server" ? serverOnlyStatements(program) : [];
+	if (ranges.length === 0 && statements.length === 0) {
 		return code;
 	}
 	const parts: string[] = [];
 	let at = 0;
-	for (const { start, end } of ranges.toSorted((first, second) => first.start - second.start)) {
-		// Why: an import inside a dropped import goes with it.
+	const all = [
+		...ranges.map((node) => ({ node, replace: marker })),
+		...statements.map((node) => ({ node, replace: blank })),
+	].toSorted((first, second) => first.node.start - second.node.start);
+	for (const {
+		node: { start, end },
+		replace,
+	} of all) {
+		// Why: an import inside a dropped statement or import goes with it.
 		if (start >= at) {
-			parts.push(code.slice(at, start), marker(code.slice(start, end)));
+			parts.push(code.slice(at, start), replace(code.slice(start, end)));
 			at = end;
 		}
 	}
