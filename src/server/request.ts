@@ -36,8 +36,8 @@ export const scope = new AsyncLocalStorage<Scope>();
  * At build time it never resolves, so the nearest Suspense fallback goes into the static shell (PPR).
  *
  * Why a new promise for each call at build time: a component that waits for a promise stays in
- * memory as long as the promise does. One promise for the module would keep each component of the
- * build that called `dynamic()`, with what it holds, until the build ends.
+ * memory as long as the promise does. One promise for the module, which each call waits on, would
+ * keep each component of the build that called `dynamic()`, with what it holds, until the build ends.
  *
  * @example
  * async function Usage() { await dynamic(); return <Numbers data={await getUsage(request())} />; }

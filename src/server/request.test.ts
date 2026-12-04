@@ -23,10 +23,20 @@ function prerenderOne(): WeakRef<object> {
 }
 
 describe("dynamic", () => {
-	it("resolves at once for a request", async () => {
-		await expect(
-			scope.run({ request: new Request("http://app.example/") }, async () => dynamic()),
-		).resolves.toBeUndefined();
+	it("resolves for a request before the next turn of the event loop", async () => {
+		const first = await Promise.race([
+			scope
+				.run({ request: new Request("http://app.example/") }, async () => dynamic())
+				.then(() => "dynamic"),
+			new Promise<string>((resolve) => {
+				setImmediate(() => {
+					resolve("the next turn");
+				});
+			}),
+		]);
+
+		// Why a race: a request must not wait for a timer or for I/O here.
+		expect(first).toBe("dynamic");
 	});
 
 	it("leaves no component of a prerender that waited for it in memory", async () => {
