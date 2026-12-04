@@ -60,6 +60,10 @@ export function loader({ request }: { request: Request }) {
 	return { ssrCookie: extractThemeCookie(request.headers.get("cookie")) };
 }
 
+export function meta() {
+	return [{ title: "My app" }];
+}
+
 export default function Root({ loaderData }: { loaderData: ReturnType<typeof loader> }) {
 	const { ssrCookie } = loaderData;
 	return (
@@ -71,7 +75,6 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 			<head>
 				<meta charSet="utf-8" />
 				<PreventWrongThemeFlashScript nonce={nonce()} />
-				<title>My app</title>
 			</head>
 			<body className="bg-base text-body h-full">
 				<ThemeProvider ssrCookie={ssrCookie}>

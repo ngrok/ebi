@@ -17,12 +17,20 @@ import {
 	useState,
 	useSyncExternalStore,
 } from "react";
-import type { ComponentProps, ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
+import type {
+	ComponentProps,
+	ComponentType,
+	Dispatch,
+	ReactElement,
+	ReactNode,
+	SetStateAction,
+} from "react";
 import routes from "virtual:ebi/routes";
 
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
+import { segmentHead } from "../core/head.js";
 import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
 import {
 	errorPlan,
@@ -34,6 +42,7 @@ import {
 import type { ErrorPlan } from "./route-error.js";
 import type {
 	Match,
+	MetaDescriptor,
 	NavPayload,
 	Params,
 	Payload,
@@ -144,6 +153,35 @@ function loadClient(id: string): Promise<ClientModule> {
  */
 const RouterContext = createContext<RouterApi | null>(null);
 
+/** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
+const outletDepths: { depth: number }[] = [];
+function outletAt(depth: number): { depth: number } {
+	return (outletDepths[depth] ??= { depth });
+}
+const OutletContext = createContext<{ depth: number }>(outletAt(0));
+/** Tells the root that a boundary shows its fallback in place of a segment. Returns its end. */
+const CatchContext = createContext<
+	((segments: Segment[], depth: number) => () => void) | undefined
+>(undefined);
+
+/**
+ * Tells the router root that an error boundary shows its fallback in place of the segment at `depth`,
+ * for as long as the fallback is on screen. Why a layout effect: React runs it again when Suspense
+ * shows a hidden fallback, and its cleanup ends this one registration.
+ */
+function CatchMark({
+	register,
+	segments,
+	depth,
+}: {
+	register: ((segments: Segment[], depth: number) => () => void) | undefined;
+	segments: Segment[];
+	depth: number;
+}): null {
+	useLayoutEffect(() => register?.(segments, depth), [register, segments, depth]);
+	return null;
+}
+
 /**
  * A value that each hook keeps in its own state. `first` is the value of the document's HTML. Why
  * not the router's context: the navigation state changes urgently, so a pending indicator shows at
@@ -244,11 +282,20 @@ function useViewOf(router: RouterApi | null): View | undefined {
 export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
 	const module = use(loadClient(id));
 	const resetKey = useView().url.href;
+	// Why: the root drops the head tags of a route that its boundary replaces. The outlet under the
+	// route's segment is one deeper.
+	const register = useContext(CatchContext);
+	const { depth } = useContext(OutletContext);
+	const { segments } = useView();
 	const page = <module.default params={params} />;
 	return module.ErrorBoundary == null ? (
 		page
 	) : (
-		<RouteErrorBoundary fallback={module.ErrorBoundary} resetKey={resetKey}>
+		<RouteErrorBoundary
+			fallback={module.ErrorBoundary}
+			resetKey={resetKey}
+			mark={<CatchMark register={register} segments={segments} depth={depth - 1} />}
+		>
 			{page}
 		</RouteErrorBoundary>
 	);
@@ -909,6 +956,7 @@ type State = {
 	segments: Segment[];
 	leaf: Payload["leaf"];
 	queries?: Payload["queries"];
+	shell?: boolean | undefined;
 };
 /**
  * Fills the holes of the shells that a navigation showed at once. A page that the visitor left keeps
@@ -966,13 +1014,6 @@ type RouterApi = {
 	prefetch: (to: string) => void;
 };
 
-/** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
-const outletDepths: { depth: number }[] = [];
-function outletAt(depth: number): { depth: number } {
-	return (outletDepths[depth] ??= { depth });
-}
-const OutletContext = createContext<{ depth: number }>(outletAt(0));
-
 /** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
 export const CLIENT_RENDER_DIGEST = "ebi-client-render";
 const CLIENT_RENDER = Object.assign(new Error(CLIENT_RENDER_DIGEST), {
@@ -1004,6 +1045,7 @@ const segmentComponents = {
 			return null;
 		}
 		const { segments, queries, plan } = view;
+		const register = useContext(CatchContext);
 		const segment = segments[depth];
 		if (segment == null) {
 			return null;
@@ -1024,8 +1066,22 @@ const segmentComponents = {
 				throw CLIENT_RENDER;
 			}
 		}
+		// Why in the segment: a stylesheet keeps its place in the cascade, an `itemProp` its microdata
+		// scope, and a PPR hole renders its own tags when it resumes. The root renders the other tags.
+		const head = segmentHead(
+			segments.slice(0, Math.max(plan?.depth ?? segments.length, 0)).map((item) => item.head),
+			depth,
+		).filter((descriptor) => view.shell === true || !isDocumentTag(descriptor));
 		const content = (
 			<OutletContext key={isLeaf ? segment.key : segment.id} value={outletAt(depth + 1)}>
+				{head.map((descriptor) =>
+					// Why the place in the route's own list: a filter must not give one tag the key of another,
+					// and React refuses to turn a stylesheet into another link.
+					headElement(
+						descriptor,
+						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
+					),
+				)}
 				{
 					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
 					segment.element as ReactNode
@@ -1042,6 +1098,7 @@ const segmentComponents = {
 				fallback={segment.boundary as ComponentType | undefined}
 				// Why the segments: each commit, such as a navigation or a dev refresh, makes a new list.
 				resetKey={segments}
+				mark={<CatchMark register={register} segments={segments} depth={depth} />}
 			>
 				{content}
 			</RouteErrorBoundary>
@@ -1117,6 +1174,59 @@ function createQueryClient(): QueryClient {
  */
 let browserQueryClient: QueryClient | undefined;
 
+/**
+ * A tag of the whole document, which the router root renders: not a link with a `stylesheet` rel,
+ * which keeps its place in the cascade, and not an `itemProp`, which keeps its microdata scope.
+ */
+function isDocumentTag(descriptor: MetaDescriptor): boolean {
+	return (
+		descriptor.itemProp == null &&
+		!(
+			descriptor.tagName === "link" &&
+			typeof descriptor.rel === "string" &&
+			descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet")
+		)
+	);
+}
+
+/** A `meta` descriptor as a head tag. React puts a `<title>`, `<meta>`, or `<link>` into the head. */
+function isStylesheet(descriptor: MetaDescriptor): boolean {
+	return (
+		descriptor.tagName === "link" &&
+		typeof descriptor.rel === "string" &&
+		descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet") &&
+		!descriptor.rel.toLowerCase().split(/\s+/u).includes("alternate")
+	);
+}
+
+/**
+ * How React handles a tag: a stylesheet with `precedence` is a managed resource, an `itemProp` tag
+ * stays in place, and each other tag goes to the head. React keeps a key to one kind.
+ */
+function tagKind(descriptor: MetaDescriptor): string {
+	if (isStylesheet(descriptor) && descriptor.precedence != null) {
+		return "css";
+	}
+	return descriptor.itemProp == null ? "head" : "scoped";
+}
+
+function headElement(descriptor: MetaDescriptor, index: string): ReactElement | null {
+	// Why: the router's key must win over a `key` in the descriptor.
+	const { key: _key, ...rest } = descriptor;
+	if (rest.tagName === "link") {
+		const { tagName: _tagName, ...attributes } = rest;
+		return <link {...attributes} key={index} />;
+	}
+	if (typeof rest.title === "string") {
+		return <title key={index}>{rest.title}</title>;
+	}
+	// The document sets its own charset.
+	if (rest.charSet != null) {
+		return null;
+	}
+	return <meta {...rest} key={index} />;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(() =>
@@ -1160,6 +1270,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			segments: initial.segments,
 			leaf: initial.leaf,
 			queries: initial.queries,
+			shell: initial.shell,
 		};
 	});
 	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
@@ -1561,6 +1672,40 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 
 	const plan = errorPlan(state.segments, boundaryOf);
 	const routeError = plan?.error;
+	// Each boundary fallback on screen for an error in the browser. Why each: two outlets can each show
+	// one. A fallback that goes, such as on a retry or back, ends its own registration.
+	const [catches, setCatches] = useState<readonly { segments: Segment[]; depth: number }[]>([]);
+	const onCatch = useCallback((segments: Segment[], depth: number): (() => void) => {
+		const mark = { segments, depth };
+		setCatches((list) => [...list, mark]);
+		return () => {
+			setCatches((list) => list.filter((item) => item !== mark));
+		};
+	}, []);
+	// Why one owner of the document's tags, outside each Suspense boundary of the app: a boundary
+	// that renders again in the browser, such as for a query that misses the server's budget, must not
+	// lose its tags in the server HTML or leave a copy behind, and two outlets give one set. Why
+	// `meta` can render here before its page: it reads only the loader's data. A route that an error
+	// replaces, and each route under it, sets no tags. A PPR shell keeps them in its segments.
+	const headDepth = Math.min(
+		plan?.depth ?? state.segments.length,
+		...catches.filter((mark) => mark.segments === state.segments).map((mark) => mark.depth),
+	);
+	const lists = state.segments.slice(0, Math.max(headDepth, 0)).map((segment) => segment.head);
+	const documentHead =
+		state.shell === true
+			? []
+			: lists.flatMap((list, depth) =>
+					segmentHead(lists, depth)
+						.filter((descriptor) => isDocumentTag(descriptor))
+						.map((descriptor) =>
+							// Why the route's id: another route's tag in the same place is a new element.
+							headElement(
+								descriptor,
+								`head:${state.segments[depth]?.id ?? depth}:${list?.indexOf(descriptor) ?? 0}`,
+							),
+						),
+				);
 	// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
 	// `EbiError`. The boundary still renders under it, as it does in production.
 	useEffect(() => {
@@ -1597,9 +1742,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			segments: state.segments,
 			leaf,
 			queries: state.queries,
+			shell: state.shell,
 			plan,
 		}),
-		[url, routerLocation, state.segments, leaf, state.queries, plan],
+		[url, routerLocation, state.segments, leaf, state.queries, state.shell, plan],
 	);
 	const [first] = useState(view);
 	// Why stable: a hook such as `useFetcher` keeps one value across navigations.
@@ -1617,9 +1763,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	return (
 		<RouterContext value={router}>
 			<QueryClientProvider client={client}>
-				<OutletContext value={outletAt(0)}>
-					<SegmentAt depth={0} />
-				</OutletContext>
+				<CatchContext value={onCatch}>
+					<OutletContext value={outletAt(0)}>
+						{documentHead}
+						<SegmentAt depth={0} />
+					</OutletContext>
+				</CatchContext>
 			</QueryClientProvider>
 		</RouterContext>
 	);
