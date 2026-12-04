@@ -25,6 +25,21 @@ export function headKeys(descriptor: MetaDescriptor): string[] {
 	});
 }
 
+/**
+ * A tag of the whole document, which the router root renders: not a link with a `stylesheet` rel,
+ * which keeps its place in the cascade, and not an `itemProp`, which keeps its microdata scope.
+ */
+export function isDocumentTag(descriptor: MetaDescriptor): boolean {
+	return (
+		descriptor.itemProp == null &&
+		!(
+			descriptor.tagName === "link" &&
+			typeof descriptor.rel === "string" &&
+			descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet")
+		)
+	);
+}
+
 /** Keys that a page has once. Why not each key: a page can set `og:image` once for each image. */
 const SINGLE = new Set(["title", "link:canonical"]);
 

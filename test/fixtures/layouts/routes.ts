@@ -67,6 +67,15 @@ export default [
 				},
 				prerender: true,
 			}),
+			// A server page with its own tags, whose query misses the budget.
+			route("tagged", "/tagged", {
+				server: () => import("./app/tagged.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(slowQuery);
+				},
+				queryTimeoutMs: 1,
+				prerender: true,
+			}),
 		]),
 		// This layout reads `isPrerendering()`, so no request takes it from the build.
 		layout("stage", { server: () => import("./app/stage.tsx") }, [

@@ -744,8 +744,6 @@ export type Payload = NavPayload & {
 	 * would get a new hash on each build, with each chunk that imports it.
 	 */
 	segmentDirectory: string;
-	/** The document is a PPR shell, or the request that resumes one. */
-	shell?: boolean | undefined;
 };
 
 /**
@@ -757,12 +755,16 @@ export type Payload = NavPayload & {
  * `sent` is present when the page declares queries. A later script of the document pushes one item:
  * the JSON text of the queries, or 0 when JSON cannot hold them and the document's Flight data has
  * them.
+ *
+ * `heads` is present when the request's document tags are not the build's: the `head` of each
+ * layout, outer layout first, with `null` for a layout that has none.
  */
 export type BuiltPage = {
 	leaf: Payload["leaf"];
 	key: string;
 	url: string;
 	sent?: (string | 0)[] | undefined;
+	heads?: (readonly MetaDescriptor[] | null)[] | undefined;
 };
 
 /** The global with the Flight text of the build's document, which holds the layouts of a `BuiltPage`. */

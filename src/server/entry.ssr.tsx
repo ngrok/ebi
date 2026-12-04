@@ -2,7 +2,7 @@
 import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
 import { Suspense, use } from "react";
 import type { ReactNode } from "react";
-import { renderToReadableStream, resume } from "react-dom/server.edge";
+import { renderToReadableStream, renderToStaticMarkup, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
@@ -10,14 +10,16 @@ import {
 	builtPayload,
 	CLIENT_RENDER_DIGEST,
 	DOCUMENT_NONCE,
+	documentTags,
 	NonceContext,
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
+import { isDocumentTag } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, Payload, QueryEntry } from "../core/routes.js";
+import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
 import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
 import { queriesHole } from "./queries-hole.js";
 import { shellStream } from "./shell-stream.js";
@@ -288,6 +290,37 @@ function builtDocument(
 }
 
 /**
+ * The HTML of the document tags of a page's segments, outer layout first. Why React's own render:
+ * the browser's React takes a tag in the head as its own only when the tag matches the element that
+ * the router renders, and React decides the name and the text of each attribute.
+ */
+export function tagsHtml(segments: readonly Pick<Segment, "id" | "head">[]): string {
+	return renderToStaticMarkup(documentTags(segments));
+}
+
+/**
+ * The tag that stands in for the document's tags in the prerender of a shell. React writes it where
+ * it writes a document's tags, so the build finds that place in the prelude. `mark` is random text.
+ */
+function tagsMark(mark: string): string {
+	return `<meta name="${mark}"/>`;
+}
+
+/**
+ * The segments of a shell's prerender: the mark in place of each document tag. Each other tag stays
+ * with its segment. Why: one shell serves each request, and each request has its own tags.
+ */
+function withTagsMark(segments: Segment[], mark: string): Segment[] {
+	return segments.map((segment, depth) => ({
+		...segment,
+		head: [
+			...(depth === 0 ? [{ name: mark }] : []),
+			...(segment.head ?? []).filter((descriptor) => !isDocumentTag(descriptor)),
+		],
+	}));
+}
+
+/**
  * Build time. A page with a hole gives an HTML prelude plus `postponed`; a page with none gives a
  * static page. `null` when the page has holes but no shell that a CSP allows (see `trustFrameworkScripts`).
  *
@@ -315,13 +348,31 @@ export async function prerenderHtml({
 	postponed: PostponedState | null;
 	/** The document for `resumeBuilt`, when `reusable` and the shell has HTML. */
 	built?: { flight: string; script: string; at: number } | undefined;
+	/**
+	 * Where the document's tags go in the prelude of a shell, and the HTML of the build's tags.
+	 * `prelude` holds no document tag. `undefined` when the prelude has no head: the request's render
+	 * then writes the whole document.
+	 */
+	tags?: { at: number; html: string } | undefined;
 } | null> {
 	const controller = new AbortController();
+	/** The page can get a shell, which holds no document tag. */
+	const shell = partial || queries;
+	let segments: Segment[] = [];
 	const read = async (): Promise<Payload> => {
 		const stream = bytesStream(flight);
 		const payload = await createFromReadableStream<Payload>(partial ? holdOpen(stream) : stream);
-		return queries ? { ...payload, queries: queriesHole() } : payload;
+		if (!shell) {
+			return payload;
+		}
+		({ segments } = payload);
+		return {
+			...payload,
+			...(queries && { queries: queriesHole() }),
+			segments: withTagsMark(segments, placeholder),
+		};
 	};
+	const mark = tagsMark(placeholder);
 	const pending = prerender(root(read, placeholder), {
 		...PRERENDER_OPTIONS,
 		signal: controller.signal,
@@ -346,14 +397,22 @@ export async function prerenderHtml({
 		if (prelude == null) {
 			return null;
 		}
-		const built = reusable ? builtDocument(prelude, flight, placeholder) : undefined;
-		return { prelude, postponed: result.postponed, built };
+		const at = prelude.indexOf(mark);
+		const shown = at === -1 ? prelude : prelude.slice(0, at) + prelude.slice(at + mark.length);
+		return {
+			prelude: shown,
+			postponed: result.postponed,
+			built: reusable ? builtDocument(shown, flight, placeholder) : undefined,
+			...(at !== -1 && { tags: { at, html: tagsHtml(segments) } }),
+		};
 	}
 	// A static page carries its own Flight data for hydration.
 	const withData = result.prelude.pipeThrough(injectFlight(bytesStream(flight)));
 	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
+	const page = withNonce(await new Response(withData).text(), { placeholder, nonce: undefined });
 	return {
-		prelude: withNonce(await new Response(withData).text(), { placeholder, nonce: undefined }),
+		// Why: a page whose hole did not render is static, and its prerender has the mark.
+		prelude: shell ? page.replace(mark, () => tagsHtml(segments)) : page,
 		postponed: null,
 	};
 }
@@ -426,27 +485,33 @@ export function resumeBuilt({
 	shell,
 	postponed,
 	nonce,
+	tags,
 	onServerError,
 	built,
 	page,
 	queries,
 }: {
-	shell: { prelude: string; placeholder: string };
+	shell: ShellPrelude;
 	postponed: PostponedState;
 	nonce?: string | undefined;
+	/** The HTML of the request's document tags. */
+	tags?: string | undefined;
 	/** Reports each error of the HTML render. No Flight render reports it first. */
 	onServerError?: (error: unknown) => void;
 	built: { flight: string; at: number };
 	page: BuiltPage;
 	queries: Promise<string | ReadableStream<Uint8Array>> | null;
 }): ReadableStream<Uint8Array> {
-	const { placeholder } = shell;
 	const pageText = JSON.stringify(page);
-	// Why the nonce goes into each part apart: the text of the page must not get the nonce.
 	const head = encoder.encode(
-		withNonce(shell.prelude.slice(0, built.at), { placeholder, nonce }) +
-			inlineScript(`self.${BUILT_PAGE}=JSON.parse(${JSON.stringify(pageText)})`, nonce) +
-			withNonce(shell.prelude.slice(built.at), { placeholder, nonce }),
+		preludeOf(shell, {
+			nonce,
+			tags,
+			page: {
+				at: built.at,
+				script: inlineScript(`self.${BUILT_PAGE}=JSON.parse(${JSON.stringify(pageText)})`, nonce),
+			},
+		}),
 	);
 	const sent = queries?.then((data): SentQueries => {
 		if (typeof data === "string") {
@@ -494,16 +559,55 @@ function withNonce(
 	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
 }
 
+/** The prelude of a shell, and where its document tags go, if it has a head. */
+type ShellPrelude = {
+	prelude: string;
+	placeholder: string;
+	tags?: { at: number } | undefined;
+};
+
+/**
+ * The prelude of a shell for a request: with the request's nonce, with the HTML of the request's
+ * document tags in the head, and with the script of a `BuiltPage` before the script that starts the
+ * app. Why the nonce goes into each part of the prelude apart: the text of a tag, such as a title,
+ * and the text of the page must not get the nonce.
+ */
+function preludeOf(
+	{ prelude, placeholder, tags: place }: ShellPrelude,
+	{
+		nonce,
+		tags = "",
+		page,
+	}: {
+		nonce: string | undefined;
+		tags?: string | undefined;
+		page?: { at: number; script: string } | undefined;
+	},
+): string {
+	// The head comes before the script that starts the app, so the tags come first.
+	const inserts = [
+		...(place == null ? [] : [{ at: place.at, text: tags }]),
+		...(page == null ? [] : [{ at: page.at, text: page.script }]),
+	];
+	let out = "";
+	let from = 0;
+	for (const { at, text } of inserts) {
+		out += withNonce(prelude.slice(from, at), { placeholder, nonce }) + text;
+		from = at;
+	}
+	return out + withNonce(prelude.slice(from), { placeholder, nonce });
+}
+
 /** The prelude goes out at once; the resumed holes follow on the same response. */
 export function stitch(
-	{ prelude, placeholder }: { prelude: string; placeholder: string },
+	shell: ShellPrelude,
 	rest: Promise<ReadableStream<Uint8Array>>,
-	{ nonce }: { nonce?: string | undefined } = {},
+	{ nonce, tags }: { nonce?: string | undefined; tags?: string | undefined } = {},
 ): ReadableStream<Uint8Array> {
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
 	const writer = writable.getWriter();
 	void (async () => {
-		await writer.write(new TextEncoder().encode(withNonce(prelude, { placeholder, nonce })));
+		await writer.write(encoder.encode(preludeOf(shell, { nonce, tags })));
 		writer.releaseLock();
 		await (await rest).pipeTo(writable);
 	})().catch(async (error: unknown) => writable.abort(error));
