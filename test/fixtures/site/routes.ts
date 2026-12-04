@@ -11,6 +11,8 @@ export default [
 		route("body", "/body", { server: () => import("./app/body.tsx") }),
 		route("gone", "/gone", { server: () => import("./app/gone.tsx") }),
 		route("renders", "/renders", { server: () => import("./app/renders.tsx") }),
+		// Why this id: a lookup by route id must not find a member of `Object.prototype`.
+		route("constructor", "/named", { server: () => import("./app/named.tsx") }),
 		resource("feed", "/feed.xml", { server: () => import("./app/feed.ts"), prerender: true }),
 		resource("echo", "/echo/:name", { server: () => import("./app/echo.ts") }),
 		route("sign-in", "/sign-in", { server: () => import("./app/sign-in.tsx") }),

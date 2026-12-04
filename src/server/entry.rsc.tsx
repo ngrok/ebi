@@ -709,8 +709,12 @@ async function pageResponse({
 	}
 
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
+	// Why `Object.hasOwn`: a route id can be the name of an `Object.prototype` member, such as
+	// `constructor`, and a read of that name from the manifest gives the member, not a shell.
 	const shell =
-		request.method === "GET" && !url.searchParams.has("__noppr")
+		request.method === "GET" &&
+		!url.searchParams.has("__noppr") &&
+		Object.hasOwn(pprManifest, leaf.route.id)
 			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
