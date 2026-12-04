@@ -1233,12 +1233,12 @@ describe("app", () => {
 
 		expect({
 			document: await cookies("/usage?leave=signout"),
-			navigation: await cookies("/_ebi/rsc?path=%2Fusage%3Fleave%3Dsignout"),
+			navigation: await cookies("/usage/_ebi?leave=signout"),
 		}).toStrictEqual({ document: order, navigation: order });
 	});
 
 	it("a layout's Content-Type does not replace a navigation redirect's", async () => {
-		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage%3Fleave`, {
+		const response = await fetch(`${base("app")}/usage/_ebi?leave`, {
 			headers: { cookie: "shared=1" },
 		});
 
