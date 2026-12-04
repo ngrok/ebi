@@ -734,7 +734,9 @@ async function fetchDynamic(
 	// Why the raw search: a loader reads the same `url.search` as on a document load.
 	const search = at === -1 ? "" : path.slice(at + 1);
 	// The page's own search must not hold the param: the server answers its document with a 400.
-	if (new URLSearchParams(search).has(PAYLOAD_KEY)) {
+	// A path that ends in `/_ebi` is a payload URL, also when a splat matches it, so the document
+	// load shows what the server answers there.
+	if (pathname.endsWith(`/${PAYLOAD_SEGMENT}`) || new URLSearchParams(search).has(PAYLOAD_KEY)) {
 		return { to: location.origin + path, document: true };
 	}
 	const query = [

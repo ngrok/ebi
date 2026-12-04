@@ -656,7 +656,16 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	if (url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`)) {
 		return navigationPayload(request, url);
 	}
+	const matches = findMatches(url.pathname + url.search);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null) {
+		return notFoundDocument({ url, request });
+	}
+	if (leaf.route.kind === "resource") {
+		return resourceResponse(request, url, leaf);
+	}
 	// Why an error and not a strip: the client router could not tell the page's param from its own.
+	// Why only a page: a resource and a 404 have no payload.
 	if (url.searchParams.has(PAYLOAD_KEY)) {
 		const error = new EbiError({ code: "EBI_SEARCH_RESERVED" });
 		return new Response(error.message, {
@@ -664,14 +673,7 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 			headers: { "content-type": "text/plain;charset=utf-8", "cache-control": "no-store" },
 		});
 	}
-	const matches = findMatches(url.pathname + url.search);
-	const leaf = matches?.at(-1);
-	if (matches == null || leaf == null) {
-		return notFoundDocument({ url, request });
-	}
-	return leaf.route.kind === "resource"
-		? resourceResponse(request, url, leaf)
-		: pageResponse({ request, url, nonce, matches, leaf });
+	return pageResponse({ request, url, nonce, matches, leaf });
 }
 
 /** A page's document, or its action's answer. */

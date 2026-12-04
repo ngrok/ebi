@@ -619,9 +619,17 @@ export function ebi({
 					}
 					// Why: app-server serves a static file before ebi, so a file at a page's `/_ebi` would answer
 					// its data request, such as one from `public/`.
+					// Why files only: the build writes a page at `/docs/_ebi.html` to `docs/_ebi.html/index.html`.
+					const client = path.join(root, "client");
 					const reserved = fs
-						.readdirSync(path.join(root, "client"), { recursive: true, encoding: "utf8" })
-						.find((file) => /(?:^|\/)_ebi(?:\.html?)?(?:\/|$)/u.test(file.replaceAll("\\", "/")));
+						.readdirSync(client, { recursive: true, withFileTypes: true })
+						.filter((item) => item.isFile())
+						.map((item) => path.relative(client, path.join(item.parentPath, item.name)))
+						.find((file) => {
+							const parts = file.split(path.sep);
+							const name = parts.pop();
+							return parts.includes("_ebi") || name === "_ebi" || name === "_ebi.html";
+						});
 					if (reserved != null) {
 						throw new EbiError({ code: "EBI_PUBLIC_RESERVED", detail: reserved });
 					}

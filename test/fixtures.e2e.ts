@@ -963,7 +963,15 @@ describe("site", () => {
 		const { page, requests } = await openPage("site", "/");
 		await page
 			.context()
-			.addCookies([{ name: "reset", value: "1", url: `${base("site")}/password` }]);
+			// Why a domain and a path: with `url`, Playwright gives the cookie the path `/`.
+			.addCookies([
+				{
+					name: "reset",
+					value: "1",
+					domain: new URL(base("site")).hostname,
+					path: "/password",
+				},
+			]);
 		await page.evaluate(() => {
 			const anchor = document.createElement("a");
 			anchor.href = "/password/reset";
@@ -987,11 +995,40 @@ describe("site", () => {
 		await page.close();
 	});
 
-	it("a page URL with the reserved search param gets a 400", async () => {
+	it("a page URL with the reserved search param gets a 400, and a resource or a 404 does not", async () => {
+		const status = async (path: string): Promise<number> =>
+			(await fetch(`${base("site")}${path}?_ebi_key=x`)).status;
 		const response = await fetch(`${base("site")}/contact?_ebi_key=x`);
 
-		expect(response.status).toBe(400);
 		await expect(response.text()).resolves.toMatch(/^EBI_SEARCH_RESERVED/u);
+		expect({
+			page: response.status,
+			resource: await status("/echo/ada"),
+			missing: await status("/no-such-page"),
+		}).toStrictEqual({ page: 400, resource: 203, missing: 404 });
+	});
+
+	it("a link to a payload URL loads the document, also when a splat matches it", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = globalThis.document.createElement("a");
+			anchor.href = "/files/_ebi";
+			anchor.textContent = "Payload";
+			globalThis.document.body.prepend(anchor);
+		});
+		// Why the request and not the URL: the document is Flight, so the browser may download it.
+		const [document] = await Promise.all([
+			page.waitForRequest((request) => new URL(request.url()).pathname.startsWith("/files")),
+			coldClick(page, "/files/_ebi"),
+		]);
+
+		expect({
+			path: new URL(document.url()).pathname,
+			document: document.isNavigationRequest(),
+			payloads: requests.filter((path) => path.startsWith("/files/_ebi/")),
+		}).toStrictEqual({ path: "/files/_ebi", document: true, payloads: [] });
+
+		await page.close();
 	});
 
 	it("back after an action fetches the page again and shows the new data", async () => {
