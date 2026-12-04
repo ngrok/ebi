@@ -21,4 +21,6 @@ declare module "virtual:ebi/query" {
 		QueryClientProvider,
 		useQueryClient,
 	} from "@tanstack/react-query";
+	/** The app's client factory from `ebi({ query: { client } })`, or ebi's default. */
+	export function createQueryClient(): import("@tanstack/react-query").QueryClient;
 }

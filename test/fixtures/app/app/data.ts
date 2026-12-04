@@ -23,6 +23,11 @@ export async function serve(pathname: string): Promise<unknown> {
 		await wait(300);
 		return { message: "late data" };
 	}
+	const name = /^\/api\/who\/([^/]+)$/u.exec(pathname)?.[1];
+	if (name != null) {
+		await wait(50);
+		return { name };
+	}
 	const id = /^\/api\/endpoints\/([^/]+)$/u.exec(pathname)?.[1];
 	if (id != null) {
 		await wait(30);
