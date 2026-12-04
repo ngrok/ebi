@@ -1329,16 +1329,14 @@ describe("errors", () => {
 			recursive: true,
 			filter: (source) => !source.endsWith("/build"),
 		});
-		// A stand-in for the compiler: it adds the runtime import to the docs layout, a server module,
-		// and to the client route, which the browser and the server render load. Why at the end: a
+		// A stand-in for the compiler: it adds the runtime import to the files it names. Why at the end: a
 		// directive such as "use client" must stay first.
 		writeFileSync(
 			join(root, "compiler.js"),
-			`export const compiler = ({ runtime = "react/compiler-runtime", ...rest } = {}) => ({
+			`export const compiler = (files, runtime = "react/compiler-runtime") => ({
 	name: "compiler",
 	transform: (code, id) =>
-		/\\/app\\/(docs|client)\\.tsx$/u.test(id) ? \`\${code}\\nimport { c } from "\${runtime}";\\nvoid c;\\n\` : null,
-	...rest,
+		new RegExp(\`/app/(\${files})\\\\.tsx$\`, "u").test(id) ? \`\${code}\\nimport { c } from "\${runtime}";\\nvoid c;\\n\` : null,
 });
 `,
 		);
@@ -1350,20 +1348,26 @@ describe("errors", () => {
 				`import { compiler } from "./compiler.js";\n${config.replace("plugins: [", `${extra}plugins: [compiler(${options}), `)}`,
 			);
 		};
-		const docsFile = join(root, "app", "docs.tsx");
+		const edit = (file: string, change: (text: string) => string): void => {
+			writeFileSync(join(root, "app", file), change(readFileSync(join(root, "app", file), "utf8")));
+		};
+		const runtime = fileURLToPath(import.meta.resolve("react/compiler-runtime"));
 		try {
-			// Why an alias to the same file: it hides the bare name from a resolver.
+			// Compiler targets 17 and 18 import `react-compiler-runtime`. Why an alias: it hides the
+			// import from a resolver.
 			withCompiler(
-				"",
-				`resolve: { alias: { "react/compiler-runtime": ${JSON.stringify(fileURLToPath(import.meta.resolve("react/compiler-runtime")))} } }, `,
+				'"docs", "react-compiler-runtime"',
+				`resolve: { alias: { "react-compiler-runtime": ${JSON.stringify(runtime)} } }, `,
 			);
 
 			await expect(buildFixture(".compiler-fail")).rejects.toThrow(
 				/EBI_COMPILER_IN_RSC.*app\/docs\.tsx/u,
 			);
 
-			// Compiler targets 17 and 18 import another runtime. Why dev: the check must not be build only.
-			withCompiler('{ runtime: "react-compiler-runtime" }');
+			// Why dev: it rewrites the import to a file URL before the last plugins see it. The runtime's
+			// name as text is not an import.
+			withCompiler('"docs"');
+			edit("index.tsx", (text) => text.replace(">Docs<", "><code>react/compiler-runtime</code><"));
 			const server = await createViteServer({
 				root,
 				logLevel: "silent",
@@ -1373,16 +1377,21 @@ describe("errors", () => {
 				await expect(server.environments.rsc?.transformRequest("/app/docs.tsx")).rejects.toThrow(
 					/EBI_COMPILER_IN_RSC.*app\/docs\.tsx/u,
 				);
+				await expect(
+					server.environments.rsc?.transformRequest("/app/index.tsx"),
+				).resolves.toMatchObject({ code: expect.stringContaining("react/compiler-runtime") });
 			} finally {
 				await server.close();
 			}
 
-			// A module that imports the runtime in its source shipped compiled, as a linked package does.
-			writeFileSync(
-				docsFile,
-				`${readFileSync(docsFile, "utf8")}\nimport { c } from "react/compiler-runtime";\nvoid c;\n`,
+			// A module that imports the runtime in its own file shipped compiled, as a linked package does.
+			// A compiled "use client" module becomes a reference in rsc, which is safe to render.
+			edit(
+				"docs.tsx",
+				(text) =>
+					`${text}\nimport { c as shipped } from "react/compiler-runtime";\nvoid shipped;\n`,
 			);
-			withCompiler('{ applyToEnvironment: (env) => env.name !== "rsc" }');
+			withCompiler('"docs|boundaries"');
 
 			await expect(buildFixture(".compiler-fail")).resolves.toBeUndefined();
 		} finally {
