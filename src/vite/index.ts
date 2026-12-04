@@ -61,12 +61,13 @@ const TANSTACK_QUERY = "@tanstack/react-query";
 /** A React Query module, which needs the provider that the stub does not give. */
 const REACT_QUERY_MODULE = /[\\/]@tanstack[\\/]react-query[\\/]/u;
 /**
- * An import of the React Compiler runtime. Compiler targets 17 and 18 import `react-compiler-runtime`.
+ * An import or a `require` of the React Compiler runtime. Compiler targets 17 and 18 import
+ * `react-compiler-runtime`.
  * Vite dev rewrites the specifier to a file, such as `/node_modules/react/compiler-runtime.js?v=1`, or
  * a pre-bundled `react_compiler-runtime.js`.
  */
 const COMPILER_RUNTIME =
-	/(?:\bfrom|\bimport)\s*\(?\s*["'][^"'\n]*react[\\/_-]compiler-runtime\b[^"'\n]*["']/u;
+	/(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'][^"'\n]*react[\\/_-]compiler-runtime(?:\.[cm]?js)?(?:\?[^"'\n]*)?["']/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
 /** A static import or re-export of a relative path: `from "./x"` or `import "./x"`. */
