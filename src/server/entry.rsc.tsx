@@ -247,7 +247,7 @@ async function renderSegment({
 	} catch (error) {
 		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
 		if (isRedirect(error)) {
-			throw error;
+			throw buildRedirect(error, route);
 		}
 		return failed(error);
 	}
@@ -260,7 +260,7 @@ async function renderSegment({
 			return failed(loaderData);
 		}
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
-		throw loaderData;
+		throw buildRedirect(loaderData, route);
 	}
 	const meta = module.meta?.({
 		loaderData,
@@ -362,6 +362,29 @@ async function documentPayload({
 		segmentDirectory,
 		shell: prerendering || resuming,
 	};
+}
+
+/**
+ * A loader's redirect, or the build error for it in a prerender. Why: the build has no handler to send
+ * the redirect, and a `Response` that reaches Vite prints as `[object Response]`, with no route.
+ */
+function buildRedirect(redirect: Response, route: RouteDef): unknown {
+	if (!isPrerendering()) {
+		return redirect;
+	}
+	return new EbiError({
+		code: "EBI_PRERENDER_ROUTE_ERROR",
+		detail: `route \`${route.id}\` redirected to \`${redirectTarget(redirect)}\` at build time`,
+	});
+}
+
+/**
+ * The path of a redirect's `Location`, for a build log. Why no query or hash: a signed URL keeps its
+ * credentials there, and a build log goes to CI.
+ */
+function redirectTarget(redirect: Response): string {
+	const location = redirect.headers.get("location") ?? "";
+	return location.split(/[?#]/u, 1)[0] ?? "";
 }
 
 /**
@@ -1121,6 +1144,14 @@ async function resourceFile({
 		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {} } },
 		async () => resourceResponse(request, url, leaf),
 	);
+	// Why a boolean: the type guard of `isRedirect` would narrow `response` to `never` below.
+	const redirected: boolean = isRedirect(response);
+	if (redirected) {
+		throw new EbiError({
+			code: "EBI_PRERENDER_ROUTE_ERROR",
+			detail: `resource \`${leaf.route.id}\` redirected to \`${redirectTarget(response)}\` at build time`,
+		});
+	}
 	if (response.status !== 200) {
 		throw new EbiError({
 			code: "EBI_PRERENDER_ROUTE_ERROR",
