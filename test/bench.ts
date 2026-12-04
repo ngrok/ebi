@@ -525,9 +525,16 @@ const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
 const cpuRatio = cpu?.cpuRatio ?? Number.NaN;
+/**
+ * The check uses the lowest ratio of the processes. Why: a change in ebi's code moves the ratio of
+ * each process, while one process of the same code can measure up to 0.3 higher than another, such
+ * as 1.51, 1.81, and 1.63 in one CI run. The pooled ratio of 3 processes still went from 1.35 to
+ * 1.64 between two runs of the same code.
+ */
+const cpuGateRatio = Math.min(...(cpu?.cpuRatios ?? [Number.NaN]));
 // Why `!(… <= …)`: on Linux, a ratio that is not a number comes from a failed sample, and it must
 // not pass. Other systems have no `/proc`, so the CPU time is not known there.
-const cpuMiss = cpu != null && process.platform === "linux" && !(cpuRatio <= serverCpuVsBest);
+const cpuMiss = cpu != null && process.platform === "linux" && !(cpuGateRatio <= serverCpuVsBest);
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
@@ -595,7 +602,7 @@ process.stdout.write(
 						]),
 					),
 					"",
-					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpu?.reference ?? "the best other variant (a sample failed)"}, over all processes (each process: ${(cpu?.cpuRatios ?? []).map((ratio) => ratio.toFixed(2)).join(", ")}); the budget is ${String(serverCpuVsBest)}×${cpuMiss ? " ❌" : ""}.`,
+					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpu?.reference ?? "the best other variant (a sample failed)"}, over all processes (each process: ${(cpu?.cpuRatios ?? []).map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBest)}× for the lowest process, ${cpuGateRatio.toFixed(2)}×${cpuMiss ? " ❌" : ""}.`,
 					"",
 				]),
 	].join("\n"),
