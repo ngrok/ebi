@@ -88,8 +88,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 
 /**
  * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
- * that uses the least, in the same desktop run. `test/bench.ts` takes the ratio in each round of the
- * throughput run, from values with no rounding, and checks the median. Why a ratio: the time per
+ * that uses the least, in the same desktop run. `test/bench.ts` loads the servers in turn for 7
+ * rounds and takes each server's CPU over its requests in all rounds, with no rounding. Why a ratio: the time per
  * request changes with the runner's CPU. Why 1.6: ebi measured 1.04 ms against TanStack Start's
  * 0.76 ms (1.37×), because it renders each document twice: the Flight payload, then the HTML from it.
  */

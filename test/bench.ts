@@ -310,16 +310,28 @@ async function hammer(url: string, ms: number): Promise<number[]> {
 /** The rounds of the throughput run. Each round loads each server for `ROUND_MS`, one at a time. */
 const CPU_ROUNDS = 7;
 const ROUND_MS = 1000;
+/** The unmeasured load just before each measured window, so each server starts with warm connections. */
+const REWARM_MS = 250;
 
-type Rounds = { rows: Throughput[]; reference: string; cpuRatios: number[] };
+type Rounds = {
+	rows: Throughput[];
+	/** The other variant with the least CPU per request, or `undefined` when a sample failed. */
+	reference: string | undefined;
+	/** ebi's CPU per request over the reference's, over all rounds. `NaN` when a sample failed. */
+	cpuRatio: number;
+	/** The same ratio in each round, to show the spread. */
+	cpuRatios: number[];
+};
 
 /**
- * Loads each server in turn for `CPU_ROUNDS` rounds. Returns each server's throughput, and for each
- * round the ratio of ebi's CPU per request to the reference's: the other variant whose median is
- * the lowest. Why rounds: one 5 s sample of each server, one after the other, put noise of its own
- * in each sample. A low sample of the reference made a high ratio, and the ratio moved from 1.16 to
- * 1.60 between runs with no change in the code. In a round, ebi and the reference load within
- * seconds of each other, and the median of the rounds' ratios drops a round that other work hit.
+ * Loads each server in turn for `CPU_ROUNDS` rounds, in order and then in reverse, so ebi and each
+ * other server load within seconds of each other, and no server always follows the same one. Each
+ * server's CPU per request is its CPU over its requests in all rounds.
+ *
+ * Why rounds: one 5 s sample of each server, one after the other, put the load of other work on the
+ * runner in one server's sample only, and the ratio moved from 1.16 to 1.60 between runs with no
+ * change in the code. Why pooled, not a median of rounds: a 10 ms CPU tick is about 0.012 ms of a
+ * request in one round, and it moved a median near the budget across it.
  */
 async function throughput(names: string[], servers: Served[]): Promise<Rounds> {
 	for (const { url } of servers) {
@@ -328,37 +340,58 @@ async function throughput(names: string[], servers: Served[]): Promise<Rounds> {
 	}
 	const latencies = servers.map((): number[] => []);
 	const cpu = servers.map((): number[] => []);
+	const counts = servers.map((): number[] => []);
+	const elapsed = servers.map(() => 0);
 	for (let round = 0; round < CPU_ROUNDS; round += 1) {
-		for (let step = 0; step < servers.length; step += 1) {
-			// Why the rotation: a server does not always load just after the same one.
-			const index = (round + step) % servers.length;
+		const order = servers.map((_, index) => index);
+		if (round % 2 === 1) {
+			order.reverse();
+		}
+		for (const index of order) {
 			const { url, pid } = servers[index] ?? { url: "", pid: 0 };
+			// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
+			await hammer(url, REWARM_MS);
 			const before = cpuMs(pid);
+			const started = performance.now();
 			// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
 			const times = await hammer(url, ROUND_MS);
+			// Why the time of the call: `hammer` waits for the requests in flight at its deadline.
+			elapsed[index] = (elapsed[index] ?? 0) + performance.now() - started;
 			latencies[index]?.push(...times);
-			cpu[index]?.push((cpuMs(pid) - before) / times.length);
+			cpu[index]?.push(cpuMs(pid) - before);
+			counts[index]?.push(times.length);
 		}
 	}
-	const medians = cpu.map((perRound) => median(perRound));
-	const others = medians.slice(1);
-	const reference = 1 + others.indexOf(Math.min(...others));
+	const sum = (numbers: number[] | undefined): number =>
+		(numbers ?? []).reduce((total, number) => total + number, 0);
+	// `NaN` when a `/proc` read failed or a round had no request.
+	const perRequest = cpu.map((perRound, index) =>
+		(counts[index] ?? []).includes(0) ? Number.NaN : sum(perRound) / sum(counts[index]),
+	);
+	const others = perRequest.slice(1);
+	const reference = others.every((cost) => Number.isFinite(cost))
+		? 1 + others.indexOf(Math.min(...others))
+		: -1;
 	const rows = names.map((variant, index) => {
 		const sorted = (latencies[index] ?? []).toSorted((a, b) => a - b);
 		const at = (share: number): number =>
 			Math.round(sorted[Math.floor((sorted.length - 1) * share)] ?? Number.NaN);
 		return {
 			variant,
-			rps: Math.round(sorted.length / ((CPU_ROUNDS * ROUND_MS) / 1000)),
+			rps: Math.round(sorted.length / ((elapsed[index] ?? Number.NaN) / 1000)),
 			p50Ms: at(0.5),
 			p99Ms: at(0.99),
-			cpuMsPerRequest: Math.round((medians[index] ?? Number.NaN) * 100) / 100,
+			cpuMsPerRequest: Math.round((perRequest[index] ?? Number.NaN) * 100) / 100,
 		};
 	});
-	const cpuRatios = (cpu[0] ?? []).map(
-		(ebi, round) => ebi / (cpu[reference]?.[round] ?? Number.NaN),
-	);
-	return { rows, reference: names[reference] ?? "", cpuRatios };
+	const costOf = (index: number, round: number): number =>
+		(cpu[index]?.[round] ?? Number.NaN) / (counts[index]?.[round] ?? Number.NaN);
+	return {
+		rows,
+		reference: names[reference],
+		cpuRatio: (perRequest[0] ?? Number.NaN) / (perRequest[reference] ?? Number.NaN),
+		cpuRatios: (cpu[0] ?? []).map((_, round) => costOf(0, round) / costOf(reference, round)),
+	};
 }
 
 function median(numbers: number[]): number {
@@ -409,8 +442,7 @@ const browser = await chromium.launch(
 );
 const samples: Sample[] = [];
 let servers: Throughput[] = [];
-let cpuRatios: number[] = [];
-let cpuReference = "";
+let cpu: Rounds | undefined;
 try {
 	for (let round = 0; round < rounds; round += 1) {
 		for (const [index, variant] of variants.entries()) {
@@ -422,14 +454,11 @@ try {
 	}
 	// Why desktop only: the mobile profile throttles the browser, not the server.
 	if (!values.slow) {
-		({
-			rows: servers,
-			reference: cpuReference,
-			cpuRatios,
-		} = await throughput(
+		cpu = await throughput(
 			variants.map((variant) => variant.name),
 			served,
-		));
+		);
+		servers = cpu.rows;
 	}
 } finally {
 	await browser.close();
@@ -476,8 +505,10 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
-const cpuRatio = median(cpuRatios);
-const cpuMiss = cpuRatio > serverCpuVsBest;
+const cpuRatio = cpu?.cpuRatio ?? Number.NaN;
+// Why `!(… <= …)`: on Linux, a ratio that is not a number comes from a failed sample, and it must
+// not pass. Other systems have no `/proc`, so the CPU time is not known there.
+const cpuMiss = cpu != null && process.platform === "linux" && !(cpuRatio <= serverCpuVsBest);
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
@@ -545,7 +576,7 @@ process.stdout.write(
 						]),
 					),
 					"",
-					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpuReference}, the median of ${String(cpuRatios.length)} rounds (${cpuRatios.map((ratio) => ratio.toFixed(2)).join(", ")}); the budget is ${String(serverCpuVsBest)}×${cpuMiss ? " ❌" : ""}.`,
+					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpu?.reference ?? "the best other variant (a sample failed)"}, over all rounds (each round: ${(cpu?.cpuRatios ?? []).map((ratio) => ratio.toFixed(2)).join(", ")}); the budget is ${String(serverCpuVsBest)}×${cpuMiss ? " ❌" : ""}.`,
 					"",
 				]),
 	].join("\n"),
@@ -553,7 +584,22 @@ process.stdout.write(
 if (values.json != null) {
 	writeFileSync(
 		values.json,
-		JSON.stringify({ profile, rounds, rows, servers, cpuRatios, samples, noShellSamples }, null, 2),
+		JSON.stringify(
+			{
+				profile,
+				rounds,
+				rows,
+				servers,
+				cpu:
+					cpu == null
+						? null
+						: { reference: cpu.reference, ratio: cpu.cpuRatio, rounds: cpu.cpuRatios },
+				samples,
+				noShellSamples,
+			},
+			null,
+			2,
+		),
 	);
 }
 if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
