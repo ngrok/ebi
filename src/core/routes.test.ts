@@ -131,7 +131,9 @@ describe("matchRoutes", () => {
 					const sorted = new URLSearchParams(query);
 					sorted.sort();
 					// A server page reads the query in its loader, unless it is prerendered.
-					const keysQuery = page.search != null || (page.server != null && page.prerender !== true);
+					const keysQuery =
+						page.search != null ||
+						(page.server != null && page.kind !== "resource" && page.prerender !== true);
 					const search = keysQuery && sorted.size > 0 ? `?${sorted.toString()}` : "";
 					return chain.map((item) =>
 						item === page
@@ -173,10 +175,12 @@ describe("matchRoutes", () => {
 		for (let table = 0; table < 200; table++) {
 			let id = 0;
 			const page = () =>
-				route(`r${id++}`, pattern(), {
-					...pick([{ server }, { server, prerender: true }, { client: server }]),
-					...(next(3) === 0 ? { search: schema } : {}),
-				});
+				next(5) === 0
+					? resource(`r${id++}`, pattern(), { server: async () => ({}) })
+					: route(`r${id++}`, pattern(), {
+							...pick([{ server }, { server, prerender: true }, { client: server }]),
+							...(next(3) === 0 ? { search: schema } : {}),
+						});
 			const routesTable = [
 				...Array.from({ length: next(4) }, page),
 				layout(`l${id++}`, { server }, Array.from({ length: 1 + next(4) }, page)),
