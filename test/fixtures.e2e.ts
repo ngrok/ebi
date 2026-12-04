@@ -2213,6 +2213,43 @@ export default function Write({ params, loaderData }) {
 		}
 	});
 
+	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {
+		for (const [form, text] of [
+			["#no-action", "405"],
+			["#fetcher-no-action", "405"],
+			["#created", null],
+			["#fetcher-created", null],
+		] as const) {
+			const { page } = await openPage("errors", "/docs/act");
+			const errors: string[] = [];
+			page.on("pageerror", (error) => errors.push(error.message));
+			// Why: a document load of the page would clear it.
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
+			const answered = page.waitForResponse((response) => response.request().method() === "POST");
+			await page.click(`${form} button`);
+			await answered;
+			if (text != null) {
+				await page.waitForSelector(`#docs-error:text('${text}')`);
+			}
+			await page.waitForLoadState("networkidle");
+
+			// The page stays, with no document load and no error in the browser.
+			expect({
+				act: await page.locator("#act").count(),
+				kept: await page.evaluate(() => "kept" in globalThis),
+				path: new URL(page.url()).pathname,
+				errors,
+			}).toStrictEqual({
+				act: text == null ? 1 : 0,
+				kept: true,
+				path: "/docs/act",
+				errors: [],
+			});
+
+			await page.close();
+		}
+	});
+
 	it("a route's own boundary renders inside its layout", async () => {
 		const { status, html } = await load("/docs/own");
 
