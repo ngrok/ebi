@@ -281,6 +281,45 @@ describe("site", () => {
 
 		await page.close();
 	});
+
+	it("an action that answers after the visitor left the page changes nothing", async () => {
+		// The invalid email answers with the form's segments, and the valid one with a redirect.
+		for (const email of ["nobody", "a@example.com"]) {
+			const { page } = await openPage("site", "/contact");
+			let release = (): void => undefined;
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			await page.route("**/contact", async (route) => {
+				if (route.request().method() === "POST") {
+					await released;
+				}
+				await route.fallback();
+			});
+			await page.fill("input[name=email]", email);
+			const posted = page.waitForResponse((response) => response.request().method() === "POST");
+			await page.click("button[type=submit]");
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("h1:text('About')");
+			release();
+			await (await posted).finished();
+			// Why two frames: the router commits an action's answer in a transition.
+			await page.evaluate(
+				async () =>
+					new Promise((resolve) => {
+						requestAnimationFrame(() => {
+							requestAnimationFrame(resolve);
+						});
+					}),
+			);
+
+			expect(new URL(page.url()).pathname).toBe("/about");
+			await expect(page.locator("h1").textContent()).resolves.toBe("About");
+			await expect(page.locator("#error").count()).resolves.toBe(0);
+
+			await page.close();
+		}
+	});
 });
 
 describe("app", () => {
