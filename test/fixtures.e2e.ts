@@ -1731,6 +1731,67 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a cookie with no Path from a redirect gets the same scope on a click as on a document load", async () => {
+		const scope = async (
+			visit: (page: Page) => Promise<void>,
+		): Promise<{ text: string | null; path?: string; payload: boolean }> => {
+			const { page, requests } = await openPage("site", "/");
+			await page.evaluate(() => {
+				const anchor = document.createElement("a");
+				anchor.href = "/password/forgot";
+				anchor.textContent = "Forgot";
+				document.body.prepend(anchor);
+			});
+			const during = await requestsDuring(requests, async () => {
+				await visit(page);
+				await page.waitForSelector("#reset");
+			});
+			const text = await page.textContent("#reset");
+			const cookie = (await page.context().cookies()).find(({ name }) => name === "reset");
+			await page.context().clearCookies();
+			await page.close();
+			return {
+				text,
+				...(cookie != null && { path: cookie.path }),
+				payload: during.some((path) => path.startsWith("/password/forgot/_ebi?")),
+			};
+		};
+
+		// The browser scopes `reset=1` to `/password` on the document, so `/password/reset` gets it.
+		expect({
+			document: await scope(async (page) => {
+				await page.goto(`${base("site")}/password/forgot`);
+			}),
+			navigation: await scope(async (page) => {
+				await coldClick(page, "/password/forgot");
+			}),
+		}).toStrictEqual({
+			document: { text: "scoped cookie", path: "/password", payload: false },
+			navigation: { text: "scoped cookie", path: "/password", payload: true },
+		});
+	});
+
+	it("a payload gives the page's path only to a cookie that takes the default, and loads the document when no Path can hold it", async () => {
+		const forgot = await fetch(`${base("site")}/password/forgot/_ebi`);
+		// A `;` ends a `Path` attribute, so the router must load the document of this page.
+		const semicolon = await (await fetch(`${base("site")}/files/a;b/c/_ebi`)).text();
+
+		expect({
+			cookies: forgot.headers.getSetCookie(),
+			reload: semicolon.includes("/files/a;b/c") && semicolon.includes('"reload":true'),
+			rendered: semicolon.includes("files "),
+		}).toStrictEqual({
+			cookies: [
+				"reset=1; Path=/password",
+				"relative=1; Path=relative; Path=/password",
+				"__Host-id=1; Secure",
+				"own=1; Path=/",
+			],
+			reload: true,
+			rendered: false,
+		});
+	});
+
 	it("a page URL with the reserved search param gets a 400, and a resource or a 404 does not", async () => {
 		const status = async (path: string): Promise<number> =>
 			(await fetch(`${base("site")}${path}?_ebi_key=x`)).status;
