@@ -19,6 +19,13 @@ describe("searchRecord with a param named as an `Object.prototype` member", () =
 		expect(searchRecord("?constructor=a&constructor=b").constructor).toStrictEqual(["a", "b"]);
 	});
 
+	it("keeps each value of a param that repeats, in the order of the query", () => {
+		expect(searchRecord("?tag=a&page=2&tag=b&tag=c")).toStrictEqual({
+			tag: ["a", "b", "c"],
+			page: "2",
+		});
+	});
+
 	it("keeps a `__proto__` param as a value, and leaves the record's prototype as it is", () => {
 		const record = searchRecord("?__proto__=a&region=eu");
 

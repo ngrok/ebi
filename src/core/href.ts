@@ -189,7 +189,14 @@ export function searchRecord(search: string | URLSearchParams): SearchRecord {
 	const found = new Map<string, string | string[]>();
 	for (const [name, value] of new URLSearchParams(search)) {
 		const previous = found.get(name);
-		found.set(name, previous == null ? value : [previous, value].flat());
+		if (previous == null) {
+			found.set(name, value);
+		} else if (Array.isArray(previous)) {
+			// Why `push`: a copy for each value makes a param that repeats cost quadratic time.
+			previous.push(value);
+		} else {
+			found.set(name, [previous, value]);
+		}
 	}
 	return Object.fromEntries(found);
 }
