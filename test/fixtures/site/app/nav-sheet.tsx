@@ -28,6 +28,26 @@ export function NavSheet(): ReactNode {
 			>
 				Pricing, same offset
 			</button>
+			{/* The check that a replace that redirects stays a replace. */}
+			<button
+				type="button"
+				id="replace-moved"
+				onClick={() => {
+					navigate("/moved", { replace: true });
+				}}
+			>
+				Moved, in place
+			</button>
+			{/* The check that a replace that redirects to a document stays a replace. */}
+			<button
+				type="button"
+				id="replace-leave"
+				onClick={() => {
+					navigate("/leave", { replace: true });
+				}}
+			>
+				Leave, in place
+			</button>
 		</>
 	);
 }

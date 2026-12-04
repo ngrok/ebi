@@ -687,17 +687,100 @@ describe("site", () => {
 		},
 	);
 
-	it("a link that keeps the offset keeps it through a redirect", async () => {
+	it("a push that redirects pushes the target, keeps the offset, and back returns to the page before", async () => {
 		const { page } = await openPage("site", "/about");
+		const length = await page.evaluate(() => history.length);
+		// Why: the push must leave the entry on screen as it is, with the app's own state in it.
 		await page.evaluate(() => {
+			history.replaceState({ ...(history.state as object), app: "kept" }, "");
 			globalThis.scrollTo(0, 1200);
 			document.querySelector<HTMLElement>("#keep-scroll-moved")?.click();
 		});
 		await page.waitForSelector("h1:text('Pricing')");
 
 		await expect(
-			page.evaluate(() => [location.pathname, globalThis.scrollY]),
-		).resolves.toStrictEqual(["/pricing", 1200]);
+			page.evaluate(() => [location.pathname, globalThis.scrollY, history.length]),
+		).resolves.toStrictEqual(["/pricing", 1200, length + 1]);
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname,
+				globalThis.scrollY,
+				(history.state as { app?: string }).app,
+			]),
+		).resolves.toStrictEqual(["/about", 1200, "kept"]);
+
+		await page.close();
+	});
+
+	it("a replace that redirects stays a replace", async () => {
+		const { page } = await openPage("site", "/about");
+		const length = await page.evaluate(() => history.length);
+		await page.click("#replace-moved");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => [location.pathname, history.length])).resolves.toStrictEqual([
+			"/pricing",
+			length,
+		]);
+
+		await page.close();
+	});
+
+	it("a redirect on back replaces the entry that the visitor went to", async () => {
+		const { page } = await openPage("site", "/about");
+		// Why the router's state: back to `/moved` must look like back to an entry that the router added.
+		await page.evaluate(() => {
+			const { idx } = history.state as { idx: number };
+			history.pushState({ ebi: 1, idx: idx + 1 }, "", "/moved");
+			history.pushState({ ebi: 2, idx: idx + 2 }, "", "/about#again");
+		});
+		const length = await page.evaluate(() => history.length);
+		await page.goBack();
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => [location.pathname, history.length])).resolves.toStrictEqual([
+			"/pricing",
+			length,
+		]);
+
+		// Why each URL: a push in place of the replace would drop `/about#again` and keep the length.
+		const where = async (): Promise<string> =>
+			page.evaluate(() => location.pathname + location.hash);
+		await page.goBack();
+		await page.waitForFunction(() => location.pathname === "/about");
+
+		await expect(where()).resolves.toBe("/about");
+
+		await page.goForward();
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(where()).resolves.toBe("/pricing");
+
+		await page.goForward();
+		await page.waitForFunction(() => location.hash === "#again");
+
+		await expect(where()).resolves.toBe("/about#again");
+
+		await page.close();
+	});
+
+	it("a replace that redirects to a document replaces the entry", async () => {
+		const { page } = await openPage("site", "/pricing");
+		const length = await page.evaluate(() => history.length);
+		// Why the mark: the check must read the new document. Why `/pricing`: Chrome turns a load of the
+		// URL on screen into a replace.
+		await page.evaluate(() => {
+			Reflect.set(globalThis, "ebiOldDocument", true);
+		});
+		await page.click("#replace-leave");
+		await page.waitForFunction(() => Reflect.get(globalThis, "ebiOldDocument") !== true);
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => history.length)).resolves.toBe(length);
 
 		await page.close();
 	});
