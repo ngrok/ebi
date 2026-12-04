@@ -3,6 +3,8 @@
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
 import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
@@ -14,6 +16,9 @@ import type { Served } from "./harness.ts";
 
 let browser: Browser;
 const servers: Record<string, Served> = {};
+/** The auth checks' login host. It takes each connection and never answers. */
+let loginHost: Server;
+const loginSockets: Socket[] = [];
 
 beforeAll(async () => {
 	// Why one at a time: the build prerenders in this process, and two React server renders that
@@ -38,9 +43,19 @@ beforeAll(async () => {
 	servers["site-app-server"] = onAppServer;
 	servers["site-vercel"] = onVercel;
 	servers.app = app;
-	browser = await chromium.launch(
-		process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
-	);
+	loginHost = createServer((socket) => {
+		loginSockets.push(socket);
+	});
+	await new Promise<void>((resolve) => {
+		loginHost.listen(0, "127.0.0.1", resolve);
+	});
+	const { port } = loginHost.address() as AddressInfo;
+	browser = await chromium.launch({
+		...(process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME }),
+		// Why: the old page then stays open while the login page loads, as on a slow network, so the
+		// auth checks see each request that it still sends. A host that does not resolve ends it at once.
+		args: [`--host-resolver-rules=MAP login.example.test 127.0.0.1:${port}`],
+	});
 });
 
 afterAll(async () => {
@@ -48,6 +63,10 @@ afterAll(async () => {
 	for (const server of Object.values(servers)) {
 		server.close();
 	}
+	for (const socket of loginSockets) {
+		socket.destroy();
+	}
+	loginHost.close();
 });
 
 type Fixture = "site" | "app" | "site-app-server" | "errors" | "site-vercel" | "mantle";
@@ -975,6 +994,14 @@ describe("auth on app-server", () => {
 	 * `METHOD where kind`. Why its own list: `openPage` records only the fixture's origin, and a login
 	 * request must show.
 	 */
+	/** The request that a redirect chain starts with. */
+	const first = (sent: Request): Request => {
+		const from = sent.redirectedFrom();
+		return from == null ? sent : first(from);
+	};
+	/** The path of the request that marks when the old page's timers ran. See `untilLogin`. */
+	const settled = "/settled";
+
 	async function openWatched(path: string): Promise<{ page: Page; requests: () => string[] }> {
 		const { page } = await openPage("site-app-server", path);
 		const sent: Request[] = [];
@@ -982,14 +1009,14 @@ describe("auth on app-server", () => {
 			sent.push(request);
 		});
 		// Why the filter: for a `redirect: "manual"` fetch, Chromium reports the redirect's target as a
-		// request that it aborts and never sends. A followed redirect fails on the login host's DNS.
+		// request that it aborts and never sends. A followed redirect waits on the login host, with no failure.
 		const unsent = (request: Request): boolean =>
 			!request.isNavigationRequest() &&
 			request.redirectedFrom() != null &&
 			request.failure()?.errorText === "net::ERR_ABORTED";
 		const requests = (): string[] =>
 			sent
-				.filter((request) => !unsent(request))
+				.filter((request) => !unsent(request) && new URL(first(request).url()).pathname !== settled)
 				.map((request) => {
 					const url = new URL(request.url());
 					const at = base("site-app-server");
@@ -1008,10 +1035,6 @@ describe("auth on app-server", () => {
 	/** Hovers a link, and waits until its prefetch request and each redirect after it settle. */
 	async function prefetch(page: Page, href: string, request: RegExp): Promise<void> {
 		// Why not `networkidle`: the network can look idle before a redirect is followed.
-		const first = (sent: Request): Request => {
-			const from = sent.redirectedFrom();
-			return from == null ? sent : first(from);
-		};
 		// Why the status: Chromium can report a redirect done before it starts the next request.
 		const last = async (sent: Request): Promise<boolean> => {
 			const status = (await sent.response())?.status() ?? 0;
@@ -1025,14 +1048,34 @@ describe("auth on app-server", () => {
 		await done;
 	}
 
-	/** Runs `action`, and waits until the browser asks for the login page as a document. */
-	async function untilLogin(page: Page, action: () => Promise<void>): Promise<void> {
-		// Why not `waitForURL`: the login host does not exist, so its page fails to load.
+	/**
+	 * Clicks `selector`, and waits until the browser asks for the login page as a document and
+	 * the old page's timers from the click ran. Why: a request that the old page sends after it starts
+	 * to leave, such as a prefetch after its intent delay (65 ms), must show. The click starts a timer
+	 * that requests `settled`, and the old page runs it after each earlier timer, at any CPU speed.
+	 * Why not `page.evaluate`: it waits for the pending navigation, and the login host never answers.
+	 */
+	async function untilLogin(page: Page, selector: string): Promise<void> {
+		await page.evaluate((marker) => {
+			const mark = (): void => {
+				setTimeout(() => {
+					void fetch(marker, { redirect: "manual" }).catch(() => null);
+				}, 100);
+			};
+			document.addEventListener("click", mark, { capture: true, once: true });
+		}, settled);
 		const asked = page.waitForRequest(
 			(request) => request.url() === login && request.isNavigationRequest(),
 		);
-		await action();
-		await asked;
+		const marked = page.waitForRequest((request) => new URL(request.url()).pathname === settled);
+		// Why the mouse: `page.click` waits for a document load that it starts, and the login host
+		// never answers.
+		const box = await page.locator(selector).boundingBox();
+		if (box == null) {
+			throw new Error(`no ${selector} to click`);
+		}
+		await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+		await Promise.all([asked, marked]);
 	}
 
 	/** Adds a link to a path that the fixture's pages do not link to. */
@@ -1074,9 +1117,7 @@ describe("auth on app-server", () => {
 		expect(requests()).toStrictEqual([contactPayload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
 
-		await untilLogin(page, async () => {
-			await page.click('a[href="/contact"]');
-		});
+		await untilLogin(page, 'a[href="/contact"]');
 
 		// The click asks again, and the document load gets the login redirect.
 		expect(requests()).toStrictEqual([
@@ -1096,9 +1137,7 @@ describe("auth on app-server", () => {
 
 		expect(requests()).toStrictEqual([contactPayload]);
 
-		await untilLogin(page, async () => {
-			await page.click('a[href="/contact"]');
-		});
+		await untilLogin(page, 'a[href="/contact"]');
 
 		expect(requests()).toStrictEqual([
 			contactPayload,
@@ -1129,9 +1168,7 @@ describe("auth on app-server", () => {
 		await prefetch(page, "/pricing", /\/assets\/ebi\//u);
 		await setSession(page, "ended");
 		const start = requests().length;
-		await untilLogin(page, async () => {
-			await page.click('a[href="/pricing"]');
-		});
+		await untilLogin(page, 'a[href="/pricing"]');
 
 		expect(requests().slice(start)).toStrictEqual([
 			expect.stringMatching(/^GET \/_ebi\/rsc\?path=%2Fpricing&\S+ fetch$/u),
@@ -1146,9 +1183,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/");
 		await addForm(page, "/contact");
 		await setSession(page, "ended");
-		await untilLogin(page, async () => {
-			await page.click("text=Post it");
-		});
+		await untilLogin(page, "text=Post it");
 
 		// The action did not run, and does not run again: the document load is a GET.
 		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
@@ -1160,9 +1195,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/contact#email");
 		await setSession(page, "ended");
 		await page.fill('input[name="email"]', "a@example.com");
-		await untilLogin(page, async () => {
-			await page.click('button[type="submit"]');
-		});
+		await untilLogin(page, 'button[type="submit"]');
 
 		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
 
@@ -1173,9 +1206,7 @@ describe("auth on app-server", () => {
 		const { page, requests } = await openWatched("/contact");
 		await setSession(page, "moved");
 		await page.fill('input[name="email"]', "a@example.com");
-		await untilLogin(page, async () => {
-			await page.click('button[type="submit"]');
-		});
+		await untilLogin(page, 'button[type="submit"]');
 
 		// Why a GET: the redirect does not show that the action did not run, so it must not run again.
 		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
@@ -1192,9 +1223,7 @@ describe("auth on app-server", () => {
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
 
-		await untilLogin(page, async () => {
-			await page.click('a[href="/sign-in"]');
-		});
+		await untilLogin(page, 'a[href="/sign-in"]');
 
 		// The prefetch kept no redirect, so the click asks again.
 		expect(requests()).toStrictEqual([payload, payload, toLogin]);
@@ -1235,9 +1264,7 @@ describe("auth on app-server", () => {
 	it("sends an action's redirect to another origin to the document", async () => {
 		const { page, requests } = await openWatched("/");
 		await addForm(page, "/sign-in");
-		await untilLogin(page, async () => {
-			await page.click("text=Post it");
-		});
+		await untilLogin(page, "text=Post it");
 
 		expect(requests()).toStrictEqual(["POST /sign-in fetch", toLogin]);
 
