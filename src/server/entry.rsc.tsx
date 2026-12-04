@@ -781,6 +781,38 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	return pageResponse({ request, url, nonce, matches, leaf });
 }
 
+/**
+ * The answer to a client submit whose action succeeded or answered with `data()`. Why each server
+ * segment after a success: the action can change what a layout shows, such as a name in the header
+ * or a session that its loader checks. Why only the leaf after a 4xx or 5xx: the action changed
+ * nothing, as React Router's default assumes.
+ */
+async function actionAnswer({
+	request,
+	url,
+	matches,
+	leaf,
+	actionData,
+}: {
+	request: Request;
+	url: URL;
+	matches: readonly Match[];
+	leaf: Match;
+	actionData: unknown;
+}): Promise<Response> {
+	const changed = (scope.getStore()?.response?.status ?? 200) < 400;
+	// A fetcher stays on its page, which runs its loaders again in its own request, so the answer
+	// needs no segment.
+	if (request.headers.has("x-ebi-fetcher")) {
+		return flightResponse({ segments: [], actionData, ...(changed && { revalidate: true }) });
+	}
+	const segments = await renderInOrder(
+		changed ? matches.filter((match) => match.route.client == null) : [leaf],
+		async (match) => renderSegment({ match, url, request, ...(match === leaf && { actionData }) }),
+	);
+	return flightResponse({ segments, actionData });
+}
+
 /** A page's document, or its action's answer. */
 async function pageResponse({
 	request,
@@ -827,8 +859,7 @@ async function pageResponse({
 			if (actionData instanceof Response) {
 				return privateResponse(actionData);
 			}
-			const segment = await renderSegment({ match: leaf, url, request, actionData });
-			return flightResponse({ segments: [segment], actionData });
+			return actionAnswer({ request, url, matches, leaf, actionData });
 		}
 		if (actionData instanceof Response) {
 			return privateResponse(actionData);

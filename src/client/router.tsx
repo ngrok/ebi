@@ -924,6 +924,17 @@ function forgetPages(): void {
 	shownIsCurrent = false;
 }
 
+/**
+ * The page with the segments of a revalidation in place of their old ones. Why by key: a client
+ * route's segment has no payload, so the answer holds only the server segments.
+ */
+function withFresh(segments: readonly Segment[], fresh: readonly Segment[]): Segment[] {
+	return segments.map((segment) => fresh.find(({ key }) => key === segment.key) ?? segment);
+}
+
+/** The request of the revalidation on its way. Why: a newer one aborts it, as in React Router. */
+let revalidateAbort: AbortController | undefined;
+
 /** Keeps the page on screen for its history entry. The oldest kept page goes past the cap. */
 function keepShown(): void {
 	keptPages.delete(currentEntry);
@@ -1151,6 +1162,8 @@ type RouterApi = {
 	navigation: Store<Navigation>;
 	navigate: (to: string, options?: NavigateOptions) => void;
 	prefetch: (to: string) => void;
+	revalidate: () => Promise<void>;
+	revalidation: Store<"idle" | "loading">;
 };
 
 /** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
@@ -1730,6 +1743,69 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		[client],
 	);
 
+	const [revalidation] = useState(() => createStore<"idle" | "loading">("idle"));
+	/** Loads the server segments of the page on screen again, in one request, and keeps its client segments. */
+	const revalidate = useCallback(async (): Promise<void> => {
+		const path = location.pathname + location.search;
+		const keys = (findMatches(path) ?? [])
+			.filter((match) => match.route.client == null && match.route.kind !== "resource")
+			.map((match) => match.key);
+		if (keys.length === 0) {
+			return;
+		}
+		revalidateAbort?.abort();
+		const abort = new AbortController();
+		revalidateAbort = abort;
+		const sentAt = latestNavigation;
+		setStore(revalidation, "loading");
+		let loaded: Loaded;
+		try {
+			loaded = await fetchDynamic(path, keys, abort.signal);
+		} catch (error) {
+			if (abort.signal.aborted) {
+				return;
+			}
+			revalidateAbort = undefined;
+			setStore(revalidation, "idle");
+			// The session ended, or middleware answered: a document load shows the server's answer.
+			if (error instanceof NoPayloadError && sentAt === latestNavigation) {
+				loadDocument(location.href, { replace: true });
+				return;
+			}
+			throw error;
+		}
+		if (abort !== revalidateAbort) {
+			return;
+		}
+		revalidateAbort = undefined;
+		setStore(revalidation, "idle");
+		// Why: a navigation started during the request, so the answer belongs to a page that is going.
+		if (sentAt !== latestNavigation) {
+			return;
+		}
+		if (handoff?.path === path) {
+			dropHandoff();
+		}
+		if (!Array.isArray(loaded)) {
+			if (loaded.document) {
+				loadDocument(loaded.to, { replace: true });
+			} else {
+				unguarded(() => {
+					void navigate(loaded.to, { replace: true });
+				});
+			}
+			return;
+		}
+		const fresh = loaded;
+		startTransition(() => {
+			setState((current) => {
+				const segments = withFresh(current.segments, fresh);
+				shown = segments;
+				return { ...current, segments };
+			});
+		});
+	}, [navigate, revalidation]);
+
 	useEffect(() => {
 		// Why the anchor stays after its prefetch: one hover is one intent. Chrome sends `mouseover`
 		// again when the page changes under a resting pointer, and that is not a new intent.
@@ -1838,7 +1914,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			settleAt = op;
 			startTransition(() => {
 				setState((current) => {
-					const segments = [...current.segments.slice(0, -1), ...payload.segments];
+					// Why the leaf apart: the answer ends with the action's page, which replaces the leaf
+					// as before, also when the form posted to another page.
+					const leaf = payload.segments.at(-1);
+					const layouts = withFresh(current.segments.slice(0, -1), payload.segments);
+					const segments = leaf == null ? current.segments : [...layouts, leaf];
 					shown = segments;
 					return { ...current, segments, settles: op };
 				});
@@ -2165,8 +2245,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// Why `request`: a blocker can stop a `navigate()` call. It is stable, so a hook such as
 	// `useFetcher` keeps one value across navigations.
 	const router = useMemo<RouterApi>(
-		() => ({ view, first, navigation, navigate: request, prefetch }),
-		[view, first, navigation, request, prefetch],
+		() => ({ view, first, navigation, navigate: request, prefetch, revalidate, revalidation }),
+		[view, first, navigation, request, prefetch, revalidate, revalidation],
 	);
 
 	return (
@@ -2353,7 +2433,7 @@ export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
 }
 
 type FetcherState = {
-	state: "idle" | "submitting";
+	state: Fetcher<unknown>["state"];
 	formAction?: string;
 	data?: unknown;
 	/** The route error of a failed action, which the nearest route boundary renders. */
@@ -2377,7 +2457,7 @@ export type Fetcher<T> = {
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
-	const { navigate } = useRouter();
+	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
 	// Why a ref: `Form` keeps one component type, so `submit` cannot depend on the page. It sends to
 	// the page that this component shows, which can differ from the address bar during a navigation.
@@ -2406,8 +2486,12 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			latest.current += 1;
 			const sent = latest.current;
-			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
-				.then((payload) => {
+			void fetchPayload(action, {
+				method: "POST",
+				body: form,
+				headers: { "x-ebi": "action", "x-ebi-fetcher": "1" },
+			})
+				.then(async (payload) => {
 					forgetPages();
 					if (sent !== latest.current) {
 						return null;
@@ -2417,8 +2501,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
 						return null;
 					}
-					setState({ state: "idle", formAction, data: payload.actionData });
 					if (payload.redirect != null) {
+						setState({ state: "idle", formAction, data: payload.actionData });
 						if (payload.reload === true) {
 							loadDocument(payload.redirect);
 						} else {
@@ -2427,6 +2511,19 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 								navigate(to);
 							});
 						}
+						return null;
+					}
+					// A 4xx or 5xx from `data()` changed nothing, so the page stays, as in React Router.
+					if (payload.revalidate !== true) {
+						setState({ state: "idle", formAction, data: payload.actionData });
+						return null;
+					}
+					// Why `loading`, then the page's loaders again: the action can change what the page
+					// shows, and the fetcher is idle once the page shows it.
+					setState({ state: "loading", formAction, data: payload.actionData });
+					await revalidate();
+					if (sent === latest.current) {
+						setState({ state: "idle", formAction, data: payload.actionData });
 					}
 					return null;
 				})
@@ -2456,7 +2553,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					}
 				});
 		},
-		[navigate],
+		[navigate, revalidate],
 	);
 	const Form = useMemo(
 		() =>
@@ -2506,6 +2603,26 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		submit,
 		Form,
 	};
+}
+
+export type Revalidator = {
+	/** `loading` while a `revalidate()` call waits for the server. */
+	state: "idle" | "loading";
+	/** Runs the loaders of the page on screen again, with no navigation. A newer call cancels an older one. */
+	revalidate: () => Promise<void>;
+};
+
+/**
+ * Runs the loaders of the page on screen again, as React Router's `useRevalidator` does: for a retry
+ * button, or to poll. The page's layouts and its leaf get one request; client routes keep their data.
+ *
+ * @example
+ * const { revalidate, state } = useRevalidator();
+ * <button disabled={state === "loading"} onClick={() => void revalidate()}>Retry</button>
+ */
+export function useRevalidator(): Revalidator {
+	const { revalidate, revalidation } = useRouter();
+	return { revalidate, state: useStore(revalidation) };
 }
 
 /** Navigates when it renders, as React Router's `<Navigate>` does. */

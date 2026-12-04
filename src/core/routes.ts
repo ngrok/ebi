@@ -615,6 +615,8 @@ export type NavPayload = {
 	/** The redirect needs a document load, as from React Router's `redirectDocument`. */
 	reload?: boolean;
 	actionData?: unknown;
+	/** A fetcher's action succeeded, so the page runs its loaders again, as in React Router. */
+	revalidate?: boolean;
 };
 
 /** The payload of a document: every segment of the page, plus its streamed queries. */

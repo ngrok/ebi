@@ -41,6 +41,11 @@ export default [
 				route("ctx-inner-page", "/ctx/inner", { client: () => import("./app/ctx-inner-page.tsx") }),
 			]),
 		]),
+		// Revalidation: an action, a fetcher, and `useRevalidator` load the layout's data again.
+		layout("tally", { server: () => import("./app/tally.tsx") }, [
+			route("tally-page", "/tally", { server: () => import("./app/tally-page.tsx") }),
+		]),
+		resource("tally-bump", "/tally-bump", { server: () => import("./app/tally-bump.ts") }),
 		layout("ctx-server", { server: () => import("./app/ctx-server.tsx") }, [
 			route("ctx-server-page", "/ctx-server", {
 				client: () => import("./app/ctx-server-page.tsx"),

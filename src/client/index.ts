@@ -18,9 +18,11 @@ export {
 	useOutletContext,
 	useParams,
 	usePrefetch,
+	useRevalidator,
 	useSearch,
 	useSearchParams,
 } from "./router.js";
+export type { Revalidator } from "./router.js";
 export {
 	//,
 	isRouteErrorResponse,

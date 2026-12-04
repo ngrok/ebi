@@ -1595,6 +1595,72 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("an action reloads the data of the page's layouts too", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const before = Number((await page.textContent("#tally-page"))?.replace("Page ", ""));
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-add");
+			await page.waitForSelector(`#tally-page:text("Page ${before + 1}")`);
+		});
+
+		expect(during).toStrictEqual(["/tally"]);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${before + 1}`);
+
+		await page.close();
+	});
+
+	it("an action's 4xx from data() reloads the page only, not its layouts", async () => {
+		const { page } = await openPage("site", "/tally");
+		const runs = await page.textContent("#tally-runs");
+
+		await page.click("#tally-fail");
+		await page.waitForSelector("#tally-action:text('Invalid')");
+
+		await expect(page.textContent("#tally-runs")).resolves.toBe(runs);
+
+		await page.close();
+	});
+
+	it("a fetcher's action reloads the page, and the fetcher is idle once it shows", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const before = Number((await page.textContent("#tally-page"))?.replace("Page ", ""));
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-fetch");
+			await page.waitForSelector(`#tally-fetcher:text("idle ${before + 1}")`);
+		});
+
+		expect(during).toHaveLength(2);
+		expect(during[0]).toBe("/tally");
+		expect(during[1]).toMatch(PAYLOAD);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${before + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${before + 1}`);
+
+		await page.close();
+	});
+
+	it("useRevalidator reloads the page and its layouts in one request", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const count = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return (body as { count: number }).count;
+		});
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-revalidate");
+			await page.waitForSelector(`#tally-page:text("Page ${count}")`);
+		});
+
+		expect(during).toHaveLength(1);
+		expect(during[0]).toMatch(PAYLOAD);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+		await expect(page.textContent("#tally-revalidator")).resolves.toBe("idle");
+
+		await page.close();
+	});
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {
