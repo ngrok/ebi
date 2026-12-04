@@ -539,8 +539,11 @@ let pendingNavigation: { href: string; options: NavigateOptions } | null = null;
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
 let leaving = false;
 
-/** Loads a URL as a document, such as a login page, and ends the pending client navigation. */
-function loadDocument(href: string): void {
+/**
+ * Loads a URL as a document, such as a login page, and ends the pending client navigation. With
+ * `replace`, the document replaces the current history entry, as the navigation that started it does.
+ */
+function loadDocument(href: string, { replace = false }: { replace?: boolean } = {}): void {
 	const target = new URL(href, location.href);
 	// Why: a `javascript:` or `blob:` URL from a redirect would run in this page.
 	if (target.protocol !== "https:" && target.protocol !== "http:") {
@@ -561,7 +564,11 @@ function loadDocument(href: string): void {
 	// Why: the page stays until the next one answers, and an intent timer, such as from the click's
 	// focus, must not fetch again in that time.
 	leaving = true;
-	location.assign(target.href);
+	if (!replace) {
+		location.assign(target.href);
+		return;
+	}
+	location.replace(target.href);
 }
 
 /**
@@ -575,7 +582,7 @@ function routerMatches(
 	// Another origin, such as the login page of a redirect: the router has no routes for it.
 	// Why the scheme too: a `blob:` URL can have this origin, and `loadDocument` refuses it.
 	if (target.origin !== location.origin || !target.protocol.startsWith("http")) {
-		loadDocument(target.href);
+		loadDocument(target.href, { replace });
 		return undefined;
 	}
 	const matches = findMatches(target.pathname + target.search);
@@ -832,6 +839,17 @@ function moveEntry({ pop, replace, href }: { pop: boolean; replace: boolean; hre
 	// Why: a push after back reuses the index of an entry that the browser dropped.
 	offsets().delete(currentIndex);
 	history.pushState({ ebi: currentEntry, idx: currentIndex }, "", href);
+}
+
+/**
+ * Readies the history for a redirect that a navigation gets before its commit. On back or forward,
+ * the redirect replaces the entry that the visitor went to, so that entry must be the current one
+ * first. A push leaves the entry on screen as it is, and then pushes the target, as in React Router.
+ */
+function enterRedirect({ pop }: { pop: boolean }): void {
+	if (pop) {
+		moveEntry({ pop, replace: false, href: location.href });
+	}
 }
 
 /**
@@ -1196,7 +1214,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
-			const matches = routerMatches(target, { replace });
+			// Why: on back or forward, the entry that the visitor went to is the one to replace.
+			const mode = { replace: replace || pop };
+			const matches = routerMatches(target, mode);
 			const leaf = matches?.at(-1);
 			if (matches == null || leaf == null) {
 				return;
@@ -1216,7 +1236,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				} catch {
 					// The payload failed: a document load still works, and shows the server's error page.
 					if (id === latestNavigation) {
-						loadDocument(target.href);
+						loadDocument(target.href, mode);
 					}
 					return;
 				}
@@ -1228,14 +1248,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				dropHandoff();
 			}
 			if (loaded == null) {
-				loadDocument(target.href);
+				loadDocument(target.href, mode);
 				return;
 			}
 			if (!Array.isArray(loaded)) {
-				// Why the move: on back or forward, the redirect replaces the entry that the visitor went to,
-				// so that entry must be the current one first. A push keeps its URL until the redirect commits.
-				moveEntry({ pop, replace: !pop, href: location.href });
-				await follow(loaded);
+				enterRedirect({ pop });
+				await follow(loaded, mode);
 				return;
 			}
 			pendingNavigation = null;
@@ -1256,15 +1274,16 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				});
 			});
 			const hole = await fillHoles(path, committed, setState);
+			// Why replace: the page committed, so its entry is the one that the redirect replaces.
 			if (hole != null && id === latestNavigation) {
-				await follow(hole);
+				await follow(hole, { replace: true });
 			}
 
-			async function follow(redirect: Redirect): Promise<void> {
+			async function follow(redirect: Redirect, options: { replace: boolean }): Promise<void> {
 				if (redirect.document) {
-					loadDocument(redirect.to);
+					loadDocument(redirect.to, options);
 				} else {
-					await navigate(redirect.to, { replace: true, preventScrollReset });
+					await navigate(redirect.to, { ...options, preventScrollReset });
 				}
 			}
 		},
