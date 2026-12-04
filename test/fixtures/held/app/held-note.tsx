@@ -88,7 +88,9 @@ export function Controls(): ReactNode {
 	const [params, setParams] = useSearchParams();
 	return (
 		<p>
-			<output id="current">{pathname + search}</output>{" "}
+			<output id="current" data-path={pathname + search}>
+				{pathname + search}
+			</output>{" "}
 			<button
 				id="mutate"
 				type="button"
@@ -178,7 +180,10 @@ function NavNote(): ReactNode {
 	);
 }
 
-/** A client component that shows the navigation state and renders a Suspense boundary of its own. */
+/**
+ * A client component that shows the navigation state and renders a Suspense boundary of its own. An
+ * urgent update to it renders an island that has not hydrated again in the browser, as React does.
+ */
 export function NavBoundary(): ReactNode {
 	const { state } = useNavigation();
 	return (
@@ -227,5 +232,79 @@ export function Panel(): ReactNode {
 				</Suspense>
 			) : null}
 		</div>
+	);
+}
+
+function NavigationState(): ReactNode {
+	return <output id="sibling-navigation">{useNavigation().state}</output>;
+}
+
+function SiblingNote(): ReactNode {
+	hold("sibling");
+	const hydrated = useHydrated();
+	return (
+		<label>
+			Sibling note <input id="sibling-note" data-hydrated={hydrated || undefined} />
+		</label>
+	);
+}
+
+/** The way out of `NavBoundary`'s case: the navigation state is in a sibling of the island. */
+export function NavSibling(): ReactNode {
+	return (
+		<div>
+			<NavigationState />
+			<Suspense fallback={null}>
+				<SiblingNote />
+			</Suspense>
+		</div>
+	);
+}
+
+function NestedInner({ path }: { path: string }): ReactNode {
+	hold("nested-inner");
+	const hydrated = useHydrated();
+	return (
+		<label>
+			Nested note for {path} <input id="nested-note" data-hydrated={hydrated || undefined} />
+		</label>
+	);
+}
+
+/** An island that reads the location and passes it to an island inside it. */
+export function NestedNote(): ReactNode {
+	const { pathname } = useLocation();
+	hold("nested-outer");
+	return (
+		<div>
+			<output id="nested-path">{pathname}</output>
+			<Suspense fallback={<p id="nested-wait">Wait</p>}>
+				<NestedInner path={pathname} />
+			</Suspense>
+		</div>
+	);
+}
+
+function SaveNote(): ReactNode {
+	hold("save");
+	return <span id="save-note">Saved notes</span>;
+}
+
+/**
+ * A form whose button is off while a submit or a navigation is in flight. It also renders an island
+ * of its own, so the submitting state must not wait for that island to hydrate.
+ */
+export function SaveForm(): ReactNode {
+	const { state } = useNavigation();
+	return (
+		<form method="post">
+			<button id="save" type="submit" disabled={state !== "idle"}>
+				Save
+			</button>{" "}
+			<output id="save-state">{state}</output>
+			<Suspense fallback={null}>
+				<SaveNote />
+			</Suspense>
+		</form>
 	);
 }

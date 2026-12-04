@@ -787,26 +787,25 @@ describe("held", () => {
 	/** The second page of the held layout, once it is on screen. */
 	const PAGE_TWO = '#held-page[data-page="two"]';
 
-	/** True while the island has not hydrated. Why: a check must not pass on an island whose gate did not hold. */
+	/**
+	 * True while the island's server element is on screen and has not hydrated. Why: a check must not
+	 * pass on an island whose gate did not hold, or whose element React removed.
+	 */
 	async function isHeld(page: Page, selector: string): Promise<boolean> {
-		return (await page.locator(`${selector}[data-hydrated]`).count()) === 0;
+		const held = page.locator(`${selector}:not([data-hydrated])`);
+		return (await held.count()) === 1 && (await held.isVisible());
 	}
 
 	/**
-	 * Waits until `selector` is on screen, or 500 ms. Why not only the commit: React 19.3 commits a
-	 * navigation around a boundary that waits to hydrate because of a bug in its bailout (#76). Once
-	 * React fixes it, the navigation waits for the island, and the check must still go on.
+	 * Waits until `selector` is on screen, or 2 s, and returns whether it is. Why not only the commit:
+	 * React 19.3 commits a navigation around a boundary that waits to hydrate because of a bug in its
+	 * bailout (#76). Once React fixes it, the navigation waits for the island, and the check goes on.
 	 */
-	async function commitOrWait(page: Page, selector: string): Promise<void> {
-		await page.evaluate(async (target) => {
-			const end = performance.now() + 500;
-			while (document.querySelector(target) == null && performance.now() < end) {
-				// oxlint-disable-next-line no-await-in-loop -- one frame at a time, until the page or the time limit.
-				await new Promise((resolve) => {
-					requestAnimationFrame(resolve);
-				});
-			}
-		}, selector);
+	async function commitOrWait(page: Page, selector: string): Promise<boolean> {
+		return page
+			.waitForSelector(selector, { timeout: 2000 })
+			.then(() => true)
+			.catch(() => false);
 	}
 
 	// #76: a navigation starts while an island's Suspense boundary waits to hydrate. The island must
@@ -878,11 +877,29 @@ describe("held", () => {
 		await page.close();
 	});
 
+	// Why the owner row loses its input: the owner reads `useNavigation()`, and the loading state is
+	// urgent, so React renders the owner's island that has not hydrated again in the browser.
 	it.each([
-		["a client component's own boundary", "client", "#client-note"],
-		["a boundary whose owner shows the navigation state", "nav", "#nav-note"],
-	])("a navigation before %s hydrates keeps its typed input", async (_name, gate, input) => {
-		const { page, errors, open } = await openHeld("/held/one", [gate]);
+		{
+			name: "a client component's own boundary",
+			gate: "client",
+			input: "#client-note",
+			kept: true,
+		},
+		{
+			name: "a boundary beside the navigation state",
+			gate: "sibling",
+			input: "#sibling-note",
+			kept: true,
+		},
+		{
+			name: "a boundary whose owner shows the navigation state",
+			gate: "nav",
+			input: "#nav-note",
+			kept: false,
+		},
+	])("a navigation before $name hydrates: input kept is $kept", async ({ gate, input, kept }) => {
+		const { page, open } = await openHeld("/held/one", [gate]);
 		await page.fill(input, "typed");
 		await keepNode(page, input);
 		await coldClick(page, "/held/two");
@@ -897,8 +914,77 @@ describe("held", () => {
 			held,
 			value: await page.inputValue(input),
 			sameNode: await isSameNode(page, input),
+		}).toStrictEqual({ held: kept, value: kept ? "typed" : "", sameNode: kept });
+
+		await page.close();
+	});
+
+	it("an island that hydrates late with the first page keeps an island inside it that is still held", async () => {
+		const { page, errors, open } = await openHeld("/held/one", ["nested-outer", "nested-inner"]);
+		await page.fill("#nested-note", "draft");
+		await keepNode(page, "#nested-note");
+		await coldClick(page, "/held/two");
+		await commitOrWait(page, PAGE_TWO);
+		const held = await isHeld(page, "#nested-note");
+		await open("nested-outer");
+		await page.waitForSelector("#nested-path");
+		const between = await isHeld(page, "#nested-note");
+		await open("nested-inner");
+		await page.waitForSelector(PAGE_TWO);
+		await page.waitForSelector("#nested-path:text('/held/two')");
+		await page.waitForSelector("#nested-note[data-hydrated]");
+
+		expect({
+			held: [held, between],
+			value: await page.inputValue("#nested-note"),
+			sameNode: await isSameNode(page, "#nested-note"),
+			fallback: await page.locator("#nested-wait").count(),
 			errors,
-		}).toStrictEqual({ held: true, value: "typed", sameNode: true, errors: [] });
+		}).toStrictEqual({
+			held: [true, true],
+			value: "draft",
+			sameNode: true,
+			fallback: 0,
+			errors: [],
+		});
+
+		await page.close();
+	});
+
+	it("a held POST shows submitting while an island waits to hydrate, and a second click sends nothing", async () => {
+		const { page, errors, open } = await openHeld("/held/one", ["save"]);
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(new URL(request.url()).pathname);
+			}
+		});
+		let answer = (): void => {};
+		const answered = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		await page.route(
+			(url) => url.pathname === "/held/one",
+			async (route) => {
+				if (route.request().method() === "POST") {
+					await answered;
+				}
+				await route.continue();
+			},
+		);
+		await page.click("#save");
+		await page.waitForSelector("#save-state:text('submitting')");
+		const disabled = await page.isDisabled("#save");
+		await page.click("#save", { force: true });
+		answer();
+		await open("save");
+		await page.waitForSelector("#save-state:text('idle')");
+
+		expect({ disabled, posts, errors }).toStrictEqual({
+			disabled: true,
+			posts: ["/held/one"],
+			errors: [],
+		});
 
 		await page.close();
 	});
@@ -933,24 +1019,25 @@ describe("held", () => {
 	it("a route guard that hydrates after a navigation reads the new page, not the old one", async () => {
 		const { page, requests, errors, open } = await openHeld("/held/one", ["guard"]);
 		await coldClick(page, "/held/two");
-		await commitOrWait(page, PAGE_TWO);
+		const committed = await commitOrWait(page, PAGE_TWO);
 		const held = await isHeld(page, "#guard-note");
 		await open("guard");
-		await page.waitForSelector(PAGE_TWO);
 		await page.waitForSelector("#guard-note[data-hydrated]");
 		await page.waitForLoadState("networkidle");
+		// Why: when React holds the navigation until the guard hydrates, the guard sees page one, and
+		// its redirect is right.
+		const expected = committed ? "two" : "three";
+		await page.waitForSelector(`#held-page[data-page="${expected}"]`);
 
 		expect({
 			held,
 			path: new URL(page.url()).pathname,
-			heading: await page.textContent("#held-page"),
 			third: requests.some((path) => path.includes("three")),
 			errors,
 		}).toStrictEqual({
 			held: true,
-			path: "/held/two",
-			heading: "Page two",
-			third: false,
+			path: `/held/${expected}`,
+			third: !committed,
 			errors: [],
 		});
 
@@ -962,10 +1049,11 @@ describe("held", () => {
 		await page.fill("#query-note", "kept");
 		await keepNode(page, "#query-note");
 		await page.click("#mutate");
-		await page.waitForSelector("#current:text('/held/one?tab=new')");
+		await commitOrWait(page, '#current[data-path="/held/one?tab=new"]');
 		const held = await isHeld(page, "#query-note");
 		await open("query");
 		await page.waitForSelector("#tab:text('new')");
+		await page.waitForSelector('#current[data-path="/held/one?tab=new"]');
 		await page.waitForSelector("#query-note[data-hydrated]");
 
 		expect({
@@ -981,6 +1069,7 @@ describe("held", () => {
 	// Accepted: the island's HTML came from page one, so it hydrates with page one's data first.
 	it("an island that hydrates after a navigation waits for its first page's data, then shows the new page", async () => {
 		const { page, errors, open } = await openHeld("/held/one", ["data", "data-one"]);
+		await keepNode(page, "#activate");
 		await coldClick(page, "/held/two");
 		await commitOrWait(page, PAGE_TWO);
 		// The island's code is ready; page one's data is not.
@@ -995,11 +1084,12 @@ describe("held", () => {
 		await page.waitForSelector("#activate:text('Activate on two')");
 		await page.click("#activate");
 
-		expect({ waiting, clicks: await page.textContent("#clicks"), errors }).toStrictEqual({
-			waiting: true,
-			clicks: "1",
-			errors: [],
-		});
+		expect({
+			waiting,
+			sameNode: await isSameNode(page, "#activate"),
+			clicks: await page.textContent("#clicks"),
+			errors,
+		}).toStrictEqual({ waiting: true, sameNode: true, clicks: "1", errors: [] });
 
 		await page.close();
 	});

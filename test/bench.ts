@@ -169,7 +169,8 @@ async function measure(
 	}
 	// Why: React holds a navigation until a dehydrated boundary in its path hydrates, except where a
 	// bug in its bailout commits around the boundary (#76). The held fixture's island reads the
-	// location, and a gate makes it wait HYDRATE_MS after the click. A time near HYDRATE_MS shows the hold.
+	// location, and a gate makes it wait HYDRATE_MS after the click. A time near HYDRATE_MS shows the
+	// hold. A run where the island was not held is not counted.
 	let hydratingMs = Number.NaN;
 	if (variant.fixture === "app") {
 		const held = await openPage(browser, `${heldUrl}/held/one`, async (page) => {
@@ -183,15 +184,35 @@ async function measure(
 				Object.assign(globalThis, { ebiGates: gates, ebiRelease: release });
 			});
 		});
+		// Why the response: the click must take a prefetch that is done, as in the prefetched row.
+		const prefetched = held.page.waitForResponse(
+			async (response) =>
+				new URL(response.url()).pathname.startsWith("/_ebi/rsc") &&
+				(await response.finished()) == null,
+		);
 		await held.page.hover('a[href="/held/two"]');
-		await held.page.waitForTimeout(values.slow ? 1500 : 300);
-		await held.page.waitForLoadState("networkidle");
-		await held.page.evaluate((ms) => {
-			setTimeout(() => {
-				(Reflect.get(Reflect.get(globalThis, "ebiRelease") as object, "url") as () => void)();
-			}, ms);
+		await prefetched;
+		// Why in the click: the island must wait HYDRATE_MS after the click, not after this call.
+		const heldBefore = await held.page.evaluate((ms) => {
+			document.addEventListener(
+				"click",
+				() => {
+					setTimeout(() => {
+						(Reflect.get(Reflect.get(globalThis, "ebiRelease") as object, "url") as () => void)();
+					}, ms);
+				},
+				{ capture: true, once: true },
+			);
+			return document.querySelector("#url-note:not([data-hydrated])") != null;
 		}, HYDRATE_MS);
-		hydratingMs = await timeClick(held.page, "/held/two", '#held-page[data-page="two"]');
+		const ms = await timeClick(held.page, "/held/two", '#held-page[data-page="two"]');
+		// The row counts only when the island waited until the page showed, or the page waited for it.
+		const heldAtCommit = await held.page.evaluate(
+			() => document.querySelector("#url-note:not([data-hydrated])") != null,
+		);
+		if (heldBefore && (heldAtCommit || ms >= HYDRATE_MS)) {
+			hydratingMs = ms;
+		}
 		await held.page.context().close();
 	}
 	return {
@@ -373,8 +394,15 @@ const chainMs = Math.round(
 );
 const chainMiss = chainMs > chainBudgetMs[profile];
 const hydratingMs = Math.round(
-	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.hydratingMs)),
+	median(
+		samples
+			.filter((sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs))
+			.map((sample) => sample.hydratingMs),
+	),
 );
+const hydratingRuns = samples.filter(
+	(sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs),
+).length;
 function tableRow(cells: string[]): string {
 	return `| ${cells.join(" | ")} |`;
 }
@@ -403,7 +431,7 @@ process.stdout.write(
 		"",
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
-		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
+		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
 		"",
 		...(servers.length === 0
 			? []

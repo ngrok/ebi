@@ -9,9 +9,12 @@ import {
 	FormNote,
 	Guard,
 	NavBoundary,
+	NavSibling,
+	NestedNote,
 	Panel,
 	PlainNote,
 	QueryNote,
+	SaveForm,
 	UrlNote,
 } from "./held-note.tsx";
 
@@ -28,6 +31,11 @@ export default function Held(): ReactNode {
 			<Controls />
 			<Panel />
 			<NavBoundary />
+			<NavSibling />
+			<SaveForm />
+			<Suspense fallback={null}>
+				<NestedNote />
+			</Suspense>
 			<Suspense fallback={null}>
 				<PlainNote />
 			</Suspense>
