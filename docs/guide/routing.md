@@ -47,6 +47,7 @@ A link is a plain `<a href>`. The router enhances it from a document listener, s
 - `NavLink` from `@ngrok/ebi/client` adds `aria-current="page"` to the active link.
 - `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does. The router keeps one prefetched page, so a new prefetch replaces the one before it.
 - `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
+- `useNavigation()` changes at once on a click or a submit. A component that reads it and also renders a Suspense boundary that has not hydrated renders that boundary again in the browser, as React does for each urgent update, and its typed input is lost. Read `useNavigation()` in a sibling or a child of the boundary, not in its owner.
 - `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
 
 ## Typed links and search params

@@ -10,6 +10,7 @@ import {
 	useCallback,
 	useContext,
 	useEffect,
+	useInsertionEffect,
 	useLayoutEffect,
 	useMemo,
 	useRef,
@@ -144,18 +145,37 @@ const RouterContext = createContext<RouterApi | null>(null);
  * router, as for an `<Outlet />` outside one, it is `undefined`.
  */
 function useViewOf(router: RouterApi | null): View | undefined {
+	// Why a pin: React moves a hydrated component from the server snapshot to the current one in a
+	// sync render. That render can replace an island inside it that has not hydrated, or show a
+	// fallback over its content. So a component that hydrates after a navigation keeps the first
+	// page, and moves to the current page in a transition.
+	const pin = useRef<View | undefined>(undefined);
+	const [unpinned, setUnpinned] = useState(false);
+	useEffect(() => {
+		if (pin.current != null && !unpinned) {
+			startTransition(() => {
+				setUnpinned(true);
+			});
+		}
+	}, [unpinned]);
 	return useSyncExternalStore(
 		subscribeToNothing,
-		() => router?.view,
-		() => router?.first,
+		() => (unpinned ? undefined : pin.current) ?? router?.view,
+		() => {
+			// React reads the server snapshot only while it hydrates this component.
+			if (router != null && router.view !== router.first) {
+				pin.current = router.first;
+			}
+			return router?.first;
+		},
 	);
 }
 
 /**
  * A value that each hook keeps in its own state. `first` is the value of the document's HTML. Why
- * not the router's context: an update that is not in a transition, such as a cold click's loading
- * state, must not change a context above a boundary that waits to hydrate. React would render that
- * boundary again in the browser and lose its typed input.
+ * not the router's context: the navigation state changes urgently, so a pending indicator shows at
+ * once. In the context, that update would render each island that has not hydrated again in the
+ * browser. In a store, it renders only the components that read it.
  */
 type Store<T> = { first: T; value: T; listeners: Set<Dispatch<SetStateAction<T>>> };
 
@@ -163,7 +183,7 @@ function createStore<T>(value: T): Store<T> {
 	return { first: value, value, listeners: new Set() };
 }
 
-/** Sets a store. Inside `startTransition`, each hook's update is part of the transition. */
+/** Sets a store, and renders each component that reads it. */
 function setStore<T>(store: Store<T>, next: SetStateAction<T>): void {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a store never holds a function, so a function is an updater.
 	const value = typeof next === "function" ? (next as (current: T) => T)(store.value) : next;
@@ -327,6 +347,8 @@ async function waitFor(path: string): Promise<Loaded | undefined> {
 	return taken?.work ?? fetchView(path, navigationAbort.signal);
 }
 
+/** The navigation or submit whose commit sets the navigation state to `idle`, if any. */
+let settleAt: number | null = null;
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
 /** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
@@ -930,16 +952,22 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	});
 	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
-	// Why a transition: a component that renders a Suspense boundary that waits to hydrate can read
-	// the navigation state. An urgent update to it would render that boundary again in the browser.
+	// Why urgent: a pending indicator and a disabled submit button must show at once. A transition
+	// waits for each other transition, such as a page that suspends.
 	const setNavigation = useCallback(
 		(next: SetStateAction<Navigation>): void => {
-			startTransition(() => {
-				setStore(navigation, next);
-			});
+			setStore(navigation, next);
 		},
 		[navigation],
 	);
+	// Why at the commit: the navigation state stays `loading` or `submitting` until its page is on
+	// screen, and a component that reads it never sees `idle` beside the old page.
+	useLayoutEffect(() => {
+		if (settleAt === latestNavigation) {
+			settleAt = null;
+			setStore(navigation, { state: "idle" });
+		}
+	}, [state, navigation]);
 
 	const navigate = useCallback(
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
@@ -988,8 +1016,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			moveEntry({ pop, replace, href: target.href });
 			const committed = loaded;
 			shown = committed;
+			settleAt = id;
 			startTransition(() => {
-				setNavigation({ state: "idle" });
 				setState({
 					url: path,
 					segments: committed,
@@ -1071,7 +1099,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			event.preventDefault();
 			// Why: the click owns the navigation. Its link's intent timer would ask for the same page again.
-			if (pending != null) {
+			if (pending?.anchor === anchor) {
 				clearTimeout(pending.timer);
 			}
 			void navigate(anchor.href);
@@ -1120,8 +1148,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			forgetPages();
 			// The new leaf segment carries the action's result, so the page on screen is current again.
 			shownIsCurrent = true;
+			settleAt = latestNavigation;
 			startTransition(() => {
-				setNavigation({ state: "idle" });
 				setState((current) => {
 					const segments = [...current.segments.slice(0, -1), ...payload.segments];
 					shown = segments;
@@ -1249,16 +1277,21 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}),
 		[url],
 	);
+	// Why frozen: a caller's change to the params must not reach the first view, which hydration reads.
+	const leaf = useMemo(
+		() => Object.freeze({ ...state.leaf, params: Object.freeze({ ...state.leaf.params }) }),
+		[state.leaf],
+	);
 	const view = useMemo<View>(
 		() => ({
 			url,
 			location: routerLocation,
 			segments: state.segments,
-			leaf: state.leaf,
+			leaf,
 			queries: state.queries,
 			plan,
 		}),
-		[url, routerLocation, state.segments, state.leaf, state.queries, plan],
+		[url, routerLocation, state.segments, leaf, state.queries, plan],
 	);
 	const [first] = useState(view);
 	// Why stable: a hook such as `useFetcher` keeps one value across navigations.
@@ -1469,14 +1502,17 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 	// Why a ref: `Form` keeps one component type, so `submit` cannot depend on the page. It sends to
 	// the page that this component shows, which can differ from the address bar during a navigation.
 	const shownUrl = useRef(url);
-	useLayoutEffect(() => {
+	// Why an insertion effect: it runs before each layout effect, so a child that submits from its
+	// own layout effect sends to the new page.
+	useInsertionEffect(() => {
 		shownUrl.current = url;
 	}, [url]);
 	const [state, setState] = useState<FetcherState>({ state: "idle" });
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
-			const page = shownUrl.current;
-			const action = new URL(options.action ?? page.pathname + page.search, location.href);
+			// Why the page as the base: a relative action belongs to the page that this component shows.
+			const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
+			const action = new URL(options.action ?? page.href, page);
 			const form = body instanceof FormData ? body : new FormData();
 			if (!(body instanceof FormData)) {
 				for (const [name, value] of Object.entries(body)) {
@@ -1526,9 +1562,13 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							event.preventDefault();
 							const element = event.currentTarget;
 							const { submitter } = event.nativeEvent;
-							submit(new FormData(element, submitter), {
-								action: formTarget(element, submitter).action.href,
-							});
+							// Why the attributes: the browser resolves `form.action` against the address
+							// bar, which can show the next page during a navigation.
+							const raw =
+								submitter?.hasAttribute("formaction") === true
+									? submitter.getAttribute("formaction")
+									: element.getAttribute("action");
+							submit(new FormData(element, submitter), raw == null ? {} : { action: raw });
 						}}
 					/>
 				);
@@ -1548,13 +1588,14 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 /** Navigates when it renders, as React Router's `<Navigate>` does. */
 export function Navigate({ to, replace = false }: { to: string; replace?: boolean }): null {
 	const { navigate, view } = useRouter();
-	const rendered = useView();
+	// Why: a guard that hydrates after a navigation renders first with the document's first page.
+	// It renders again with the current page, and only that render decides. Why a boolean: the guard
+	// navigates once, not again on each later commit.
+	const ready = useView() === view;
 	useEffect(() => {
-		// Why: a guard that hydrates after a navigation renders first with the document's first page.
-		// It renders again with the current page, and only that render decides.
-		if (rendered === view) {
+		if (ready) {
 			navigate(to, { replace });
 		}
-	}, [navigate, view, rendered, to, replace]);
+	}, [navigate, ready, to, replace]);
 	return null;
 }
