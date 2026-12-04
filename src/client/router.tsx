@@ -24,7 +24,13 @@ import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
-import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
+import {
+	errorPlan,
+	RenderBoundary,
+	RenderDefault,
+	RouteErrorBoundary,
+	toRouteError,
+} from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
 import type {
 	Match,
@@ -1497,7 +1503,13 @@ export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
 	return segments.find((segment) => segment.id === id)?.data as T | undefined;
 }
 
-type FetcherState = { state: "idle" | "submitting"; formAction?: string; data?: unknown };
+type FetcherState = {
+	state: "idle" | "submitting";
+	formAction?: string;
+	data?: unknown;
+	/** The route error of a failed action, which the nearest route boundary renders. */
+	error?: { value: unknown };
+};
 
 export type Fetcher<T> = {
 	state: "idle" | "submitting" | "loading";
@@ -1543,6 +1555,11 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
 				.then((payload) => {
 					forgetPages();
+					const failed = payload.segments.find((segment) => segment.error != null)?.error;
+					if (failed != null) {
+						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
+						return null;
+					}
 					setState({ state: "idle", formAction, data: payload.actionData });
 					if (payload.redirect != null) {
 						if (payload.reload === true) {
@@ -1602,6 +1619,10 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			},
 		[submit],
 	);
+	// Why a throw: as in React Router, an action's error renders the nearest route boundary.
+	if (state.error != null) {
+		throw state.error.value;
+	}
 	return {
 		state: state.state,
 		formAction: state.formAction,

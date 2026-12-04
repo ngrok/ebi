@@ -1,12 +1,24 @@
 import type { ReactNode } from "react";
 
-/** Throws what the form asks for: an `Error`, or a 403 `Response`. */
-export function action({ formData }: { formData: FormData }): never {
-	if (formData.get("kind") === "forbidden") {
-		// oxlint-disable-next-line typescript/only-throw-error -- an action throws a `Response` for its status.
-		throw new Response("no", { status: 403 });
+import { FetcherForm } from "./act-fetcher.tsx";
+
+/** Throws or returns what the form's `kind` asks for. */
+export function action({ formData }: { formData: FormData }): Response {
+	const kind = formData.get("kind");
+	if (kind === "created") {
+		return new Response("made", { status: 201, headers: { location: "/docs/act/1" } });
 	}
-	throw new Error("the mail server is down");
+	// oxlint-disable-next-line typescript/only-throw-error -- an action throws a `Response` for its status.
+	throw kind === "forbidden"
+		? new Response("no", { status: 403 })
+		: kind === "busy"
+			? new Response("later", {
+					status: 429,
+					headers: { "retry-after": "5", "set-cookie": "tries=1; Path=/" },
+				})
+			: kind === "reset"
+				? new Response(null, { status: 205 })
+				: new Error("the mail server is down");
 }
 
 export default function Act(): ReactNode {
@@ -21,6 +33,7 @@ export default function Act(): ReactNode {
 				<input type="hidden" name="kind" value="forbidden" />
 				<button type="submit">Forbid</button>
 			</form>
+			<FetcherForm />
 		</>
 	);
 }

@@ -37,7 +37,7 @@ export function isRouteErrorResponse(error: unknown): error is ErrorResponse {
 }
 
 /** The value that `useRouteError()` returns for a route error of the payload. */
-function toRouteError(value: RouteErrorValue): unknown {
+export function toRouteError(value: RouteErrorValue): unknown {
 	if (value.kind === "response") {
 		return { status: value.status, statusText: value.statusText, data: value.data };
 	}

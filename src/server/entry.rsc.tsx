@@ -320,7 +320,8 @@ async function documentPayload({
 			),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
-		queries: serverQueries(leaf, { prerendering, search: url.search }),
+		// Why none after an action's error: the page does not render, so its queries must not run.
+		queries: actionError == null ? serverQueries(leaf, { prerendering, search: url.search }) : null,
 		url: url.pathname + url.search,
 	};
 }
@@ -412,7 +413,8 @@ function privateResponse(response: Response): Response {
  */
 function redirectPayload(value: unknown): Response | null {
 	const location = value instanceof Response ? value.headers.get("location") : null;
-	if (!(value instanceof Response) || location == null) {
+	// Why the status check: a 201 has a `Location` too, and it is not a redirect.
+	if (!isRedirect(value) || location == null) {
 		return null;
 	}
 	// A `redirectDocument` response asks the client for a document load.
@@ -502,6 +504,49 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 		}
 		throw error;
 	}
+}
+
+/** The headers that describe a response's body; the page replaces the body. */
+const BODY_HEADERS = new Set(["content-type", "content-length", "content-encoding"]);
+
+/**
+ * Keeps the headers of an action's thrown error `Response`, such as `Set-Cookie` and `Retry-After`,
+ * for the error page that replaces it, and cancels its body, which no one reads.
+ */
+function keepErrorHeaders(response: Response, leaf: Match): void {
+	const headers = new Headers();
+	for (const [name, value] of response.headers) {
+		if (!BODY_HEADERS.has(name) && name !== "set-cookie") {
+			headers.set(name, value);
+		}
+	}
+	for (const cookie of response.headers.getSetCookie()) {
+		headers.append("set-cookie", cookie);
+	}
+	addResponseInit({ headers }, `route \`${leaf.route.id}\``);
+	void response.body?.cancel();
+}
+
+/**
+ * What a page answers for a value that its action threw: a response that ends the request, or the
+ * error of the leaf segment. As with a loader, the nearest `ErrorBoundary` renders the error with its
+ * status, such as a 500.
+ */
+function actionFailure(error: unknown, leaf: Match): Response | { thrown: unknown } {
+	if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
+		return new Response("Method Not Allowed", {
+			status: 405,
+			headers: { "cache-control": "no-store" },
+		});
+	}
+	if (error instanceof Response) {
+		// A `Response` that is not an error, such as a 204, has no page to render.
+		if (error.status < 400) {
+			return privateResponse(error);
+		}
+		keepErrorHeaders(error, leaf);
+	}
+	return { thrown: error };
 }
 
 /** The 403 for an action `POST` from another origin, or `null` when the origin may run it. */
@@ -613,14 +658,11 @@ async function pageResponse({
 		try {
 			actionData = await runAction(request, url, leaf);
 		} catch (error) {
-			if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
-				return new Response("Method Not Allowed", {
-					status: 405,
-					headers: { "cache-control": "no-store" },
-				});
+			const failure = actionFailure(error, leaf);
+			if (failure instanceof Response) {
+				return failure;
 			}
-			// As with a loader: the nearest `ErrorBoundary` renders it with its status, such as a 500.
-			actionError = { thrown: error };
+			actionError = failure;
 		}
 		// A submit from the client router: answer with the leaf segment, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
