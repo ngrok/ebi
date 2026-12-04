@@ -1,6 +1,6 @@
 # Routing
 
-The route table in `app/routes.ts` is the one source of the app's URLs. The Vite plugin reads it at build and in development, and the CLI reads it for `ebi routes`.
+The route table in `app/routes.ts` is the one source of the app's URLs. The Vite plugin reads it at build and in development, and the CLI reads it for `ebi routes`. `vite build`, `vite dev`, and `ebi routes` check the table. A table that breaks a rule, such as two routes with one id, fails with an error code.
 
 ## Layouts and routes
 

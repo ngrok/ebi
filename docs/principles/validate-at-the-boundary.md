@@ -16,7 +16,7 @@ Parse untrusted input once, where it enters: the URL path and search params, for
 
 **In this repo:**
 
-- The Vite plugin in `src/vite` checks each route definition at build time, and fails with an error code.
+- The rsc entry in `src/server` checks the route table when it loads. A bad table stops `vite build` and `vite dev` with an error code.
 - `src/core` parses the params of a route match one time, and each loader, action, and `prefetch` gets the parsed values.
 - `src/server` parses an action's form data before the action runs.
 

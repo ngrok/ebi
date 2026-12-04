@@ -1322,6 +1322,25 @@ describe("errors", () => {
 		}
 	});
 
+	it("a route table with two routes of one id stops the build", async () => {
+		const root = join(fixturesDirectory, ".routes-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace('route("own", ', 'route("index", '),
+		);
+		try {
+			await expect(buildFixture(".routes-fail")).rejects.toThrow("EBI_ROUTE_DUPLICATE_ID");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("the React Compiler in the rsc environment stops the build and the dev transform", async () => {
 		const root = join(fixturesDirectory, ".compiler-fail");
 		rmSync(root, { recursive: true, force: true });

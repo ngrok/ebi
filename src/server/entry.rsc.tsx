@@ -39,6 +39,7 @@ import type {
 	ServerRouteModule,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
+import { validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
@@ -91,6 +92,10 @@ export type PprManifest = Record<
 	string,
 	{ prelude: string; postponed: string; placeholder: string } | null
 >;
+
+// Why when the module loads: the build loads this entry to prerender, so a bad route table stops the
+// build. In development, the check runs again after each edit to the routes file.
+validateRoutes(routes);
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
