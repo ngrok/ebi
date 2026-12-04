@@ -807,7 +807,7 @@ describe("site", () => {
 		await page.close();
 	});
 
-	it("a redirect on back replaces the entry that the visitor went to", async () => {
+	it("a redirect on back pushes its target after the entry that the visitor went to, as in React Router", async () => {
 		const { page } = await openPage("site", "/about");
 		// Why the router's state: back to `/moved` must look like back to an entry that the router added.
 		await page.evaluate(() => {
@@ -815,32 +815,22 @@ describe("site", () => {
 			history.pushState({ ebi: 1, idx: idx + 1 }, "", "/moved");
 			history.pushState({ ebi: 2, idx: idx + 2 }, "", "/about#again");
 		});
-		const length = await page.evaluate(() => history.length);
 		await page.goBack();
 		await page.waitForSelector("h1:text('Pricing')");
 
-		await expect(page.evaluate(() => [location.pathname, history.length])).resolves.toStrictEqual([
-			"/pricing",
-			length,
-		]);
-
-		// Why each URL: a push in place of the replace would drop `/about#again` and keep the length.
-		const where = async (): Promise<string> =>
-			page.evaluate(() => location.pathname + location.hash);
-		await page.goBack();
-		await page.waitForFunction(() => location.pathname === "/about");
-
-		await expect(where()).resolves.toBe("/about");
-
-		await page.goForward();
-		await page.waitForSelector("h1:text('Pricing')");
-
-		await expect(where()).resolves.toBe("/pricing");
-
-		await page.goForward();
-		await page.waitForFunction(() => location.hash === "#again");
-
-		await expect(where()).resolves.toBe("/about#again");
+		// Why the Navigation API: it lists each entry, so a replace and a push look different.
+		await expect(
+			page.evaluate(() => ({
+				entries: navigation
+					.entries()
+					.slice(-3)
+					.map((entry) => {
+						const url = new URL(entry.url ?? "");
+						return url.pathname + url.hash;
+					}),
+				forward: navigation.canGoForward,
+			})),
+		).resolves.toStrictEqual({ entries: ["/about", "/moved", "/pricing"], forward: false });
 
 		await page.close();
 	});
@@ -1841,6 +1831,78 @@ describe("site", () => {
 		});
 
 		expect(during).toStrictEqual(["/contact/_ebi?_ebi_key=contact%40%2Fcontact"]);
+
+		await page.close();
+	});
+
+	it("back to a page that showed an action's error loads it with no action data, as in React Router", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Contact')");
+		await page.waitForSelector("#subscribed");
+
+		await expect(page.locator("#error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a loader redirect to its own URL keeps the entry of the page before it", async () => {
+		const { page } = await openPage("site", "/");
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+		await page.context().addCookies([{ name: "again", value: "1", url: base("site") }]);
+		await page.evaluate(() => {
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/pricing"]')
+				?.setAttribute("href", "/again");
+		});
+		await coldClick(page, "/again");
+		await page.waitForSelector("h1:text('Again')");
+		await page.goBack();
+
+		await page.waitForSelector("h1:text('About')");
+
+		expect(new URL(page.url()).pathname).toBe("/about");
+
+		await page.close();
+	});
+
+	it("forward before a back's read answers keeps the page on screen", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		const isRead = (url: URL): boolean => url.pathname === "/contact/_ebi";
+		await page.route(isRead, async (route) => {
+			sent.resolve(undefined);
+			await held;
+			await route.continue().catch(() => undefined);
+		});
+		// Why both events: the fix aborts the read, and the bug lets it finish.
+		const ended = Promise.race(
+			["requestfinished", "requestfailed"].map(async (event) =>
+				page.waitForEvent(event as "requestfinished", (request) => isRead(new URL(request.url()))),
+			),
+		);
+		await page.goBack();
+		await sent.promise;
+		await page.goForward();
+		await page.waitForURL("**/about");
+		release(undefined);
+		await ended;
+		// Why the wait: on the bug, the late Contact page renders after its body arrives.
+		await page.waitForLoadState("networkidle");
+		await page.waitForTimeout(300);
+
+		await expect(page.textContent("h1")).resolves.toBe("About");
+		expect(new URL(page.url()).pathname).toBe("/about");
 
 		await page.close();
 	});
