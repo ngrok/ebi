@@ -6,14 +6,17 @@ This file follows the [AGENTS.md standard](https://agents.md) and is canonical f
 
 ## North star
 
-Each change meets all six goals, at all times, for humans and agents alike. They are not negotiable, and they have no order. [docs/north-star.md](./docs/north-star.md) says what each goal means, which principles serve it, and what to do when two goals pull apart.
+Each change meets all nine goals, at all times, for humans and agents alike. They are not negotiable, and they have no order. [docs/north-star.md](./docs/north-star.md) says what each goal means, which principles serve it, and what to do when two goals pull apart.
 
 - **Correct:** right in the rsc, ssr, and client environments, in development and production, with and without JavaScript. Never trade it.
 - **Least surprising:** safe defaults, one way for each job, the same behavior in site mode and app mode, and no change in behavior without a word in the changeset.
 - **Fast:** a prefetched navigation makes no request, and a page ships only the JavaScript it runs. Measure against React Router 8.
 - **Delightful:** for the visitor, the app developer, and the agent that reads the errors and the docs.
+- **Typesafe:** a route path, its params, its search params, its loader data, and its action result are typed from the route table, with no cast at the call site.
+- **Rich and featureful:** an app does each routing and data job that React Router 8, TanStack Start, or Next.js does, without code of its own around ebi.
+- **Far ahead of the competition:** on each measured number and each row of the parity matrix, ebi leads or the PR says why not.
 - **Clean:** the smallest change that reads in one pass.
-- **Efficient:** few bytes, little memory, a short build, and a small context window.
+- **Efficient and lightweight:** a small runtime, few dependencies, few bytes, little memory, a short build, and a small context window.
 
 Do a north-star pass before you finish: for each goal, one line on how the change meets it. A goal that a change fails is a blocking finding in review.
 
@@ -69,6 +72,8 @@ Short, named rules for how to work. They are the methods that meet the [north st
 ## Rules
 
 - Every published change needs a changeset (`pnpm changeset`). The package is `0.x`: a breaking change is a `minor`, any other change a `patch`. A new build error, a changed error code, and a removed export are breaking ([Least surprising](./docs/north-star.md#least-surprising)).
+- A breaking change that serves the north star is welcome. Make it outright, with no deprecation and no compat shim, and say what breaks in its changeset.
+- A PR is an intermediate step, and the history gets a squash later. Fix each correctness bug that a review finds. Log the other findings in an issue and do not polish them. Do one review round for each PR, and a second round only when round one found a P1 in new code.
 - A comment says why, not what. Start it with `Why:` when it explains a choice.
 - Lint turns on every oxlint category. A rule goes off only in `.oxlintrc.json`, with a reason. A suppression comment also gives a reason: `// oxlint-disable-next-line <rule> -- <reason>`.
 - Check for no value with `== null` and `!= null`.
