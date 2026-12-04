@@ -22,6 +22,8 @@ import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	compileRoutes,
 	hasParams,
+	PAYLOAD_KEY,
+	PAYLOAD_SEGMENT,
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
@@ -466,12 +468,15 @@ function redirectPayload(value: unknown): Response | null {
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
-	const target = URL.parse(url.searchParams.get("path") ?? "/", url);
-	// Why: a loader builds links and redirects from its `url`, so that URL must be on this origin.
-	// Why the href and not the origin: `Request` refuses a URL with a user name.
-	if (target?.href.startsWith(`${url.origin}/`) !== true) {
-		return new Response("Bad Request", { status: 400, headers: { "cache-control": "no-store" } });
-	}
+	// The page's URL: the request's, with no `/_ebi` at the end and no key params. Why the raw
+	// search: a loader reads the same `url.search` as on a document load.
+	const target = new URL(url);
+	target.pathname = url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1) || "/";
+	target.search = url.search
+		.slice(1)
+		.split("&")
+		.filter((part) => part !== "" && part.split("=", 1)[0] !== PAYLOAD_KEY)
+		.join("&");
 	const matches = findMatches(target.pathname + target.search);
 	if (matches == null) {
 		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
@@ -480,14 +485,8 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	if (matches.at(-1)?.route.kind === "resource") {
 		return flightResponse({ segments: [], redirect: target.pathname + target.search });
 	}
-	// Why one param for each key: a key holds its path, and a path can hold a comma. Why `keys` too:
-	// a tab that loaded before a deploy sends it, and with no filter each loader runs again. It
-	// escaped each key and joined them with a literal comma, so split the raw value, then decode.
-	const legacy = /[?&]keys=(?<keys>[^&]*)/u.exec(url.search)?.groups?.keys?.split(",") ?? [];
-	const keys = new Set([
-		...url.searchParams.getAll("key"),
-		...legacy.map((key) => new URLSearchParams(`k=${key}`).get("k")),
-	]);
+	// Why one param for each key: a key holds its path, and a path can hold a comma.
+	const keys = new Set(url.searchParams.getAll(PAYLOAD_KEY));
 	const wanted = matches.filter(
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
 	);
@@ -654,7 +653,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 }
 
 async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
-	if (url.pathname === "/_ebi/rsc") {
+	if (url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`)) {
 		return navigationPayload(request, url);
 	}
 	const matches = findMatches(url.pathname + url.search);
@@ -662,9 +661,19 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	if (matches == null || leaf == null) {
 		return notFoundDocument({ url, request });
 	}
-	return leaf.route.kind === "resource"
-		? resourceResponse(request, url, leaf)
-		: pageResponse({ request, url, nonce, matches, leaf });
+	if (leaf.route.kind === "resource") {
+		return resourceResponse(request, url, leaf);
+	}
+	// Why an error and not a strip: the client router could not tell the page's param from its own.
+	// Why only a page: a resource and a 404 have no payload.
+	if (url.searchParams.has(PAYLOAD_KEY)) {
+		const error = new EbiError({ code: "EBI_SEARCH_RESERVED" });
+		return new Response(error.message, {
+			status: 400,
+			headers: { "content-type": "text/plain;charset=utf-8", "cache-control": "no-store" },
+		});
+	}
+	return pageResponse({ request, url, nonce, matches, leaf });
 }
 
 /** A page's document, or its action's answer. */

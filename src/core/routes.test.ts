@@ -315,6 +315,19 @@ describe("validateRoutes", () => {
 		);
 	});
 
+	it("rejects a path with the payload segment, also inside a layout", () => {
+		for (const path of ["/_ebi", "/docs/_ebi", "/_ebi/:id"]) {
+			expect(() => {
+				validateRoutes([layout("root", { server }, [route("bad", path, { server })])]);
+			}).toThrow(expect.objectContaining({ code: "EBI_ROUTE_RESERVED" }));
+		}
+
+		// Only the whole segment is reserved.
+		expect(() => {
+			validateRoutes([route("ok", "/_ebi-docs/x_ebi", { server })]);
+		}).not.toThrow();
+	});
+
 	it("rejects a duplicate id", () => {
 		const bad = [route("a", "/a", { server }), route("a", "/b", { server })];
 

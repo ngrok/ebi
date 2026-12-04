@@ -2,7 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
@@ -18,6 +18,8 @@ import type { Served } from "./harness.ts";
 
 let browser: Browser;
 const servers: Record<string, Served> = {};
+/** A navigation payload's URL or path: a page's path with `/_ebi` at the end. */
+const PAYLOAD = /\/_ebi(?:\?|$)/u;
 /** The auth checks' login host. It takes each connection and never answers. */
 let loginHost: Server;
 const loginSockets: Socket[] = [];
@@ -334,7 +336,7 @@ describe("site", () => {
 		await page.click('a[href="/echo/ada"]');
 		await page.waitForURL("**/echo/ada");
 
-		expect(requests.some((path) => path.startsWith("/_ebi/rsc"))).toBe(false);
+		expect(requests.some((path) => PAYLOAD.test(path))).toBe(false);
 		await expect(page.evaluate(() => Reflect.get(globalThis, "ebiKept") === true)).resolves.toBe(
 			false,
 		);
@@ -508,8 +510,8 @@ describe("site", () => {
 		});
 
 		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
+			"/pricing/_ebi?_ebi_key=pricing%40%2Fpricing",
 		]);
 
 		await page.close();
@@ -521,7 +523,7 @@ describe("site", () => {
 			document.body.insertAdjacentHTML("beforeend", '<a href="/contact">Contact</a>');
 		});
 		// Why the delay: the visitor must leave the page before its hole comes.
-		await page.route("**/_ebi/rsc?path=%2Fpricing*", async (route) => {
+		await page.route("**/pricing/_ebi?*", async (route) => {
 			await page.waitForTimeout(300);
 			await route.continue();
 		});
@@ -531,7 +533,7 @@ describe("site", () => {
 		await page.waitForSelector("#subscribed");
 		// Why the wait: the hole comes while the visitor is away, so the page drops it.
 		await page.waitForTimeout(600);
-		await page.unroute("**/_ebi/rsc?path=%2Fpricing*");
+		await page.unroute("**/pricing/_ebi?*");
 		await page.goBack();
 
 		await expect(
@@ -575,7 +577,7 @@ describe("site", () => {
 		});
 
 		// One payload for the page's own segment, and no document load.
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb"]);
+		expect(during).toStrictEqual(["/tags/a,b/_ebi?_ebi_key=tag%40%2Ftags%2Fa%2Cb"]);
 
 		await page.close();
 	});
@@ -607,52 +609,46 @@ describe("site", () => {
 	});
 
 	it("a navigation payload holds only the segments that the client asks for", async () => {
-		const payload = async (query: string): Promise<string> =>
-			(await fetch(`${base("site")}/_ebi/rsc?${query}`)).text();
+		const payload = async (path: string): Promise<string> =>
+			(await fetch(`${base("site")}${path}`)).text();
 		// The root layout's nav holds "Pricing"; the client has that segment already.
-		const comma = await payload("path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb");
-		// A tab from before the deploy sends one `keys` param.
-		const legacy = await payload("path=%2Fcontact&keys=contact%40%2Fcontact");
+		const comma = await payload("/tags/a,b/_ebi?_ebi_key=tag%40%2Ftags%2Fa%2Cb");
 		// Two of the three segments of `/docs`: the root layout and the page, with no docs layout.
-		const pair = async (query: string): Promise<boolean> => {
-			const text = await (await fetch(`${base("errors")}/_ebi/rsc?path=%2Fdocs&${query}`)).text();
-			return (
-				text.includes("Shaky") && text.includes("index@/docs") && !text.includes("docs layout")
-			);
-		};
+		const text = await (
+			await fetch(`${base("errors")}/docs/_ebi?_ebi_key=root&_ebi_key=index%40%2Fdocs`)
+		).text();
 
 		expect({
 			comma: comma.includes("Tag") && !comma.includes("Pricing"),
-			legacy: legacy.includes("Contact") && !legacy.includes("Pricing"),
-			two: await pair("key=root&key=index%40%2Fdocs"),
-			twoLegacy: await pair("keys=root,index%40%2Fdocs"),
-			// The old client escaped a comma inside a key.
-			commaLegacy: (await payload("path=%2Ftags%2Fa%2Cb&keys=tag%40%2Ftags%2Fa%2Cb")).includes(
-				"tag@/tags/a,b",
-			),
-		}).toStrictEqual({ comma: true, legacy: true, two: true, twoLegacy: true, commaLegacy: true });
+			two: text.includes("Shaky") && text.includes("index@/docs") && !text.includes("docs layout"),
+		}).toStrictEqual({ comma: true, two: true });
 	});
 
-	it("refuses a navigation payload for a path on another origin", async () => {
-		const answer = async (path: string): Promise<string> => {
-			const response = await fetch(`${base("site")}/_ebi/rsc?path=${encodeURIComponent(path)}`);
-			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
+		const answer = async (fixture: Fixture, path: string): Promise<string> => {
+			const response = await fetch(`${base(fixture)}${path}`);
+			const type = response.headers.get("content-type")?.split(";")[0];
+			const body = await response.text();
+			// The page renders `files {params["*"]}`; Flight sends the param as its own string.
+			const splat = /"files ","(?<splat>[^"]*)"/u.exec(body)?.groups?.splat;
+			return [response.status, type, response.headers.get("cache-control"), splat]
+				.filter((part) => part != null)
+				.join(" ");
 		};
+		const flight = "200 text/x-component private, no-store";
+		const hosts = ["site", "site-app-server", "site-vercel"] as const;
+		const answers = async (path: string): Promise<string[]> =>
+			Promise.all(hosts.map(async (fixture) => answer(fixture, path)));
 
 		expect({
-			other: await answer("https://other.example/contact"),
-			unparseable: await answer("https://other.example:port/contact"),
-			sameOrigin: await answer(`${base("site")}/contact`),
-			path: await answer("/contact"),
-			schemeRelative: await answer("//other.example/contact"),
-			userName: await answer(`${base("site").replace("://", "://name@")}/contact`),
+			// `/about` is a static page on each host's CDN or file stage; its payload is not.
+			about: await answers("/about/_ebi"),
+			root: await answers("/_ebi"),
+			splat: await answers("/files/a/b/_ebi"),
 		}).toStrictEqual({
-			other: "400 no-store",
-			unparseable: "400 no-store",
-			sameOrigin: "200 private, no-store",
-			path: "200 private, no-store",
-			schemeRelative: "400 no-store",
-			userName: "400 no-store",
+			about: [flight, flight, flight],
+			root: [flight, flight, flight],
+			splat: [`${flight} a/b`, `${flight} a/b`, `${flight} a/b`],
 		});
 	});
 
@@ -854,8 +850,8 @@ describe("site", () => {
 		});
 
 		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
+			"/pricing/_ebi?_ebi_key=pricing%40%2Fpricing",
 		]);
 		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1000);
 
@@ -940,6 +936,101 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a navigation payload keeps the page's trailing slash and its raw search", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = document.createElement("a");
+			anchor.href = "/tags/x/?q=why?&flag&s=a~b";
+			anchor.textContent = "Slash";
+			document.body.prepend(anchor);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/tags/x/?q=why?&flag&s=a~b");
+			await page.waitForSelector("h1:text('Tag x')");
+		});
+
+		// One payload with the page's segment, so no document load, and the search as it was.
+		expect(during).toStrictEqual([
+			expect.stringMatching(
+				/^\/tags\/x\/\/_ebi\?q=why\?&flag&s=a~b&_ebi_key=tag%40%2Ftags%2Fx%2F[^&]+$/u,
+			),
+		]);
+
+		await page.close();
+	});
+
+	it("a cookie scoped to a path above the page reaches a client navigation", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page
+			.context()
+			// Why a domain and a path: with `url`, Playwright gives the cookie the path `/`.
+			.addCookies([
+				{
+					name: "reset",
+					value: "1",
+					domain: new URL(base("site")).hostname,
+					path: "/password",
+				},
+			]);
+		await page.evaluate(() => {
+			const anchor = document.createElement("a");
+			anchor.href = "/password/reset";
+			anchor.textContent = "Reset";
+			document.body.prepend(anchor);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/password/reset");
+			await page.waitForSelector("#reset");
+		});
+
+		expect({
+			text: await page.textContent("#reset"),
+			during,
+		}).toStrictEqual({
+			text: "scoped cookie",
+			during: ["/password/reset/_ebi?_ebi_key=password-reset%40%2Fpassword%2Freset"],
+		});
+
+		await page.context().clearCookies();
+		await page.close();
+	});
+
+	it("a page URL with the reserved search param gets a 400, and a resource or a 404 does not", async () => {
+		const status = async (path: string): Promise<number> =>
+			(await fetch(`${base("site")}${path}?_ebi_key=x`)).status;
+		const response = await fetch(`${base("site")}/contact?_ebi_key=x`);
+
+		await expect(response.text()).resolves.toMatch(/^EBI_SEARCH_RESERVED/u);
+		expect({
+			page: response.status,
+			resource: await status("/echo/ada"),
+			missing: await status("/no-such-page"),
+		}).toStrictEqual({ page: 400, resource: 203, missing: 404 });
+	});
+
+	it("a link to a payload URL loads the document, also when a splat matches it", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = globalThis.document.createElement("a");
+			anchor.href = "/files/_ebi";
+			anchor.textContent = "Payload";
+			globalThis.document.body.prepend(anchor);
+		});
+		// Why the request and not the URL: the document is Flight, so the browser may download it.
+		const [document] = await Promise.all([
+			page.waitForRequest((request) => new URL(request.url()).pathname.startsWith("/files")),
+			coldClick(page, "/files/_ebi"),
+		]);
+
+		expect({
+			path: new URL(document.url()).pathname,
+			document: document.isNavigationRequest(),
+			payloads: requests.filter((path) => path.startsWith("/files/_ebi/")),
+		}).toStrictEqual({ path: "/files/_ebi", document: true, payloads: [] });
+
+		await page.close();
+	});
+
 	it("back after an action fetches the page again and shows the new data", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await coldClick(page, "/contact");
@@ -952,7 +1043,7 @@ describe("site", () => {
 			await page.waitForSelector("#subscribed:text-is('subscribed')");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact"]);
+		expect(during).toStrictEqual(["/contact/_ebi?_ebi_key=contact%40%2Fcontact"]);
 
 		await page.close();
 	});
@@ -1081,7 +1172,7 @@ describe("app", () => {
 	});
 
 	it("a navigation payload sends loader cookies and is not cached", async () => {
-		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage`, {
+		const response = await fetch(`${base("app")}/usage/_ebi`, {
 			headers: { cookie: "session=abc" },
 		});
 
@@ -1094,7 +1185,7 @@ describe("app", () => {
 	});
 
 	it("a redirect in a navigation payload keeps its Set-Cookie", async () => {
-		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage%3Fleave`);
+		const response = await fetch(`${base("app")}/usage/_ebi?leave`);
 
 		await expect(response.text()).resolves.toContain("/endpoints");
 		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
@@ -1327,7 +1418,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&key=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/usage/_ebi?_ebi_key=usage%40%2Fusage"]);
 		await expect(page.locator("#crumbs").count()).resolves.toBe(0);
 
 		await page.close();
@@ -1342,7 +1433,7 @@ describe("app", () => {
 			Reflect.set(globalThis, "__sameDocument", true);
 		});
 		// Why the delay: the click must take the prefetch while its request is still open.
-		await page.route("**/_ebi/rsc?path=%2Fusage*", async (route) => {
+		await page.route("**/usage/_ebi?*", async (route) => {
 			await page.waitForTimeout(500);
 			await route.continue();
 		});
@@ -1369,7 +1460,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&key=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/usage/_ebi?_ebi_key=usage%40%2Fusage"]);
 
 		await page.close();
 	});
@@ -1427,7 +1518,7 @@ describe("held", () => {
 			await keepNode(page, "#note");
 			await keepNode(page, "#url-note");
 			const payloads = (paths: string[]): number =>
-				paths.filter((path) => path.startsWith("/_ebi/rsc")).length;
+				paths.filter((path) => PAYLOAD.test(path)).length;
 			const hovered = await requestsDuring(requests, async () => {
 				if (row === "prefetched") {
 					await hover(page, "/held/two");
@@ -1466,7 +1557,7 @@ describe("held", () => {
 	it("a click cancels its link's intent timer, so a slow page loads one time", async () => {
 		const { page, requests } = await openHeld("/held/one", []);
 		await page.route(
-			(url) => url.pathname.startsWith("/_ebi/rsc"),
+			(url) => PAYLOAD.test(url.pathname),
 			async (route) => {
 				await new Promise((resolve) => {
 					setTimeout(resolve, 150);
@@ -1480,7 +1571,7 @@ describe("held", () => {
 			await page.waitForSelector(PAGE_TWO);
 		});
 
-		expect(during.filter((path) => path.startsWith("/_ebi/rsc"))).toHaveLength(1);
+		expect(during.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
 
 		await page.close();
 	});
@@ -2191,6 +2282,40 @@ export default function Write({ params, loaderData }) {
 		});
 	});
 
+	it("a route or a public file at a page's payload URL stops the build", async () => {
+		// Why two directories: the build imports the routes file, and Node caches a module by its path.
+		const copy = (name: string): string => {
+			const root = join(fixturesDirectory, name);
+			rmSync(root, { recursive: true, force: true });
+			cpSync(join(fixturesDirectory, "app"), root, {
+				recursive: true,
+				filter: (source) => !source.endsWith("/build"),
+			});
+			return root;
+		};
+		try {
+			let root = copy(".payload-public");
+			// Why a directory: a host serves `docs/_ebi/index.html` at `/docs/_ebi`.
+			mkdirSync(join(root, "public", "docs", "_ebi"), { recursive: true });
+			writeFileSync(join(root, "public", "docs", "_ebi", "index.html"), "<p>shadow</p>");
+
+			await expect(buildFixture(".payload-public")).rejects.toThrow("EBI_PUBLIC_RESERVED");
+
+			root = copy(".payload-route");
+			const routesFile = join(root, "routes.ts");
+			writeFileSync(
+				routesFile,
+				readFileSync(routesFile, "utf8").replace('"/usage"', '"/usage/_ebi"'),
+			);
+
+			await expect(buildFixture(".payload-route")).rejects.toThrow("EBI_ROUTE_RESERVED");
+		} finally {
+			for (const name of [".payload-public", ".payload-route"]) {
+				rmSync(join(fixturesDirectory, name), { recursive: true, force: true });
+			}
+		}
+	});
+
 	it("a server route's handle that is not a client reference stops the build", async () => {
 		const root = join(fixturesDirectory, ".handle-fail");
 		rmSync(root, { recursive: true, force: true });
@@ -2423,9 +2548,7 @@ export default function Write({ params, loaderData }) {
 			await page.waitForSelector("#docs-error:text('404 Not Found')");
 		});
 
-		expect(during).toStrictEqual([
-			"/_ebi/rsc?path=%2Fdocs%2Fmissing&key=missing%40%2Fdocs%2Fmissing",
-		]);
+		expect(during).toStrictEqual(["/docs/missing/_ebi?_ebi_key=missing%40%2Fdocs%2Fmissing"]);
 
 		await coldClick(page, "/docs");
 		await page.waitForSelector("#index");
@@ -2564,7 +2687,7 @@ describe("site on app-server", () => {
 			staticPage: await cacheControl("/about"),
 			pprPage: await cacheControl("/pricing"),
 			renderedPage: await cacheControl("/contact"),
-			navigationPayload: await cacheControl("/_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact"),
+			navigationPayload: await cacheControl("/contact/_ebi?_ebi_key=contact%40%2Fcontact"),
 			actionPayload: await cacheControl("/contact", {
 				method: "POST",
 				headers: { origin: at, "x-ebi": "action" },
@@ -2617,7 +2740,7 @@ describe("site on app-server", () => {
 
 		expect({
 			document: await answer("/gone"),
-			navigation: await answer("/_ebi/rsc?path=%2Fgone&key=gone%40%2Fgone"),
+			navigation: await answer("/gone/_ebi?_ebi_key=gone%40%2Fgone"),
 		}).toStrictEqual({
 			document: "410 private, no-store",
 			// The navigation answer carries the error segment, which the router renders.
@@ -2804,12 +2927,12 @@ describe("auth on app-server", () => {
 		}, action);
 	}
 
-	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact fetch";
+	const contactPayload = "GET /contact/_ebi?_ebi_key=contact%40%2Fcontact fetch";
 
 	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
 		const { page, requests } = await openWatched("/");
 		await setSession(page, "ended");
-		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
+		await prefetch(page, "/contact", /\/contact\/_ebi\?/u);
 
 		expect(requests()).toStrictEqual([contactPayload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -2830,7 +2953,7 @@ describe("auth on app-server", () => {
 	it("loads the document of a link whose payload gets a redirect, and does not follow it in a prefetch", async () => {
 		const { page, requests } = await openWatched("/");
 		await setSession(page, "moved");
-		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
+		await prefetch(page, "/contact", /\/contact\/_ebi\?/u);
 
 		expect(requests()).toStrictEqual([contactPayload]);
 
@@ -2849,12 +2972,12 @@ describe("auth on app-server", () => {
 	it("does not follow a redirect of a segment file in a prefetch", async () => {
 		const { page, requests } = await openWatched("/");
 		await setSession(page, "moved");
-		await prefetch(page, "/about", /\/_ebi\/rsc\?path=%2Fabout&/u);
+		await prefetch(page, "/about", /\/about\/_ebi\?/u);
 
 		// The file gets the redirect, so the router asks the server; it follows neither redirect.
 		expect(requests()).toStrictEqual([
 			expect.stringMatching(/^GET \/assets\/ebi\/\w+\/about~40~2Fabout\.rsc fetch$/u),
-			"GET /_ebi/rsc?path=%2Fabout&key=about%40%2Fabout fetch",
+			"GET /about/_ebi?_ebi_key=about%40%2Fabout fetch",
 		]);
 
 		await page.close();
@@ -2868,7 +2991,7 @@ describe("auth on app-server", () => {
 		await untilLogin(page, 'a[href="/pricing"]');
 
 		expect(requests().slice(start)).toStrictEqual([
-			expect.stringMatching(/^GET \/_ebi\/rsc\?path=%2Fpricing&\S+ fetch$/u),
+			expect.stringMatching(/^GET \/pricing\/_ebi\?\S+ fetch$/u),
 			"GET /pricing document",
 			toLogin,
 		]);
@@ -2914,8 +3037,8 @@ describe("auth on app-server", () => {
 	it("sends a loader's redirect to another origin to the document, and a prefetch does not follow it", async () => {
 		const { page, requests } = await openWatched("/");
 		await addLink(page, "/sign-in");
-		await prefetch(page, "/sign-in", /\/_ebi\/rsc\?path=%2Fsign-in&/u);
-		const payload = "GET /_ebi/rsc?path=%2Fsign-in&key=sign-in%40%2Fsign-in fetch";
+		await prefetch(page, "/sign-in", /\/sign-in\/_ebi\?/u);
+		const payload = "GET /sign-in/_ebi?_ebi_key=sign-in%40%2Fsign-in fetch";
 
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -2931,8 +3054,8 @@ describe("auth on app-server", () => {
 	it("follows a loader's document redirect on a click, and not in a prefetch", async () => {
 		const { page, requests } = await openWatched("/");
 		await addLink(page, "/leave");
-		await prefetch(page, "/leave", /\/_ebi\/rsc\?path=%2Fleave&/u);
-		const payload = "GET /_ebi/rsc?path=%2Fleave&key=leave%40%2Fleave fetch";
+		await prefetch(page, "/leave", /\/leave\/_ebi\?/u);
+		const payload = "GET /leave/_ebi?_ebi_key=leave%40%2Fleave fetch";
 
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -3001,8 +3124,8 @@ describe("site on Vercel", () => {
 		]);
 		expect(during).toStrictEqual([]);
 		expect(answeredBy.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing function",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
+			"/pricing/_ebi?_ebi_key=pricing%40%2Fpricing function",
 		]);
 	});
 

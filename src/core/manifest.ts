@@ -1,4 +1,5 @@
 import { EbiError } from "./errors.js";
+import { PAYLOAD_SEGMENT } from "./routes.js";
 import type { RouteDef } from "./routes.js";
 
 /** One route as JSON: what `ebi routes --json` prints and what an agent reads. */
@@ -44,6 +45,9 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: `route \`${item.id}\`` });
 			} else if (item.kind === "resource" && item.client != null) {
 				throw new EbiError({ code: "EBI_RESOURCE_CLIENT", detail: `route \`${item.id}\`` });
+			}
+			if (item.path?.split("/").includes(PAYLOAD_SEGMENT) === true) {
+				throw new EbiError({ code: "EBI_ROUTE_RESERVED", detail: `route \`${item.id}\`` });
 			}
 			if (item.path != null && item.children == null) {
 				const other = paths.get(item.path);

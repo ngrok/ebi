@@ -24,6 +24,21 @@ export const errors = {
 			"A prerendered route with params, or with a splat, reads a param at build time: in its loader, or in the static part of its shell.",
 		fix: "Read params only in a dynamic hole, so the shell stays the same for each URL: after `await dynamic()` in a server component, or in a client route that declares `prefetch`, which the build leaves open. Or remove `prerender: true` from the route.",
 	},
+	EBI_ROUTE_RESERVED: {
+		cause:
+			"A route's path has the segment `_ebi`. The client router loads a page's data at the page's path with `/_ebi` at the end, so the route could never answer.",
+		fix: "Give the route another path.",
+	},
+	EBI_PUBLIC_RESERVED: {
+		cause:
+			"A file in the client build, such as one from `public/`, is named `_ebi` or `_ebi.html`. A static file is served before ebi, so it would answer the data request of a page.",
+		fix: "Rename the file or its directory.",
+	},
+	EBI_SEARCH_RESERVED: {
+		cause:
+			"A page's URL has the search param `_ebi_key`. The client router names the segments it needs with that param.",
+		fix: "Use another name for the search param.",
+	},
 	EBI_ROUTE_IMPORT_FORM: {
 		cause:
 			"A route's `server` or `client` is not `() => import(\"./file\")` in the routes file, so the build cannot keep that module out of the other side's bundle.",

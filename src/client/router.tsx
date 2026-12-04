@@ -32,7 +32,14 @@ import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { segmentHead } from "../core/head.js";
 import type { RouteErrorValue } from "../core/route-error.js";
-import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import {
+	compileRoutes,
+	PAYLOAD_KEY,
+	PAYLOAD_SEGMENT,
+	SEGMENT_PARTIAL,
+	segmentFile,
+	walkRoutes,
+} from "../core/routes.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -722,8 +729,26 @@ async function fetchDynamic(
 	keys: readonly string[],
 	signal?: AbortSignal,
 ): Promise<Loaded> {
-	const query = keys.map((key) => `&key=${encodeURIComponent(key)}`).join("");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}${query}`;
+	const at = path.indexOf("?");
+	const pathname = at === -1 ? path : path.slice(0, at);
+	// Why the raw search: a loader reads the same `url.search` as on a document load.
+	const search = at === -1 ? "" : path.slice(at + 1);
+	// The page's own search must not hold the param: the server answers its document with a 400.
+	// A path that ends in `/_ebi` is a payload URL, also when a splat matches it, so the document
+	// load shows what the server answers there.
+	if (pathname.endsWith(`/${PAYLOAD_SEGMENT}`) || new URLSearchParams(search).has(PAYLOAD_KEY)) {
+		return { to: location.origin + path, document: true };
+	}
+	const query = [
+		...(search === "" ? [] : [search]),
+		...keys.map((key) => `${PAYLOAD_KEY}=${encodeURIComponent(key)}`),
+	].join("&");
+	// Why the page's own path: a cookie with a `Path` under it, such as `Path=/password`, reaches
+	// the request. Why `/_ebi` after a trailing slash too: `/blog/` and `/blog` can be two pages,
+	// so the server gets the page's path back as it is. Why the origin: a path that starts with
+	// `//` would name a host.
+	const base = pathname === "/" ? "" : pathname;
+	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
 		headers: { accept: "text/x-component" },

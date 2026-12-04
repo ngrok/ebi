@@ -164,7 +164,7 @@ describe("app-server start", () => {
 			release = resolve;
 		});
 		let held: Promise<void> | undefined;
-		await page.route(/path=%2Fslow/u, async (route) => {
+		await page.route(/\/slow\/_ebi\?/u, async (route) => {
 			if (held != null) {
 				await route.continue();
 				return;
@@ -180,13 +180,13 @@ describe("app-server start", () => {
 
 		await expect.poll(() => held != null, { timeout: 10_000 }).toBe(true);
 
-		const refreshed = page.waitForRequest((request) => request.url().includes("path=%2F&"));
+		const refreshed = page.waitForRequest((request) => new URL(request.url()).pathname === "/_ebi");
 		edit("app/slow.tsx", "slow v1", "slow v2");
 		await refreshed;
 		await page.click("a[href='/slow']");
 		await page.waitForSelector("#slow-text:text('slow v2')");
 		const oldFinished = page.waitForEvent("requestfinished", (request) =>
-			request.url().includes("path=%2Fslow"),
+			request.url().includes("/slow/_ebi?"),
 		);
 		release();
 		await held;

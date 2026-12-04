@@ -42,7 +42,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// after each navigation, and a page whose query misses the budget keeps its title in the server
 		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
-		jsGzipKB: 94.6,
+		// Why 94.7: a page's payload URL at its own path adds 0.1 KB (96,889 → 96,984 bytes), so a
+		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
+		jsGzipKB: 94.7,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -73,7 +75,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// after each navigation, and a page whose query misses the budget keeps its title in the server
 		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
-		jsGzipKB: 94.6,
+		// Why 94.7: a page's payload URL at its own path adds 0.1 KB (96,889 → 96,984 bytes), so a
+		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
+		jsGzipKB: 94.7,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

@@ -617,6 +617,22 @@ export function ebi({
 						fs.writeFileSync(out, file.data);
 						builder.config.logger.info(`[ebi] ${file.log}`);
 					}
+					// Why: app-server serves a static file before ebi, so a file at a page's `/_ebi` would answer
+					// its data request, such as one from `public/`.
+					// Why files only: the build writes a page at `/docs/_ebi.html` to `docs/_ebi.html/index.html`.
+					const client = path.join(root, "client");
+					const reserved = fs
+						.readdirSync(client, { recursive: true, withFileTypes: true })
+						.filter((item) => item.isFile())
+						.map((item) => path.relative(client, path.join(item.parentPath, item.name)))
+						.find((file) => {
+							const parts = file.split(path.sep);
+							const name = parts.pop();
+							return parts.includes("_ebi") || name === "_ebi" || name === "_ebi.html";
+						});
+					if (reserved != null) {
+						throw new EbiError({ code: "EBI_PUBLIC_RESERVED", detail: reserved });
+					}
 					fs.writeFileSync(sidecar, `export default ${JSON.stringify(ppr)}\n`);
 					builder.config.logger.info(`[ebi] ppr shells: ${Object.keys(ppr).join(", ") || "none"}`);
 				},
