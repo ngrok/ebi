@@ -192,8 +192,7 @@ async function measure(
 		// Why the response: the click must take a prefetch that is done, as in the prefetched row.
 		const prefetched = held.page.waitForResponse(
 			async (response) =>
-				new URL(response.url()).pathname.startsWith("/_ebi/rsc") &&
-				(await response.finished()) == null,
+				new URL(response.url()).pathname.endsWith("/_ebi") && (await response.finished()) == null,
 		);
 		await held.page.hover('a[href="/held/two"]');
 		await prefetched;

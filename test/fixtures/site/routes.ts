@@ -17,6 +17,10 @@ export default [
 		route("leave", "/leave", { server: () => import("./app/leave.tsx") }),
 		route("tag", "/tags/:tag", { server: () => import("./app/tag.tsx") }),
 		route("moved", "/moved", { server: () => import("./app/moved.tsx") }),
+		route("password-reset", "/password/reset", {
+			server: () => import("./app/password-reset.tsx"),
+		}),
+		route("files", "/files/*", { server: () => import("./app/files.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 	]),
 ];

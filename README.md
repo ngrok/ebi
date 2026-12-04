@@ -175,19 +175,19 @@ The build renders each prerendered page and segment with no visitor, and everyon
 - The URL of a prerender has a made-up origin. A prerendered route that puts it into static output, such as a canonical link from `url.href`, stops the build with `EBI_PRERENDER_ORIGIN`. Make an absolute URL from the site's origin in the app's configuration.
 - Check the session in each `loader`, `action`, and hole that reads private data, as in React Router. A loader of a prerendered route runs at build with an empty request.
 - Do not prerender a private route. Its segment files are public, and no check on the page stops a request for them.
-- To keep a whole section from visitors with no session, such as an app shell at `/app`, add the check as a `beforeStatic` plugin of app-server ([Protect pages](https://github.com/ngrok/app-server#protect-pages)). It then runs before each static page and each request to ebi. Check `/_ebi/rsc` too: the client router loads the section's segments there. Resolve its target as ebi does, `URL.parse(url.searchParams.get("path") ?? "/", url)`. Refuse the request when that returns `null`, as ebi answers 400 for it. Collapse repeated slashes of its `pathname` before you test the prefix. The check in each loader stays the guard that counts. On Vercel, `cdnPages` keeps such a page in the function, because the check refuses the build's anonymous request.
+- To keep a whole section from visitors with no session, such as an app shell at `/app`, add the check as a `beforeStatic` plugin of app-server ([Protect pages](https://github.com/ngrok/app-server#protect-pages)). It then runs before each static page and each request to ebi. The client router loads a page's data at the page's path with `/_ebi` at the end, such as `/app/usage/_ebi`, so a prefix check of the path covers it too. Collapse repeated slashes of the path before you test the prefix. The check in each loader stays the guard that counts. On Vercel, `cdnPages` keeps such a page in the function, because the check refuses the build's anonymous request.
 
 When a session ends while a page is open, answer as frontend's dashboard does: a redirect to the login page for a document, and a 401 with `no-store` for a navigation payload or an action that the router sends. The router then loads the target as a document, so the browser follows the redirect. When middleware redirects a payload request or an action instead, the router also loads the target as a document. It does not send the form again, so the visitor submits it again after the login. A prefetch of a payload or a segment file keeps no 401 or redirect, and follows neither. The JavaScript of a client route loads with `import()`, which follows a redirect: do not redirect requests under the assets directory. A redirect to another origin, from a loader or an action, also gets a document load with `location.assign()`.
 
 Segment files are public, immutable files under the assets directory, as each JavaScript chunk is. Every other response has a cache header that no shared cache keeps:
 
-| Response                                           | `Cache-Control`                                    |
-| -------------------------------------------------- | -------------------------------------------------- |
-| Static page                                        | `public, max-age=0, must-revalidate` (app-server)  |
-| Segment file                                       | `public, max-age=31536000, immutable` (app-server) |
-| PPR, rendered, error, or 404 page                  | `private, no-store`                                |
-| Navigation payload (`/_ebi/rsc`) and action answer | `private, no-store`                                |
-| 405                                                | `no-store`                                         |
+| Response                                             | `Cache-Control`                                    |
+| ---------------------------------------------------- | -------------------------------------------------- |
+| Static page                                          | `public, max-age=0, must-revalidate` (app-server)  |
+| Segment file                                         | `public, max-age=31536000, immutable` (app-server) |
+| PPR, rendered, error, or 404 page                    | `private, no-store`                                |
+| Navigation payload (`<page>/_ebi`) and action answer | `private, no-store`                                |
+| 405                                                  | `no-store`                                         |
 
 A `Response` that an action returns and a redirect from a loader get `private, no-store` when they have no `Cache-Control`. A redirect to the client router keeps its `Set-Cookie` headers. A loader's other `Response` renders the route's `ErrorBoundary` with its status. A route under `/api/` sets its own cache header.
 

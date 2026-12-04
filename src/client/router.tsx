@@ -32,7 +32,14 @@ import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { segmentHead } from "../core/head.js";
 import type { RouteErrorValue } from "../core/route-error.js";
-import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import {
+	compileRoutes,
+	PAYLOAD_KEY,
+	PAYLOAD_SEGMENT,
+	SEGMENT_PARTIAL,
+	segmentFile,
+	walkRoutes,
+} from "../core/routes.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -722,8 +729,18 @@ async function fetchDynamic(
 	keys: readonly string[],
 	signal?: AbortSignal,
 ): Promise<Loaded> {
-	const query = keys.map((key) => `&key=${encodeURIComponent(key)}`).join("");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}${query}`;
+	const [pathname = "/", search = ""] = path.split(/(?=\?)/u, 2);
+	const params = new URLSearchParams(search);
+	// The page's own search must not hold the param: the server answers its document with a 400.
+	if (params.has(PAYLOAD_KEY)) {
+		return { to: location.origin + path, document: true };
+	}
+	for (const key of keys) {
+		params.append(PAYLOAD_KEY, key);
+	}
+	// Why the page's own path: a cookie with a `Path` under it, such as `Path=/password`, reaches
+	// the request. Why the origin: a path that starts with `//` would name a host.
+	const url = `${location.origin}${pathname.replace(/\/?$/u, "/")}${PAYLOAD_SEGMENT}?${params}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
 		headers: { accept: "text/x-component" },

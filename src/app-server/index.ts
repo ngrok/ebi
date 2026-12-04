@@ -44,8 +44,9 @@ export function runtime(serverModule: unknown, _options: { mode: Mode }): Framew
 		// Why the nonce from the context: the rsc handler runs in another environment, so it gets the
 		// nonce as an argument. Not `cspNonce()`: it reads request storage, which a host can lack.
 		fetch: async (request, context) => fetch(request, { nonce: context.get("cspNonce") }),
-		// Why: navigation payloads and actions are per user, so they get `Cache-Control: private`.
-		isDataRequest: (pathname) => pathname.startsWith("/_ebi/rsc"),
+		// Why: navigation payloads are per user, so they get `Cache-Control: private`, and the trailing
+		// slash plugin leaves their path as it is.
+		isDataRequest: (pathname) => pathname === "/_ebi" || pathname.endsWith("/_ebi"),
 		contentTypes: { ".rsc": "text/x-component" },
 		...(serverModule.prerenderedPaths != null && {
 			prerenderedPaths: serverModule.prerenderedPaths,
