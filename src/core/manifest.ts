@@ -90,12 +90,6 @@ export function assertDropped(routes: readonly RouteDef[], side: "server" | "cli
 	}
 }
 
-/**
- * The route table as JSON, in definition order.
- *
- * @example
- * routeManifest(routes)[1]; // => { id: "home", path: "/", kind: "server", params: [], parent: "root", prerender: true, prefetch: false }
- */
 function kindOf(item: RouteDef): ManifestRoute["kind"] {
 	if (item.children != null) {
 		return "layout";
@@ -106,6 +100,23 @@ function kindOf(item: RouteDef): ManifestRoute["kind"] {
 	return item.client == null ? "server" : "client";
 }
 
+/** The param names of a path pattern, in order: each `:name`, and `*` for a splat at its end. */
+function paramNames(path: string): string[] {
+	const parts = path.split("/").filter((part) => part !== "");
+	return parts.flatMap((part, index) => {
+		if (part === "*" && index === parts.length - 1) {
+			return ["*"];
+		}
+		return part.startsWith(":") ? [part.slice(1)] : [];
+	});
+}
+
+/**
+ * The route table as JSON, in definition order.
+ *
+ * @example
+ * routeManifest(routes)[1]; // => { id: "home", path: "/", kind: "server", params: [], parent: "root", prerender: true, prefetch: false }
+ */
 export function routeManifest(routes: readonly RouteDef[]): ManifestRoute[] {
 	const out: ManifestRoute[] = [];
 	const visit = (list: readonly RouteDef[], parent: string | null) => {
@@ -114,10 +125,7 @@ export function routeManifest(routes: readonly RouteDef[]): ManifestRoute[] {
 				id: item.id,
 				path: item.path ?? null,
 				kind: kindOf(item),
-				params: (item.path ?? "")
-					.split("/")
-					.filter((part) => part.startsWith(":"))
-					.map((part) => part.slice(1)),
+				params: paramNames(item.path ?? ""),
 				parent,
 				prerender: item.prerender === true,
 				prefetch: item.prefetch != null,
