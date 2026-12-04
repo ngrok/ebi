@@ -31,6 +31,7 @@ import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { segmentHead } from "../core/head.js";
+import type { RouteErrorValue } from "../core/route-error.js";
 import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
 import {
 	errorPlan,
@@ -89,6 +90,24 @@ class NoPayloadError extends Error {
 	}
 }
 
+/**
+ * Whether an action's answer that is not Flight goes to a document load of the form's target: a 401,
+ * or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
+ */
+function loadsDocument({ status }: NoPayloadError): boolean {
+	return status === 401 || status === 0 || (status >= 300 && status < 400);
+}
+
+/**
+ * The route error for an action's answer that is not Flight, such as the 403 of the origin check, a
+ * 405, or a 500 page. A 2xx, such as a 201, has none: the action ran, and the page stays.
+ */
+function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
+	// Why no status text: an HTTP/2 answer has none. Why not `routeErrorOf`, which adds one: it brings
+	// the error codes into the client bundle.
+	return status < 400 ? undefined : { kind: "response", status, statusText: "" };
+}
+
 /** The payload of a navigation or action request. */
 async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
 	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
@@ -96,8 +115,9 @@ async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPa
 	// must not keep such a redirect for the next request.
 	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
 	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-	// Why the 401 first: the status says that the session ended, whatever the body is.
-	if (response.status === 401 || type !== "text/x-component") {
+	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
+	// 205, and 304: they have no body, whatever their type says.
+	if ([401, 204, 205, 304].includes(response.status) || type !== "text/x-component") {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
@@ -1479,16 +1499,30 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// The session ended, or middleware redirected the POST, as to a login page: a document load
 				// of the form's target gets the server's answer. Why not send the form again: a redirect
 				// does not show that the action did not run.
-				if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
+				if (!(error instanceof NoPayloadError)) {
+					throw error;
+				}
+				// Why forget, also for a page that is gone or a redirect: the action can have run.
+				forgetPages();
+				const failed = statusError(error);
+				// Why the check: the visitor went to another page during the POST.
+				if (loadsDocument(error) && sentAt === latestNavigation) {
 					// Why idle: a document answer such as a 204 leaves this page in place.
 					setNavigation({ state: "idle" });
-					// Why the check: the visitor went to another page during the POST.
-					if (sentAt === latestNavigation) {
-						loadDocument(action.href);
-					}
+					loadDocument(action.href);
 					return;
 				}
-				throw error;
+				// A 2xx leaves the page as it is. Why not commit it: the leaf on screen is from before the
+				// action, so it must not count as current for back.
+				if (failed == null) {
+					setNavigation((current) =>
+						current.state === "submitting" ? { state: "idle" } : current,
+					);
+					return;
+				}
+				// An error status renders the leaf's boundary, as an action's thrown error does.
+				const leaf = shown.at(-1);
+				payload = { segments: leaf == null ? [] : [{ ...leaf, element: null, error: failed }] };
 			}
 			// Why: the visitor went to another page during the POST, so the answer belongs to a page that
 			// is gone. Why the updater: a newer navigation can own the state now.
@@ -2030,17 +2064,29 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					return null;
 				})
 				.catch((error: unknown) => {
+					// Why forget, also for a submit that a newer one replaced: the action can have run.
+					if (error instanceof NoPayloadError) {
+						forgetPages();
+					}
 					if (sent !== latest.current) {
 						return;
 					}
 					setState({ state: "idle", formAction });
-					// The session ended: a document load of the action's target gets the server's answer,
-					// such as a redirect to its login page.
-					if (error instanceof NoPayloadError && (error.status === 401 || error.status === 0)) {
+					if (!(error instanceof NoPayloadError)) {
+						reportError(error);
+						return;
+					}
+					// The session ended, or middleware redirected: a document load of the action's target
+					// gets the server's answer, such as a redirect to its login page.
+					if (loadsDocument(error)) {
 						loadDocument(action.href);
 						return;
 					}
-					reportError(error);
+					// An error status renders the nearest route boundary, as an action's thrown error does.
+					const failed = statusError(error);
+					if (failed != null) {
+						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
+					}
 				});
 		},
 		[navigate],
