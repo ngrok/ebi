@@ -451,16 +451,43 @@ function show({
 	start();
 }
 
-async function go(href: string): Promise<void> {
+/**
+ * Marks the link of a navigation in flight with `data-pending` and `aria-busy="true"`, and returns
+ * the function that clears them. Why the names: a framework-neutral contract that mantle styles in
+ * one base rule. Why keep an `aria-busy` that the app set: it is the app's state.
+ */
+function markPending(anchor: HTMLAnchorElement): () => void {
+	const busy = !anchor.hasAttribute("aria-busy");
+	anchor.dataset.pending = "";
+	if (busy) {
+		anchor.setAttribute("aria-busy", "true");
+	}
+	return () => {
+		delete anchor.dataset.pending;
+		if (busy) {
+			anchor.removeAttribute("aria-busy");
+		}
+	};
+}
+
+async function go(href: string, anchor?: HTMLAnchorElement): Promise<void> {
 	const pending = takeAhead(href) ?? fetchPage(href);
+	const clear = anchor == null ? undefined : markPending(anchor);
 	navigating = true;
 	const page = await pending;
 	navigating = false;
 	const scripts = page == null ? null : await scriptPlan(page);
 	if (page == null || scripts == null || booting != null) {
+		// Why on `pageshow`: the link stays marked while the document loads. Back from it can show
+		// this page from the back/forward cache, where the link must be at rest.
+		if (clear != null) {
+			addEventListener("pageshow", clear, { once: true });
+		}
 		location.assign(href);
 		return;
 	}
+	// Why before `leave`: the history entry keeps the page's nodes, and back must show the link at rest.
+	clear?.();
 	leave();
 	entry = Date.now();
 	history.pushState({ ebi: entry }, "", page.url);
@@ -605,7 +632,7 @@ addEventListener("click", (event) => {
 	event.preventDefault();
 	clearTimeout(intent);
 	pressed = undefined;
-	void go(anchor.href);
+	void go(anchor.href, anchor);
 });
 addEventListener("popstate", () => {
 	if (!booted) {

@@ -210,10 +210,12 @@ function withHead(html: string, mode: BootMode): string {
 	if (end === -1) {
 		return html;
 	}
+	// Why a preload of the runtime on the other pages: the bootstrap script is at the end of the body,
+	// so its fetch would wait for the whole body. A click before the runtime runs loads a document.
 	const head =
 		mode === 3
 			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(3)}`
-			: html.slice(0, end).replaceAll(MODULE_PRELOAD, "");
+			: `${html.slice(0, end).replaceAll(MODULE_PRELOAD, "")}<link rel="modulepreload" href="${getClientEntryUrl()}" crossorigin=""/>`;
 	return head + RESOURCES_META + STATIC_META + html.slice(end);
 }
 

@@ -1407,6 +1407,33 @@ describe("site on app-server", () => {
 		await page.close();
 	});
 
+	it("with no React, marks the link of a navigation in flight, and back shows it at rest", async () => {
+		const { page } = await openPage("site-app-server", "/");
+		let release = (): void => undefined;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await page.route("**/_ebi/rsc?path=%2Fcontact*", async (route) => {
+			await released;
+			await route.fallback();
+		});
+		const link = page.locator('a[href="/contact"]');
+		const marks = async (): Promise<(string | null | undefined)[]> =>
+			link.evaluate((element) => [element.dataset.pending, element.getAttribute("aria-busy")]);
+		await coldClick(page, "/contact");
+
+		await expect.poll(marks).toStrictEqual(["", "true"]);
+
+		release();
+		await page.waitForURL((url) => url.pathname === "/contact");
+		await page.goBack();
+		await page.waitForURL((url) => url.pathname === "/");
+
+		await expect(marks()).resolves.toStrictEqual([undefined, null]);
+
+		await page.close();
+	});
+
 	it("makes no request on a prefetched navigation", async () => {
 		const { page, requests } = await openPage("site-app-server", "/");
 		await hover(page, "/about");
