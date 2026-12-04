@@ -81,13 +81,12 @@ async function overlay(page: Page): Promise<string> {
  * page: a Vite restart keeps the HTTP server of `app-server start`, and only an answer tells that the
  * new config applies. A browser page would race the reload that Vite's client starts on a restart.
  */
-async function boardModule(ready: (response: Response) => boolean): Promise<void> {
+async function boardModule(ready: (response: Response, body: string) => boolean): Promise<void> {
 	await expect
 		.poll(
 			async () => {
 				const response = await fetch(`${base}/app/board.tsx`);
-				await response.arrayBuffer();
-				return ready(response);
+				return ready(response, await response.text());
 			},
 			{ timeout: 20_000 },
 		)
@@ -328,8 +327,12 @@ describe("app-server start", () => {
 		);
 		edit("vite.config.js", ", query: true", "");
 
-		// The module fails once Query is off. The overlay below checks that the error is EBI_QUERY_OFF.
-		await boardModule((response) => !response.ok);
+		// Why the code and not any error: a request during the restart can fail with another error.
+		// Why a 500 and not only a failure: under app-server, a module that fails must not fall
+		// through to the page router's 404.
+		await boardModule(
+			(response, body) => response.status === 500 && body.includes("EBI_QUERY_OFF"),
+		);
 		const page = await browser.newPage();
 		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
 

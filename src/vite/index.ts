@@ -1,11 +1,13 @@
 import fs from "node:fs";
+import type { ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
 import { isRunnableDevEnvironment, loadEnv, normalizePath } from "vite";
-import type { Plugin } from "vite";
+import type { ErrorPayload, Plugin } from "vite";
 
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { assertAllowedOrigins } from "../core/origin.js";
@@ -165,6 +167,31 @@ const serverEntries = [
 	["rsc", "server/entry.rsc"],
 	["ssr", "server/entry.ssr"],
 ] as const;
+
+/** The fields of a Rollup or Vite error that Vite's overlay shows. */
+type ViteErrorFields = {
+	id?: string;
+	frame?: string;
+	plugin?: string;
+	pluginCode?: string;
+	loc?: { file?: string; line: number; column: number };
+};
+
+/** An error in the shape of Vite's overlay payload, as Vite's own error middleware sends it. */
+function viteError(error: unknown): ErrorPayload["err"] {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- each field is optional, and Vite's overlay reads only these.
+	const fields = (typeof error === "object" && error != null ? error : {}) as ViteErrorFields;
+	const message = error instanceof Error ? error.message : String(error);
+	return {
+		message: stripVTControlCharacters(message),
+		stack: stripVTControlCharacters(error instanceof Error ? (error.stack ?? "") : ""),
+		frame: stripVTControlCharacters(fields.frame ?? ""),
+		...(fields.id != null && { id: fields.id }),
+		...(fields.plugin != null && { plugin: fields.plugin }),
+		...(fields.pluginCode != null && { pluginCode: fields.pluginCode }),
+		...(fields.loc != null && { loc: fields.loc }),
+	};
+}
 
 /**
  * The ebi Vite plugin: plugin-rsc with ebi's entries, the route table as a virtual module, and the
@@ -351,6 +378,29 @@ export function ebi({
 						}
 					}
 				});
+				// Why: app-server runs Vite in middleware mode. There, Vite's error middleware logs a failed
+				// request, such as a module that does not transform, and then calls `next()` with no error.
+				// The pipeline goes on, and the ebi adapter answers 404. Why a returned hook: Vite adds its
+				// error middleware after the hooks that `configureServer` returns, so this one runs first.
+				return () => {
+					if (server.config.server.middlewareMode === false) {
+						return;
+					}
+					server.middlewares.use(
+						// oxlint-disable-next-line eslint/max-params -- Connect calls a middleware with four parameters only for an error.
+						(error: unknown, _request: unknown, response: ServerResponse, _next: unknown) => {
+							const err = viteError(error);
+							server.config.logger.error(`${err.message}\n${err.frame}`, {
+								timestamp: true,
+								...(error instanceof Error && { error }),
+							});
+							server.environments.client.hot.send({ type: "error", err });
+							response.statusCode = 500;
+							response.setHeader("content-type", "text/plain;charset=utf-8");
+							response.end(err.message);
+						},
+					);
+				};
 			},
 			// Why: plugin-rsc reads each `"use client"` directive before the bundler does, so the bundler's
 			// warning that it may drop the directive does not apply.
