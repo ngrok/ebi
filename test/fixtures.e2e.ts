@@ -784,7 +784,32 @@ describe("app", () => {
 });
 
 describe("held", () => {
-	// #76: a navigation commits while an island's Suspense boundary waits to hydrate. The island must
+	/** The second page of the held layout, once it is on screen. */
+	const PAGE_TWO = '#held-page[data-page="two"]';
+
+	/** True while the island has not hydrated. Why: a check must not pass on an island whose gate did not hold. */
+	async function isHeld(page: Page, selector: string): Promise<boolean> {
+		return (await page.locator(`${selector}[data-hydrated]`).count()) === 0;
+	}
+
+	/**
+	 * Waits until `selector` is on screen, or 500 ms. Why not only the commit: React 19.3 commits a
+	 * navigation around a boundary that waits to hydrate because of a bug in its bailout (#76). Once
+	 * React fixes it, the navigation waits for the island, and the check must still go on.
+	 */
+	async function commitOrWait(page: Page, selector: string): Promise<void> {
+		await page.evaluate(async (target) => {
+			const end = performance.now() + 500;
+			while (document.querySelector(target) == null && performance.now() < end) {
+				// oxlint-disable-next-line no-await-in-loop -- one frame at a time, until the page or the time limit.
+				await new Promise((resolve) => {
+					requestAnimationFrame(resolve);
+				});
+			}
+		}, selector);
+	}
+
+	// #76: a navigation starts while an island's Suspense boundary waits to hydrate. The island must
 	// hydrate after it, keep its DOM and typed input, and show the new page.
 	it.each(["cold", "prefetched"])(
 		"a %s navigation before an island hydrates keeps its typed input",
@@ -804,22 +829,24 @@ describe("held", () => {
 			const clicked = await requestsDuring(requests, async () => {
 				// A real click also moves focus out of the input, an event inside the boundary.
 				await page.click('a[href="/held/two"]');
-				// The navigation does not wait for the islands.
-				await page.waitForSelector("#held-page:text('Page two')");
+				await commitOrWait(page, PAGE_TWO);
 			});
-			// Why after the commit: the order that the bug needs is fixed, not raced.
+			const held = [await isHeld(page, "#note"), await isHeld(page, "#url-note")];
 			await open("plain");
 			await open("url");
+			await page.waitForSelector(PAGE_TWO);
 			await page.waitForSelector("#note[data-hydrated]");
 			await page.waitForSelector("label:text('Note for /held/two') #url-note[data-hydrated]");
 
 			expect({
 				payloads: [payloads(hovered), payloads(clicked)],
+				held,
 				values: [await page.inputValue("#note"), await page.inputValue("#url-note")],
 				sameNodes: [await isSameNode(page, "#note"), await isSameNode(page, "#url-note")],
 				errors,
 			}).toStrictEqual({
 				payloads: row === "cold" ? [0, 1] : [1, 0],
+				held: [true, true],
 				values: ["plain", "url"],
 				sameNodes: [true, true],
 				errors: [],
@@ -829,18 +856,49 @@ describe("held", () => {
 		},
 	);
 
-	it("a navigation before a client component's own boundary hydrates keeps its typed input", async () => {
-		const { page, errors, open } = await openHeld("/held/one", ["client"]);
-		await page.fill("#client-note", "typed");
-		await keepNode(page, "#client-note");
-		await coldClick(page, "/held/two");
-		await page.waitForSelector("#held-page:text('Page two')");
-		await open("client");
-		await page.waitForSelector("#client-note[data-hydrated]");
+	it("a click cancels its link's intent timer, so a slow page loads one time", async () => {
+		const { page, requests } = await openHeld("/held/one", []);
+		await page.route(
+			(url) => url.pathname.startsWith("/_ebi/rsc"),
+			async (route) => {
+				await new Promise((resolve) => {
+					setTimeout(resolve, 150);
+				});
+				await route.continue();
+			},
+		);
+		const during = await requestsDuring(requests, async () => {
+			// A real click moves the pointer onto the link first, which starts its intent timer.
+			await page.click('a[href="/held/two"]');
+			await page.waitForSelector(PAGE_TWO);
+		});
 
-		await expect(page.inputValue("#client-note")).resolves.toBe("typed");
-		await expect(isSameNode(page, "#client-note")).resolves.toBe(true);
-		expect(errors).toStrictEqual([]);
+		expect(during.filter((path) => path.startsWith("/_ebi/rsc"))).toHaveLength(1);
+
+		await page.close();
+	});
+
+	it.each([
+		["a client component's own boundary", "client", "#client-note"],
+		["a boundary whose owner shows the navigation state", "nav", "#nav-note"],
+	])("a navigation before %s hydrates keeps its typed input", async (_name, gate, input) => {
+		const { page, errors, open } = await openHeld("/held/one", [gate]);
+		await page.fill(input, "typed");
+		await keepNode(page, input);
+		await coldClick(page, "/held/two");
+		await commitOrWait(page, PAGE_TWO);
+		const held = await isHeld(page, input);
+		await open(gate);
+		await page.waitForSelector(PAGE_TWO);
+		await page.waitForSelector(`${input}[data-hydrated]`);
+		await page.waitForSelector("#navigation:text('idle')");
+
+		expect({
+			held,
+			value: await page.inputValue(input),
+			sameNode: await isSameNode(page, input),
+			errors,
+		}).toStrictEqual({ held: true, value: "typed", sameNode: true, errors: [] });
 
 		await page.close();
 	});
@@ -850,8 +908,10 @@ describe("held", () => {
 		await page.fill("#fetcher-note", "kept");
 		await keepNode(page, "#fetcher-note");
 		await coldClick(page, "/held/two");
-		await page.waitForSelector("#held-page:text('Page two')");
+		await commitOrWait(page, PAGE_TWO);
+		const held = await isHeld(page, "#fetcher-note");
 		await open("form");
+		await page.waitForSelector(PAGE_TWO);
 		await page.waitForSelector("#fetcher-note[data-hydrated]");
 		// Why a wait: a remount would come in a later render than the hydration.
 		await page.evaluate(async () => {
@@ -860,9 +920,12 @@ describe("held", () => {
 			});
 		});
 
-		await expect(page.inputValue("#fetcher-note")).resolves.toBe("kept");
-		await expect(isSameNode(page, "#fetcher-note")).resolves.toBe(true);
-		expect(errors).toStrictEqual([]);
+		expect({
+			held,
+			value: await page.inputValue("#fetcher-note"),
+			sameNode: await isSameNode(page, "#fetcher-note"),
+			errors,
+		}).toStrictEqual({ held: true, value: "kept", sameNode: true, errors: [] });
 
 		await page.close();
 	});
@@ -870,15 +933,26 @@ describe("held", () => {
 	it("a route guard that hydrates after a navigation reads the new page, not the old one", async () => {
 		const { page, requests, errors, open } = await openHeld("/held/one", ["guard"]);
 		await coldClick(page, "/held/two");
-		await page.waitForSelector("#held-page:text('Page two')");
+		await commitOrWait(page, PAGE_TWO);
+		const held = await isHeld(page, "#guard-note");
 		await open("guard");
+		await page.waitForSelector(PAGE_TWO);
 		await page.waitForSelector("#guard-note[data-hydrated]");
 		await page.waitForLoadState("networkidle");
 
-		expect(new URL(page.url()).pathname).toBe("/held/two");
-		await expect(page.textContent("#held-page")).resolves.toBe("Page two");
-		expect(requests.some((path) => path.includes("three"))).toBe(false);
-		expect(errors).toStrictEqual([]);
+		expect({
+			held,
+			path: new URL(page.url()).pathname,
+			heading: await page.textContent("#held-page"),
+			third: requests.some((path) => path.includes("three")),
+			errors,
+		}).toStrictEqual({
+			held: true,
+			path: "/held/two",
+			heading: "Page two",
+			third: false,
+			errors: [],
+		});
 
 		await page.close();
 	});
@@ -889,29 +963,85 @@ describe("held", () => {
 		await keepNode(page, "#query-note");
 		await page.click("#mutate");
 		await page.waitForSelector("#current:text('/held/one?tab=new')");
+		const held = await isHeld(page, "#query-note");
 		await open("query");
 		await page.waitForSelector("#tab:text('new')");
 		await page.waitForSelector("#query-note[data-hydrated]");
 
-		await expect(page.inputValue("#query-note")).resolves.toBe("kept");
-		await expect(isSameNode(page, "#query-note")).resolves.toBe(true);
-		expect(errors).toStrictEqual([]);
+		expect({
+			held,
+			value: await page.inputValue("#query-note"),
+			sameNode: await isSameNode(page, "#query-note"),
+			errors,
+		}).toStrictEqual({ held: true, value: "kept", sameNode: true, errors: [] });
 
 		await page.close();
 	});
 
+	// Accepted: the island's HTML came from page one, so it hydrates with page one's data first.
 	it("an island that hydrates after a navigation waits for its first page's data, then shows the new page", async () => {
 		const { page, errors, open } = await openHeld("/held/one", ["data", "data-one"]);
 		await coldClick(page, "/held/two");
-		// The navigation does not wait for the island.
-		await page.waitForSelector("#held-page:text('Page two')");
-		// Why: the island's HTML came from page one, so it hydrates with page one's data.
+		await commitOrWait(page, PAGE_TWO);
+		// The island's code is ready; page one's data is not.
 		await open("data");
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		const waiting = await isHeld(page, "#activate");
 		await open("data-one");
 		await page.waitForSelector("#activate:text('Activate on two')");
 		await page.click("#activate");
 
-		await expect(page.textContent("#clicks")).resolves.toBe("1");
+		expect({ waiting, clicks: await page.textContent("#clicks"), errors }).toStrictEqual({
+			waiting: true,
+			clicks: "1",
+			errors: [],
+		});
+
+		await page.close();
+	});
+
+	it("a panel that opens during a navigation shows the page on screen, not the next one", async () => {
+		const { page, errors, open } = await openHeld("/held/one", ["late"]);
+		// The late page's render waits on its gate, so the navigation stays pending. A client route
+		// needs no request, so the address bar changes only when the page commits.
+		await coldClick(page, "/late");
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		await page.click("#open-panel");
+		await page.waitForSelector("#panel");
+		const during = {
+			panel: await page.textContent("#panel"),
+			layout: await page.textContent("#current"),
+			page: await page.getAttribute("#held-page", "data-page"),
+		};
+		await open("late");
+		await page.waitForSelector('#held-page[data-page="late"]');
+
+		expect({ during, after: await page.textContent("#panel"), errors }).toStrictEqual({
+			during: { panel: "/held/one", layout: "/held/one", page: "one" },
+			after: "/late",
+			errors: [],
+		});
+
+		await page.close();
+	});
+
+	it("a panel that waits on the old page's data shows the new page after a navigation", async () => {
+		// Page one's data for the panel never comes.
+		const { page, errors } = await openHeld("/held/one", ["panel-one"]);
+		await page.click("#open-panel");
+		await page.waitForSelector("#panel-wait");
+		await coldClick(page, "/held/two");
+		await page.waitForSelector(PAGE_TWO);
+		await page.waitForSelector("#panel:text('/held/two')");
+
 		expect(errors).toStrictEqual([]);
 
 		await page.close();

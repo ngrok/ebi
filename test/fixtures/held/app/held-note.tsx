@@ -2,7 +2,12 @@
 import { Suspense, use, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 
-import { useLocation, useParams, useSearchParams } from "../../../../dist/client/index.js";
+import {
+	useLocation,
+	useNavigation,
+	useParams,
+	useSearchParams,
+} from "../../../../dist/client/index.js";
 // Why not the compat module: its own code would join the shared chunk that the bench counts.
 import { Navigate, useFetcher } from "../../../../dist/client/router.js";
 
@@ -18,7 +23,7 @@ function gate(name: string): Promise<unknown> | undefined {
 	return held instanceof Promise ? held : undefined;
 }
 
-function hold(name: string): void {
+export function hold(name: string): void {
 	const held = gate(name);
 	if (held != null) {
 		use(held);
@@ -145,10 +150,12 @@ export function DataNote(): ReactNode {
 		hold("data-one");
 	}
 	const [clicks, setClicks] = useState(0);
+	const hydrated = useHydrated();
 	return (
 		<p>
 			<button
 				id="activate"
+				data-hydrated={hydrated || undefined}
 				type="button"
 				onClick={() => {
 					setClicks(clicks + 1);
@@ -158,5 +165,67 @@ export function DataNote(): ReactNode {
 			</button>{" "}
 			<output id="clicks">{clicks}</output>
 		</p>
+	);
+}
+
+function NavNote(): ReactNode {
+	hold("nav");
+	const hydrated = useHydrated();
+	return (
+		<label>
+			Navigation note <input id="nav-note" data-hydrated={hydrated || undefined} />
+		</label>
+	);
+}
+
+/** A client component that shows the navigation state and renders a Suspense boundary of its own. */
+export function NavBoundary(): ReactNode {
+	const { state } = useNavigation();
+	return (
+		<div>
+			<output id="navigation">{state}</output>
+			<Suspense fallback={null}>
+				<NavNote />
+			</Suspense>
+		</div>
+	);
+}
+
+/** Page one's data for the panel. A check can hold it. */
+function PanelData(): ReactNode {
+	hold("panel-one");
+	return null;
+}
+
+function PanelBody(): ReactNode {
+	const { pathname } = useLocation();
+	return (
+		<>
+			<output id="panel">{pathname}</output>
+			{pathname === "/held/one" ? <PanelData /> : null}
+		</>
+	);
+}
+
+/** A panel that the visitor opens after the page loads. It reads the location, so it has no server HTML. */
+export function Panel(): ReactNode {
+	const [open, setOpen] = useState(false);
+	return (
+		<div>
+			<button
+				id="open-panel"
+				type="button"
+				onClick={() => {
+					setOpen(true);
+				}}
+			>
+				Open panel
+			</button>
+			{open ? (
+				<Suspense fallback={<p id="panel-wait">Wait</p>}>
+					<PanelBody />
+				</Suspense>
+			) : null}
+		</div>
 	);
 }

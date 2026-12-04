@@ -8,6 +8,8 @@ import {
 	DataNote,
 	FormNote,
 	Guard,
+	NavBoundary,
+	Panel,
 	PlainNote,
 	QueryNote,
 	UrlNote,
@@ -21,9 +23,11 @@ export default function Held(): ReactNode {
 	return (
 		<div>
 			<nav>
-				<a href="/held/one">One</a> <a href="/held/two">Two</a>
+				<a href="/held/one">One</a> <a href="/held/two">Two</a> <a href="/late">Late</a>
 			</nav>
 			<Controls />
+			<Panel />
+			<NavBoundary />
 			<Suspense fallback={null}>
 				<PlainNote />
 			</Suspense>
