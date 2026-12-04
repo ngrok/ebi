@@ -387,16 +387,40 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a navigation payload holds only the segments that the client asks for", async () => {
+		const payload = async (query: string): Promise<string> =>
+			(await fetch(`${base("site")}/_ebi/rsc?${query}`)).text();
+		// The root layout's nav holds "Pricing"; the client has that segment already.
+		const comma = await payload("path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb");
+		// A tab from before the deploy sends one `keys` param.
+		const legacy = await payload("path=%2Fabout&keys=about%40%2Fabout");
+
+		expect({
+			comma: comma.includes("Tag") && !comma.includes("Pricing"),
+			legacy: legacy.includes("About") && !legacy.includes("Pricing"),
+		}).toStrictEqual({ comma: true, legacy: true });
+	});
+
 	it("refuses a navigation payload for a path on another origin", async () => {
-		const answer = async (path: string): Promise<number> =>
-			(await fetch(`${base("site")}/_ebi/rsc?path=${encodeURIComponent(path)}`)).status;
+		const answer = async (path: string): Promise<string> => {
+			const response = await fetch(`${base("site")}/_ebi/rsc?path=${encodeURIComponent(path)}`);
+			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+		};
 
 		expect({
 			other: await answer("https://other.example/contact"),
-			schemeRelative: await answer("//other.example/contact"),
+			unparseable: await answer("https://other.example:port/contact"),
 			sameOrigin: await answer(`${base("site")}/contact`),
 			path: await answer("/contact"),
-		}).toStrictEqual({ other: 400, schemeRelative: 400, sameOrigin: 200, path: 200 });
+			// A pathname that starts with `//` is a path on this origin, not a host.
+			doubleSlash: await answer("//tags/a,b"),
+		}).toStrictEqual({
+			other: "400 no-store",
+			unparseable: "400 no-store",
+			sameOrigin: "200 private, no-store",
+			path: "200 private, no-store",
+			doubleSlash: "200 private, no-store",
+		});
 	});
 
 	it("back after an action fetches the page again and shows the new data", async () => {

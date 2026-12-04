@@ -417,9 +417,11 @@ function redirectPayload(value: unknown): Response | null {
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
-	const target = new URL(url.searchParams.get("path") ?? "/", url);
+	const path = url.searchParams.get("path") ?? "/";
+	// Why the origin first for a path: a pathname can start with `//`, and it is not a host.
+	const target = path.startsWith("/") ? URL.parse(url.origin + path) : URL.parse(path);
 	// Why: a loader builds links and redirects from its `url`, so that URL must be on this origin.
-	if (target.origin !== url.origin) {
+	if (target?.origin !== url.origin) {
 		return new Response("Bad Request", { status: 400, headers: { "cache-control": "no-store" } });
 	}
 	const matches = findMatches(target.pathname + target.search);
@@ -430,8 +432,12 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	if (matches.at(-1)?.route.kind === "resource") {
 		return flightResponse({ segments: [], redirect: target.pathname + target.search });
 	}
-	// Why one param for each key: a key holds its path, and a path can hold a comma.
-	const keys = new Set(url.searchParams.getAll("key"));
+	// Why one param for each key: a key holds its path, and a path can hold a comma. Why `keys` too:
+	// a tab that loaded before a deploy sends it, and with no filter each loader runs again.
+	const keys = new Set([
+		...url.searchParams.getAll("key"),
+		...(url.searchParams.get("keys")?.split(",") ?? []),
+	]);
 	const wanted = matches.filter(
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
 	);
