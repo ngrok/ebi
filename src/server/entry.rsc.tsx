@@ -1,6 +1,7 @@
 // The rsc environment entry: documents, segment payloads, actions, and the build-time prerender.
 import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
+import { isbot } from "isbot";
 import type { ComponentType, ReactElement } from "react";
 import type { PostponedState } from "react-dom/static";
 // Why a static import: the build writes the manifest before the server starts, so the server reads it
@@ -657,19 +658,31 @@ async function pageResponse({
 }
 
 /**
- * Renders a document whose status comes from its first route error. Why allReady: without PPR, a
- * streamed Suspense boundary lands in a hidden segment that only JS reveals, so no-JS visitors and
- * crawlers miss it. It also lets the status reflect an error that a server component throws.
+ * Whether a document waits for its whole page before the first byte. Why a form POST and a bot: a
+ * streamed Suspense boundary lands in a hidden segment that only JS reveals. A document POST comes
+ * from a form with no JS (an enhanced form sends `x-ebi: action`), and a crawler must read each
+ * boundary. Each other document streams: the shell goes out at once, and each boundary follows when
+ * it settles.
+ */
+function waitsForAll(request: Request | undefined): boolean {
+	return request != null && (request.method === "POST" || isbot(request.headers.get("user-agent")));
+}
+
+/**
+ * Renders a document whose status comes from its first route error. An error in the shell gets its
+ * status too. A streamed boundary that throws after the first byte keeps the status, and the browser
+ * renders the route's error boundary in its place, as for a PPR hole.
  */
 async function renderDocument(payload: Payload): Promise<Response> {
 	const html = await ssr();
+	const store = scope.getStore();
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
 	try {
 		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
-			allReady: true,
-			nonce: scope.getStore()?.nonce,
+			allReady: waitsForAll(store?.request),
+			nonce: store?.nonce,
 			onRenderError: (error, depth) => {
 				if (thrown == null) {
 					thrown = error;
