@@ -77,15 +77,17 @@ async function overlay(page: Page): Promise<string> {
 }
 
 /**
- * Loads `path` in `page` until `ready` is true. Why: a Vite restart keeps the HTTP server of
- * `app-server start`, so only the page tells that the new config applies.
+ * Waits until the dev server answers `/app/board.tsx` as `ready` expects. Why the module and not a
+ * page: a Vite restart keeps the HTTP server of `app-server start`, and only an answer tells that the
+ * new config applies. A browser page would race the reload that Vite's client starts on a restart.
  */
-async function loadUntil(page: Page, path: string, ready: () => Promise<boolean>): Promise<void> {
+async function boardModule(ready: (response: Response) => boolean): Promise<void> {
 	await expect
 		.poll(
 			async () => {
-				await page.goto(base + path, { waitUntil: "networkidle" }).catch(() => null);
-				return ready();
+				const response = await fetch(`${base}/app/board.tsx`);
+				await response.arrayBuffer();
+				return ready(response);
 			},
 			{ timeout: 20_000 },
 		)
@@ -326,28 +328,24 @@ describe("app-server start", () => {
 		);
 		edit("vite.config.js", ", query: true", "");
 
+		// The module fails once Query is off. The overlay below checks that the error is EBI_QUERY_OFF.
+		await boardModule((response) => !response.ok);
 		const page = await browser.newPage();
-		await loadUntil(
-			page,
-			"/board",
-			// Why the code and not any overlay: a request during the restart can fail with another error.
-			async () =>
-				(await page.locator("vite-error-overlay .message-body").allTextContents()).some((message) =>
-					message.includes("EBI_QUERY_OFF"),
-				),
-		);
+		await page.goto(`${base}/board`, { waitUntil: "networkidle" });
 
 		await expect(overlay(page)).resolves.toMatch(
 			/EBI_QUERY_OFF[^]*board\.tsx[^]*Fix: Declare the page's queries with the route's `prefetch`/u,
 		);
 
+		// Why an edit to the options module only: the plugin must follow the routes file's imports, and
+		// watch them.
 		// Why a new page: a restart makes Vite's client reload the old page, and that reload races the
-		// next `goto`. Why an edit to the options module only: the plugin must follow the routes file's
-		// imports, and watch them.
+		// next `goto`.
 		await page.close();
 		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
+		await boardModule((response) => response.ok);
 		const next = await browser.newPage();
-		await loadUntil(next, "/board", async () => (await next.locator("#hits").count()) > 0);
+		await next.goto(`${base}/board`, { waitUntil: "networkidle" });
 
 		await expect.poll(async () => text(next, "#hits")).toMatch(/^hits \d+$/u);
 
