@@ -919,7 +919,9 @@ describe("held", () => {
 		await page.close();
 	});
 
-	it("an island that hydrates late with the first page keeps an island inside it that is still held", async () => {
+	// Accepted (#76): when the outer island moves to the current page before the inner island
+	// hydrates, React renders the inner island again in the browser. The guide says so.
+	it("an island inside a late island loses its input when the outer island moves to the new page first", async () => {
 		const { page, errors, open } = await openHeld("/held/one", ["nested-outer", "nested-inner"]);
 		await page.fill("#nested-note", "draft");
 		await keepNode(page, "#nested-note");
@@ -927,7 +929,9 @@ describe("held", () => {
 		await commitOrWait(page, PAGE_TWO);
 		const held = await isHeld(page, "#nested-note");
 		await open("nested-outer");
-		await page.waitForSelector("#nested-path");
+		// The outer island hydrated and moved to page two; the inner one is still held.
+		await page.waitForSelector("#nested-path[data-hydrated]");
+		await page.waitForSelector("#nested-path:text('/held/two')");
 		const between = await isHeld(page, "#nested-note");
 		await open("nested-inner");
 		await page.waitForSelector(PAGE_TWO);
@@ -941,9 +945,9 @@ describe("held", () => {
 			fallback: await page.locator("#nested-wait").count(),
 			errors,
 		}).toStrictEqual({
-			held: [true, true],
-			value: "draft",
-			sameNode: true,
+			held: [true, false],
+			value: "",
+			sameNode: false,
 			fallback: 0,
 			errors: [],
 		});
@@ -1040,6 +1044,58 @@ describe("held", () => {
 			third: !committed,
 			errors: [],
 		});
+
+		await page.close();
+	});
+
+	it("a guard that arms after it hydrates late decides with the new page", async () => {
+		const { page, requests, errors, open } = await openHeld("/held/one", ["armed-guard"]);
+		await coldClick(page, "/held/two");
+		const committed = await commitOrWait(page, PAGE_TWO);
+		await open("armed-guard");
+		await page.waitForLoadState("networkidle");
+		// Why: when React holds the navigation until the guard hydrates, the guard sees page one.
+		const expected = committed ? "two" : "three";
+		await page.waitForSelector(`#held-page[data-page="${expected}"]`);
+
+		expect({
+			path: new URL(page.url()).pathname,
+			third: requests.some((path) => path.includes("three")),
+			errors,
+		}).toStrictEqual({ path: `/held/${expected}`, third: !committed, errors: [] });
+
+		await page.close();
+	});
+
+	it("a submit from the next page's layout effect stays submitting after that page commits", async () => {
+		const { page, errors } = await openHeld("/held/one", []);
+		let answer = (): void => {};
+		const answered = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		await page.route(
+			(url) => url.pathname === "/held/one",
+			async (route) => {
+				if (route.request().method() === "POST") {
+					await answered;
+				}
+				await route.continue();
+			},
+		);
+		await coldClick(page, "/held/autosave");
+		await page.waitForSelector('#held-page[data-page="autosave"]');
+		await page.waitForSelector("#save-state:text('submitting')");
+		// Why a wait: a stale settle would come in the commit's layout effect, or just after it.
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		const during = await page.textContent("#save-state");
+		answer();
+		await page.waitForSelector("#save-state:text('idle')");
+
+		expect({ during, errors }).toStrictEqual({ during: "submitting", errors: [] });
 
 		await page.close();
 	});

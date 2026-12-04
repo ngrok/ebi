@@ -139,6 +139,60 @@ function loadClient(id: string): Promise<ClientModule> {
 const RouterContext = createContext<RouterApi | null>(null);
 
 /**
+ * A value that each hook keeps in its own state. `first` is the value of the document's HTML. Why
+ * not the router's context: the navigation state changes urgently, so a pending indicator shows at
+ * once. In the context, that update would render each island that has not hydrated again in the
+ * browser. In a store, it renders only the components that read it.
+ */
+type Store<T> = { first: T; value: T; listeners: Set<() => void> };
+
+function createStore<T>(value: T): Store<T> {
+	return { first: value, value, listeners: new Set() };
+}
+
+/** Sets a store, and renders each component that reads it. */
+function setStore<T>(store: Store<T>, next: SetStateAction<T>): void {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a store never holds a function, so a function is an updater.
+	const value = typeof next === "function" ? (next as (current: T) => T)(store.value) : next;
+	if (Object.is(value, store.value)) {
+		return;
+	}
+	store.value = value;
+	for (const listener of store.listeners) {
+		listener();
+	}
+}
+
+function subscribeToNothing(): () => void {
+	return () => {};
+}
+
+/** A store's value for one component. During hydration it is the document's first value. */
+function useStore<T>(store: Store<T>): T {
+	const subscribe = useCallback(
+		(listener: () => void) => {
+			store.listeners.add(listener);
+			return () => {
+				store.listeners.delete(listener);
+			};
+		},
+		[store],
+	);
+	return useSyncExternalStore(
+		subscribe,
+		() => store.value,
+		() => store.first,
+	);
+}
+
+/**
+ * The number of mounted components that still show the document's first page after a navigation.
+ * Why: a `<Navigate>` that mounts under one of them must wait, because its parent chose it with the
+ * first page.
+ */
+const pinnedReaders = createStore(0);
+
+/**
  * The page on screen for one component. Why the first page as the server snapshot: a Suspense
  * boundary can hydrate after a navigation commits. Its HTML holds the document's first page, so it
  * hydrates with that page, and React then renders it again with the current one (#76). With no
@@ -151,6 +205,15 @@ function useViewOf(router: RouterApi | null): View | undefined {
 	// page, and moves to the current page in a transition.
 	const pin = useRef<View | undefined>(undefined);
 	const [unpinned, setUnpinned] = useState(false);
+	useLayoutEffect(() => {
+		if (pin.current == null || unpinned) {
+			return;
+		}
+		setStore(pinnedReaders, (count) => count + 1);
+		return () => {
+			setStore(pinnedReaders, (count) => count - 1);
+		};
+	}, [unpinned]);
 	useEffect(() => {
 		if (pin.current != null && !unpinned) {
 			startTransition(() => {
@@ -168,58 +231,6 @@ function useViewOf(router: RouterApi | null): View | undefined {
 			}
 			return router?.first;
 		},
-	);
-}
-
-/**
- * A value that each hook keeps in its own state. `first` is the value of the document's HTML. Why
- * not the router's context: the navigation state changes urgently, so a pending indicator shows at
- * once. In the context, that update would render each island that has not hydrated again in the
- * browser. In a store, it renders only the components that read it.
- */
-type Store<T> = { first: T; value: T; listeners: Set<Dispatch<SetStateAction<T>>> };
-
-function createStore<T>(value: T): Store<T> {
-	return { first: value, value, listeners: new Set() };
-}
-
-/** Sets a store, and renders each component that reads it. */
-function setStore<T>(store: Store<T>, next: SetStateAction<T>): void {
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a store never holds a function, so a function is an updater.
-	const value = typeof next === "function" ? (next as (current: T) => T)(store.value) : next;
-	if (Object.is(value, store.value)) {
-		return;
-	}
-	store.value = value;
-	for (const listener of store.listeners) {
-		listener(store.value);
-	}
-}
-
-function subscribeToNothing(): () => void {
-	return () => {};
-}
-
-/**
- * A store's value for one component. Why its own state: React renders a `useSyncExternalStore`
- * update synchronously, and a navigation must keep its transition. Why `useSyncExternalStore` too:
- * a component that hydrates after a navigation reads the document's first value, so it matches its
- * HTML. React then renders it again with the current value.
- */
-function useStore<T>(store: Store<T>): T {
-	const [value, setValue] = useState(store.value);
-	useEffect(() => {
-		store.listeners.add(setValue);
-		// Why: the store can change between the render and this effect.
-		setValue(store.value);
-		return () => {
-			store.listeners.delete(setValue);
-		};
-	}, [store]);
-	return useSyncExternalStore(
-		subscribeToNothing,
-		() => value,
-		() => store.first,
 	);
 }
 
@@ -347,7 +358,9 @@ async function waitFor(path: string): Promise<Loaded | undefined> {
 	return taken?.work ?? fetchView(path, navigationAbort.signal);
 }
 
-/** The navigation or submit whose commit sets the navigation state to `idle`, if any. */
+/** The count of navigations and submits that set a pending navigation state. */
+let pendingOps = 0;
+/** The pending operation whose commit sets the navigation state to `idle`, if any. */
 let settleAt: number | null = null;
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
@@ -956,6 +969,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// waits for each other transition, such as a page that suspends.
 	const setNavigation = useCallback(
 		(next: SetStateAction<Navigation>): void => {
+			// Why a count: a newer submit, such as one from the next page's layout effect, keeps its
+			// state when the commit before it settles.
+			if (typeof next !== "function" && next.state !== "idle") {
+				pendingOps += 1;
+			}
 			setStore(navigation, next);
 		},
 		[navigation],
@@ -963,7 +981,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// Why at the commit: the navigation state stays `loading` or `submitting` until its page is on
 	// screen, and a component that reads it never sees `idle` beside the old page.
 	useLayoutEffect(() => {
-		if (settleAt === latestNavigation) {
+		if (settleAt === pendingOps) {
 			settleAt = null;
 			setStore(navigation, { state: "idle" });
 		}
@@ -1016,7 +1034,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			moveEntry({ pop, replace, href: target.href });
 			const committed = loaded;
 			shown = committed;
-			settleAt = id;
+			settleAt = pendingOps;
 			startTransition(() => {
 				setState({
 					url: path,
@@ -1148,7 +1166,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			forgetPages();
 			// The new leaf segment carries the action's result, so the page on screen is current again.
 			shownIsCurrent = true;
-			settleAt = latestNavigation;
+			settleAt = pendingOps;
 			startTransition(() => {
 				setState((current) => {
 					const segments = [...current.segments.slice(0, -1), ...payload.segments];
@@ -1337,11 +1355,11 @@ function useView(): View {
 }
 
 export type Location = {
-	pathname: string;
-	search: string;
-	hash: string;
-	state: null;
-	key: string;
+	readonly pathname: string;
+	readonly search: string;
+	readonly hash: string;
+	readonly state: null;
+	readonly key: string;
 };
 
 /**
@@ -1375,7 +1393,7 @@ export function useSearchParams(): [
  * const { endpointId } = useParams<"/endpoints/:endpointId">();
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the page; the type comes from the route table.
-export function useParams<Path extends RoutePath = RoutePath>(): PathParams<Path> {
+export function useParams<Path extends RoutePath = RoutePath>(): Readonly<PathParams<Path>> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the router matched the page by this pattern, so it has these params.
 	return useView().leaf.params as PathParams<Path>;
 }
@@ -1445,7 +1463,7 @@ export function NavLink({ to, className, end = false, ...rest }: NavLinkProps): 
 export type UIMatch = {
 	id: string;
 	pathname: string;
-	params: Params;
+	params: Readonly<Params>;
 	data: unknown;
 	loaderData: unknown;
 	handle: unknown;
@@ -1568,7 +1586,15 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 								submitter?.hasAttribute("formaction") === true
 									? submitter.getAttribute("formaction")
 									: element.getAttribute("action");
-							submit(new FormData(element, submitter), raw == null ? {} : { action: raw });
+							// Why the base: a page with `<base href>` resolves a relative action against it.
+							const base = document.querySelector("base[href]") == null ? null : document.baseURI;
+							if (raw == null || raw === "") {
+								submit(new FormData(element, submitter));
+							} else {
+								submit(new FormData(element, submitter), {
+									action: base == null ? raw : new URL(raw, base).href,
+								});
+							}
 						}}
 					/>
 				);
@@ -1591,7 +1617,9 @@ export function Navigate({ to, replace = false }: { to: string; replace?: boolea
 	// Why: a guard that hydrates after a navigation renders first with the document's first page.
 	// It renders again with the current page, and only that render decides. Why a boolean: the guard
 	// navigates once, not again on each later commit.
-	const ready = useView() === view;
+	const rendered = useView();
+	const pinned = useStore(pinnedReaders);
+	const ready = rendered === view && pinned === 0;
 	useEffect(() => {
 		if (ready) {
 			navigate(to, { replace });

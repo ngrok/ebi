@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
 import {
+	ArmedGuard,
 	ClientBoundary,
 	Controls,
 	DataNote,
@@ -26,7 +27,8 @@ export default function Held(): ReactNode {
 	return (
 		<div>
 			<nav>
-				<a href="/held/one">One</a> <a href="/held/two">Two</a> <a href="/late">Late</a>
+				<a href="/held/one">One</a> <a href="/held/two">Two</a> <a href="/late">Late</a>{" "}
+				<a href="/held/autosave">Autosave</a>
 			</nav>
 			<Controls />
 			<Panel />
@@ -51,6 +53,9 @@ export default function Held(): ReactNode {
 			</Suspense>
 			<Suspense fallback={null}>
 				<Guard />
+			</Suspense>
+			<Suspense fallback={null}>
+				<ArmedGuard />
 			</Suspense>
 			<Suspense fallback={null}>
 				<DataNote />

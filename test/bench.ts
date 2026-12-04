@@ -193,24 +193,39 @@ async function measure(
 		await held.page.hover('a[href="/held/two"]');
 		await prefetched;
 		// Why in the click: the island must wait HYDRATE_MS after the click, not after this call.
+		// Why the node: a run counts only while the island's own server element waits.
 		const heldBefore = await held.page.evaluate((ms) => {
+			const island = document.querySelector("#url-note:not([data-hydrated])");
+			Reflect.set(globalThis, "ebiIsland", island);
 			document.addEventListener(
 				"click",
 				() => {
 					setTimeout(() => {
+						Reflect.set(
+							globalThis,
+							"ebiHeldAtRelease",
+							island instanceof HTMLElement &&
+								island.isConnected &&
+								island.dataset.hydrated == null,
+						);
 						(Reflect.get(Reflect.get(globalThis, "ebiRelease") as object, "url") as () => void)();
 					}, ms);
 				},
 				{ capture: true, once: true },
 			);
-			return document.querySelector("#url-note:not([data-hydrated])") != null;
+			return island != null;
 		}, HYDRATE_MS);
 		const ms = await timeClick(held.page, "/held/two", '#held-page[data-page="two"]');
 		// The row counts only when the island waited until the page showed, or the page waited for it.
-		const heldAtCommit = await held.page.evaluate(
-			() => document.querySelector("#url-note:not([data-hydrated])") != null,
-		);
-		if (heldBefore && (heldAtCommit || ms >= HYDRATE_MS)) {
+		const { heldAtCommit, heldAtRelease } = await held.page.evaluate(() => {
+			const island = Reflect.get(globalThis, "ebiIsland") as Element | null;
+			return {
+				heldAtCommit:
+					island instanceof HTMLElement && island.isConnected && island.dataset.hydrated == null,
+				heldAtRelease: Reflect.get(globalThis, "ebiHeldAtRelease") === true,
+			};
+		});
+		if (heldBefore && (heldAtCommit || (ms >= HYDRATE_MS && heldAtRelease))) {
 			hydratingMs = ms;
 		}
 		await held.page.context().close();

@@ -1,5 +1,5 @@
 "use client";
-import { Suspense, use, useEffect, useState } from "react";
+import { Suspense, use, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import {
@@ -275,9 +275,12 @@ function NestedInner({ path }: { path: string }): ReactNode {
 export function NestedNote(): ReactNode {
 	const { pathname } = useLocation();
 	hold("nested-outer");
+	const hydrated = useHydrated();
 	return (
 		<div>
-			<output id="nested-path">{pathname}</output>
+			<output id="nested-path" data-hydrated={hydrated || undefined}>
+				{pathname}
+			</output>
 			<Suspense fallback={<p id="nested-wait">Wait</p>}>
 				<NestedInner path={pathname} />
 			</Suspense>
@@ -307,4 +310,25 @@ export function SaveForm(): ReactNode {
 			</Suspense>
 		</form>
 	);
+}
+
+/** A route guard that arms itself after it mounts, then sends page one to `/held/three`. */
+export function ArmedGuard(): ReactNode {
+	const { pathname } = useLocation();
+	const held = gate("armed-guard") != null;
+	hold("armed-guard");
+	const [armed, setArmed] = useState(false);
+	useEffect(() => {
+		setArmed(true);
+	}, []);
+	return held && armed && pathname === "/held/one" ? <Navigate to="/held/three" replace /> : null;
+}
+
+/** A page part that submits its form as soon as it mounts, as an autosave does. */
+export function AutoSave(): ReactNode {
+	const form = useRef<HTMLFormElement>(null);
+	useLayoutEffect(() => {
+		form.current?.requestSubmit();
+	}, []);
+	return <form ref={form} method="post" action="/held/one" />;
 }
