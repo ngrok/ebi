@@ -25,7 +25,7 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 
 The `ebi()` Vite plugin aliases `react-router` to `@ngrok/ebi/react-router`. A shared package that imports `Link`, `Form`, `href`, `redirect`, `matchPath`, or the hooks above builds with no edit. So you can move one app at a time while shared packages still serve React Router apps.
 
-These compat exports are stubs today: `Meta`, `Links`, `Scripts`, `ScrollRestoration`, and `useBlocker`. Remove them from the root layout. ebi writes the head and the scripts itself, and restores scroll on back and forward.
+These compat exports are stubs today: `Meta`, `Links`, `Scripts`, and `ScrollRestoration`. `useBlocker` works as in React Router for links, `navigate()`, form submits, and back or forward, and takes React Router's `BlockerFunction`. One difference: its state never becomes `proceeding`. Code that disables controls while `proceeding` has no effect. Remove them from the root layout. ebi writes the head and the scripts itself, and restores scroll on back and forward.
 
 ## Step by step
 

@@ -22,7 +22,7 @@ const auth: Plugin = {
 		if (session === "moved" || request.headers.get("sec-fetch-dest") === "document") {
 			return Response.redirect("https://login.example.test/", 302);
 		}
-		if (new URL(request.url).pathname === "/_ebi/rsc" || request.method === "POST") {
+		if (new URL(request.url).pathname.endsWith("/_ebi") || request.method === "POST") {
 			return new Response("Unauthorized", {
 				status: 401,
 				headers: { "cache-control": "no-store" },

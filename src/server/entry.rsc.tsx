@@ -22,6 +22,8 @@ import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	compileRoutes,
 	hasParams,
+	PAYLOAD_KEY,
+	PAYLOAD_SEGMENT,
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
@@ -344,16 +346,14 @@ async function documentPayload({
 	resuming?: boolean;
 }): Promise<Payload> {
 	return {
-		segments: await Promise.all(
-			matches.map(async (match) =>
-				renderSegment({
-					match,
-					url,
-					request,
-					...(match === leaf && { actionData, actionError }),
-					sample: sample && match === leaf,
-				}),
-			),
+		segments: await renderInOrder(matches, async (match) =>
+			renderSegment({
+				match,
+				url,
+				request,
+				...(match === leaf && { actionData, actionError }),
+				sample: sample && match === leaf,
+			}),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
 		// Why none after an action's error: the page does not render, so its queries must not run.
@@ -362,6 +362,38 @@ async function documentPayload({
 		segmentDirectory,
 		shell: prerendering || resuming,
 	};
+}
+
+/**
+ * Renders the segments at once, then adds the headers of their `data()` in route order, as
+ * `addResponseInit` promises: a page's loader overrides its layout's, and its cookies go out last.
+ * Why wait for each: a leaf's fast redirect must not drop the cookie of a slower layout. The first
+ * failure in route order wins, so an outer redirect wins.
+ */
+async function renderInOrder(
+	matches: readonly Match[],
+	render: (match: Match) => Promise<Segment>,
+): Promise<Segment[]> {
+	const store = scope.getStore();
+	if (store?.response == null) {
+		return Promise.all(matches.map(async (match) => render(match)));
+	}
+	const runs = matches.map((match) => {
+		const response: { headers: Headers; status?: number } = { headers: new Headers() };
+		return { response, segment: scope.run({ ...store, response }, async () => render(match)) };
+	});
+	const settled = await Promise.allSettled(runs.map(async ({ segment }) => segment));
+	for (const { response } of runs) {
+		addResponseInit(response, "route data");
+	}
+	const segments: Segment[] = [];
+	for (const result of settled) {
+		if (result.status === "rejected") {
+			throw result.reason;
+		}
+		segments.push(result.value);
+	}
+	return segments;
 }
 
 // Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
@@ -409,20 +441,32 @@ function withResponseInit(
 	response: Response,
 	init: { headers: Headers; status?: number },
 ): Response {
-	const cookies = init.headers.getSetCookie();
-	if ([...init.headers.keys()].length === 0 && init.status == null) {
+	const own = response.headers.getSetCookie();
+	const isPrivate =
+		own.length === 0 || response.headers.get("cache-control") === "private, no-store";
+	if ([...init.headers.keys()].length === 0 && init.status == null && isPrivate) {
 		return response;
 	}
+	// Why a redirect keeps its own headers: they are for its target, such as a cache policy for one
+	// visitor. A rendered page takes the headers of its loaders over the defaults of the render.
+	const keepsOwn = isRedirect(response);
 	const headers = new Headers(response.headers);
+	headers.delete("set-cookie");
 	for (const [name, value] of init.headers) {
-		if (name !== "set-cookie") {
+		// Why not the content type: the render sets it, and the client reads a Flight redirect by it.
+		if (
+			name !== "set-cookie" &&
+			name !== "content-type" &&
+			!(keepsOwn && response.headers.has(name))
+		) {
 			headers.set(name, value);
 		}
 	}
-	for (const cookie of cookies) {
+	// Why this order: the layouts' cookies first, so a leaf redirect that clears one wins.
+	for (const cookie of [...init.headers.getSetCookie(), ...own]) {
 		headers.append("set-cookie", cookie);
 	}
-	if (cookies.length > 0) {
+	if (headers.getSetCookie().length > 0) {
 		headers.set("cache-control", "private, no-store");
 	}
 	// Why only over a 200: an error, a redirect, or a 404 keeps its own status.
@@ -466,12 +510,15 @@ function redirectPayload(value: unknown): Response | null {
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
-	const target = URL.parse(url.searchParams.get("path") ?? "/", url);
-	// Why: a loader builds links and redirects from its `url`, so that URL must be on this origin.
-	// Why the href and not the origin: `Request` refuses a URL with a user name.
-	if (target?.href.startsWith(`${url.origin}/`) !== true) {
-		return new Response("Bad Request", { status: 400, headers: { "cache-control": "no-store" } });
-	}
+	// The page's URL: the request's, with no `/_ebi` at the end and no key params. Why the raw
+	// search: a loader reads the same `url.search` as on a document load.
+	const target = new URL(url);
+	target.pathname = url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1) || "/";
+	target.search = url.search
+		.slice(1)
+		.split("&")
+		.filter((part) => part !== "" && part.split("=", 1)[0] !== PAYLOAD_KEY)
+		.join("&");
 	const matches = findMatches(target.pathname + target.search);
 	if (matches == null) {
 		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
@@ -480,26 +527,18 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	if (matches.at(-1)?.route.kind === "resource") {
 		return flightResponse({ segments: [], redirect: target.pathname + target.search });
 	}
-	// Why one param for each key: a key holds its path, and a path can hold a comma. Why `keys` too:
-	// a tab that loaded before a deploy sends it, and with no filter each loader runs again. It
-	// escaped each key and joined them with a literal comma, so split the raw value, then decode.
-	const legacy = /[?&]keys=(?<keys>[^&]*)/u.exec(url.search)?.groups?.keys?.split(",") ?? [];
-	const keys = new Set([
-		...url.searchParams.getAll("key"),
-		...legacy.map((key) => new URLSearchParams(`k=${key}`).get("k")),
-	]);
+	// Why one param for each key: a key holds its path, and a path can hold a comma.
+	const keys = new Set(url.searchParams.getAll(PAYLOAD_KEY));
 	const wanted = matches.filter(
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
 	);
 	try {
-		const segments = await Promise.all(
-			wanted.map(async (match) =>
-				renderSegment({
-					match,
-					url: target,
-					request: new Request(target, { headers: request.headers }),
-				}),
-			),
+		const segments = await renderInOrder(wanted, async (match) =>
+			renderSegment({
+				match,
+				url: target,
+				request: new Request(target, { headers: request.headers }),
+			}),
 		);
 		return flightResponse({ segments });
 	} catch (error) {
@@ -654,7 +693,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 }
 
 async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
-	if (url.pathname === "/_ebi/rsc") {
+	if (url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`)) {
 		return navigationPayload(request, url);
 	}
 	const matches = findMatches(url.pathname + url.search);
@@ -662,9 +701,19 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	if (matches == null || leaf == null) {
 		return notFoundDocument({ url, request });
 	}
-	return leaf.route.kind === "resource"
-		? resourceResponse(request, url, leaf)
-		: pageResponse({ request, url, nonce, matches, leaf });
+	if (leaf.route.kind === "resource") {
+		return resourceResponse(request, url, leaf);
+	}
+	// Why an error and not a strip: the client router could not tell the page's param from its own.
+	// Why only a page: a resource and a 404 have no payload.
+	if (url.searchParams.has(PAYLOAD_KEY)) {
+		const error = new EbiError({ code: "EBI_SEARCH_RESERVED" });
+		return new Response(error.message, {
+			status: 400,
+			headers: { "content-type": "text/plain;charset=utf-8", "cache-control": "no-store" },
+		});
+	}
+	return pageResponse({ request, url, nonce, matches, leaf });
 }
 
 /** A page's document, or its action's answer. */
@@ -722,8 +771,12 @@ async function pageResponse({
 	}
 
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
+	// Why `Object.hasOwn`: a route id can be the name of an `Object.prototype` member, such as
+	// `constructor`, and a read of that name from the manifest gives the member, not a shell.
 	const shell =
-		request.method === "GET" && !url.searchParams.has("__noppr")
+		request.method === "GET" &&
+		!url.searchParams.has("__noppr") &&
+		Object.hasOwn(pprManifest, leaf.route.id)
 			? pprManifest[leaf.route.id]
 			: undefined;
 	try {

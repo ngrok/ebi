@@ -2,7 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
@@ -19,6 +19,8 @@ import type { Served } from "./harness.ts";
 
 let browser: Browser;
 const servers: Record<string, Served> = {};
+/** A navigation payload's URL or path: a page's path with `/_ebi` at the end. */
+const PAYLOAD = /\/_ebi(?:\?|$)/u;
 /** The auth checks' login host. It takes each connection and never answers. */
 let loginHost: Server;
 const loginSockets: Socket[] = [];
@@ -335,7 +337,7 @@ describe("site", () => {
 		await page.click('a[href="/echo/ada"]');
 		await page.waitForURL("**/echo/ada");
 
-		expect(requests.some((path) => path.startsWith("/_ebi/rsc"))).toBe(false);
+		expect(requests.some((path) => PAYLOAD.test(path))).toBe(false);
 		await expect(page.evaluate(() => Reflect.get(globalThis, "ebiKept") === true)).resolves.toBe(
 			false,
 		);
@@ -384,6 +386,87 @@ describe("site", () => {
 		// The bot's page holds the hole in place, with no fallback for a script to replace.
 		expect(bot).toMatch(/Prices for/u);
 		expect(bot).not.toContain('<p id="region">Loading prices');
+	});
+
+	it("a page with no shell and the id `constructor` renders for the request", async () => {
+		const response = await fetch(`${base("site")}/named`);
+
+		// Why: the server found `Object.prototype.constructor` as the shell of the page, and failed.
+		expect(response.status).toBe(200);
+		expect(response.headers.get("x-ebi")).not.toBe("ppr");
+		await expect(response.text()).resolves.toContain('<h1 id="named">Named</h1>');
+	});
+
+	it("a partial prerender of a route with a param resumes its shell for each URL", async () => {
+		const response = await fetch(`${base("site")}/items/7`);
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+
+		const html = await response.text();
+		const fallback = html.indexOf("Loading item");
+		const hole = html.search(/Item (?:<!-- -->)?7/u);
+		const shells = readFileSync(
+			join(fixturesDirectory, "site", "build", "server", "rsc", "__ebi_ppr.js"),
+			"utf8",
+		);
+
+		// Why the shell of the build: a request can render the fallback too, and then the request uses
+		// no key of the build.
+		expect(shells).toContain(String.raw`<p id=\"item\">Loading item</p>`);
+		// The shell comes first, with the fallback, then the server sends the hole. `$RX` is React's
+		// script for a boundary that the browser must render.
+		expect({ fallback: fallback !== -1, holeAfterFallback: hole > fallback }).toStrictEqual({
+			fallback: true,
+			holeAfterFallback: true,
+		});
+		expect(html).not.toContain("$RX");
+	});
+
+	it("a resumed shell of a route with a param hydrates with no error", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("site")}/items/7`);
+		// Why the fiber key: React sets it on a node when it hydrates the node, and React reports the
+		// error of a boundary before the content of that boundary is on screen.
+		await page.waitForFunction(() => {
+			const item = document.querySelector("#item");
+			return (
+				item?.textContent === "Item 7" &&
+				Object.keys(item).some((key) => key.startsWith("__reactFiber"))
+			);
+		});
+
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a navigation to another param of one route mounts the page again, with no form of the page before", async () => {
+		const { page, requests } = await openPage("site", "/items/1");
+		// Why: the fallback of item 1 must be gone before the check waits for the fallback of the new item.
+		await page.waitForSelector("#save:text('Save item 1')");
+		await page.fill("#note", "typed");
+		try {
+			const during = await requestsDuring(requests, async () => {
+				await coldClick(page, "/items/held");
+				await page.waitForURL("**/items/held");
+				// The detail of the new page waits, so the page shows its fallback.
+				await page.waitForSelector("#item:text('Loading item')");
+			});
+
+			// Why: a form of item 1 that stays on screen at the URL of the new item posts to the new item.
+			await expect(page.locator("#save").count()).resolves.toBe(0);
+			await expect(page.inputValue("#note")).resolves.toBe("");
+			expect(during).toStrictEqual(["/items/held/_ebi?_ebi_key=item%40%2Fitems%2Fheld"]);
+		} finally {
+			// Why here: a check that fails must not leave the request of the page open for the next checks.
+			await fetch(`${base("site")}/items-release`);
+		}
+
+		await expect(page.locator("#save").textContent()).resolves.toBe("Save item held");
+
+		await page.close();
 	});
 
 	it("a document request renders its server components one time", async () => {
@@ -509,8 +592,8 @@ describe("site", () => {
 		});
 
 		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
+			"/pricing/_ebi?_ebi_key=pricing%40%2Fpricing",
 		]);
 
 		await page.close();
@@ -522,7 +605,7 @@ describe("site", () => {
 			document.body.insertAdjacentHTML("beforeend", '<a href="/contact">Contact</a>');
 		});
 		// Why the delay: the visitor must leave the page before its hole comes.
-		await page.route("**/_ebi/rsc?path=%2Fpricing*", async (route) => {
+		await page.route("**/pricing/_ebi?*", async (route) => {
 			await page.waitForTimeout(300);
 			await route.continue();
 		});
@@ -532,7 +615,7 @@ describe("site", () => {
 		await page.waitForSelector("#subscribed");
 		// Why the wait: the hole comes while the visitor is away, so the page drops it.
 		await page.waitForTimeout(600);
-		await page.unroute("**/_ebi/rsc?path=%2Fpricing*");
+		await page.unroute("**/pricing/_ebi?*");
 		await page.goBack();
 
 		await expect(
@@ -576,7 +659,7 @@ describe("site", () => {
 		});
 
 		// One payload for the page's own segment, and no document load.
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb"]);
+		expect(during).toStrictEqual(["/tags/a,b/_ebi?_ebi_key=tag%40%2Ftags%2Fa%2Cb"]);
 
 		await page.close();
 	});
@@ -608,52 +691,46 @@ describe("site", () => {
 	});
 
 	it("a navigation payload holds only the segments that the client asks for", async () => {
-		const payload = async (query: string): Promise<string> =>
-			(await fetch(`${base("site")}/_ebi/rsc?${query}`)).text();
+		const payload = async (path: string): Promise<string> =>
+			(await fetch(`${base("site")}${path}`)).text();
 		// The root layout's nav holds "Pricing"; the client has that segment already.
-		const comma = await payload("path=%2Ftags%2Fa%2Cb&key=tag%40%2Ftags%2Fa%2Cb");
-		// A tab from before the deploy sends one `keys` param.
-		const legacy = await payload("path=%2Fcontact&keys=contact%40%2Fcontact");
+		const comma = await payload("/tags/a,b/_ebi?_ebi_key=tag%40%2Ftags%2Fa%2Cb");
 		// Two of the three segments of `/docs`: the root layout and the page, with no docs layout.
-		const pair = async (query: string): Promise<boolean> => {
-			const text = await (await fetch(`${base("errors")}/_ebi/rsc?path=%2Fdocs&${query}`)).text();
-			return (
-				text.includes("Shaky") && text.includes("index@/docs") && !text.includes("docs layout")
-			);
-		};
+		const text = await (
+			await fetch(`${base("errors")}/docs/_ebi?_ebi_key=root&_ebi_key=index%40%2Fdocs`)
+		).text();
 
 		expect({
 			comma: comma.includes("Tag") && !comma.includes("Pricing"),
-			legacy: legacy.includes("Contact") && !legacy.includes("Pricing"),
-			two: await pair("key=root&key=index%40%2Fdocs"),
-			twoLegacy: await pair("keys=root,index%40%2Fdocs"),
-			// The old client escaped a comma inside a key.
-			commaLegacy: (await payload("path=%2Ftags%2Fa%2Cb&keys=tag%40%2Ftags%2Fa%2Cb")).includes(
-				"tag@/tags/a,b",
-			),
-		}).toStrictEqual({ comma: true, legacy: true, two: true, twoLegacy: true, commaLegacy: true });
+			two: text.includes("Shaky") && text.includes("index@/docs") && !text.includes("docs layout"),
+		}).toStrictEqual({ comma: true, two: true });
 	});
 
-	it("refuses a navigation payload for a path on another origin", async () => {
-		const answer = async (path: string): Promise<string> => {
-			const response = await fetch(`${base("site")}/_ebi/rsc?path=${encodeURIComponent(path)}`);
-			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
+		const answer = async (fixture: Fixture, path: string): Promise<string> => {
+			const response = await fetch(`${base(fixture)}${path}`);
+			const type = response.headers.get("content-type")?.split(";")[0];
+			const body = await response.text();
+			// The page renders `files {params["*"]}`; Flight sends the param as its own string.
+			const splat = /"files ","(?<splat>[^"]*)"/u.exec(body)?.groups?.splat;
+			return [response.status, type, response.headers.get("cache-control"), splat]
+				.filter((part) => part != null)
+				.join(" ");
 		};
+		const flight = "200 text/x-component private, no-store";
+		const hosts = ["site", "site-app-server", "site-vercel"] as const;
+		const answers = async (path: string): Promise<string[]> =>
+			Promise.all(hosts.map(async (fixture) => answer(fixture, path)));
 
 		expect({
-			other: await answer("https://other.example/contact"),
-			unparseable: await answer("https://other.example:port/contact"),
-			sameOrigin: await answer(`${base("site")}/contact`),
-			path: await answer("/contact"),
-			schemeRelative: await answer("//other.example/contact"),
-			userName: await answer(`${base("site").replace("://", "://name@")}/contact`),
+			// `/about` is a static page on each host's CDN or file stage; its payload is not.
+			about: await answers("/about/_ebi"),
+			root: await answers("/_ebi"),
+			splat: await answers("/files/a/b/_ebi"),
 		}).toStrictEqual({
-			other: "400 no-store",
-			unparseable: "400 no-store",
-			sameOrigin: "200 private, no-store",
-			path: "200 private, no-store",
-			schemeRelative: "400 no-store",
-			userName: "400 no-store",
+			about: [flight, flight, flight],
+			root: [flight, flight, flight],
+			splat: [`${flight} a/b`, `${flight} a/b`, `${flight} a/b`],
 		});
 	});
 
@@ -804,6 +881,596 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a blocker stops a link with no request, and reset keeps the page", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/about");
+			await page.waitForSelector("#blocked:text('/about')");
+		});
+
+		expect(during).toStrictEqual([]);
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.click("#reset");
+		await page.waitForSelector("#unblocked");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a blocker stops navigate(), and proceed goes on", async () => {
+		const { page } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		await page.click("#draft-navigate");
+		await page.waitForSelector("#blocked:text('/pricing')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.click("#proceed");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/pricing");
+
+		await page.close();
+	});
+
+	it("a blocker stops back, reset stays, and proceed goes back", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		await page.fill("#draft", "unsaved");
+		const length = await page.evaluate(() => history.length);
+		await page.goBack();
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.waitForFunction(() => location.pathname === "/draft");
+
+		await page.click("#reset");
+		await page.waitForSelector("#unblocked");
+
+		await expect(page.evaluate(() => [location.pathname, history.length])).resolves.toStrictEqual([
+			"/draft",
+			length,
+		]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.goBack();
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.click("#proceed");
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/about");
+
+		await page.goForward();
+		await page.waitForSelector("#draft");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.close();
+	});
+
+	it("two quick backs on a blocked page keep the address, the page, and the prompt on it", async () => {
+		const { page } = await openPage("site", "/about");
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		await page.fill("#draft", "unsaved");
+		await page.evaluate(() => {
+			history.back();
+			history.back();
+		});
+		await page.waitForSelector("#blocked");
+		// Why the wait: each traversal that the browser queued must land before the check.
+		await page.waitForTimeout(500);
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.click("#proceed");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/pricing");
+
+		await page.close();
+	});
+
+	it("a pending navigation does not replace the page after a blocked back", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname !== "/contact" && url.href.includes("contact"),
+			async (route) => {
+				sent.resolve(undefined);
+				await held;
+				await route.continue().catch(() => undefined);
+			},
+		);
+		await coldClick(page, "/contact");
+		await sent.promise;
+		await page.fill("#draft", "unsaved");
+		await page.goBack();
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.click("#reset");
+		release(undefined);
+		await page.waitForTimeout(300);
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a blocker sees the fragment of the page on screen, on a link and on back", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		await page.fill("#draft", "unsaved");
+		await page.click("#editor");
+		await page.waitForFunction(() => location.hash === "#editor");
+		await page.click('a[href="/pricing"]');
+		await page.waitForSelector("#blocked:text('/pricing')");
+
+		await expect(page.textContent("#from")).resolves.toBe("/draft#editor");
+
+		await page.click("#reset");
+		await page.evaluate(() => {
+			history.go(-2);
+		});
+		await page.waitForSelector("#blocked:text('/about')");
+
+		await expect(page.textContent("#from")).resolves.toBe("/draft#editor");
+
+		await page.close();
+	});
+
+	it("proceed after a fragment that the visitor adds goes to the entry that the prompt names", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		await page.fill("#draft", "unsaved");
+		await page.goBack();
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.waitForFunction(() => location.pathname === "/draft");
+		await page.click("#editor");
+		await page.waitForFunction(() => location.hash === "#editor");
+		await page.click("#proceed");
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/about");
+
+		await page.close();
+	});
+
+	it("a proceed that the visitor saved does nothing after reset", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		await coldClick(page, "/about");
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.click("#save-proceed");
+		await page.click("#reset");
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#stale-proceed");
+			await page.waitForTimeout(300);
+		});
+
+		expect(during).toStrictEqual([]);
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.close();
+	});
+
+	it("a full replace of the same URL ends the prompt, and its saved proceed sends no POST", async () => {
+		const { page } = await openPage("site", "/draft");
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(new URL(request.url()).pathname);
+			}
+		});
+		await page.fill("#draft", "unsaved");
+		await page.click("#self-submit");
+		await page.waitForSelector("#blocked");
+		await page.click("#save-proceed");
+		// Why empty: a clean page lets the replace through while the old prompt is open.
+		await page.fill("#draft", "");
+		await page.click("#draft-reload");
+		await page.waitForSelector("#unblocked");
+		await page.click("#stale-proceed");
+		await page.waitForTimeout(300);
+
+		expect(posts).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("navigate() to a fragment of the page makes no request, and back stays on the page", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#draft-fragment");
+			await page.waitForFunction(() => location.hash === "#editor");
+		});
+
+		expect(during).toStrictEqual([]);
+		await expect(page.locator("#blocked").count()).resolves.toBe(0);
+
+		await page.goBack();
+		await page.waitForFunction(() => location.hash === "");
+
+		await expect(page.locator("#blocked").count()).resolves.toBe(0);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("with no Navigation API, a blocker still stops a link, and back goes through", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => {
+			errors.push(error.message);
+		});
+		await page.addInitScript(() => {
+			Reflect.deleteProperty(globalThis, "navigation");
+			Reflect.deleteProperty(Window.prototype, "navigation");
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		await page.fill("#draft", "unsaved");
+		await page.click('a[href="/pricing"]');
+		await page.waitForSelector("#blocked");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.click("#reset");
+		await page.evaluate(() => {
+			let pops = 0;
+			addEventListener("popstate", () => {
+				pops += 1;
+				document.body.dataset.pops = String(pops);
+			});
+		});
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+		// Why the wait: a loop of traversals would show in this time.
+		await page.waitForTimeout(300);
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname,
+				document.body.dataset.pops,
+				"navigation" in globalThis,
+			]),
+		).resolves.toStrictEqual(["/about", "1", false]);
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a render that waits does not replace the draft after back, or after a blocked back", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		const hold = async (): Promise<void> => {
+			await page.evaluate(() => {
+				const { promise, resolve } = Promise.withResolvers<null>();
+				Reflect.set(globalThis, "ebiHold", promise);
+				Reflect.set(globalThis, "ebiRelease", () => {
+					Reflect.deleteProperty(globalThis, "ebiHold");
+					resolve(null);
+				});
+			});
+			await coldClick(page, "/contact");
+			await page.waitForFunction(() => location.pathname === "/contact");
+		};
+		const release = async (): Promise<void> => {
+			await page.evaluate(() => {
+				(Reflect.get(globalThis, "ebiRelease") as () => void)();
+			});
+			await page.waitForTimeout(300);
+		};
+
+		await hold();
+		await page.fill("#draft", "unsaved");
+		await page.goBack();
+		await page.waitForFunction(() => location.pathname === "/draft");
+		await release();
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		// Why empty first: a clean page lets the link through, and the text after it is new.
+		await page.fill("#draft", "");
+		await hold();
+		await page.fill("#draft", "unsaved");
+		await page.evaluate(() => {
+			history.go(-2);
+		});
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.click("#reset");
+		await page.waitForFunction(() => location.pathname === "/draft");
+		await release();
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		// Why: back to this entry later must show the draft, not the page that the visitor canceled.
+		await page.fill("#draft", "");
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+		await page.waitForFunction(() => location.pathname === "/draft");
+		await page.waitForTimeout(300);
+
+		await expect(page.textContent("h1")).resolves.toBe("Draft");
+
+		await page.close();
+	});
+
+	it("an older read does not replace the draft after a blocked link", async () => {
+		const { page } = await openPage("site", "/draft");
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname !== "/contact" && url.href.includes("contact"),
+			async (route) => {
+				sent.resolve(undefined);
+				await held;
+				await route.continue().catch(() => undefined);
+			},
+		);
+		await coldClick(page, "/contact");
+		await sent.promise;
+		await page.fill("#draft", "unsaved");
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("#blocked:text('/pricing')");
+		await page.click("#reset");
+		release(undefined);
+		await page.waitForTimeout(300);
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("an older read does not replace the draft after navigate() to a fragment", async () => {
+		const { page } = await openPage("site", "/draft");
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname !== "/contact" && url.href.includes("contact"),
+			async (route) => {
+				sent.resolve(undefined);
+				await held;
+				await route.continue().catch(() => undefined);
+			},
+		);
+		await coldClick(page, "/contact");
+		await sent.promise;
+		await page.fill("#draft", "unsaved");
+		await page.click("#draft-fragment");
+		await page.waitForFunction(() => location.hash === "#editor");
+		release(undefined);
+		await page.waitForTimeout(300);
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a replace that waits to render gives the entry back to the draft after a block", async () => {
+		const { page } = await openPage("site", "/draft");
+		await page.evaluate(() => {
+			const { promise, resolve } = Promise.withResolvers<null>();
+			Reflect.set(globalThis, "ebiHold", promise);
+			Reflect.set(globalThis, "ebiRelease", () => {
+				Reflect.deleteProperty(globalThis, "ebiHold");
+				resolve(null);
+			});
+		});
+		await page.click("#draft-replace");
+		await page.waitForFunction(() => location.pathname === "/contact");
+		await page.fill("#draft", "unsaved");
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("#blocked:text('/pricing')");
+		await page.click("#reset");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiRelease") as () => void)();
+		});
+		await page.waitForTimeout(300);
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a blocked back after a replace that waits shows the draft at its own URL", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/about"]')?.setAttribute("href", "/draft");
+		});
+		await coldClick(page, "/draft");
+		await page.waitForSelector("#draft");
+		await page.evaluate(() => {
+			const { promise, resolve } = Promise.withResolvers<null>();
+			Reflect.set(globalThis, "ebiHold", promise);
+			Reflect.set(globalThis, "ebiRelease", () => {
+				Reflect.deleteProperty(globalThis, "ebiHold");
+				resolve(null);
+			});
+		});
+		await page.click("#draft-replace");
+		await page.waitForFunction(() => location.pathname === "/contact");
+		await page.fill("#draft", "unsaved");
+		await page.goBack();
+		await page.waitForSelector("#blocked:text('/about')");
+		await page.click("#reset");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiRelease") as () => void)();
+		});
+		await page.waitForTimeout(300);
+
+		await expect(
+			page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.reload({ waitUntil: "networkidle" });
+
+		await expect(page.textContent("h1")).resolves.toBe("Draft");
+
+		await page.close();
+	});
+
+	it("proceed to a forward entry that a fragment dropped keeps the draft", async () => {
+		const { page } = await openPage("site", "/draft");
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+		await page.waitForSelector("#draft");
+		await page.fill("#draft", "unsaved");
+		await page.goForward();
+		await page.waitForSelector("#blocked:text('/pricing')");
+		await page.waitForFunction(() => location.pathname === "/draft");
+		await page.click("#editor");
+		await page.waitForFunction(() => location.hash === "#editor");
+		await page.click("#proceed");
+		await page.waitForTimeout(300);
+
+		await expect(page.evaluate(() => location.pathname + location.hash)).resolves.toBe(
+			"/draft#editor",
+		);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a blocker stops a POST to the page on screen, also with a fragment, as a replace", async () => {
+		const { page } = await openPage("site", "/draft#editor");
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(new URL(request.url()).pathname);
+			}
+		});
+		await page.fill("#draft", "unsaved");
+		await page.click("#self-submit");
+		await page.waitForSelector("#blocked");
+
+		expect(posts).toStrictEqual([]);
+		await expect(page.textContent("#action")).resolves.toBe("REPLACE");
+
+		await page.close();
+	});
+
+	it("a fetcher follows its redirect past a blocker", async () => {
+		const { page } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		await page.click("#fetcher-subscribe");
+		await page.waitForSelector("h1:text('Thanks')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/thanks");
+
+		await page.close();
+	});
+
+	it("a pointer click that a blocker stops makes no request, also after the intent delay", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		const during = await requestsDuring(requests, async () => {
+			await page.click('a[href="/about"]');
+			await page.waitForSelector("#blocked:text('/about')");
+			// Why: the hover's intent timer is 65 ms. A blocked click must cancel it.
+			await page.waitForTimeout(300);
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a blocker stops a form submit with no POST, and proceed sends one", async () => {
+		const { page } = await openPage("site", "/draft");
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(new URL(request.url()).pathname);
+			}
+		});
+		await page.fill("#draft", "unsaved");
+		await page.fill('input[name="email"]', "a@example.com");
+		await page.click("#draft-submit");
+		await page.waitForSelector("#blocked:text('/contact')");
+
+		expect(posts).toStrictEqual([]);
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.click("#proceed");
+		await page.waitForSelector("h1:text('Thanks')");
+
+		expect(posts).toHaveLength(1);
+
+		await page.close();
+	});
+
+	it("a blocker that unmounts while it blocks lets the next navigation through", async () => {
+		const { page } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+		await coldClick(page, "/about");
+		await page.waitForSelector("#blocked");
+		await page.click("#drop-guard");
+		await coldClick(page, "/about");
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/about");
+
+		await page.close();
+	});
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {
@@ -855,8 +1522,8 @@ describe("site", () => {
 		});
 
 		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
+			"/pricing/_ebi?_ebi_key=pricing%40%2Fpricing",
 		]);
 		await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1000);
 
@@ -941,6 +1608,101 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a navigation payload keeps the page's trailing slash and its raw search", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = document.createElement("a");
+			anchor.href = "/tags/x/?q=why?&flag&s=a~b";
+			anchor.textContent = "Slash";
+			document.body.prepend(anchor);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/tags/x/?q=why?&flag&s=a~b");
+			await page.waitForSelector("h1:text('Tag x')");
+		});
+
+		// One payload with the page's segment, so no document load, and the search as it was.
+		expect(during).toStrictEqual([
+			expect.stringMatching(
+				/^\/tags\/x\/\/_ebi\?q=why\?&flag&s=a~b&_ebi_key=tag%40%2Ftags%2Fx%2F[^&]+$/u,
+			),
+		]);
+
+		await page.close();
+	});
+
+	it("a cookie scoped to a path above the page reaches a client navigation", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page
+			.context()
+			// Why a domain and a path: with `url`, Playwright gives the cookie the path `/`.
+			.addCookies([
+				{
+					name: "reset",
+					value: "1",
+					domain: new URL(base("site")).hostname,
+					path: "/password",
+				},
+			]);
+		await page.evaluate(() => {
+			const anchor = document.createElement("a");
+			anchor.href = "/password/reset";
+			anchor.textContent = "Reset";
+			document.body.prepend(anchor);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/password/reset");
+			await page.waitForSelector("#reset");
+		});
+
+		expect({
+			text: await page.textContent("#reset"),
+			during,
+		}).toStrictEqual({
+			text: "scoped cookie",
+			during: ["/password/reset/_ebi?_ebi_key=password-reset%40%2Fpassword%2Freset"],
+		});
+
+		await page.context().clearCookies();
+		await page.close();
+	});
+
+	it("a page URL with the reserved search param gets a 400, and a resource or a 404 does not", async () => {
+		const status = async (path: string): Promise<number> =>
+			(await fetch(`${base("site")}${path}?_ebi_key=x`)).status;
+		const response = await fetch(`${base("site")}/contact?_ebi_key=x`);
+
+		await expect(response.text()).resolves.toMatch(/^EBI_SEARCH_RESERVED/u);
+		expect({
+			page: response.status,
+			resource: await status("/echo/ada"),
+			missing: await status("/no-such-page"),
+		}).toStrictEqual({ page: 400, resource: 203, missing: 404 });
+	});
+
+	it("a link to a payload URL loads the document, also when a splat matches it", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = globalThis.document.createElement("a");
+			anchor.href = "/files/_ebi";
+			anchor.textContent = "Payload";
+			globalThis.document.body.prepend(anchor);
+		});
+		// Why the request and not the URL: the document is Flight, so the browser may download it.
+		const [document] = await Promise.all([
+			page.waitForRequest((request) => new URL(request.url()).pathname.startsWith("/files")),
+			coldClick(page, "/files/_ebi"),
+		]);
+
+		expect({
+			path: new URL(document.url()).pathname,
+			document: document.isNavigationRequest(),
+			payloads: requests.filter((path) => path.startsWith("/files/_ebi/")),
+		}).toStrictEqual({ path: "/files/_ebi", document: true, payloads: [] });
+
+		await page.close();
+	});
+
 	it("back after an action fetches the page again and shows the new data", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await coldClick(page, "/contact");
@@ -953,7 +1715,7 @@ describe("site", () => {
 			await page.waitForSelector("#subscribed:text-is('subscribed')");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact"]);
+		expect(during).toStrictEqual(["/contact/_ebi?_ebi_key=contact%40%2Fcontact"]);
 
 		await page.close();
 	});
@@ -1082,7 +1844,7 @@ describe("app", () => {
 	});
 
 	it("a navigation payload sends loader cookies and is not cached", async () => {
-		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage`, {
+		const response = await fetch(`${base("app")}/usage/_ebi`, {
 			headers: { cookie: "session=abc" },
 		});
 
@@ -1095,10 +1857,64 @@ describe("app", () => {
 	});
 
 	it("a redirect in a navigation payload keeps its Set-Cookie", async () => {
-		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage%3Fleave`);
+		const response = await fetch(`${base("app")}/usage/_ebi?leave`);
 
 		await expect(response.text()).resolves.toContain("/endpoints");
 		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
+	});
+
+	it("a redirect that sets a cookie is not cached, also under a layout with a public cache", async () => {
+		const response = await fetch(`${base("app")}/usage?leave`, {
+			headers: { cookie: "shared=1" },
+			redirect: "manual",
+		});
+
+		expect(response.status).toBe(302);
+		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
+		expect(response.headers.get("cache-control")).toBe("private, no-store");
+	});
+
+	it("a redirect keeps its own cache policy, and one that sets a cookie is never cached", async () => {
+		const answer = async (leave: string, cookie = ""): Promise<string> => {
+			const response = await fetch(`${base("app")}/usage?leave=${leave}`, {
+				headers: { cookie },
+				redirect: "manual",
+			});
+			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
+		};
+
+		expect({
+			ownPublicWithCookie: await answer("public"),
+			ownPrivateUnderPublicLayout: await answer("private", "shared=1"),
+		}).toStrictEqual({
+			ownPublicWithCookie: "302 private, no-store",
+			ownPrivateUnderPublicLayout: "302 private, no-store",
+		});
+	});
+
+	it("a redirect sends its cookies after a slower layout's cookies", async () => {
+		const cookies = async (path: string): Promise<string[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "session=abc" },
+				redirect: "manual",
+			});
+			return response.headers.getSetCookie();
+		};
+		// The leaf clears the session last, so the browser drops it.
+		const order = ["session=abcx; Path=/; HttpOnly", "session=; Max-Age=0; Path=/"];
+
+		expect({
+			document: await cookies("/usage?leave=signout"),
+			navigation: await cookies("/usage/_ebi?leave=signout"),
+		}).toStrictEqual({ document: order, navigation: order });
+	});
+
+	it("a layout's Content-Type does not replace a navigation redirect's", async () => {
+		const response = await fetch(`${base("app")}/usage/_ebi?leave`, {
+			headers: { cookie: "shared=1" },
+		});
+
+		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 	});
 
 	it("a prerendered route's loader that sets headers stops the build", async () => {
@@ -1383,7 +2199,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&key=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/usage/_ebi?_ebi_key=usage%40%2Fusage"]);
 		await expect(page.locator("#crumbs").count()).resolves.toBe(0);
 
 		await page.close();
@@ -1398,7 +2214,7 @@ describe("app", () => {
 			Reflect.set(globalThis, "__sameDocument", true);
 		});
 		// Why the delay: the click must take the prefetch while its request is still open.
-		await page.route("**/_ebi/rsc?path=%2Fusage*", async (route) => {
+		await page.route("**/usage/_ebi?*", async (route) => {
 			await page.waitForTimeout(500);
 			await route.continue();
 		});
@@ -1425,7 +2241,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&key=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/usage/_ebi?_ebi_key=usage%40%2Fusage"]);
 
 		await page.close();
 	});
@@ -1483,7 +2299,7 @@ describe("held", () => {
 			await keepNode(page, "#note");
 			await keepNode(page, "#url-note");
 			const payloads = (paths: string[]): number =>
-				paths.filter((path) => path.startsWith("/_ebi/rsc")).length;
+				paths.filter((path) => PAYLOAD.test(path)).length;
 			const hovered = await requestsDuring(requests, async () => {
 				if (row === "prefetched") {
 					await hover(page, "/held/two");
@@ -1522,7 +2338,7 @@ describe("held", () => {
 	it("a click cancels its link's intent timer, so a slow page loads one time", async () => {
 		const { page, requests } = await openHeld("/held/one", []);
 		await page.route(
-			(url) => url.pathname.startsWith("/_ebi/rsc"),
+			(url) => PAYLOAD.test(url.pathname),
 			async (route) => {
 				await new Promise((resolve) => {
 					setTimeout(resolve, 150);
@@ -1536,7 +2352,7 @@ describe("held", () => {
 			await page.waitForSelector(PAGE_TWO);
 		});
 
-		expect(during.filter((path) => path.startsWith("/_ebi/rsc"))).toHaveLength(1);
+		expect(during.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
 
 		await page.close();
 	});
@@ -2247,6 +3063,64 @@ export default function Write({ params, loaderData }) {
 		});
 	});
 
+	it("a route or a public file at a page's payload URL stops the build", async () => {
+		// Why two directories: the build imports the routes file, and Node caches a module by its path.
+		const copy = (name: string): string => {
+			const root = join(fixturesDirectory, name);
+			rmSync(root, { recursive: true, force: true });
+			cpSync(join(fixturesDirectory, "app"), root, {
+				recursive: true,
+				filter: (source) => !source.endsWith("/build"),
+			});
+			return root;
+		};
+		try {
+			let root = copy(".payload-public");
+			// Why a directory: a host serves `docs/_ebi/index.html` at `/docs/_ebi`.
+			mkdirSync(join(root, "public", "docs", "_ebi"), { recursive: true });
+			writeFileSync(join(root, "public", "docs", "_ebi", "index.html"), "<p>shadow</p>");
+
+			await expect(buildFixture(".payload-public")).rejects.toThrow("EBI_PUBLIC_RESERVED");
+
+			root = copy(".payload-route");
+			const routesFile = join(root, "routes.ts");
+			writeFileSync(
+				routesFile,
+				readFileSync(routesFile, "utf8").replace('"/usage"', '"/usage/_ebi"'),
+			);
+
+			await expect(buildFixture(".payload-route")).rejects.toThrow("EBI_ROUTE_RESERVED");
+		} finally {
+			for (const name of [".payload-public", ".payload-route"]) {
+				rmSync(join(fixturesDirectory, name), { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("a second build in one process prerenders its own route table", async () => {
+		const root = join(fixturesDirectory, ".build-twice");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "site"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		try {
+			await buildFixture(".build-twice");
+			writeFileSync(
+				routesFile,
+				readFileSync(routesFile, "utf8").replace('"/about"', '"/about-us"'),
+			);
+			await buildFixture(".build-twice");
+			const pages = readdirSync(join(root, "build", "client"));
+
+			expect(pages).toContain("about-us");
+			expect(pages).not.toContain("about");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a server route's handle that is not a client reference stops the build", async () => {
 		const root = join(fixturesDirectory, ".handle-fail");
 		rmSync(root, { recursive: true, force: true });
@@ -2479,9 +3353,7 @@ export default function Write({ params, loaderData }) {
 			await page.waitForSelector("#docs-error:text('404 Not Found')");
 		});
 
-		expect(during).toStrictEqual([
-			"/_ebi/rsc?path=%2Fdocs%2Fmissing&key=missing%40%2Fdocs%2Fmissing",
-		]);
+		expect(during).toStrictEqual(["/docs/missing/_ebi?_ebi_key=missing%40%2Fdocs%2Fmissing"]);
 
 		await coldClick(page, "/docs");
 		await page.waitForSelector("#index");
@@ -2620,7 +3492,7 @@ describe("site on app-server", () => {
 			staticPage: await cacheControl("/about"),
 			pprPage: await cacheControl("/pricing"),
 			renderedPage: await cacheControl("/contact"),
-			navigationPayload: await cacheControl("/_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact"),
+			navigationPayload: await cacheControl("/contact/_ebi?_ebi_key=contact%40%2Fcontact"),
 			actionPayload: await cacheControl("/contact", {
 				method: "POST",
 				headers: { origin: at, "x-ebi": "action" },
@@ -2673,7 +3545,7 @@ describe("site on app-server", () => {
 
 		expect({
 			document: await answer("/gone"),
-			navigation: await answer("/_ebi/rsc?path=%2Fgone&key=gone%40%2Fgone"),
+			navigation: await answer("/gone/_ebi?_ebi_key=gone%40%2Fgone"),
 		}).toStrictEqual({
 			document: "410 private, no-store",
 			// The navigation answer carries the error segment, which the router renders.
@@ -2860,12 +3732,12 @@ describe("auth on app-server", () => {
 		}, action);
 	}
 
-	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&key=contact%40%2Fcontact fetch";
+	const contactPayload = "GET /contact/_ebi?_ebi_key=contact%40%2Fcontact fetch";
 
 	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
 		const { page, requests } = await openWatched("/");
 		await setSession(page, "ended");
-		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
+		await prefetch(page, "/contact", /\/contact\/_ebi\?/u);
 
 		expect(requests()).toStrictEqual([contactPayload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -2886,7 +3758,7 @@ describe("auth on app-server", () => {
 	it("loads the document of a link whose payload gets a redirect, and does not follow it in a prefetch", async () => {
 		const { page, requests } = await openWatched("/");
 		await setSession(page, "moved");
-		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
+		await prefetch(page, "/contact", /\/contact\/_ebi\?/u);
 
 		expect(requests()).toStrictEqual([contactPayload]);
 
@@ -2905,12 +3777,12 @@ describe("auth on app-server", () => {
 	it("does not follow a redirect of a segment file in a prefetch", async () => {
 		const { page, requests } = await openWatched("/");
 		await setSession(page, "moved");
-		await prefetch(page, "/about", /\/_ebi\/rsc\?path=%2Fabout&/u);
+		await prefetch(page, "/about", /\/about\/_ebi\?/u);
 
 		// The file gets the redirect, so the router asks the server; it follows neither redirect.
 		expect(requests()).toStrictEqual([
 			expect.stringMatching(/^GET \/assets\/ebi\/\w+\/about~40~2Fabout\.rsc fetch$/u),
-			"GET /_ebi/rsc?path=%2Fabout&key=about%40%2Fabout fetch",
+			"GET /about/_ebi?_ebi_key=about%40%2Fabout fetch",
 		]);
 
 		await page.close();
@@ -2924,7 +3796,7 @@ describe("auth on app-server", () => {
 		await untilLogin(page, 'a[href="/pricing"]');
 
 		expect(requests().slice(start)).toStrictEqual([
-			expect.stringMatching(/^GET \/_ebi\/rsc\?path=%2Fpricing&\S+ fetch$/u),
+			expect.stringMatching(/^GET \/pricing\/_ebi\?\S+ fetch$/u),
 			"GET /pricing document",
 			toLogin,
 		]);
@@ -2970,8 +3842,8 @@ describe("auth on app-server", () => {
 	it("sends a loader's redirect to another origin to the document, and a prefetch does not follow it", async () => {
 		const { page, requests } = await openWatched("/");
 		await addLink(page, "/sign-in");
-		await prefetch(page, "/sign-in", /\/_ebi\/rsc\?path=%2Fsign-in&/u);
-		const payload = "GET /_ebi/rsc?path=%2Fsign-in&key=sign-in%40%2Fsign-in fetch";
+		await prefetch(page, "/sign-in", /\/sign-in\/_ebi\?/u);
+		const payload = "GET /sign-in/_ebi?_ebi_key=sign-in%40%2Fsign-in fetch";
 
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -2987,8 +3859,8 @@ describe("auth on app-server", () => {
 	it("follows a loader's document redirect on a click, and not in a prefetch", async () => {
 		const { page, requests } = await openWatched("/");
 		await addLink(page, "/leave");
-		await prefetch(page, "/leave", /\/_ebi\/rsc\?path=%2Fleave&/u);
-		const payload = "GET /_ebi/rsc?path=%2Fleave&key=leave%40%2Fleave fetch";
+		await prefetch(page, "/leave", /\/leave\/_ebi\?/u);
+		const payload = "GET /leave/_ebi?_ebi_key=leave%40%2Fleave fetch";
 
 		expect(requests()).toStrictEqual([payload]);
 		expect(page.url()).toBe(`${base("site-app-server")}/`);
@@ -3057,8 +3929,8 @@ describe("site on Vercel", () => {
 		]);
 		expect(during).toStrictEqual([]);
 		expect(answeredBy.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&key=pricing%40%2Fpricing function",
 			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc cdn$/u),
+			"/pricing/_ebi?_ebi_key=pricing%40%2Fpricing function",
 		]);
 	});
 

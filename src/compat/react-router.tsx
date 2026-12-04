@@ -3,10 +3,15 @@
 // listeners, so a server component can render them with no client code.
 import type { ComponentProps, ReactNode } from "react";
 
-import { matchPath as matchPattern, RELOAD_DOCUMENT_HEADER } from "../core/routes.js";
+import { matchPath as matchPattern } from "../core/routes.js";
 import type { Params } from "../core/routes.js";
 
 export { data } from "../core/data.js";
+export {
+	//,
+	redirect,
+	redirectDocument,
+} from "./redirect.js";
 export {
 	Navigate,
 	NavLink,
@@ -27,6 +32,12 @@ export {
 	isRouteErrorResponse,
 	useRouteError,
 } from "../client/route-error.js";
+export { useBlocker } from "../client/blocker.js";
+export type {
+	//,
+	Blocker,
+	BlockerFunction,
+} from "../client/blocker.js";
 export type { UIMatch } from "../client/router.js";
 
 type To = string | { pathname?: string; search?: string; hash?: string };
@@ -108,18 +119,6 @@ export function Form({
 	return <form method={method.toLowerCase()} {...rest} />;
 }
 
-export function redirect(to: string, init: number | ResponseInit = 302): Response {
-	const status = typeof init === "number" ? init : (init.status ?? 302);
-	return new Response(null, { status, headers: { location: to } });
-}
-
-/** A redirect that the client follows with a document load, not a client navigation. */
-export function redirectDocument(to: string, init: number | ResponseInit = 302): Response {
-	const response = redirect(to, init);
-	response.headers.set(RELOAD_DOCUMENT_HEADER, "true");
-	return response;
-}
-
 export function matchPath(
 	pattern: string | { path: string; end?: boolean },
 	pathname: string,
@@ -137,7 +136,3 @@ export const Meta: () => null = Nothing;
 export const Links: () => null = Nothing;
 export const Scripts: () => null = Nothing;
 export const ScrollRestoration: () => null = Nothing;
-
-export function useBlocker(): { state: "unblocked"; proceed: undefined; reset: undefined } {
-	return { state: "unblocked", proceed: undefined, reset: undefined };
-}

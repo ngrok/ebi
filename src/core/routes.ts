@@ -251,6 +251,11 @@ function segmentsOf(path: string): string[] {
 	return path.split("/").filter((part) => part !== "");
 }
 
+/** The last path segment of a navigation payload's URL, as in `/blog/a/_ebi`. No route may use it. */
+export const PAYLOAD_SEGMENT = "_ebi";
+/** The search param that names each segment that a navigation payload must hold. */
+export const PAYLOAD_KEY = "_ebi_key";
+
 function compilePage(item: RouteDef & { path: string }, parents: readonly Match[]): CompiledPage {
 	const parts = segmentsOf(item.path);
 	const splat = parts.at(-1) === "*";

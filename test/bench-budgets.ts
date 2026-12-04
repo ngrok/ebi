@@ -42,10 +42,14 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// after each navigation, and a page whose query misses the budget keeps its title in the server
 		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
-		// Why 94.8: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
+		// Why 94.7: a page's payload URL at its own path adds 0.1 KB (96,889 → 96,984 bytes), so a
+		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
+		// Why 95.2: `useBlocker` adds 0.5 KB to the router, so a blocked link, `navigate()`, submit, or
+		// back keeps the page and its history entry.
+		// Why 95.4: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size.
-		jsGzipKB: 94.8,
+		jsGzipKB: 95.4,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -76,10 +80,14 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// after each navigation, and a page whose query misses the budget keeps its title in the server
 		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
-		// Why 94.8: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
+		// Why 94.7: a page's payload URL at its own path adds 0.1 KB (96,889 → 96,984 bytes), so a
+		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
+		// Why 95.2: `useBlocker` adds 0.5 KB to the router, so a blocked link, `navigate()`, submit, or
+		// back keeps the page and its history entry.
+		// Why 95.4: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size.
-		jsGzipKB: 94.8,
+		jsGzipKB: 95.4,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
@@ -89,10 +97,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 };
 
 /**
- * The most server CPU per `/endpoints` request that ebi may use, as a share of the variant that uses
- * the least, in the same desktop run. Why a ratio: the time per request changes with the runner's CPU.
- * Why 1.6: ebi measured 1.04 ms against TanStack Start's 0.76 ms (1.37×), because it renders each
- * document twice: the Flight payload, then the HTML from it.
+ * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
+ * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
+ * loads them in turn, and takes each server's CPU over its requests in all rounds, with no rounding. Why a ratio: the time per
+ * request changes with the runner's CPU. Why 1.6: ebi measured 1.04 ms against TanStack Start's
+ * 0.76 ms (1.37×), because it renders each document twice: the Flight payload, then the HTML from it.
  */
 export const serverCpuVsBest = 1.6;
 

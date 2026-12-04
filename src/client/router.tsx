@@ -33,7 +33,14 @@ import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { segmentHead } from "../core/head.js";
 import type { RouteErrorValue } from "../core/route-error.js";
-import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
+import {
+	compileRoutes,
+	PAYLOAD_KEY,
+	PAYLOAD_SEGMENT,
+	SEGMENT_PARTIAL,
+	segmentFile,
+	walkRoutes,
+} from "../core/routes.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -723,8 +730,26 @@ async function fetchDynamic(
 	keys: readonly string[],
 	signal?: AbortSignal,
 ): Promise<Loaded> {
-	const query = keys.map((key) => `&key=${encodeURIComponent(key)}`).join("");
-	const url = `/_ebi/rsc?path=${encodeURIComponent(path)}${query}`;
+	const at = path.indexOf("?");
+	const pathname = at === -1 ? path : path.slice(0, at);
+	// Why the raw search: a loader reads the same `url.search` as on a document load.
+	const search = at === -1 ? "" : path.slice(at + 1);
+	// The page's own search must not hold the param: the server answers its document with a 400.
+	// A path that ends in `/_ebi` is a payload URL, also when a splat matches it, so the document
+	// load shows what the server answers there.
+	if (pathname.endsWith(`/${PAYLOAD_SEGMENT}`) || new URLSearchParams(search).has(PAYLOAD_KEY)) {
+		return { to: location.origin + path, document: true };
+	}
+	const query = [
+		...(search === "" ? [] : [search]),
+		...keys.map((key) => `${PAYLOAD_KEY}=${encodeURIComponent(key)}`),
+	].join("&");
+	// Why the page's own path: a cookie with a `Path` under it, such as `Path=/password`, reaches
+	// the request. Why `/_ebi` after a trailing slash too: `/blog/` and `/blog` can be two pages,
+	// so the server gets the page's path back as it is. Why the origin: a path that starts with
+	// `//` would name a host.
+	const base = pathname === "/" ? "" : pathname;
+	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
 		headers: { accept: "text/x-component" },
@@ -878,15 +903,40 @@ function keepShown(): void {
 	}
 }
 
+/** Whether `href` has the path and query of the URL in the address bar. */
+function samePage(href: string): boolean {
+	const target = new URL(href, location.href);
+	return (
+		target.origin === location.origin &&
+		target.pathname + target.search === location.pathname + location.search
+	);
+}
+
 /**
  * Moves to the history entry of a committed navigation. Back and forward take the entry's kept page
  * out, since the page is on screen again.
  */
-function moveEntry({ pop, replace, href }: { pop: boolean; replace: boolean; href: string }): void {
+function moveEntry({
+	pop,
+	replace,
+	href,
+	fragment = false,
+}: {
+	pop: boolean;
+	replace: boolean;
+	href: string;
+	/** A move to a fragment of the page on screen: the entry keeps the page id. */
+	fragment?: boolean;
+}): void {
 	// Why manual: the browser restores the offset before the router renders the entry's page, so the
 	// router restores it after the commit.
 	history.scrollRestoration = "manual";
 	if (replace) {
+		// Why a new id for each full replace, also of the same URL: a fragment entry of the page before
+		// it keeps the old id, and a prompt for the page before it must end.
+		if (!fragment) {
+			currentEntry = nextEntry++;
+		}
 		history.replaceState({ ebi: currentEntry, idx: currentIndex }, "", href);
 		return;
 	}
@@ -902,7 +952,10 @@ function moveEntry({ pop, replace, href }: { pop: boolean; replace: boolean; hre
 	}
 	// Why the page on screen: a push before the last one committed leaves no page of its own.
 	saveScroll();
-	currentEntry = nextEntry++;
+	// Why the same id for a new fragment of the page on screen: back to the entry before it stays on the page.
+	if (!fragment) {
+		currentEntry = nextEntry++;
+	}
 	currentIndex += 1;
 	// Why: a push after back reuses the index of an entry that the browser dropped.
 	offsets().delete(currentIndex);
@@ -996,7 +1049,17 @@ type State = {
 	leaf: Payload["leaf"];
 	queries?: Payload["queries"];
 	shell?: boolean | undefined;
+	/** The history entry that shows this state. Why in the state: the entry is on screen only when React commits it. */
+	at: Shown;
 };
+/** A history entry: the router's page id, the Navigation API key, and the URL. */
+type Shown = { entry: number; index: number; key: string; href: string };
+
+/** The current history entry. Why the check: the server has no `navigation`. */
+function entryNow(): Shown {
+	const key = "navigation" in globalThis ? globalThis.navigation.currentEntry?.key : undefined;
+	return { entry: currentEntry, index: currentIndex, key: key ?? "", href: location.href };
+}
 /**
  * Fills the holes of the shells that a navigation showed at once. A page that the visitor left keeps
  * its shells. Returns the redirect to follow, if any: the holes' own, or a document load of the page
@@ -1037,7 +1100,7 @@ async function fillHoles(
 }
 
 /** The page on screen, as the hooks read it. */
-type View = Omit<State, "url"> & {
+type View = Omit<State, "url" | "at"> & {
 	url: URL;
 	location: Location;
 	/** Where the page's route error renders, if it has one. */
@@ -1117,7 +1180,13 @@ const segmentComponents = {
 			depth,
 		).filter((descriptor) => view.shell === true || !isDocumentTag(descriptor));
 		const content = (
-			<OutletContext key={isLeaf ? segment.key : segment.id} value={outletAt(depth + 1)}>
+			<OutletContext
+				// Why the route id on the server: the segment key has the pathname, which the build does not
+				// have, and a PPR shell resumes only when the request renders the keys of the build. In the
+				// browser, the segment key mounts a page again for each URL.
+				key={isLeaf && isBrowser ? segment.key : segment.id}
+				value={outletAt(depth + 1)}
+			>
 				{head.map((descriptor) =>
 					// Why the place in the route's own list: a filter must not give one tag the key of another,
 					// and React refuses to turn a stylesheet into another link.
@@ -1268,6 +1337,86 @@ function headElement(descriptor: MetaDescriptor, index: string): ReactElement | 
 	return <meta {...rest} key={index} />;
 }
 
+/**
+ * The navigation guard that `useBlocker` installs. Why a hook: an app with no blocker ships none of
+ * its code.
+ */
+type NavigationGuard = {
+	/**
+	 * Returns true when a blocker stops a link, `navigate()`, or a submit. `go` runs the navigation
+	 * later.
+	 */
+	push: (href: string, action: "PUSH" | "REPLACE", go: () => void) => boolean;
+	/** Returns true when the guard handles this popstate: one that a blocker stops, or one that it causes. */
+	pop: (state: unknown) => boolean;
+	/** Another page committed, so a prompt for an older navigation ends. */
+	commit: () => void;
+	/** The back/forward cache restored the page, so no older back or forward is pending. */
+	reset: () => void;
+};
+let guard: NavigationGuard | null = null;
+/**
+ * The history entry of the page on screen. Why not `currentEntry`: a navigation moves to its entry
+ * before React commits its page, and on back `location` already shows the next URL.
+ */
+let shownAt: Shown = { entry: 0, index: 0, key: "", href: "" };
+/** The state on screen. A canceled navigation sets it again, so a render that waits cannot commit. */
+let shownState: State | undefined;
+/** Ends the pending navigation and keeps the page on screen. The router sets it. */
+let cancelPending: (() => void) | undefined;
+/** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
+let following = false;
+
+/** Runs a navigation that no blocker stops. Why `finally`: a throw must not leave every later one unguarded. */
+function unguarded(go: () => void): void {
+	following = true;
+	try {
+		go();
+	} finally {
+		following = false;
+	}
+}
+
+/** What `useBlocker` reads from the router. Not public API. */
+export const blockerHost = {
+	install(next: NavigationGuard): void {
+		guard = next;
+	},
+	shown: (): Shown => shownAt,
+	cancel: (): void => cancelPending?.(),
+	entryOf,
+	/** Whether the router renders `path`: a route that is not a resource route. */
+	renders: (path: string): boolean => {
+		const leaf = findMatches(path)?.at(-1);
+		return leaf != null && leaf.route.kind !== "resource";
+	},
+};
+
+/**
+ * Goes to a new fragment of the page on screen with no request, as a fragment link does. Returns
+ * false for any other URL.
+ */
+function moveInPage(
+	target: URL,
+	{ replace, keep }: { replace: boolean; keep: boolean | undefined },
+): boolean {
+	if (target.hash === "" || !samePage(target.href) || currentEntry !== shownAt.entry) {
+		return false;
+	}
+	// Why: an older navigation that still loads must not replace the page after this move.
+	cancelPending?.();
+	moveEntry({ pop: false, replace, href: target.href, fragment: true });
+	shownIndex = currentIndex;
+	shownAt = entryNow();
+	startScroll({
+		path: target.pathname + target.search,
+		index: currentIndex,
+		mode: scrollMode({ pop: false, keep }),
+	});
+	settleScroll();
+	return true;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(() =>
@@ -1312,6 +1461,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			leaf: initial.leaf,
 			queries: initial.queries,
 			shell: initial.shell,
+			at: isBrowser ? entryNow() : shownAt,
 		};
 	});
 	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
@@ -1399,9 +1549,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			});
 			const committed = loaded;
 			shown = committed;
+			const at = entryNow();
 			settleAt = pendingOps;
 			startTransition(() => {
 				setState({
+					at,
 					url: path,
 					segments: committed,
 					leaf: { id: leaf.route.id, params: leaf.params },
@@ -1422,6 +1574,30 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 		},
 		[client],
+	);
+	/** A navigation that the visitor starts: a link or `navigate()`. A blocker can stop it. */
+	const request = useCallback(
+		(to: string, options: NavigateOptions = {}): void => {
+			// A new fragment of the page on screen: no request, and no blocker, as with a fragment link.
+			if (
+				moveInPage(new URL(to, location.href), {
+					replace: options.replace === true,
+					keep: options.preventScrollReset,
+				})
+			) {
+				return;
+			}
+			const go = (): void => {
+				void navigate(to, options);
+			};
+			if (
+				following ||
+				guard?.push(to, options.replace === true ? "REPLACE" : "PUSH", go) !== true
+			) {
+				go();
+			}
+		},
+		[navigate],
 	);
 
 	const prefetch = useCallback(
@@ -1482,11 +1658,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			event.preventDefault();
-			// Why: the click owns the navigation. Its link's intent timer would ask for the same page again.
+			// Why: the click is the intent, so the hover's prefetch must not start after a blocker stops it.
 			if (pending?.anchor === anchor) {
 				clearTimeout(pending.timer);
 			}
-			void navigate(anchor.href, { preventScrollReset: anchor.dataset.keepScroll != null });
+			request(anchor.href, { preventScrollReset: anchor.dataset.keepScroll != null });
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
@@ -1570,10 +1746,21 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			event.preventDefault();
-			submit(action, new FormData(form, submitter)).catch((error: unknown) => {
-				setNavigation({ state: "idle" });
-				reportError(error);
-			});
+			// Why the form data now: the form can change while a blocker waits for the visitor.
+			const body = new FormData(form, submitter);
+			const send = (): void => {
+				submit(action, body).catch((error: unknown) => {
+					setNavigation({ state: "idle" });
+					reportError(error);
+				});
+			};
+			// Why: a submit is a navigation, so a blocker stops it before its POST. Why no fragment: a POST
+			// to the page on screen is not a move within the page. To that page, it replaces, as in React Router.
+			const path = action.pathname + action.search;
+			const kind = path === location.pathname + location.search ? "REPLACE" : "PUSH";
+			if (guard?.push(path, kind, send) !== true) {
+				send();
+			}
 		};
 		// Why: the back/forward cache can restore the page as it was during a navigation or a submit.
 		const onPageShow = (event: PageTransitionEvent): void => {
@@ -1582,10 +1769,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				scrollOffsets = null;
 				history.scrollRestoration = "manual";
 				leaving = false;
+				guard?.reset();
 				setNavigation({ state: "idle" });
 			}
 		};
 		const onPop = (): void => {
+			if (guard?.pop(history.state) === true) {
+				return;
+			}
 			// Why: a fragment link adds an entry for the page on screen. It has no state until `onHash` gives
 			// it the page's id, and Chrome sends `popstate` for it before `hashchange`.
 			const entry = entryOf(history.state);
@@ -1595,15 +1786,21 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			// Why now: the page on screen is still the one that the visitor leaves.
 			saveScroll();
-			// Why the fallback: an entry that an earlier ebi wrote has no index. Its page still loads.
-			currentIndex = index ?? currentIndex;
-			if (entry !== currentEntry) {
+			if (entry !== shownAt.entry) {
+				// Why the fallback: an entry that an earlier ebi wrote has no index. Its page still loads.
+				currentIndex = index ?? currentIndex;
 				void navigate(location.href, { pop: true });
 				return;
 			}
+			// Back to the page on screen while the next page waits to render: that navigation ends.
+			if (currentEntry !== shownAt.entry) {
+				cancelPending?.();
+			}
+			currentIndex = index ?? currentIndex;
 			// Back and forward between two fragments of the page on screen. With manual restoration, the
 			// browser does not scroll for them.
 			shownIndex = currentIndex;
+			shownAt = entryNow();
 			if (history.scrollRestoration === "manual") {
 				startScroll({
 					path: location.pathname + location.search,
@@ -1633,6 +1830,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			if (history.state == null) {
 				currentIndex = shownIndex + 1;
 				shownIndex = currentIndex;
+				shownAt = entryNow();
 				history.replaceState({ ebi: currentEntry, idx: currentIndex }, "");
 			}
 		};
@@ -1678,7 +1876,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			pendingScroll = null;
 			settleScroll();
 		};
-	}, [navigate, prefetch]);
+	}, [navigate, prefetch, request]);
 
 	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
 	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
@@ -1716,9 +1914,49 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, [navigate]);
 
+	// Why an insertion effect: it runs before each layout effect of the page, so a navigation that a
+	// child starts there sees the page that it leaves.
+	useInsertionEffect(() => {
+		if (shownState?.at !== state.at) {
+			shownAt = state.at;
+			shownIndex = state.at.index;
+		}
+		shownState = state;
+	}, [state]);
+
+	useEffect(() => {
+		cancelPending = () => {
+			latestNavigation += 1;
+			navigationAbort?.abort();
+			pendingNavigation = null;
+			// Why the check: the page on screen can still owe its own scroll, such as when a child's
+			// layout effect starts the navigation that a blocker stops.
+			if (pendingScroll?.index !== shownIndex) {
+				endScroll();
+			}
+			// Why: a replace that did not commit already wrote its URL into the entry on screen.
+			if (indexOf(history.state) === shownAt.index && location.href !== shownAt.href) {
+				history.replaceState({ ebi: shownAt.entry, idx: shownAt.index }, "", shownAt.href);
+			}
+			currentEntry = shownAt.entry;
+			currentIndex = shownIndex;
+			setNavigation({ state: "idle" });
+			// Why: a page that waits in a transition renders after it, so the state on screen wins, and
+			// back keeps the segments on screen for this entry.
+			if (shownState != null) {
+				shown = shownState.segments;
+				setState(shownState);
+			}
+		};
+		return () => {
+			cancelPending = undefined;
+		};
+	}, []);
+
 	// Why a layout effect: the scroll moves before the browser paints the committed page.
 	// Why the path: a child's layout effect can start the next navigation before this effect runs.
 	useLayoutEffect(() => {
+		guard?.commit();
 		if (pendingScroll?.path !== state.url) {
 			return;
 		}
@@ -1804,16 +2042,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		[url, routerLocation, state.segments, leaf, state.queries, state.shell, plan],
 	);
 	const [first] = useState(view);
-	// Why stable: a hook such as `useFetcher` keeps one value across navigations.
-	const navigateTo = useCallback(
-		(to: string, options?: NavigateOptions): void => {
-			void navigate(to, options);
-		},
-		[navigate],
-	);
+	// Why `request`: a blocker can stop a `navigate()` call. It is stable, so a hook such as
+	// `useFetcher` keeps one value across navigations.
 	const router = useMemo<RouterApi>(
-		() => ({ view, first, navigation, navigate: navigateTo, prefetch }),
-		[view, first, navigation, navigateTo, prefetch],
+		() => ({ view, first, navigation, navigate: request, prefetch }),
+		[view, first, navigation, request, prefetch],
 	);
 
 	return (
@@ -2061,7 +2294,10 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						if (payload.reload === true) {
 							loadDocument(payload.redirect);
 						} else {
-							navigate(payload.redirect);
+							const to = payload.redirect;
+							unguarded(() => {
+								navigate(to);
+							});
 						}
 					}
 					return null;
