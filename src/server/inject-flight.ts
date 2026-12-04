@@ -45,20 +45,35 @@ function script(data: string, nonce: string | undefined): Uint8Array {
 	return encoder.encode(`<script${nonce == null ? "" : ` nonce="${nonce}"`}>${text}</script>`);
 }
 
-/**
- * The most bytes in one `String.fromCodePoint` call. Why: each byte is one argument, and the engine
- * throws a `RangeError` for a call with too many.
- */
-const BASE64_SLICE = 32_768;
-
-/** The base64 text of bytes of any length. */
-function base64(bytes: Uint8Array): string {
-	let binary = "";
-	for (let start = 0; start < bytes.length; start += BASE64_SLICE) {
-		binary += String.fromCodePoint(...bytes.subarray(start, start + BASE64_SLICE));
-	}
-	return btoa(binary);
+/** A script that pushes bytes. Why `Buffer`: it makes the base64 in native code, with no string of one character for each byte. */
+function bytesScript(bytes: Uint8Array, nonce: string | undefined): Uint8Array {
+	const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString("base64");
+	return script(`Uint8Array.from(atob(${JSON.stringify(base64)}), m => m.codePointAt(0))`, nonce);
 }
+
+/**
+ * The count of bytes at the end of valid UTF-8 that start a character and do not complete it. A
+ * stream decoder holds these bytes until the next chunk.
+ */
+function heldCount(bytes: Uint8Array): number {
+	for (let back = 1; back <= 3 && back <= bytes.length; back++) {
+		const byte = bytes[bytes.length - back] ?? 0;
+		if (byte < 128) {
+			return 0;
+		}
+		// A lead byte: `110xxxxx` starts 2 bytes, `1110xxxx` starts 3, and `11110xxx` starts 4.
+		if (byte >= 192) {
+			let size = 2;
+			if (byte >= 224) {
+				size = byte >= 240 ? 4 : 3;
+			}
+			return back < size ? back : 0;
+		}
+	}
+	return 0;
+}
+
+const NO_BYTES = new Uint8Array(0);
 
 /** Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. */
 async function writeFlight(
@@ -66,19 +81,28 @@ async function writeFlight(
 	controller: TransformStreamDefaultController<Uint8Array>,
 	nonce: string | undefined,
 ): Promise<void> {
-	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let decoder = new TextDecoder("utf-8", { fatal: true });
+	/** The bytes that the decoder holds: the start of a character that the next chunk completes. */
+	let held = NO_BYTES;
 	for await (const chunk of flight) {
-		let data: string;
 		try {
-			data = JSON.stringify(decoder.decode(chunk, { stream: true }));
+			const text = decoder.decode(chunk, { stream: true });
+			// Why with the held bytes: a short chunk can add to a character and not complete it.
+			const seen = held.length > 0 && chunk.length < 3 ? Buffer.concat([held, chunk]) : chunk;
+			held = seen.slice(seen.length - heldCount(seen));
+			controller.enqueue(script(JSON.stringify(text), nonce));
 		} catch {
-			data = `Uint8Array.from(atob(${JSON.stringify(base64(chunk))}), m => m.codePointAt(0))`;
+			// Why the held bytes too: a decoder that fails drops them, and they are not in this chunk.
+			controller.enqueue(
+				bytesScript(held.length > 0 ? Buffer.concat([held, chunk]) : chunk, nonce),
+			);
+			held = NO_BYTES;
+			decoder = new TextDecoder("utf-8", { fatal: true });
 		}
-		controller.enqueue(script(data, nonce));
 	}
-	const rest = decoder.decode();
-	if (rest.length > 0) {
-		controller.enqueue(script(JSON.stringify(rest), nonce));
+	// A stream that ends inside a character: the bytes go out as they are.
+	if (held.length > 0) {
+		controller.enqueue(bytesScript(held, nonce));
 	}
 }
 

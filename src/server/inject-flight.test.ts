@@ -1,3 +1,5 @@
+import { runInNewContext } from "node:vm";
+
 import { injectRSCPayload } from "rsc-html-stream/server";
 import { describe, expect, it } from "vitest";
 
@@ -19,6 +21,20 @@ function streamOf(chunks: (string | Uint8Array)[]): ReadableStream<Uint8Array> {
 
 async function text(stream: ReadableStream<Uint8Array>): Promise<string> {
 	return new Response(stream).text();
+}
+
+/** The bytes that the scripts of a document push, in order, as the browser reads them. */
+function pushedBytes(document: string): Uint8Array {
+	// Why a record: each script pushes to the one list that it makes on `self`.
+	const self: Record<string, (string | Uint8Array)[]> = {};
+	for (const match of document.matchAll(/<script>(?<code>[^]*?)<\/script>/gu)) {
+		runInNewContext(match.groups?.code ?? "", { self, atob, Uint8Array });
+	}
+	return Buffer.concat(
+		Object.values(self)
+			.flat()
+			.map((item) => (typeof item === "string" ? encoder.encode(item) : item)),
+	);
 }
 
 const html = [
@@ -47,12 +63,42 @@ describe("injectFlight", () => {
 	});
 
 	it("writes a binary chunk of 1 MB, such as a large `Uint8Array` prop", async () => {
-		// Why 255: no UTF-8 text holds this byte, so the chunk goes out as base64.
-		const bytes = new Uint8Array(1_000_000).fill(255);
+		// Why 255 first: no UTF-8 text holds this byte, so the chunk goes out as base64. Why a pattern:
+		// a wrong byte at any offset must fail the check.
+		const bytes = Uint8Array.from({ length: 1_000_000 }, (_value, index) => index % 251);
+		bytes[0] = 255;
 		const out = await text(streamOf(html).pipeThrough(injectFlight(streamOf([bytes]))));
-		const base64 = /atob\("(?<data>[^"]+)"\)/u.exec(out)?.groups?.data ?? "";
 
-		expect(Buffer.from(base64, "base64").equals(bytes)).toBe(true);
+		expect(Buffer.from(pushedBytes(out)).equals(bytes)).toBe(true);
+		expect(out.endsWith("</script></body></html>")).toBe(true);
+	});
+
+	it("keeps the start of a character from the chunk before a binary chunk", async () => {
+		// Characters of 1, 3, 4, and 2 bytes, then a byte that is not UTF-8.
+		const bytes = Uint8Array.of(...encoder.encode("a€😀é"), 255);
+		const last = bytes.length - 1;
+		// Each way to split the text in two, then each byte as its own chunk.
+		const splits = Array.from({ length: last - 1 }, (_value, index) => [
+			bytes.subarray(0, index + 1),
+			bytes.subarray(index + 1),
+		]);
+		splits.push([
+			...[...bytes.subarray(0, last)].map((byte) => Uint8Array.of(byte)),
+			bytes.subarray(last),
+		]);
+		for (const chunks of splits) {
+			// oxlint-disable-next-line no-await-in-loop -- one document for each split.
+			const out = await text(streamOf(html).pipeThrough(injectFlight(streamOf(chunks))));
+
+			expect([...pushedBytes(out)]).toStrictEqual([...bytes]);
+		}
+	});
+
+	it("writes the bytes of a stream that ends inside a character", async () => {
+		const bytes = Uint8Array.of(97, 226, 130);
+		const out = await text(streamOf(html).pipeThrough(injectFlight(streamOf([bytes]))));
+
+		expect([...pushedBytes(out)]).toStrictEqual([...bytes]);
 		expect(out.endsWith("</script></body></html>")).toBe(true);
 	});
 
