@@ -12,15 +12,6 @@ export default [
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `shell`: the root has no Suspense boundary, and this page must not need one.
 		route("live", "/live", { client: () => import("./app/live.tsx") }),
-		// The instant navigation checks: a held boundary in a shared layout, and a page that suspends.
-		layout("hydrate", { server: () => import("./app/hydrate.tsx") }, [
-			route("hydrate-lazy", "/hydrate/lazy", { client: () => import("./app/lazy-page.tsx") }),
-			route("hydrate-now", "/hydrate/now", { server: () => import("./app/hydrate-now.tsx") }),
-			route("hydrate-page", "/hydrate/:page", {
-				server: () => import("./app/hydrate-page.tsx"),
-				prerender: true,
-			}),
-		]),
 		layout("shell", { server: () => import("./app/shell.tsx") }, [
 			route("endpoints", "/endpoints", {
 				client: () => import("./app/endpoints.tsx"),

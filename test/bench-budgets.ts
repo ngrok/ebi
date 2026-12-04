@@ -32,14 +32,13 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
 		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
-		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 93.9: the hidden
-		// render of a prefetched page adds 0.8 KB, so a prefetched click paints in its first frame, and
-		// the routes of its fixture checks add 0.2 KB to the route table.
-		jsGzipKB: 93.9,
+		// data, a hover cannot cancel a click, and back fills a PPR page's holes.
+		jsGzipKB: 92.5,
 		coldMs: 60,
 		coldRequests: 2,
-		// Why 10: a prefetched page renders hidden on intent, and the click shows it in its own task.
-		prefetchedMs: 10,
+		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
+		// hover and broke forms, styles, and hydration. A redo without that DOM lowers it again.
+		prefetchedMs: 30,
 		prefetchedRequests: 0,
 	},
 	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
@@ -55,13 +54,12 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
 		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
-		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 93.9: the hidden
-		// render of a prefetched page adds 0.8 KB, so a prefetched click paints in its first frame, and
-		// the routes of its fixture checks add 0.2 KB to the route table.
-		jsGzipKB: 93.9,
+		// data, a hover cannot cancel a click, and back fills a PPR page's holes.
+		jsGzipKB: 92.5,
 		coldMs: 250,
 		coldRequests: 2,
-		prefetchedMs: 30,
+		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
+		prefetchedMs: 40,
 		prefetchedRequests: 0,
 	},
 };
