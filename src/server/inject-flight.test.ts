@@ -23,17 +23,19 @@ async function text(stream: ReadableStream<Uint8Array>): Promise<string> {
 	return new Response(stream).text();
 }
 
+/** The one list that `rsc-html-stream/client` reads. */
+const FLIGHT_LIST = "__FLIGHT_DATA";
+
 /** The bytes that the scripts of a document push, in order, as the browser reads them. */
 function pushedBytes(document: string): Uint8Array {
-	// Why a record: each script pushes to the one list that it makes on `self`.
 	const self: Record<string, (string | Uint8Array)[]> = {};
 	for (const match of document.matchAll(/<script>(?<code>[^]*?)<\/script>/gu)) {
 		runInNewContext(match.groups?.code ?? "", { self, atob, Uint8Array });
 	}
 	return Buffer.concat(
-		Object.values(self)
-			.flat()
-			.map((item) => (typeof item === "string" ? encoder.encode(item) : item)),
+		(self[FLIGHT_LIST] ?? []).map((item) =>
+			typeof item === "string" ? encoder.encode(item) : item,
+		),
 	);
 }
 
@@ -92,6 +94,41 @@ describe("injectFlight", () => {
 
 			expect([...pushedBytes(out)]).toStrictEqual([...bytes]);
 		}
+	});
+
+	it.each([
+		// Why: a decoder drops these three bytes when they start its input.
+		["a byte order mark after a binary chunk", [[49, 58, 111, 52, 44], [255], [239, 187, 191]]],
+		["a character over two chunks, then a binary chunk", [[240], [159, 152], [255]]],
+		["a byte order mark at the start of a later text chunk", [[97], [239, 187, 191, 98]]],
+	])("sends each byte, in order: %s", async (_name, chunks) => {
+		const flightChunks = chunks.map((chunk) => Uint8Array.from(chunk));
+		const out = await text(streamOf(html).pipeThrough(injectFlight(streamOf(flightChunks))));
+
+		expect([...pushedBytes(out)]).toStrictEqual(chunks.flat());
+	});
+
+	it("keeps the start of a character when the source uses its buffer again", async () => {
+		const buffer = Buffer.from([226]);
+		let sent = 0;
+		// Why no queue: each pull then runs after the reader took the chunk before.
+		const source = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					if (sent === 2) {
+						controller.close();
+						return;
+					}
+					buffer[0] = sent === 0 ? 226 : 255;
+					controller.enqueue(buffer);
+					sent += 1;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const out = await text(streamOf(html).pipeThrough(injectFlight(source)));
+
+		expect([...pushedBytes(out)]).toStrictEqual([226, 255]);
 	});
 
 	it("writes the bytes of a stream that ends inside a character", async () => {

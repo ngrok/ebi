@@ -52,8 +52,8 @@ function bytesScript(bytes: Uint8Array, nonce: string | undefined): Uint8Array {
 }
 
 /**
- * The count of bytes at the end of valid UTF-8 that start a character and do not complete it. A
- * stream decoder holds these bytes until the next chunk.
+ * The count of bytes at the end of a chunk that can start a character and do not complete it: a
+ * lead byte, then fewer bytes than the lead byte needs.
  */
 function heldCount(bytes: Uint8Array): number {
 	for (let back = 1; back <= 3 && back <= bytes.length; back++) {
@@ -74,31 +74,33 @@ function heldCount(bytes: Uint8Array): number {
 }
 
 const NO_BYTES = new Uint8Array(0);
+// Why `ignoreBOM`: a byte order mark in the data is data, and the browser must get each byte.
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. */
+/**
+ * Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. Why no
+ * stream decoder: one that fails drops the bytes that it holds. So this function holds the start
+ * of a character that the next chunk completes, and each call of `decode` gets whole characters.
+ */
 async function writeFlight(
 	flight: ReadableStream<Uint8Array>,
 	controller: TransformStreamDefaultController<Uint8Array>,
 	nonce: string | undefined,
 ): Promise<void> {
-	let decoder = new TextDecoder("utf-8", { fatal: true });
-	/** The bytes that the decoder holds: the start of a character that the next chunk completes. */
 	let held = NO_BYTES;
 	for await (const chunk of flight) {
+		const bytes = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
+		const end = bytes.length - heldCount(bytes);
+		let out: Uint8Array;
 		try {
-			const text = decoder.decode(chunk, { stream: true });
-			// Why with the held bytes: a short chunk can add to a character and not complete it.
-			const seen = held.length > 0 && chunk.length < 3 ? Buffer.concat([held, chunk]) : chunk;
-			held = seen.slice(seen.length - heldCount(seen));
-			controller.enqueue(script(JSON.stringify(text), nonce));
+			out = script(JSON.stringify(decoder.decode(bytes.subarray(0, end))), nonce);
+			// Why a copy: the source can use the memory of its chunk again.
+			held = end < bytes.length ? new Uint8Array(bytes.subarray(end)) : NO_BYTES;
 		} catch {
-			// Why the held bytes too: a decoder that fails drops them, and they are not in this chunk.
-			controller.enqueue(
-				bytesScript(held.length > 0 ? Buffer.concat([held, chunk]) : chunk, nonce),
-			);
+			out = bytesScript(bytes, nonce);
 			held = NO_BYTES;
-			decoder = new TextDecoder("utf-8", { fatal: true });
 		}
+		controller.enqueue(out);
 	}
 	// A stream that ends inside a character: the bytes go out as they are.
 	if (held.length > 0) {
