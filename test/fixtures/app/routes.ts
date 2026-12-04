@@ -2,13 +2,11 @@ import { layout, resource, route } from "../../../dist/core/index.js";
 import { endpointQueries } from "./app/queries.ts";
 import { regionSearch } from "./app/search.ts";
 
-const api = () => import("./app/api.ts");
-
 export default [
 	// The fixture's API. The browser fetches it; the server calls the same data module directly.
-	resource("api-endpoints", "/api/endpoints", { server: api }),
-	resource("api-endpoint", "/api/endpoints/:endpointId", { server: api }),
-	resource("api-slow", "/api/slow", { server: api }),
+	resource("api-endpoints", "/api/endpoints", { server: () => import("./app/api.ts") }),
+	resource("api-endpoint", "/api/endpoints/:endpointId", { server: () => import("./app/api.ts") }),
+	resource("api-slow", "/api/slow", { server: () => import("./app/api.ts") }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `shell`: the root has no Suspense boundary, and this page must not need one.
 		route("live", "/live", { client: () => import("./app/live.tsx") }),

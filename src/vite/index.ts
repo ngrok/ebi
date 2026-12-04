@@ -360,14 +360,19 @@ export function ebi({
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
-			transform(code, id) {
-				if (id !== routesFile) {
-					return null;
-				}
-				return dropRouteImports(code, {
-					drop: this.environment.name === "rsc" ? "client" : "server",
-					filename: id,
-				});
+			transform: {
+				// Why first: the error names a line of the routes file as the author wrote it, before a
+				// TypeScript transform moves it.
+				order: "pre",
+				handler(code, id) {
+					if (id !== routesFile) {
+						return null;
+					}
+					return dropRouteImports(code, {
+						drop: this.environment.name === "rsc" ? "client" : "server",
+						filename: id,
+					});
+				},
 			},
 			renderChunk(code, chunk) {
 				if (!code.includes(PPR)) {

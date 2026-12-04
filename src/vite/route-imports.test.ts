@@ -30,8 +30,20 @@ describe("dropRouteImports", () => {
 		expect(out).toContain("import(`./pages/app).tsx`)");
 	});
 
-	it("leaves a function that does more than import alone", () => {
-		const code = 'route("x", "/x", { server: () => { return import("./x.tsx"); } });';
+	it.each([
+		["a block body", 'route("x", "/x", { client: () => { return import("./x.tsx"); } });'],
+		["a variable", 'const page = () => import("./x.tsx");\nroute("x", "/x", { server: page });'],
+		["a wrapper", 'route("x", "/x", { "client": lazy(() => import("./x.tsx")) });'],
+	])("fails the build for %s, on both sides", (_form, code) => {
+		for (const drop of ["server", "client"] as const) {
+			expect(() => dropRouteImports(code, { drop, filename: "routes.ts" })).toThrow(
+				/EBI_ROUTE_IMPORT_FORM[^]*routes\.ts:\d/u,
+			);
+		}
+	});
+
+	it("reads `[client]` as a variable, not the key, and keeps `true`", () => {
+		const code = 'const client = "c";\nroute("x", "/x", { [client]: 1, server: true });';
 
 		expect(dropRouteImports(code, { drop: "server", filename: "routes.ts" })).toBe(code);
 	});
