@@ -53,6 +53,8 @@ function isOwnFile(id: string): boolean {
 }
 
 const ROUTES = "virtual:ebi/routes";
+/** The query on the routes module's import of the routes file, which marks it for the rewrite. */
+const ROUTES_QUERY = "ebi-routes";
 const APP_SERVER = "virtual:ebi/app-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
@@ -195,8 +197,6 @@ export function ebi({
 	let routesFile = "";
 	/** The configured routes file, by its path and its real path. */
 	let configuredIds = new Set<string>();
-	/** The ID of the routes file that each environment resolves, with the configured ones. */
-	const routesIds = new Map<string, Set<string>>();
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
@@ -346,7 +346,7 @@ export function ebi({
 			},
 			async load(id) {
 				if (id === `\0${ROUTES}`) {
-					const file = JSON.stringify(routesFile);
+					const file = JSON.stringify(`${routesFile}?${ROUTES_QUERY}`);
 					const lines = [
 						`import * as app from ${file};`,
 						`export const segmentDirectory = ${JSON.stringify(segmentDirectory)};`,
@@ -402,40 +402,27 @@ export function ebi({
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
-			// Why resolve: Vite can name the routes file by another path than the config gives, such as
-			// `routes.ts` for `./routes.js`. Why in `buildStart`, for each environment, with the routes
-			// module as the importer: it runs before any transform, so no request can cache the file
-			// unchanged, and it resolves the file as the routes module imports it.
-			perEnvironmentStartEndDuringDev: true,
-			async buildStart() {
-				const ids = new Set(configuredIds);
-				const resolved = await this.resolve(routesFile, `\0${ROUTES}`);
-				if (resolved != null) {
-					ids.add(resolved.id);
-				}
-				routesIds.set(this.environment.name, ids);
-			},
 			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
 			// TypeScript transform runs first, so `as` and `satisfies` are gone.
-			// Why also without the query: Vite adds one, such as `?import`, to the same file. A query
-			// that the resolved ID has itself must match exactly.
-			async transform(code, id) {
-				const ids = routesIds.get(this.environment.name) ?? configuredIds;
-				if (!ids.has(id) && !ids.has(id.replace(/\?.*$/su, ""))) {
+			// Why the query: the routes module imports the file with it, so the rewrite reaches the file
+			// that Vite resolves, whatever its path, before any transform, with no lookup of our own.
+			// Why also the configured path: another module can import the routes file.
+			transform(code, id, options) {
+				const search = new URLSearchParams(id.split("?")[1] ?? "");
+				const file = id.replace(/\?.*$/su, "");
+				if (!search.has(ROUTES_QUERY) && !configuredIds.has(id) && !configuredIds.has(file)) {
 					return null;
 				}
-				const out = await dropRouteImports(code, {
+				const out = dropRouteImports(code, {
 					drop: this.environment.name === "rsc" ? "client" : "server",
 					filename: id,
-					// Why the resolved file: a test or a monorepo imports ebi by a relative path.
-					// Why the name first: an optimized or external dependency resolves to no file of ours.
-					isEbi: async (source) => {
-						if (source === "@ngrok/ebi") {
-							return true;
-						}
-						const resolved = await this.resolve(source, id);
-						return resolved != null && isOwnFile(resolved.id);
-					},
+					moduleType: options?.moduleType,
+					// Why no resolve: a lookup in a transform can wait on this module. A name or a path that
+					// this test misses only skips the form check.
+					isEbi: (source) =>
+						source === "@ngrok/ebi" ||
+						source.startsWith("@ngrok/ebi/") ||
+						(source.startsWith(".") && isOwnFile(path.resolve(path.dirname(file), source))),
 				});
 				// Why no map: each replacement keeps the length and line breaks of what it replaces.
 				return out === code ? null : { code: out, map: null };

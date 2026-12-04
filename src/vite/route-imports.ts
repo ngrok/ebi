@@ -22,12 +22,17 @@ import { EbiError } from "../core/errors.js";
 
 type Node = Record<string, unknown> & { type: string; start: number; end: number };
 
-/** The parser language of each extension. Why `jsx` for the rest: it also reads plain JavaScript. */
-const LANGS: Record<string, "ts" | "tsx"> = {
-	".ts": "ts",
-	".mts": "ts",
-	".cts": "ts",
-	".tsx": "tsx",
+/**
+ * The parser language of each module type or extension. Why `jsx` for JavaScript: it also reads
+ * plain JavaScript, and a later plugin can compile the JSX.
+ */
+const LANGS: Record<string, "jsx" | "ts" | "tsx"> = {
+	js: "jsx",
+	mjs: "jsx",
+	jsx: "jsx",
+	ts: "ts",
+	mts: "ts",
+	tsx: "tsx",
 };
 
 /** The index of the options argument of each route function. */
@@ -47,7 +52,8 @@ function unwrap(node: unknown): unknown {
 		(current.type === "ParenthesizedExpression" ||
 			current.type === "TSAsExpression" ||
 			current.type === "TSSatisfiesExpression" ||
-			current.type === "TSNonNullExpression")
+			current.type === "TSNonNullExpression" ||
+			current.type === "TSTypeAssertion")
 	) {
 		current = current.expression;
 	}
@@ -95,10 +101,14 @@ function isLazyImport(node: unknown): boolean {
 
 /** The key of a property, or `null` for a computed key that the source does not spell out. */
 function keyName(property: Node): string | null {
-	if (property.computed !== true && isNode(property.key) && property.key.type === "Identifier") {
-		return typeof property.key.name === "string" ? property.key.name : null;
+	const key = unwrap(property.key);
+	if (property.computed !== true && isNode(key) && key.type === "Identifier") {
+		return typeof key.name === "string" ? key.name : null;
 	}
-	return staticString(unwrap(property.key)) ?? null;
+	if (isNode(key) && key.type === "Literal" && typeof key.value === "number") {
+		return String(key.value);
+	}
+	return staticString(key) ?? null;
 }
 
 type Functions = {
@@ -135,10 +145,7 @@ function importedFunctions(statement: Node): [local: string, index: number | und
  * whose source `isEbi` accepts. Why the source: another module can export a function with the same
  * name, and its options are not route options.
  */
-async function routeFunctions(
-	program: Node,
-	isEbi: (source: string) => Promise<boolean>,
-): Promise<Functions> {
+function routeFunctions(program: Node, isEbi: (source: string) => boolean): Functions {
 	const functions: Functions = { names: new Map(), namespaces: new Set() };
 	const statements: unknown[] = Array.isArray(program.body) ? program.body : [];
 	const imports = statements.filter(
@@ -147,7 +154,7 @@ async function routeFunctions(
 	for (const statement of imports) {
 		const from = staticString(statement.source);
 		const found = importedFunctions(statement);
-		if (from != null && found.length > 0 && (await isEbi(from))) {
+		if (from != null && found.length > 0 && isEbi(from)) {
 			for (const [local, index] of found) {
 				if (index == null) {
 					functions.namespaces.add(local);
@@ -272,23 +279,26 @@ function marker(original: string): string {
  * the positions of all other code, so the file needs no new source map.
  *
  * @example
- * await dropRouteImports('import { route } from "@ngrok/ebi";\nroute("a", "/a", { client: () => import("./a(1).tsx") })', { drop: "client", filename: "routes.ts", isEbi: async (source) => source === "@ngrok/ebi" });
+ * dropRouteImports('import { route } from "@ngrok/ebi";\nroute("a", "/a", { client: () => import("./a(1).tsx") })', { drop: "client", filename: "routes.ts", isEbi: (source) => source === "@ngrok/ebi" });
  * // => the same code with `client: true` and spaces where the import was
  */
-export async function dropRouteImports(
+export function dropRouteImports(
 	code: string,
 	{
 		drop,
 		filename,
 		isEbi,
+		moduleType,
 	}: {
 		drop: "server" | "client";
 		filename: string;
-		isEbi: (source: string) => Promise<boolean>;
+		isEbi: (source: string) => boolean;
+		/** The module type that the bundler gives, such as `ts` for a virtual module. */
+		moduleType?: string | undefined;
 	},
-): Promise<string> {
-	const extension = path.extname(filename.replace(/\?.*$/su, ""));
-	const lang = LANGS[extension] ?? "jsx";
+): string {
+	const file = filename.replace(/\?.*$/su, "");
+	const lang = LANGS[moduleType ?? path.extname(file).slice(1)] ?? "jsx";
 	const parsed = parseSync(filename, code, { lang });
 	const [error] = parsed.errors;
 	if (error != null) {
@@ -298,7 +308,7 @@ export async function dropRouteImports(
 	if (!isNode(program)) {
 		return code;
 	}
-	const functions = await routeFunctions(program, isEbi);
+	const functions = routeFunctions(program, isEbi);
 	const ranges: Node[] = [];
 	visit(program, { code, filename, drop, functions }, ranges);
 	if (ranges.length === 0) {

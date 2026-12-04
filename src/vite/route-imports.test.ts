@@ -17,7 +17,7 @@ async function drop(code: string, side: "server" | "client"): Promise<string> {
 	return dropRouteImports(code, {
 		drop: side,
 		filename: "routes.ts",
-		isEbi: async (from) => from === "@ngrok/ebi",
+		isEbi: (from) => from === "@ngrok/ebi",
 	});
 }
 
@@ -151,9 +151,9 @@ describe("dropRouteImports", () => {
 		async (filename) => {
 			const code = `${head}export const icon = <i />;\npage("p", "/", { server: () => import("./p") });\n`;
 
-			await expect(
-				dropRouteImports(code, { drop: "server", filename, isEbi: async () => true }),
-			).resolves.toMatch(/server: true +\}/u);
+			expect(dropRouteImports(code, { drop: "server", filename, isEbi: () => true })).toMatch(
+				/server: true +\}/u,
+			);
 		},
 	);
 
@@ -161,5 +161,27 @@ describe("dropRouteImports", () => {
 		await expect(
 			drop(`${head}page("p", "/", { [("server")]: () => import("./p") });`, "server"),
 		).resolves.toMatch(/\[\("server"\)\]: true +\}/u);
+	});
+
+	it("reads a numeric key, and an angle-bracket type assertion", async () => {
+		await expect(
+			drop(
+				`${head}page("p", "/", { 404: "missing", server: <Load>(() => import("./p")) });`,
+				"server",
+			),
+		).resolves.toMatch(/server: true +\}/u);
+	});
+
+	it("parses a TypeScript module with no extension by its module type", () => {
+		const typed = 'export default [{ server: () => import("./p") }] as const;\n';
+
+		expect(
+			dropRouteImports(typed, {
+				drop: "server",
+				filename: "\0generated-routes",
+				isEbi: () => false,
+				moduleType: "ts",
+			}),
+		).toMatch(/server: true/u);
 	});
 });
