@@ -50,9 +50,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
-		// route, as in React Router. Why 95.7: the browser reads a PPR document's layouts from the build's
-		// Flight text, 0.1 KB (97,842 → 97,946 bytes). A request then renders no layout to Flight:
-		// about 5% less server CPU.
+		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 95.7: the
+		// browser reads a PPR document's layouts from the build's Flight text, 0.1 KB. A request then
+		// renders no layout to Flight: about 5% less server CPU.
 		jsGzipKB: 95.7,
 		coldMs: 60,
 		coldRequests: 2,
@@ -92,9 +93,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
-		// route, as in React Router. Why 95.7: the browser reads a PPR document's layouts from the build's
-		// Flight text, 0.1 KB (97,842 → 97,946 bytes). A request then renders no layout to Flight:
-		// about 5% less server CPU.
+		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 95.7: the
+		// browser reads a PPR document's layouts from the build's Flight text, 0.1 KB. A request then
+		// renders no layout to Flight: about 5% less server CPU.
 		jsGzipKB: 95.7,
 		coldMs: 250,
 		coldRequests: 2,

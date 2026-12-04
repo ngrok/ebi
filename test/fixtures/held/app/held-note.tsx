@@ -26,6 +26,8 @@ function gate(name: string): Promise<unknown> | undefined {
 export function hold(name: string): void {
 	const held = gate(name);
 	if (held != null) {
+		// Why: a check waits for this mark to know that a render reached the held read.
+		Reflect.set(globalThis, `ebiRead:${name}`, true);
 		use(held);
 	}
 }
@@ -331,4 +333,17 @@ export function AutoSave(): ReactNode {
 		form.current?.requestSubmit();
 	}, []);
 	return <form ref={form} method="post" action="/held/one" />;
+}
+
+/**
+ * A page part that reads its data only once the navigation is idle (#98). The check holds its data,
+ * so a render with `idle` after the old page is gone shows the layout's fallback.
+ */
+export function IdleWait(): ReactNode {
+	const { state } = useNavigation();
+	if (state === "loading") {
+		return <p id="idle-placeholder">Placeholder</p>;
+	}
+	hold("idle-data");
+	return <p id="idle-ready">Ready</p>;
 }

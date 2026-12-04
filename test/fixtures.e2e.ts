@@ -2860,6 +2860,91 @@ describe("held", () => {
 		await page.close();
 	});
 
+	/**
+	 * Records whether the idle page's placeholder or the layout's fallback ever shows. Why an observer:
+	 * either can show for one frame only.
+	 */
+	async function watchIdleWait(page: Page): Promise<void> {
+		await page.evaluate(() => {
+			const seen = { placeholder: false, fallback: false };
+			new MutationObserver(() => {
+				seen.placeholder ||= document.querySelector("#idle-placeholder") != null;
+				seen.fallback ||= document.querySelector("#held-loading") != null;
+			}).observe(document.body, { childList: true, subtree: true });
+			Object.assign(globalThis, { ebiSeen: seen });
+		});
+	}
+
+	/** What the visitor sees while the idle page waits for its data. */
+	async function idleWaitState(page: Page): Promise<unknown> {
+		return page.evaluate(() => ({
+			...(Reflect.get(globalThis, "ebiSeen") as { placeholder: boolean; fallback: boolean }),
+			pageOne: document.querySelector('#held-page[data-page="one"]') != null,
+			navigation: document.querySelector("#navigation")?.textContent,
+		}));
+	}
+
+	// #98: the next page renders with `idle` in its own transition. A page that waits for `idle`
+	// suspends there, so the old page stays, beside a `loading` indicator.
+	it("a page that reads its data once the navigation is idle keeps the old page while it waits", async () => {
+		const { page, requests, errors, open } = await openHeld("/held/one", ["idle-data"]);
+		await watchIdleWait(page);
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/held/idlewait");
+			// Why: the check must see the page's own render reach its held read, not a slow payload.
+			await page.waitForFunction(() => Reflect.get(globalThis, "ebiRead:idle-data") === true);
+			await page.waitForTimeout(200);
+		});
+		const state = await idleWaitState(page);
+		await open("idle-data");
+		await page.waitForSelector("#idle-ready");
+
+		expect({
+			during: during.filter((path) => PAYLOAD.test(path)).length,
+			state,
+			errors,
+		}).toStrictEqual({
+			during: 1,
+			state: { placeholder: false, fallback: false, pageOne: true, navigation: "loading" },
+			errors: [],
+		});
+
+		await page.close();
+	});
+
+	// #98: a newer click replaces a navigation whose page waits for `idle`. That page must not commit
+	// with the newer `loading` state while the newer page loads.
+	it("a click during a page's wait for idle keeps the old page until the newer page is ready", async () => {
+		const { page, errors, open } = await openHeld("/held/one", ["idle-data"]);
+		await watchIdleWait(page);
+		let answer = (): void => {};
+		const answered = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		await coldClick(page, "/held/idlewait");
+		await page.waitForFunction(() => Reflect.get(globalThis, "ebiRead:idle-data") === true);
+		await page.route(
+			(url) => url.pathname === "/held/two/_ebi",
+			async (route) => {
+				await answered;
+				await route.continue();
+			},
+		);
+		await coldClick(page, "/held/two");
+		await page.waitForTimeout(300);
+		const state = await idleWaitState(page);
+		answer();
+		await page.waitForSelector(PAGE_TWO);
+		await open("idle-data");
+
+		expect({ state, errors }).toStrictEqual({
+			state: { placeholder: false, fallback: false, pageOne: true, navigation: "loading" },
+			errors: [],
+		});
+
+		await page.close();
+	});
+
 	it("a held POST shows submitting while an island waits to hydrate, and a second click sends nothing", async () => {
 		const { page, errors, open } = await openHeld("/held/one", ["save"]);
 		const posts: string[] = [];
