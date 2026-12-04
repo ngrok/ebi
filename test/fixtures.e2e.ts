@@ -3001,6 +3001,40 @@ describe("held", () => {
 		await page.close();
 	});
 
+	it("a prefetched click keeps the old page while the target suspends on an undeclared value", async () => {
+		// Why: the router cannot know that a component of the next page suspends on a value that the
+		// route did not declare, here the page's own `use()`. A commit in the click's task (`flushSync`,
+		// or a transition that React renders as it renders one of a `popstate` event) shows the
+		// layout's fallback in place of the old page.
+		const { page, errors, open } = await openHeld("/held/one", ["late"]);
+		// Why the hover: the page's module is loaded at the click, so only its render waits.
+		await hover(page, "/late");
+		await page.click('a[href="/late"]');
+		// Why the mark and a timer in the page: the render must reach the held read, and a fallback
+		// would then commit in the same task or the next ones.
+		await page.waitForFunction(() => Reflect.get(globalThis, "ebiRead:late") === true);
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		const during = {
+			page: await page.locator('#held-page[data-page="one"]').isVisible(),
+			fallbacks: await page.locator("#held-loading").count(),
+			layout: await page.textContent("#current"),
+		};
+		await open("late");
+		await page.waitForSelector('#held-page[data-page="late"]');
+
+		expect({ during, after: await page.textContent("#current"), errors }).toStrictEqual({
+			during: { page: true, fallbacks: 0, layout: "/held/one" },
+			after: "/late",
+			errors: [],
+		});
+
+		await page.close();
+	});
+
 	it("a panel that waits on the old page's data shows the new page after a navigation", async () => {
 		// Page one's data for the panel never comes.
 		const { page, errors } = await openHeld("/held/one", ["panel-one"]);
