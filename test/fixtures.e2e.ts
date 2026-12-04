@@ -13,7 +13,7 @@ import { createServer as createViteServer, resolveConfig } from "vite";
 import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ebi } from "../dist/vite/index.js";
+import { ebi } from "../src/vite/index.ts";
 import { buildFixture, fixturesDirectory, serveFixture } from "./harness.ts";
 import type { Served } from "./harness.ts";
 
@@ -1025,20 +1025,21 @@ describe("app", () => {
 		const { page } = await openPage("app", "/endpoints");
 		await page.evaluate(() => {
 			const link = Object.assign(document.createElement("a"), {
-				href: "/broken",
-				textContent: "broken",
+				href: "/endpoints/ep_9999",
+				textContent: "missing",
 			});
 			document.querySelector("h1")?.append(link);
 		});
-		await page.hover('a[href="/broken"]');
-		// Why wait on the result: the hover's prefetch fails, and the app's cache records it.
+		await page.hover('a[href="/endpoints/ep_9999"]');
+		// Why an endpoint that does not exist: its API answers 404, so the hover's prefetch fails, and
+		// the app's cache records it. Why wait on the result: the failure comes after the hover.
 		await page.waitForFunction(() => Reflect.get(globalThis, "failedQueries") != null, null, {
 			timeout: 5000,
 		});
 
 		await expect(
 			page.evaluate(() => Reflect.get(globalThis, "failedQueries") as unknown),
-		).resolves.toStrictEqual([["broken"]]);
+		).resolves.toStrictEqual([["endpoints", "ep_9999"]]);
 
 		await page.close();
 	});
@@ -1055,6 +1056,10 @@ describe("app", () => {
 
 		expect([ada.includes(">ada-7f3q<"), bob.includes(">bob-9c1x<")]).toStrictEqual([true, true]);
 		expect([ada.includes("bob-9c1x"), bob.includes("ada-7f3q")]).toStrictEqual([false, false]);
+		expect([client(ada), client(bob)]).toStrictEqual([
+			expect.stringMatching(/^\d+$/u),
+			expect.stringMatching(/^\d+$/u),
+		]);
 		expect(client(ada)).not.toBe(client(bob));
 	});
 

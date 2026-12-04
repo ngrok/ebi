@@ -33,12 +33,6 @@ export default [
 					prefetch(whoQueries.get(params.name ?? ""));
 				},
 			}),
-			route("broken", "/broken", {
-				client: () => import("./app/broken.tsx"),
-				prefetch: ({ prefetch }) => {
-					prefetch(endpointQueries.broken());
-				},
-			}),
 			route("usage", "/usage", { server: () => import("./app/usage.tsx") }),
 			route("crumbs", "/crumbs", { server: () => import("./app/crumbs-page.tsx") }),
 			route("crumbs-client", "/crumbs/client", { client: () => import("./app/crumbs-client.tsx") }),

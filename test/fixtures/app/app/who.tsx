@@ -8,7 +8,8 @@ export default function Who({ params }: { params: { name: string } }): ReactNode
 	const { data } = useSuspenseQuery(whoQueries.get(params.name));
 	const client = useQueryClient();
 	return (
-		<p id="who" data-client={String(Reflect.get(client, "fixtureId"))}>
+		// Why no warning: the server's ids count across requests, and each document's browser counts from 1.
+		<p id="who" data-client={String(Reflect.get(client, "fixtureId"))} suppressHydrationWarning>
 			{data.name}
 		</p>
 	);

@@ -25,10 +25,6 @@ export const endpointQueries = {
 		queryFn: async ({ signal }: { signal: AbortSignal }) =>
 			getJson<Endpoint>(`/api/endpoints/${id}`, signal),
 	}),
-	broken: () => ({
-		queryKey: ["broken"],
-		queryFn: async ({ signal }: { signal: AbortSignal }) => getJson<never>("/api/broken", signal),
-	}),
 	slow: () => ({
 		queryKey: ["slow"],
 		queryFn: async ({ signal }: { signal: AbortSignal }) =>

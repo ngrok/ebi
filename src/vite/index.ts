@@ -62,6 +62,9 @@ const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
 const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
+/** The dev warning for an app's Query client whose default `staleTime` is 0. */
+const STALE_TIME_WARNING =
+	"[ebi] The default `staleTime` of the Query client from `ebi({ query: { client } })` is 0. A prefetched or server-sent query with no `staleTime` of its own is stale at once, so its page fetches it again on mount. Set `defaultOptions.queries.staleTime`, such as 30_000.";
 /** A React Query module, which needs the provider that the stub does not give. */
 const REACT_QUERY_MODULE = /[\\/]@tanstack[\\/]react-query[\\/]/u;
 /**
@@ -380,7 +383,7 @@ export function ebi({
 				}
 				segmentDirectory = `${assetsPath === "/" ? "/assets/" : assetsPath}ebi/${config.command === "build" ? buildId : "dev"}/`;
 				withQuery = queryOn();
-				if (typeof query === "object") {
+				if (query != null && typeof query === "object") {
 					clientModule = resolveSource(path.resolve(config.root, query.client));
 					if (clientModule == null) {
 						throw new EbiError({ code: "EBI_QUERY_CLIENT", detail: JSON.stringify(query.client) });
@@ -570,17 +573,31 @@ export function ebi({
 					if (!withQuery) {
 						return `export { QueryClient, QueryClientProvider, useQueryClient, createQueryClient } from ${JSON.stringify(packageFile("query/off"))};`;
 					}
-					const ownClient = packageFile("query/client", ".ts");
+					// Why here and not in a file of ebi: a bare import in a virtual module resolves from the
+					// app's root, where the app installed Query. ebi's own directory may have none, as when ebi
+					// is linked. Why the warning only in the browser in dev: a `staleTime` of 0 makes each
+					// prefetched or server-sent query that inherits it fetch again on mount.
 					return [
 						`export { QueryClient, QueryClientProvider, useQueryClient } from ${JSON.stringify(TANSTACK_QUERY)};`,
 						clientModule == null
-							? `import { createQueryClient as create, warnZeroStaleTime } from ${JSON.stringify(normalizePath(ownClient))};`
-							: `import create from ${JSON.stringify(normalizePath(clientModule))};\nimport { warnZeroStaleTime } from ${JSON.stringify(normalizePath(ownClient))};`,
-						"export function createQueryClient() {",
-						"\tconst client = create();",
-						'\tif (import.meta.env.DEV && typeof window !== "undefined") warnZeroStaleTime(client);',
-						"\treturn client;",
-						"}",
+							? [
+									`import { QueryClient } from ${JSON.stringify(TANSTACK_QUERY)};`,
+									"export function createQueryClient() {",
+									"\treturn new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: false } } });",
+									"}",
+								].join("\n")
+							: [
+									`import create from ${JSON.stringify(normalizePath(clientModule))};`,
+									"let warned = false;",
+									"export function createQueryClient() {",
+									"\tconst client = create();",
+									'\tif (import.meta.env.DEV && typeof window !== "undefined" && !warned && (client.getDefaultOptions().queries?.staleTime ?? 0) === 0) {',
+									"\t\twarned = true;",
+									`\t\tconsole.warn(${JSON.stringify(STALE_TIME_WARNING)});`,
+									"\t}",
+									"\treturn client;",
+									"}",
+								].join("\n"),
 					].join("\n");
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
