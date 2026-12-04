@@ -199,11 +199,11 @@ describe("site", () => {
 		};
 
 		expect({
-			json: await post('{"a":1}', "application/json"),
+			json: await post('{"a":1}\n', "application/json"),
 			proto: await post(new Uint8Array([10, 0, 255]), "application/proto"),
 			form: await post("note=hi", "application/x-www-form-urlencoded"),
 		}).toStrictEqual({
-			json: "200 keys= bytes=123,34,97,34,58,49,125",
+			json: "200 keys= bytes=123,34,97,34,58,49,125,10",
 			proto: "200 keys= bytes=10,0,255",
 			form: "200 keys=note bytes=110,111,116,101,61,104,105",
 		});
