@@ -14,6 +14,7 @@ import {
 	useInsertionEffect,
 	useLayoutEffect,
 	useMemo,
+	useReducer,
 	useRef,
 	useState,
 	useSyncExternalStore,
@@ -613,6 +614,8 @@ async function waitFor(path: string): Promise<Loaded | undefined> {
 let pendingOps = 0;
 /** The pending operation whose commit sets the navigation state to `idle`, if any. */
 let settleAt: number | null = null;
+/** The operation number of each pending navigation state. */
+const opOf = new WeakMap<Navigation, number>();
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
 /** The navigation that waits for its page's read, if one does. */
@@ -1068,6 +1071,8 @@ type Navigation = {
 	formAction?: string;
 	location?: string;
 };
+/** The one `idle` state. Why one object: an effect keyed on the navigation runs once for each settle. */
+const IDLE: Navigation = Object.freeze({ state: "idle" });
 type NavigateOptions = {
 	replace?: boolean;
 	/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
@@ -1081,6 +1086,8 @@ type State = {
 	shell?: boolean | undefined;
 	/** The history entry that shows this state. Why in the state: the entry is on screen only when React commits it. */
 	at: Shown;
+	/** The pending operation that this state settles, if any. Its render reads `idle` (#98). */
+	settles?: number | undefined;
 };
 /** A history entry: the router's page id, the Navigation API key, and the URL. */
 type Shown = { entry: number; index: number; key: string; href: string };
@@ -1498,12 +1505,18 @@ function moveInPage(
 	return true;
 }
 
+function applyState(current: State, next: SetStateAction<State>): State {
+	return typeof next === "function" ? next(current) : next;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(() =>
 		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
 	);
-	const [state, setState] = useState<State>(() => {
+	// Why a reducer: React runs it when it renders, while `useState` can run an updater when it is
+	// dispatched. A navigation's updater must see a newer navigation that starts before React renders.
+	const [state, setState] = useReducer(applyState, undefined, (): State => {
 		// Why here: the payload arrives once, and the page's queries must hold their data before the
 		// page renders. A settled promise seeds at once; else this callback runs before React's own.
 		const queries = initial.queries as ReadablePromise<readonly QueryEntry[]> | null | undefined;
@@ -1545,7 +1558,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			at: isBrowser ? entryNow() : shownAt,
 		};
 	});
-	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
+	const [navigation] = useState(() => createStore<Navigation>(IDLE));
 	// Why urgent: a pending indicator and a disabled submit button must show at once. A transition
 	// waits for each other transition, such as a page that suspends.
 	const setNavigation = useCallback(
@@ -1554,6 +1567,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// state when the commit before it settles.
 			if (typeof next !== "function" && next.state !== "idle") {
 				pendingOps += 1;
+				opOf.set(next, pendingOps);
 			}
 			setStore(navigation, next);
 		},
@@ -1564,7 +1578,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	useLayoutEffect(() => {
 		if (settleAt === pendingOps) {
 			settleAt = null;
-			setStore(navigation, { state: "idle" });
+			setStore(navigation, IDLE);
 		}
 	}, [state, navigation]);
 
@@ -1594,8 +1608,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				: { href: target.href, options: { replace, preventScrollReset } };
 			prefetchQueries(path, client);
 			let loaded = viewWithNoWait({ path, matches, pop });
+			// The operation that this navigation's commit settles. Why read at the start: a submit that
+			// starts while the payload loads has a newer number, and it must stay pending (#98).
+			let op = pendingOps;
 			if (loaded == null) {
 				setNavigation({ state: "loading", location: path });
+				op = pendingOps;
 				try {
 					loaded = await readFor(id, path);
 				} catch {
@@ -1634,14 +1652,21 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			shown = committed;
 			shownIsCurrent = true;
 			const at = entryNow();
-			settleAt = pendingOps;
+			settleAt = op;
 			startTransition(() => {
-				setState({
-					at,
-					url: path,
-					segments: committed,
-					leaf: { id: leaf.route.id, params: leaf.params },
-				});
+				// Why the check: a newer navigation replaces this one. Its page must not commit while the
+				// newer one loads, as it would when its render reads the newer `loading` state (#98).
+				setState((current) =>
+					id === latestNavigation
+						? {
+								at,
+								url: path,
+								segments: committed,
+								leaf: { id: leaf.route.id, params: leaf.params },
+								settles: op,
+							}
+						: current,
+				);
 			});
 			const hole = await fillHoles(path, committed, setState);
 			// Why replace: the page committed, so its entry is the one that the redirect replaces. Why
@@ -1753,6 +1778,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
+			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
+			const op = pendingOps;
 			const sentAt = latestNavigation;
 			let payload: NavPayload;
 			try {
@@ -1774,16 +1801,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// Why the check: the visitor went to another page during the POST.
 				if (loadsDocument(error) && sentAt === latestNavigation) {
 					// Why idle: a document answer such as a 204 leaves this page in place.
-					setNavigation({ state: "idle" });
+					setNavigation(IDLE);
 					loadDocument(action.href);
 					return;
 				}
 				// A 2xx leaves the page as it is. Why not commit it: the leaf on screen is from before the
 				// action, so it must not count as current for back.
 				if (failed == null) {
-					setNavigation((current) =>
-						current.state === "submitting" ? { state: "idle" } : current,
-					);
+					setNavigation((current) => (current.state === "submitting" ? IDLE : current));
 					return;
 				}
 				// An error status renders the leaf's boundary, as an action's thrown error does.
@@ -1793,12 +1818,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why: the visitor went to another page during the POST, so the answer belongs to a page that
 			// is gone. Why the updater: a newer navigation can own the state now.
 			if (sentAt !== latestNavigation) {
-				setNavigation((current) => (current.state === "submitting" ? { state: "idle" } : current));
+				setNavigation((current) => (current.state === "submitting" ? IDLE : current));
 				return;
 			}
 			if (payload.redirect != null) {
 				forgetPages();
-				setNavigation({ state: "idle" });
+				setNavigation(IDLE);
 				if (payload.reload === true) {
 					loadDocument(payload.redirect);
 					return;
@@ -1810,12 +1835,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// action's result, and back to its entry must load the page again with no action data, as in
 			// React Router.
 			forgetPages();
-			settleAt = pendingOps;
+			settleAt = op;
 			startTransition(() => {
 				setState((current) => {
 					const segments = [...current.segments.slice(0, -1), ...payload.segments];
 					shown = segments;
-					return { ...current, segments };
+					return { ...current, segments, settles: op };
 				});
 			});
 		}
@@ -1838,7 +1863,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const body = new FormData(form, submitter);
 			const send = (): void => {
 				submit(action, body).catch((error: unknown) => {
-					setNavigation({ state: "idle" });
+					setNavigation(IDLE);
 					reportError(error);
 				});
 			};
@@ -1859,7 +1884,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				leaving = false;
 				keepManualScroll = false;
 				guard?.reset();
-				setNavigation({ state: "idle" });
+				setNavigation(IDLE);
 			}
 		};
 		const onPop = (): void => {
@@ -2034,7 +2059,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			currentEntry = shownAt.entry;
 			currentIndex = shownIndex;
-			setNavigation({ state: "idle" });
+			setNavigation(IDLE);
 			// Why: a page that waits in a transition renders after it, so the state on screen wins, and
 			// back keeps the segments on screen for this entry.
 			if (shownState != null) {
@@ -2131,9 +2156,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			leaf,
 			queries: state.queries,
 			shell: state.shell,
+			settles: state.settles,
 			plan,
 		}),
-		[url, routerLocation, state.segments, leaf, state.queries, state.shell, plan],
+		[url, routerLocation, state.segments, leaf, state.queries, state.shell, state.settles, plan],
 	);
 	const [first] = useState(view);
 	// Why `request`: a blocker can stop a `navigate()` call. It is stable, so a hook such as
@@ -2240,7 +2266,15 @@ export function useSearch<Path extends RoutePath = RoutePath>(): SearchOutput<Pa
 }
 
 export function useNavigation(): Navigation {
-	return useStore(useRouter().navigation);
+	const { navigation } = useRouter();
+	// Why the reader's own view: an island that keeps the document's first page must not read the
+	// next page's `idle`.
+	const view = useView();
+	const current = useStore(navigation);
+	// Why: the store reaches `idle` only in the commit's layout effect. The page's own render must
+	// read `idle` already, so a part that waits for `idle` suspends in the transition, and the old
+	// page stays (#98). An urgent render reads the view on screen, so it still reads the pending state.
+	return view.settles != null && view.settles === opOf.get(current) ? IDLE : current;
 }
 
 export function useNavigate(): (to: string | number, options?: NavigateOptions) => void {

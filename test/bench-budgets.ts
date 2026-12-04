@@ -50,8 +50,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
-		// route, as in React Router.
-		jsGzipKB: 95.5,
+		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98).
+		jsGzipKB: 95.6,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -90,8 +91,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
-		// route, as in React Router.
-		jsGzipKB: 95.5,
+		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98).
+		jsGzipKB: 95.6,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

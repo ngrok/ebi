@@ -28,7 +28,7 @@ export default function Held(): ReactNode {
 		<div>
 			<nav>
 				<a href="/held/one">One</a> <a href="/held/two">Two</a> <a href="/late">Late</a>{" "}
-				<a href="/held/autosave">Autosave</a>
+				<a href="/held/autosave">Autosave</a> <a href="/held/idlewait">Idle wait</a>
 			</nav>
 			<Controls />
 			<Panel />
