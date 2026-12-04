@@ -209,10 +209,13 @@ export function ebi({
 			return true;
 		}
 		const configured = routesFile.replace(/\?.*$/su, "");
+		// Why `v` passes: Vite dev adds `?v=<hash>` to a file it resolves through `node_modules`.
+		const [file = id, rawQuery] = id.split("?");
+		const search = new URLSearchParams(rawQuery ?? "");
 		return (
-			!id.includes("?") &&
-			path.basename(id) === path.basename(configured) &&
-			normalizePath(realPath(id)) === normalizePath(realPath(configured))
+			[...search.keys()].every((key) => key === "v") &&
+			path.basename(file) === path.basename(configured) &&
+			normalizePath(realPath(file)) === normalizePath(realPath(configured))
 		);
 	}
 	let segmentDirectory = "";

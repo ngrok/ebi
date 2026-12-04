@@ -204,7 +204,15 @@ function fail(walk: Walk, node: Node, why: string): never {
 /** Checks the form of `server` and `client` in one route options object. */
 function checkOptions(options: Node, walk: Walk): void {
 	const all: unknown[] = Array.isArray(options.properties) ? options.properties : [];
-	// Why a spread passes: this file has no syntax for it, and `assertDropped` checks it at load.
+	// Why a spread of object literals is checked: they are options too. A spread of anything else
+	// has no syntax here, and `assertDropped` checks it at load.
+	for (const spread of all) {
+		if (isNode(spread) && spread.type === "SpreadElement") {
+			for (const inner of optionObjects(spread.argument)) {
+				checkOptions(inner, walk);
+			}
+		}
+	}
 	const properties = all.filter(
 		(property): property is Node => isNode(property) && property.type === "Property",
 	);
@@ -238,9 +246,12 @@ function optionObjects(node: unknown): Node[] {
 	if (current.type === "ConditionalExpression") {
 		return [...optionObjects(current.consequent), ...optionObjects(current.alternate)];
 	}
-	return current.type === "LogicalExpression"
-		? [...optionObjects(current.left), ...optionObjects(current.right)]
-		: [];
+	if (current.type !== "LogicalExpression") {
+		return [];
+	}
+	// Why not the left of `&&`: it is truthy when the right is the result, so it is a guard.
+	const right = optionObjects(current.right);
+	return current.operator === "&&" ? right : [...optionObjects(current.left), ...right];
 }
 
 function visit(node: unknown, walk: Walk, ranges: Node[]): void {

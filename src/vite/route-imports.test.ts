@@ -211,4 +211,19 @@ describe("dropRouteImports", () => {
 			drop(`${head}page("p", "/", { 1n: "extra", server: () => import("./p.js") });`, "server"),
 		).resolves.toMatch(/server: true +\}/u);
 	});
+
+	it("checks options inside a spread, and does not check the guard on the left of &&", async () => {
+		await expect(
+			drop(
+				`${head}page("p", "/", { ...(flag ? { server: () => { return import("./s.js"); } } : { client: () => import("./c.js") }) });`,
+				"client",
+			),
+		).rejects.toThrow(/EBI_ROUTE_IMPORT_FORM/u);
+		await expect(
+			drop(
+				`${head}page("p", "/", ((flag ? { client: "web" } : null) && { server: () => import("./a.js") }) ?? { server: () => import("./b.js") });`,
+				"server",
+			),
+		).resolves.toMatch(/server: true +\}\) \?\? \{ server: true +\}/u);
+	});
 });
