@@ -617,9 +617,9 @@ describe("app", () => {
 		await page.click('a[href="/hydrate/two"]');
 		await page.waitForSelector("#hydrate-page:text('Page two')");
 
-		// Why the check runs before the gate opens: a transition leaves the boundary's server HTML on
-		// screen, and an urgent update replaces it at once. When the boundary hydrates after the
-		// commit, React renders it again on the client, on any path, so its value is not checked then.
+		// Why the check runs before the gate opens: the navigation leaves the boundary's server HTML
+		// on screen. When the boundary hydrates after the commit, React renders it again on the
+		// client, on the instant path and on the transition, so its value is not checked then.
 		await expect(page.inputValue("#note")).resolves.toBe("kept");
 
 		await page.evaluate(() => {
