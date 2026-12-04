@@ -2,6 +2,7 @@ import { isbot } from "isbot";
 import type { ReactNode } from "react";
 
 import { redirect } from "../../../../dist/server/index.js";
+import { Hold } from "./hold.tsx";
 
 export async function action({ formData }: { formData: FormData }): Promise<unknown> {
 	const email = formData.get("email");
@@ -29,6 +30,7 @@ export default function Contact({
 	return (
 		<>
 			<h1>Contact</h1>
+			<Hold />
 			<p id="subscribed">{loaderData.subscribed ? "subscribed" : "not subscribed"}</p>
 			{/* Why a package: the Vercel check runs the server build with no `node_modules` beside it, so a package that the rsc build leaves external fails there. */}
 			{isbot("Googlebot/2.1") ? <p id="crawlers">Crawlers welcome</p> : null}

@@ -44,7 +44,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
 		// Why 94.7: a page's payload URL at its own path adds 0.1 KB (96,889 → 96,984 bytes), so a
 		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
-		jsGzipKB: 94.7,
+		// Why 95.2: `useBlocker` adds 0.5 KB to the router, so a blocked link, `navigate()`, submit, or
+		// back keeps the page and its history entry.
+		jsGzipKB: 95.2,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -77,7 +79,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
 		// Why 94.7: a page's payload URL at its own path adds 0.1 KB (96,889 → 96,984 bytes), so a
 		// cookie with a page's `Path` reaches its navigation, and a trailing slash and the raw search stay.
-		jsGzipKB: 94.7,
+		// Why 95.2: `useBlocker` adds 0.5 KB to the router, so a blocked link, `navigate()`, submit, or
+		// back keeps the page and its history entry.
+		jsGzipKB: 95.2,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
