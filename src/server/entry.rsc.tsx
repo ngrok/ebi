@@ -50,8 +50,33 @@ type Ssr = {
 	resumeHtml: typeof resumeHtml;
 	stitch: typeof stitch;
 };
+let ssrModule: Promise<Ssr> | undefined;
 async function ssr(): Promise<Ssr> {
-	return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	// Why one load in production: each `import()` resolves its specifier again, also for a module that
+	// is already loaded. In development, the module can change after each save.
+	if (import.meta.env.DEV) {
+		return import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	}
+	ssrModule ??= import.meta.viteRsc.loadModule<Ssr>("ssr", "index");
+	return ssrModule;
+}
+
+const serverModules = new WeakMap<() => Promise<unknown>, Promise<unknown>>();
+/**
+ * The module of a route's `server` function, loaded once in production. Why: as for `ssr()`, each
+ * `import()` resolves its specifier again. In development, an edit gives a new module.
+ */
+async function serverModule<Module>(load: () => Promise<Module>): Promise<Module> {
+	if (import.meta.env.DEV) {
+		return load();
+	}
+	let module = serverModules.get(load);
+	if (module == null) {
+		module = load();
+		serverModules.set(load, module);
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map keys each promise by the function that made it.
+	return module as Promise<Module>;
 }
 
 /**
@@ -167,7 +192,7 @@ async function renderSegment({
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
 	}
-	const module = await route.server();
+	const module = await serverModule(route.server);
 	checkServerModule(route, module);
 	const boundary = module.ErrorBoundary;
 	/** The segment for a loader error. It logs a server error, and it fails a build. */
@@ -436,7 +461,8 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 
 /** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
-	const module = typeof leaf.route.server === "function" ? await leaf.route.server() : undefined;
+	const module =
+		typeof leaf.route.server === "function" ? await serverModule(leaf.route.server) : undefined;
 	if (module?.action == null) {
 		throw new EbiError({ code: "EBI_ACTION_MISSING", detail: `route \`${leaf.route.id}\`` });
 	}
@@ -483,7 +509,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${match.route.id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `resource()` types its module; the table widens it.
-	const module = (await match.route.server()) as unknown as ResourceModule;
+	const module = (await serverModule(match.route.server)) as unknown as ResourceModule;
 	const isLoader = LOADER_METHODS.has(request.method);
 	const run = isLoader ? module.loader : module.action;
 	if (run == null) {
