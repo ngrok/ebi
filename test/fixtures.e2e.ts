@@ -328,6 +328,17 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("an action that redirects to the same path with a new query renders the loader's new data", async () => {
+		const { page } = await openPage("site", "/steps");
+		await page.waitForSelector("#step:text('Step: start')");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#step:text('Step: done')", { timeout: 5000 });
+
+		expect(new URL(page.url()).search).toBe("?step=done");
+
+		await page.close();
+	});
+
 	it("an action that answers after the visitor left the page changes nothing", async () => {
 		// The invalid email answers with the form's segments, and the valid one with a redirect.
 		for (const email of ["nobody", "a@example.com"]) {

@@ -63,6 +63,22 @@ describe("matchRoutes", () => {
 		expect(first?.at(-1)).not.toBe(second?.at(-1));
 	});
 
+	it("keys a dynamic server page by its sorted query, and a prerendered or client page by its path", () => {
+		const table = [
+			route("dynamic", "/dynamic", { server }),
+			route("dynamic-param", "/dynamic/:id", { server }),
+			route("prerendered", "/prerendered", { server, prerender: true }),
+			route("browser", "/browser", { client }),
+		];
+		const leafKey = (path: string) => matchRoutes(table, path)?.at(-1)?.key;
+
+		expect(leafKey("/dynamic?z=1&a=2")).toBe("dynamic@/dynamic?a=2&z=1");
+		expect(leafKey("/dynamic/x?step=codes")).toBe("dynamic-param@/dynamic/x?step=codes");
+		expect(leafKey("/dynamic?")).toBe("dynamic@/dynamic");
+		expect(leafKey("/prerendered?z=1")).toBe("prerendered@/prerendered");
+		expect(leafKey("/browser?z=1")).toBe("browser@/browser");
+	});
+
 	it("returns undefined for a URL with no route", () => {
 		expect(matchRoutes(routes, "/nope/deeper")).toBeUndefined();
 	});
@@ -114,7 +130,11 @@ describe("matchRoutes", () => {
 				if (page != null && params != null) {
 					const sorted = new URLSearchParams(query);
 					sorted.sort();
-					const search = page.search != null && sorted.size > 0 ? `?${sorted.toString()}` : "";
+					// A server page reads the query in its loader, unless it is prerendered.
+					const keysQuery =
+						page.search != null ||
+						(page.server != null && page.kind !== "resource" && page.prerender !== true);
+					const search = keysQuery && sorted.size > 0 ? `?${sorted.toString()}` : "";
 					return chain.map((item) =>
 						item === page
 							? { id: item.id, params, key: `${item.id}@${pathname}${search}` }
@@ -155,7 +175,12 @@ describe("matchRoutes", () => {
 		for (let table = 0; table < 200; table++) {
 			let id = 0;
 			const page = () =>
-				route(`r${id++}`, pattern(), { server, ...(next(3) === 0 ? { search: schema } : {}) });
+				next(5) === 0
+					? resource(`r${id++}`, pattern(), { server: async () => ({}) })
+					: route(`r${id++}`, pattern(), {
+							...pick([{ server }, { server, prerender: true }, { client: server }]),
+							...(next(3) === 0 ? { search: schema } : {}),
+						});
 			const routesTable = [
 				...Array.from({ length: next(4) }, page),
 				layout(`l${id++}`, { server }, Array.from({ length: 1 + next(4) }, page)),

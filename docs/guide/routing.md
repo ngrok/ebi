@@ -97,7 +97,8 @@ const { region } = useSearch<"/endpoints">();
 - A path that no page has, a missing or misspelled param, and a search param of the wrong type fail the type check. At run time, a missing param throws `EBI_HREF_PARAM_MISSING`.
 - `Link` renders a plain `<a>`, so a server component can render it.
 - `search` takes any [Standard Schema](https://standardschema.dev), such as zod, valibot, or arktype. `prefetch`, `loader`, and `useSearch` get its output. A URL that does not match the schema throws `EBI_SEARCH_INVALID`, so give each param a default or make it optional. A schema must validate at once (`EBI_SEARCH_ASYNC`).
-- A page with a `search` schema caches one payload for each query string. Other pages ignore the query, so a filter change does not reload them.
+- A page with a `search` schema caches one payload for each query string. So does a server page that is not prerendered, because its `loader` gets the URL: a navigation that changes only the query runs the loader again.
+- A prerendered page and a client page ignore the query, so a filter change does not reload them. A client page reads the query in the browser with `useSearch`. A partial prerender has one shell for each path, so its dynamic holes must not read the query.
 - With no `Register`, `href` and `Link` take any string.
 
 ## Errors and not-found pages

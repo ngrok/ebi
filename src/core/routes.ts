@@ -228,6 +228,12 @@ type CompiledPage = {
 	/** The param name of each part, or `null` for a part that must equal the segment. */
 	names: readonly (string | null)[];
 	splat: boolean;
+	/**
+	 * Whether the page's segment key holds the sorted query. A page with a `search` schema reads the
+	 * query, and so does a dynamic server page: its `loader` gets the URL. A prerendered page (and a
+	 * PPR shell) has one file for each path, and a client route reads the query in the browser.
+	 */
+	keysQuery: boolean;
 	/** For a static page: the whole chain for its own pathname with no query, built once. */
 	chain?: readonly Match[];
 };
@@ -249,7 +255,10 @@ function compilePage(item: RouteDef & { path: string }, parents: readonly Match[
 		}
 		return part.startsWith(":") ? part.slice(1) : null;
 	});
-	const page: CompiledPage = { route: item, parents, parts, names, splat };
+	const keysQuery =
+		item.search != null ||
+		(item.server != null && item.kind !== "resource" && item.prerender !== true);
+	const page: CompiledPage = { route: item, parents, parts, names, splat, keysQuery };
 	if (names.every((name) => name == null)) {
 		const key = `${item.id}@/${parts.join("/")}`;
 		page.chain = Object.freeze([
@@ -460,7 +469,7 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 		const pathname = mark === -1 ? beforeHash : beforeHash.slice(0, mark);
 		const query = mark === -1 ? "" : beforeHash.slice(mark + 1);
 		const exact = statics.get(pathname);
-		if (exact?.chain != null && (query === "" || exact.route.search == null)) {
+		if (exact?.chain != null && (query === "" || !exact.keysQuery)) {
 			return exact.chain;
 		}
 		const found = exact == null ? findPage(pathname) : { page: exact, params: NO_PARAMS };
@@ -468,7 +477,7 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 			return;
 		}
 		const { page, params } = found;
-		const search = page.route.search != null && query !== "" ? sortedSearch(query) : "";
+		const search = page.keysQuery && query !== "" ? sortedSearch(query) : "";
 		return [
 			...page.parents,
 			{ route: page.route, params, key: `${page.route.id}@${pathname}${search}` },
@@ -478,8 +487,9 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 
 /**
  * The chain of segments (each layout, then the page) that renders a path, or `undefined`. The path
- * may have a query string. A page with a `search` schema keys its segment by the query too, so each
- * query gets its own payload; other pages ignore it. It compiles the table on each call: a hot path
+ * may have a query string. A page with a `search` schema, and a server page that is not prerendered,
+ * keys its segment by the sorted query too, so each query gets its own payload. A prerendered page
+ * and a client page ignore it. It compiles the table on each call: a hot path
  * calls `compileRoutes` once and keeps the matcher.
  *
  * @example

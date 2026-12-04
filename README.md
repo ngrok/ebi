@@ -107,7 +107,7 @@ const { tab } = useSearch<"/endpoints/:endpointId">();
 
 - A path that no page has, a missing or misspelled param, and a wrong search param type fail the type check.
 - `search` on a route takes any [Standard Schema](https://standardschema.dev) (zod, valibot, arktype). `prefetch`, `loader`, and `useSearch` get its output. Invalid params send a 400 to the nearest `ErrorBoundary` (`EBI_SEARCH_INVALID`).
-- A page with a `search` schema caches one payload for each query; other pages ignore the query.
+- A page with a `search` schema, and a server page that is not prerendered, caches one payload for each query: its loader reads the query. A prerendered page and a client page ignore the query.
 
 ## Serve with `@ngrok/app-server`
 
