@@ -46,6 +46,16 @@ describe("injectFlight", () => {
 		expect(ours.endsWith("</script></body></html>")).toBe(true);
 	});
 
+	it("writes a binary chunk of 1 MB, such as a large `Uint8Array` prop", async () => {
+		// Why 255: no UTF-8 text holds this byte, so the chunk goes out as base64.
+		const bytes = new Uint8Array(1_000_000).fill(255);
+		const out = await text(streamOf(html).pipeThrough(injectFlight(streamOf([bytes]))));
+		const base64 = /atob\("(?<data>[^"]+)"\)/u.exec(out)?.groups?.data ?? "";
+
+		expect(Buffer.from(base64, "base64").equals(bytes)).toBe(true);
+		expect(out.endsWith("</script></body></html>")).toBe(true);
+	});
+
 	it("writes the Flight data of an HTML stream with no chunk", async () => {
 		const out = await text(streamOf([]).pipeThrough(injectFlight(streamOf(["1:{}\n"]))));
 

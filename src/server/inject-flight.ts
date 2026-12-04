@@ -45,6 +45,21 @@ function script(data: string, nonce: string | undefined): Uint8Array {
 	return encoder.encode(`<script${nonce == null ? "" : ` nonce="${nonce}"`}>${text}</script>`);
 }
 
+/**
+ * The most bytes in one `String.fromCodePoint` call. Why: each byte is one argument, and the engine
+ * throws a `RangeError` for a call with too many.
+ */
+const BASE64_SLICE = 32_768;
+
+/** The base64 text of bytes of any length. */
+function base64(bytes: Uint8Array): string {
+	let binary = "";
+	for (let start = 0; start < bytes.length; start += BASE64_SLICE) {
+		binary += String.fromCodePoint(...bytes.subarray(start, start + BASE64_SLICE));
+	}
+	return btoa(binary);
+}
+
 /** Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. */
 async function writeFlight(
 	flight: ReadableStream<Uint8Array>,
@@ -57,8 +72,7 @@ async function writeFlight(
 		try {
 			data = JSON.stringify(decoder.decode(chunk, { stream: true }));
 		} catch {
-			const base64 = JSON.stringify(btoa(String.fromCodePoint(...chunk)));
-			data = `Uint8Array.from(atob(${base64}), m => m.codePointAt(0))`;
+			data = `Uint8Array.from(atob(${JSON.stringify(base64(chunk))}), m => m.codePointAt(0))`;
 		}
 		controller.enqueue(script(data, nonce));
 	}
