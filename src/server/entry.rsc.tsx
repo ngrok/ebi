@@ -207,7 +207,14 @@ async function renderSegment({
 		};
 	};
 	if (actionError != null) {
-		return failed(actionError.thrown);
+		const { thrown } = actionError;
+		if (!(thrown instanceof Response)) {
+			return failed(thrown);
+		}
+		// Why here: the leaf's headers then go out after its layouts' headers.
+		keepErrorHeaders(thrown, route);
+		// Why a new `Response`: the error keeps only the status, not a `Location` for another body.
+		return failed(new Response(null, { status: thrown.status, statusText: thrown.statusText }));
 	}
 	let loaderData: unknown;
 	try {
@@ -512,7 +519,7 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
  * other one, such as `Location`, `Cache-Control`, or `Content-Disposition`, is for the body that
  * the page replaces.
  */
-function keepErrorHeaders(response: Response, leaf: Match): void {
+function keepErrorHeaders(response: Response, route: RouteDef): void {
 	const headers = new Headers();
 	for (const cookie of response.headers.getSetCookie()) {
 		headers.append("set-cookie", cookie);
@@ -521,7 +528,7 @@ function keepErrorHeaders(response: Response, leaf: Match): void {
 	if (retryAfter != null) {
 		headers.set("retry-after", retryAfter);
 	}
-	addResponseInit({ headers }, `route \`${leaf.route.id}\``);
+	addResponseInit({ headers }, `route \`${route.id}\``);
 	// Why the catch: the action can have read the body, and a read body refuses to cancel.
 	response.body?.cancel().catch(() => undefined);
 }
@@ -531,19 +538,16 @@ function keepErrorHeaders(response: Response, leaf: Match): void {
  * error of the leaf segment. As with a loader, the nearest `ErrorBoundary` renders the error with its
  * status, such as a 500.
  */
-function actionFailure(error: unknown, leaf: Match): Response | { thrown: unknown } {
+function actionFailure(error: unknown): Response | { thrown: unknown } {
 	if (error instanceof EbiError && error.code === "EBI_ACTION_MISSING") {
 		return new Response("Method Not Allowed", {
 			status: 405,
 			headers: { "cache-control": "no-store" },
 		});
 	}
-	if (error instanceof Response) {
-		// A `Response` that is not an error, such as a 204, has no page to render.
-		if (error.status < 400) {
-			return privateResponse(error);
-		}
-		keepErrorHeaders(error, leaf);
+	// A `Response` that is not an error, such as a 204, has no page to render.
+	if (error instanceof Response && error.status < 400) {
+		return privateResponse(error);
 	}
 	return { thrown: error };
 }
@@ -657,7 +661,7 @@ async function pageResponse({
 		try {
 			actionData = await runAction(request, url, leaf);
 		} catch (error) {
-			const failure = actionFailure(error, leaf);
+			const failure = actionFailure(error);
 			if (failure instanceof Response) {
 				return failure;
 			}

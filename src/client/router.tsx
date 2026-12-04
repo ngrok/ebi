@@ -1553,7 +1553,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 				}
 			}
 			const formAction = action.pathname + action.search;
-			setState((current) => ({ ...current, state: "submitting", formAction }));
+			// Why not the error: a new submit starts over, so its answer decides what shows.
+			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			latest.current += 1;
 			const sent = latest.current;
 			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
