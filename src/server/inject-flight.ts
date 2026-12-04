@@ -45,26 +45,85 @@ function script(data: string, nonce: string | undefined): Uint8Array {
 	return encoder.encode(`<script${nonce == null ? "" : ` nonce="${nonce}"`}>${text}</script>`);
 }
 
-/** Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. */
+/** A script that pushes bytes. Why `Buffer`: it makes the base64 in native code, with no string of one character for each byte. */
+function bytesScript(bytes: Uint8Array, nonce: string | undefined): Uint8Array {
+	const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString("base64");
+	return script(`Uint8Array.from(atob(${JSON.stringify(base64)}), m => m.codePointAt(0))`, nonce);
+}
+
+/** Whether `next` can follow the lead byte `lead` in UTF-8. Four lead bytes limit the byte after them. */
+function canFollow(lead: number, next: number): boolean {
+	if (lead === 224) {
+		return next >= 160;
+	}
+	if (lead === 237) {
+		return next <= 159;
+	}
+	if (lead === 240) {
+		return next >= 144;
+	}
+	return lead !== 244 || next <= 143;
+}
+
+/**
+ * The count of bytes at the end of a chunk that start a character and do not complete it: a lead
+ * byte, then fewer bytes than the lead byte needs. It is 0 when the bytes cannot start a character,
+ * such as 255, so a binary chunk that ends with them goes out at once.
+ */
+function heldCount(bytes: Uint8Array): number {
+	for (let back = 1; back <= 3 && back <= bytes.length; back++) {
+		const at = bytes.length - back;
+		const lead = bytes[at] ?? 0;
+		if (lead < 128) {
+			return 0;
+		}
+		if (lead >= 192) {
+			// A lead byte: `110xxxxx` starts 2 bytes, `1110xxxx` starts 3, and `11110xxx` starts 4.
+			let size = 2;
+			if (lead >= 224) {
+				size = lead >= 240 ? 4 : 3;
+			}
+			// UTF-8 has no lead byte below 194 or above 244.
+			const valid =
+				lead >= 194 && lead <= 244 && (back === 1 || canFollow(lead, bytes[at + 1] ?? 0));
+			return valid && back < size ? back : 0;
+		}
+	}
+	return 0;
+}
+
+const NO_BYTES = new Uint8Array(0);
+// Why `ignoreBOM`: a byte order mark in the data is data, and the browser must get each byte.
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. Why no
+ * stream decoder: one that fails drops the bytes that it holds. So this function holds the start
+ * of a character that the next chunk completes, and each call of `decode` gets whole characters.
+ */
 async function writeFlight(
 	flight: ReadableStream<Uint8Array>,
 	controller: TransformStreamDefaultController<Uint8Array>,
 	nonce: string | undefined,
 ): Promise<void> {
-	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let held = NO_BYTES;
 	for await (const chunk of flight) {
-		let data: string;
+		const bytes = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
+		const end = bytes.length - heldCount(bytes);
+		let out: Uint8Array;
 		try {
-			data = JSON.stringify(decoder.decode(chunk, { stream: true }));
+			out = script(JSON.stringify(decoder.decode(bytes.subarray(0, end))), nonce);
+			// Why a copy: the source can use the memory of its chunk again.
+			held = end < bytes.length ? new Uint8Array(bytes.subarray(end)) : NO_BYTES;
 		} catch {
-			const base64 = JSON.stringify(btoa(String.fromCodePoint(...chunk)));
-			data = `Uint8Array.from(atob(${base64}), m => m.codePointAt(0))`;
+			out = bytesScript(bytes, nonce);
+			held = NO_BYTES;
 		}
-		controller.enqueue(script(data, nonce));
+		controller.enqueue(out);
 	}
-	const rest = decoder.decode();
-	if (rest.length > 0) {
-		controller.enqueue(script(JSON.stringify(rest), nonce));
+	// A stream that ends inside a character: the bytes go out as they are.
+	if (held.length > 0) {
+		controller.enqueue(bytesScript(held, nonce));
 	}
 }
 
