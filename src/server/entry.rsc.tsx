@@ -346,16 +346,14 @@ async function documentPayload({
 	resuming?: boolean;
 }): Promise<Payload> {
 	return {
-		segments: await Promise.all(
-			matches.map(async (match) =>
-				renderSegment({
-					match,
-					url,
-					request,
-					...(match === leaf && { actionData, actionError }),
-					sample: sample && match === leaf,
-				}),
-			),
+		segments: await renderInOrder(matches, async (match) =>
+			renderSegment({
+				match,
+				url,
+				request,
+				...(match === leaf && { actionData, actionError }),
+				sample: sample && match === leaf,
+			}),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
 		// Why none after an action's error: the page does not render, so its queries must not run.
@@ -364,6 +362,38 @@ async function documentPayload({
 		segmentDirectory,
 		shell: prerendering || resuming,
 	};
+}
+
+/**
+ * Renders the segments at once, then adds the headers of their `data()` in route order, as
+ * `addResponseInit` promises: a page's loader overrides its layout's, and its cookies go out last.
+ * Why wait for each: a leaf's fast redirect must not drop the cookie of a slower layout. The first
+ * failure in route order wins, so an outer redirect wins.
+ */
+async function renderInOrder(
+	matches: readonly Match[],
+	render: (match: Match) => Promise<Segment>,
+): Promise<Segment[]> {
+	const store = scope.getStore();
+	if (store?.response == null) {
+		return Promise.all(matches.map(async (match) => render(match)));
+	}
+	const runs = matches.map((match) => {
+		const response: { headers: Headers; status?: number } = { headers: new Headers() };
+		return { response, segment: scope.run({ ...store, response }, async () => render(match)) };
+	});
+	const settled = await Promise.allSettled(runs.map(async ({ segment }) => segment));
+	for (const { response } of runs) {
+		addResponseInit(response, "route data");
+	}
+	const segments: Segment[] = [];
+	for (const result of settled) {
+		if (result.status === "rejected") {
+			throw result.reason;
+		}
+		segments.push(result.value);
+	}
+	return segments;
 }
 
 // Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
@@ -423,7 +453,12 @@ function withResponseInit(
 	const headers = new Headers(response.headers);
 	headers.delete("set-cookie");
 	for (const [name, value] of init.headers) {
-		if (name !== "set-cookie" && !(keepsOwn && response.headers.has(name))) {
+		// Why not the content type: the render sets it, and the client reads a Flight redirect by it.
+		if (
+			name !== "set-cookie" &&
+			name !== "content-type" &&
+			!(keepsOwn && response.headers.has(name))
+		) {
 			headers.set(name, value);
 		}
 	}
@@ -498,14 +533,12 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 		(match) => match.route.client == null && (keys.size === 0 || keys.has(match.key)),
 	);
 	try {
-		const segments = await Promise.all(
-			wanted.map(async (match) =>
-				renderSegment({
-					match,
-					url: target,
-					request: new Request(target, { headers: request.headers }),
-				}),
-			),
+		const segments = await renderInOrder(wanted, async (match) =>
+			renderSegment({
+				match,
+				url: target,
+				request: new Request(target, { headers: request.headers }),
+			}),
 		);
 		return flightResponse({ segments });
 	} catch (error) {

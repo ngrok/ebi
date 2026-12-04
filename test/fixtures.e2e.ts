@@ -1220,17 +1220,29 @@ describe("app", () => {
 		});
 	});
 
-	it("a redirect sends its cookies after the layouts' cookies", async () => {
-		const response = await fetch(`${base("app")}/usage?leave=signout`, {
-			headers: { cookie: "session=abc" },
-			redirect: "manual",
+	it("a redirect sends its cookies after a slower layout's cookies", async () => {
+		const cookies = async (path: string): Promise<string[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "session=abc" },
+				redirect: "manual",
+			});
+			return response.headers.getSetCookie();
+		};
+		// The leaf clears the session last, so the browser drops it.
+		const order = ["session=abcx; Path=/; HttpOnly", "session=; Max-Age=0; Path=/"];
+
+		expect({
+			document: await cookies("/usage?leave=signout"),
+			navigation: await cookies("/_ebi/rsc?path=%2Fusage%3Fleave%3Dsignout"),
+		}).toStrictEqual({ document: order, navigation: order });
+	});
+
+	it("a layout's Content-Type does not replace a navigation redirect's", async () => {
+		const response = await fetch(`${base("app")}/_ebi/rsc?path=%2Fusage%3Fleave`, {
+			headers: { cookie: "shared=1" },
 		});
 
-		// The leaf clears the session last, so the browser drops it.
-		expect(response.headers.getSetCookie()).toStrictEqual([
-			"session=abcx; Path=/; HttpOnly",
-			"session=; Max-Age=0; Path=/",
-		]);
+		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 	});
 
 	it("a prerendered route's loader that sets headers stops the build", async () => {
