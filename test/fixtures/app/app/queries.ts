@@ -36,6 +36,6 @@ export const whoQueries = {
 	get: (name: string) => ({
 		queryKey: ["who", name],
 		queryFn: async ({ signal }: { signal: AbortSignal }) =>
-			getJson<{ name: string }>(`/api/who/${name}`, signal),
+			getJson<{ name: string }>(`/api/who/${encodeURIComponent(name)}`, signal),
 	}),
 };

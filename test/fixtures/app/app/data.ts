@@ -26,7 +26,7 @@ export async function serve(pathname: string): Promise<unknown> {
 	const name = /^\/api\/who\/([^/]+)$/u.exec(pathname)?.[1];
 	if (name != null) {
 		await wait(50);
-		return { name };
+		return { name: decodeURIComponent(name) };
 	}
 	const id = /^\/api\/endpoints\/([^/]+)$/u.exec(pathname)?.[1];
 	if (id != null) {

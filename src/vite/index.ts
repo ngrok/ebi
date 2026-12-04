@@ -92,6 +92,8 @@ function resolveSource(base: string): string | undefined {
 	return [
 		...SOURCE_SUFFIXES.map((suffix) => base + suffix),
 		typed,
+		// Why: TypeScript and Vite also resolve a `.js` path to a `.tsx` file.
+		base.replace(/\.js$/u, ".tsx"),
 		...INDEX_FILES.map((index) => base + index),
 	].find((candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() === true);
 }

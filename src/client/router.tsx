@@ -1066,8 +1066,13 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
 			client.setQueryData(entry.key, entry.data, { updatedAt: entry.at });
 		} else if (entry.late != null && isBrowser) {
 			// Missed the server's time budget: resume the server's own request instead of starting another.
+			// Why `staleTime: 0`: the app's client can hold fresh `initialData` for the key, and the server's
+			// result is newer. Why `retry: false`: a retry would run this function again, which gives the same
+			// failed promise, and the app's default policy must not override the query's own.
 			const { late } = entry;
-			warm(client, { queryKey: entry.key, queryFn: async () => late });
+			void client
+				.query({ queryKey: entry.key, queryFn: async () => late, staleTime: 0, retry: false })
+				.catch(ignore);
 		}
 	}
 }

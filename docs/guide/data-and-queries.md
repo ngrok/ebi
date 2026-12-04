@@ -108,7 +108,7 @@ export default function createQueryClient(): QueryClient {
 
 - The router calls the function once in the browser and once for each server request. Two requests never share a client.
 - The router uses the client as it is. The browser's intent prefetch and each page's hooks use it, so its `QueryCache` hooks see each query that they start.
-- On a document load, the server calls each declared query's own `queryFn`, not the client, and puts each result in the client with `setQueryData`. So each query that a route `prefetch` declares needs its own `queryFn`, and the cache's `onSuccess` does not run for those results.
+- On a document load, the server calls each declared query's own `queryFn`, not the client. So each query that a route `prefetch` declares needs its own `queryFn`. A result in the time budget goes into the client with `setQueryData`, which runs no `QueryCache` `onSuccess`. A result that misses the budget resolves through the client in the browser, which runs it.
 - On the server, TanStack keeps a query's cache with no timer by default. A finite `gcTime` in the client's options keeps each request's cache in memory for that long. Set `gcTime` only in the browser, such as with `typeof window === "undefined" ? {} : { gcTime: 300_000 }`.
 - Render no second `QueryClientProvider` in the app. A page under it reads the other client, and a prefetched query fetches again.
 - Setting `client` turns Query on. A path that names no file stops the build with `EBI_QUERY_CLIENT`.
