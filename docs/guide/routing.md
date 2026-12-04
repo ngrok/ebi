@@ -139,7 +139,7 @@ export async function loader({ params }) {
 - A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page.
 - The server renders the boundary and sends the status, so error pages work with no JavaScript.
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.
-- A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200.
+- A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200. A failure that is an `EbiError`, such as `EBI_SEARCH_INVALID` from the `search` schema of a server page with a loader, stops the build with its own code.
 
 ## Resource routes
 
@@ -176,14 +176,15 @@ export async function action({ request, params }) {
 - A resource can sit inside a layout. The layout gives it nothing but its place in the table.
 - The router loads a link to a resource as a document, and does not prefetch it.
 - A request to a resource's `action` that has an `Origin` header must come from the app's origin or a host in `allowedActionOrigins`, or it gets a 403 with `EBI_ACTION_ORIGIN`, as a page action does. A request with no `Origin`, such as a webhook from a server, reaches the action, which checks its own auth. See [Cross-site requests](./actions-and-forms.md#cross-site-requests).
-- With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file.
+- With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file. A resource with a param or a splat has no file: the server answers each request.
 
 ## Prerendering
 
 `prerender: true` renders the page at build time.
 
 - A page with no params and no dynamic hole becomes a static HTML file and a static segment file. A CDN serves both.
-- A page with params, or with a [dynamic hole](./data-and-queries.md#dynamic-holes), gets a partial prerender (PPR) shell. A request sends the shell at once and streams only the holes.
+- A page with a [dynamic hole](./data-and-queries.md#dynamic-holes) gets a partial prerender (PPR) shell. A request sends the shell at once and streams only the holes.
+- A page with params or a splat gets a shell only when it has a dynamic hole. With no hole, the server renders the page on each request.
 
 A page that is not prerendered also streams. The server sends the page up to its first `Suspense` fallback at once, then each boundary when it settles. Two kinds of request wait for the whole page instead, because only JavaScript shows a streamed boundary:
 
@@ -192,7 +193,9 @@ A page that is not prerendered also streams. The server sends the page up to its
 
 A component that throws in a streamed boundary after the first byte cannot change the status. The response keeps its status, and the browser renders the route's `ErrorBoundary` in place of the boundary.
 
-A prerendered route with params cannot read its params in a `loader` (`EBI_PRERENDER_PARAMS_LOADER`), because one shell serves each URL. Read them in a dynamic hole or in a client route.
+A prerendered route with params, or with a splat, cannot read its params in a `loader`, or put one into the static part of its shell, because one shell serves each URL. Each stops the build with `EBI_PRERENDER_PARAMS_LOADER`. Read them only in a dynamic hole: after `await dynamic()` in a server component, or in a client route that declares `prefetch`, which the build leaves open.
+
+The URL of a prerender has a made-up origin, because the build has no visitor. A prerendered route that puts the origin of its `url` or its `request` into static output, such as a canonical link from `url.href`, stops the build with `EBI_PRERENDER_ORIGIN`. Make an absolute URL from the site's origin in the app's configuration, such as an environment value.
 
 ## Inspect the table
 

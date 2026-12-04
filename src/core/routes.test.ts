@@ -209,6 +209,19 @@ describe("staticPaths", () => {
 	it("lists prerendered pages with no params", () => {
 		expect(staticPaths(routes)).toStrictEqual(["/", "/endpoints"]);
 	});
+
+	it("leaves out a page with a splat, which is a param", () => {
+		const table = [
+			route("docs", "/docs/*", { server, prerender: true }),
+			route("all", "/*", { server, prerender: true }),
+			// Why: only a `*` at the end is a splat. The matcher reads this one as plain text.
+			route("star", "/a/*/b", { server, prerender: true }),
+			// Why: only a `:` at the start of a part is a param.
+			route("drive", "/C:/docs", { server, prerender: true }),
+		];
+
+		expect(staticPaths(table)).toStrictEqual(["/a/*/b", "/C:/docs"]);
+	});
 });
 
 describe("segmentFile", () => {

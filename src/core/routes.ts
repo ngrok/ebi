@@ -521,11 +521,23 @@ export function* walkRoutes(routes: readonly RouteDef[]): Generator<RouteDef> {
 	}
 }
 
+/**
+ * Whether a path pattern has a param, by the rule of the matcher: a part that starts with `:`, or
+ * a splat (`*`) at its end. A `:` inside a part, such as in `/C:/docs`, is plain text.
+ *
+ * @example
+ * hasParams("/docs/*"); // => true
+ */
+export function hasParams(path: string): boolean {
+	const parts = segmentsOf(path);
+	return parts.at(-1) === "*" || parts.some((part) => part.startsWith(":"));
+}
+
 /** Each pathname to prerender: the pages with `prerender` and no params. */
 export function staticPaths(routes: readonly RouteDef[]): string[] {
 	const paths: string[] = [];
 	for (const candidate of walkRoutes(routes)) {
-		if (candidate.prerender === true && candidate.path != null && !candidate.path.includes(":")) {
+		if (candidate.prerender === true && candidate.path != null && !hasParams(candidate.path)) {
 			paths.push(candidate.path);
 		}
 	}
