@@ -1,6 +1,7 @@
 // Route definitions and URL matching. This module runs in the rsc, ssr, and client environments and in
 // the CLI, so it imports nothing at run time.
-import type { PathParams, SearchRecord } from "./href.js";
+import type { DataWithResponseInit } from "./data.js";
+import type { PathParams, RoutePath, SearchOutput, SearchRecord } from "./href.js";
 import type { InferOutput, StandardSchemaV1 } from "./standard-schema.js";
 import type { RouteErrorValue } from "./route-error.js";
 //
@@ -52,6 +53,60 @@ export type ServerRouteModule = {
 };
 
 export type MetaDescriptor = Record<string, unknown>;
+
+/**
+ * What a server route's `loader` gets, as React Router's `Route.LoaderArgs`. Name the page's path
+ * pattern to type `params` and `search` from the registered route table.
+ *
+ * @example
+ * export async function loader({ params, search }: LoaderArgs<"/endpoints/:endpointId">) {}
+ */
+export type LoaderArgs<Path extends string = RoutePath> = {
+	params: PathParams<Path>;
+	/** The search params, validated by the page's `search` schema. */
+	search: SearchOutput<Path>;
+	request: Request;
+	url: URL;
+};
+
+/**
+ * What a server route's `action` gets, as React Router's `Route.ActionArgs`. Name the page's path
+ * pattern to type `params`.
+ *
+ * @example
+ * export async function action({ params, formData }: ActionArgs<"/endpoints/:endpointId">) {}
+ */
+export type ActionArgs<Path extends string = RoutePath> = {
+	params: PathParams<Path>;
+	request: Request;
+	url: URL;
+	/** The parsed body of a URL-encoded or multipart post. Empty for another body: read `request`. */
+	formData: FormData;
+};
+
+/** The value that a page gets from a loader or action: `data()` unwrapped, a redirect left out. */
+type RouteValue<Fn> = Fn extends (...args: never[]) => infer Result
+	? Awaited<Result> extends infer Value
+		? Value extends DataWithResponseInit<infer Inner>
+			? Inner
+			: Exclude<Value, Response>
+		: never
+	: undefined;
+
+/**
+ * The props of a server route's component, as React Router's `Route.ComponentProps`. The types of
+ * `loaderData` and `actionData` come from the module's `loader` and `action`. Name the page's path
+ * pattern to type `params`.
+ *
+ * @example
+ * export default function Endpoint({ loaderData }: RouteProps<typeof import("./endpoint")>) {}
+ */
+export type RouteProps<Module, Path extends string = RoutePath> = {
+	params: PathParams<Path>;
+	loaderData: Module extends { loader: infer Loader } ? RouteValue<Loader> : undefined;
+	/** `undefined` until the route's action answers. */
+	actionData: (Module extends { action: infer Action } ? RouteValue<Action> : never) | undefined;
+};
 
 /** The arguments of a resource route's `loader` and `action`. */
 export type ResourceArgs<RouteParams = Params> = {

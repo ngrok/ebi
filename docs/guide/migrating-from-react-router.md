@@ -20,6 +20,7 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 | `ErrorBoundary`, `useRouteError`, `isRouteErrorResponse`                                                      | The same names; the hooks come from `@ngrok/ebi/client`, and `notFound()` from `@ngrok/ebi/server` sends a 404 |
 | `<Link prefetch="intent">`                                                                                    | A plain `<a href>`, or a typed `Link` from `@ngrok/ebi/client`: every link prefetches on intent                |
 | `href()` from the route typegen                                                                               | `href()` from `@ngrok/ebi`, typed from the registered route table with no codegen                              |
+| `Route.LoaderArgs`, `Route.ActionArgs`, `Route.ComponentProps` from the route typegen                         | `LoaderArgs<Path>`, `ActionArgs<Path>`, `RouteProps<typeof import("./route"), Path>` from `@ngrok/ebi`         |
 | `<Form method="post">`                                                                                        | A plain `<form method="post">`                                                                                 |
 
 ## The compat module

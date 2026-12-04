@@ -39,6 +39,28 @@ A layout is always a server route. A client component inside a server route is a
 
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
+`@ngrok/ebi` types a server route's module from the registered route table, with no code generation. Name the page's path pattern to type `params` and the validated `search`:
+
+```tsx
+import type { ActionArgs, LoaderArgs, RouteProps } from "@ngrok/ebi";
+
+export async function loader({ params, search }: LoaderArgs<"/endpoints/:endpointId">) {
+	return getEndpoint(params.endpointId, search.tab);
+}
+
+export async function action({ formData }: ActionArgs<"/endpoints/:endpointId">) {
+	return { saved: formData.get("name") != null };
+}
+
+export default function Endpoint({
+	loaderData,
+	actionData,
+}: RouteProps<typeof import("./endpoint.tsx"), "/endpoints/:endpointId">) {
+	// `loaderData` is what `loader` returns, with `data()` unwrapped and a redirect left out.
+	// `actionData` is `undefined` until the action answers.
+}
+```
+
 ## Outlet context
 
 A layout passes a value to its child route with `<Outlet context={value} />`. The child reads it with `useOutletContext()`. Each `Outlet` passes only its own context: a route under an `Outlet` with no `context` gets `undefined`, the root route gets `null`, and a route's error boundary gets the context of the outlet that renders the route.
