@@ -879,7 +879,10 @@ function startHandoff(path: string): void {
 	handoff = held;
 }
 
-/** False after an action until the next navigation: the page on screen may show data from before it. */
+/**
+ * False when the page on screen may not be the current page of its entry: after an action, or while a
+ * back or forward waits for its redirect target. A navigation that commits its page sets it again.
+ */
 let shownIsCurrent = true;
 
 /**
@@ -943,7 +946,6 @@ function moveEntry({
 	if (shownIsCurrent && !shown.some((segment) => segment.error != null)) {
 		keepShown();
 	}
-	shownIsCurrent = true;
 	if (pop) {
 		currentEntry = entryOf(history.state) ?? nextEntry++;
 		keptPages.delete(currentEntry);
@@ -969,6 +971,9 @@ function moveEntry({
 function enterRedirect({ pop }: { pop: boolean }): void {
 	if (pop) {
 		moveEntry({ pop, replace: false, href: location.href });
+		// Why: the entry has no page of its own until the target commits, so a push before then must not
+		// keep the page on screen for it.
+		shownIsCurrent = false;
 	}
 }
 
@@ -1546,6 +1551,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			});
 			const committed = loaded;
 			shown = committed;
+			shownIsCurrent = true;
 			const at = entryNow();
 			settleAt = pendingOps;
 			startTransition(() => {
@@ -1717,8 +1723,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			forgetPages();
-			// The new leaf segment carries the action's result, so the page on screen is current again.
-			shownIsCurrent = true;
+			// The new leaf segment carries the action's result, so the page on screen is current again. Why
+			// only for its own entry: while back or forward waits for a redirect target, `currentEntry` is
+			// the popped entry, whose page never committed.
+			shownIsCurrent = currentEntry === shownState?.at.entry;
 			settleAt = pendingOps;
 			startTransition(() => {
 				setState((current) => {

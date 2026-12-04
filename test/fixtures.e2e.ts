@@ -1470,6 +1470,71 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it.for([
+		["a push", "push"],
+		["a fragment, then a push,", "fragment"],
+		["an action, then a push,", "action"],
+	] as const)(
+		"%s while a back's redirect target loads keeps the page on screen under its own entry",
+		async ([, before]) => {
+			const { page } = await openPage("site", "/about");
+			// Why by hand: an entry of the router for `/moved`, whose loader redirects to `/pricing`.
+			await page.evaluate(() => {
+				const index = Number(Reflect.get(history.state as object, "idx"));
+				history.pushState({ ebi: 999, idx: index + 1 }, "", "/moved");
+			});
+			await coldClick(page, "/contact");
+			await page.waitForSelector("h1:text('Contact')");
+			const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+			const sent = Promise.withResolvers<undefined>();
+			let first = true;
+			await page.route(
+				(url) => url.pathname !== "/pricing" && url.href.includes("pricing"),
+				async (route) => {
+					if (first) {
+						first = false;
+						sent.resolve(undefined);
+						await held;
+					}
+					await route.continue().catch(() => undefined);
+				},
+			);
+			await page.goBack();
+			await sent.promise;
+			if (before === "fragment") {
+				// Why native: the browser adds the fragment's entry while the router still shows Contact.
+				await page.evaluate(() => {
+					location.hash = "details";
+				});
+			}
+			if (before === "action") {
+				// An empty email fails validation, so the action answers with the form on screen.
+				await page.evaluate(() => {
+					document.querySelector("form")?.setAttribute("action", "/contact");
+				});
+				await page.click("button[type=submit]");
+				await page.waitForSelector("#error");
+			}
+			await coldClick(page, "/about");
+			await page.waitForSelector("h1:text('About')");
+			release(undefined);
+			await page.goBack();
+
+			// Why the URL and the heading together: the URL changes before the redirect target loads.
+			await page.waitForFunction(
+				() =>
+					location.pathname === "/pricing" &&
+					document.querySelector("h1")?.textContent === "Pricing",
+			);
+
+			await expect(
+				page.evaluate(() => [location.pathname, document.querySelector("h1")?.textContent]),
+			).resolves.toStrictEqual(["/pricing", "Pricing"]);
+
+			await page.close();
+		},
+	);
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {
