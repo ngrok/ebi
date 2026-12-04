@@ -15,8 +15,10 @@
 // Why only imports go with the chunk: a copy of a module-level `const` is not the same value, such as
 // an object that other code changes. Any other name that `prefetch` reads stops the build with
 // `EBI_PREFETCH_CLOSURE`.
-// Why only a function, a method, or a name moves: another expression, such as a call or `? :`, runs
-// once for each route that the routes file makes, and it can be `undefined`. It stays in place.
+// Why only a function, a method, or an import moves: another expression, such as a call, `? :`, or
+// `api.plan`, runs or reads its value once for each route that the routes file makes, and it can be
+// `undefined`. A function that reads the receiver of the code around it, such as an arrow with
+// `this`, also stays. Each stays in place.
 import path from "node:path";
 
 import { parseSync } from "vite";
@@ -249,21 +251,50 @@ function isRouteCall(node: Node, scope: Scope, walk: Walk): boolean {
 	return found?.scope === walk.module && found.binding.kind === "import";
 }
 
-/** Whether a `prefetch` value can move: a function, a name, or a chain of names, with no `super`. */
-function movable(value: unknown, code: string): boolean {
+/**
+ * Whether code reads the receiver or the class of the code around it: `this` or `new.target` in it
+ * or in an arrow in it, or a private name such as `#kind`. A function in it has its own receiver.
+ */
+function readsReceiver(node: unknown, { top }: { top: boolean }): boolean {
+	if (Array.isArray(node)) {
+		return node.some((item) => readsReceiver(item, { top }));
+	}
+	if (!isNode(node)) {
+		return false;
+	}
+	if (
+		node.type === "PrivateIdentifier" ||
+		node.type === "ThisExpression" ||
+		node.type === "Super" ||
+		(node.type === "MetaProperty" && isNode(node.meta) && node.meta.name === "new")
+	) {
+		return node.type === "PrivateIdentifier" || node.type === "Super" || top;
+	}
+	const own = node.type === "FunctionExpression" || node.type === "FunctionDeclaration";
+	return Object.entries(node).some(
+		([field, value]) =>
+			field !== "type" && typeof value === "object" && readsReceiver(value, { top: top && !own }),
+	);
+}
+
+/**
+ * Whether a `prefetch` value can move: a function or a method that reads no receiver or class of
+ * the code around it, or an import. Why not `api.plan`: the route reads the property when the
+ * routes file makes it, and a chunk would read it later.
+ */
+function movable(value: unknown, scope: Scope, walk: Walk): boolean {
 	const node = unwrap(value);
 	if (!isNode(node)) {
 		return false;
 	}
-	// Why a text test: `super` is a keyword, so a name cannot spell it. A string that holds it only
-	// keeps the `prefetch` in place.
-	if (/\bsuper\b/u.test(code.slice(node.start, node.end))) {
-		return false;
+	if (node.type === "Identifier") {
+		const found = lookup(String(node.name), scope);
+		return found?.scope === walk.module && found.binding.kind === "import";
 	}
-	if (node.type === "MemberExpression") {
-		return node.computed !== true && movable(node.object, code);
+	if (node.type === "FunctionExpression") {
+		return !readsReceiver([node.params, node.body], { top: false });
 	}
-	return ["Identifier", "ArrowFunctionExpression", "FunctionExpression"].includes(node.type);
+	return node.type === "ArrowFunctionExpression" && !readsReceiver(node, { top: true });
 }
 
 /** Records each `prefetch` in the options of a route call that can move. */
@@ -281,7 +312,7 @@ function findTargets(node: Node, scope: Scope, walk: Walk): void {
 				property.kind === "init" &&
 				keyName(property) === "prefetch" &&
 				isNode(property.value) &&
-				movable(property.value, walk.code)
+				movable(property.value, scope, walk)
 			) {
 				walk.targets.push({ property, value: property.value, routeId });
 			}
@@ -372,8 +403,14 @@ const VISITORS: Record<string, Visitor> = {
 			reference(node, scope, walk);
 		}
 	},
+	// Why the object at any case: `<icons.Add />` reads `icons`.
 	JSXMemberExpression: (node, scope, walk) => {
-		visit(node.object, scope, walk);
+		const { object } = node;
+		if (isNode(object) && object.type === "JSXIdentifier") {
+			reference(object, scope, walk);
+		} else {
+			visit(object, scope, walk);
+		}
 	},
 	JSXAttribute: (node, scope, walk) => {
 		visit(node.value, scope, walk);
@@ -451,6 +488,11 @@ function visit(node: unknown, scope: Scope, walk: Walk): void {
 		return;
 	}
 	(VISITORS[node.type] ?? visitFields)(node, scope, walk);
+}
+
+/** The units of `text` that are not line breaks: the room for a replacement that keeps the breaks. */
+function room(text: string): number {
+	return text.split("").filter((unit) => !LINE_TERMINATORS.has(unit)).length;
 }
 
 /** `text`, then spaces, with the line breaks of `original` that `text` lacks, so the length and the line count stay. */
@@ -653,7 +695,10 @@ export function splitPrefetch(code: string, options: Options): PrefetchSplit | u
 	// Why the length check: a stub that does not fit in its property leaves the `prefetch` in place.
 	const targets = walk.targets
 		.map((target, index) => ({ ...target, name: `${prefix}${index.toString(36)}` }))
-		.filter(({ property, name }) => `...${name}()`.length <= property.end - property.start);
+		.filter(
+			({ property, name }) =>
+				`...${name}()`.length <= room(code.slice(property.start, property.end)),
+		);
 	if (targets.length === 0) {
 		return undefined;
 	}
@@ -669,8 +714,10 @@ export function splitPrefetch(code: string, options: Options): PrefetchSplit | u
 		chunks.push(chunk);
 		edits.push([target.property, `...${target.name}()`]);
 		const load = `() => import(${JSON.stringify(chunkId(chunk))})`;
-		// Why `function` and `call`: the router calls `prefetch` as a method of the route.
-		return `function ${target.name}() { const load = ${load}; return { prefetch: Object.assign(function (args) { return load().then((chunk) => chunk.default?.call(this, args), () => {}); }, { load }) }; }`;
+		// Why `function` and `call`: the router calls `prefetch` as a method of the route. Why no global,
+		// such as `Object`: the routes file can declare a name that hides it. Why `__ebiLoad`: the router
+		// loads only the chunks of these stubs, and an app's function can have a `load`.
+		return `function ${target.name}() { const load = ${load}; const prefetch = function (args) { return load().then((chunk) => chunk.default?.call(this, args), () => {}); }; prefetch.__ebiLoad = load; return { prefetch }; }`;
 	});
 
 	const removed: Node[] = targets.map(({ property }) => property);

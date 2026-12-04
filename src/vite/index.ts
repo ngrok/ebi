@@ -355,6 +355,8 @@ export function ebi({
 	let withQuery = true;
 	/** The code of each `prefetch` chunk of the client's routes file, by the hash in its id. */
 	const prefetchChunks = new Map<string, string>();
+	/** The hashes of the chunks of each version of the routes file, by its id. */
+	const chunkOwners = new Map<string, string[]>();
 	/** The app's client module from `query.client`, resolved in `configResolved`. */
 	let clientModule: string | undefined;
 	return [
@@ -526,7 +528,14 @@ export function ebi({
 			onLog(_level, log) {
 				return !(log.code === "MODULE_LEVEL_DIRECTIVE" && log.message.includes('"use client"'));
 			},
-			resolveId(id) {
+			resolveId(id, importer) {
+				// Why: a routes file that a plugin makes has no file on disk, so Vite cannot find the
+				// chunk beside it. The chunk takes the path of the routes file, and `load` gives its code.
+				const chunk = PREFETCH_CHUNK.exec(id);
+				if (chunk != null && importer != null && id.startsWith("./")) {
+					const dir = path.dirname(importer.replace(/\?.*$/su, ""));
+					return path.join(dir, id.slice(2, chunk.index)) + chunk[0];
+				}
 				if (id === ROUTES || id === APP_SERVER || id === QUERY) {
 					return `\0${id}`;
 				}
@@ -536,14 +545,21 @@ export function ebi({
 				}
 				return null;
 			},
-			load(id) {
+			async load(id) {
 				const chunk = PREFETCH_CHUNK.exec(id);
 				if (chunk != null) {
-					// Why a module with no `default` and not `null` for an unknown hash, such as a request of
-					// a page from before a restart of the dev server: with `null`, Vite reads the routes file
-					// itself for the chunk. The stub skips a chunk with no `default`, and the page's own
+					const hash = chunk.groups?.hash ?? "";
+					// Why: in dev, a chunk request can come before the routes file's transform, such as
+					// after a restart of the server. Vite keeps the answer, so the routes file goes first.
+					const { environment } = this;
+					if (!prefetchChunks.has(hash) && "transformRequest" in environment) {
+						await environment.transformRequest(id.slice(0, chunk.index)).catch(() => null);
+					}
+					// Why a module with no `default` and not `null` for a hash that the routes file does not
+					// have, such as one of a page from before an edit: with `null`, Vite reads the routes
+					// file itself for the chunk. The stub skips a chunk with no `default`, and the page's own
 					// queries fetch.
-					return prefetchChunks.get(chunk.groups?.hash ?? "") ?? "export {};";
+					return prefetchChunks.get(hash) ?? "export {};";
 				}
 				if (id === `\0${ROUTES}`) {
 					const file = JSON.stringify(routesFile);
@@ -677,6 +693,7 @@ export function ebi({
 				// Why only the client: the server runs `prefetch` on a document load, and the ssr build
 				// never runs it.
 				const file = id.replace(/\?.*$/su, "");
+				const hashes: string[] = [];
 				const split =
 					this.environment.name === "client"
 						? splitPrefetch(out, {
@@ -685,11 +702,19 @@ export function ebi({
 								isEbi,
 								chunkId: (chunk) => {
 									const hash = createHash("sha256").update(chunk).digest("hex").slice(0, 16);
+									hashes.push(hash);
 									prefetchChunks.set(hash, chunk);
 									return `./${path.basename(file)}?ebi-prefetch=${hash}`;
 								},
 							})
 						: undefined;
+				// Why: each edit makes new hashes, so the dev server forgets the ones of the last version.
+				for (const hash of chunkOwners.get(id) ?? []) {
+					if (!hashes.includes(hash)) {
+						prefetchChunks.delete(hash);
+					}
+				}
+				chunkOwners.set(id, hashes);
 				const result = split?.code ?? out;
 				// Why no map: each replacement keeps the length and line breaks of what it replaces, and the
 				// stubs go after the last line.

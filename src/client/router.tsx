@@ -1050,13 +1050,13 @@ function searchOrNull(route: RouteDef, query: string): unknown {
  * Loads each route's `prefetch` chunk once the browser is idle after hydration. Why: a click with no
  * hover runs `prefetch` at once, so the page's data request does not wait for its chunk. Why not
  * before hydration: the server sent the page's data, and the chunks can hold a large API client.
- * The build gives each moved `prefetch` a `load` function.
+ * The build gives each moved `prefetch` an `__ebiLoad` function.
  */
 function loadPrefetchChunks(): void {
 	for (const route of walkRoutes(routes)) {
 		const prefetch: unknown = Reflect.get(route, "prefetch");
 		const load: unknown =
-			typeof prefetch === "function" ? Reflect.get(prefetch, "load") : undefined;
+			typeof prefetch === "function" ? Reflect.get(prefetch, "__ebiLoad") : undefined;
 		if (isLoader(load)) {
 			load().catch(ignore);
 		}

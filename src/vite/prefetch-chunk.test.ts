@@ -21,7 +21,7 @@ export default [
 			prefetch({ queryKey: [schemas.list, api] });
 		} }),
 		route("one", "/one/:id", { client: () => import("./one.tsx"), prefetch({ params, prefetch }) { prefetch(api.one(params.id)); } }),
-		route("two", "/two", { client: () => import("./two.tsx"), prefetch: shared.plan }),
+		route("two", "/two", { client: () => import("./two.tsx"), prefetch: shared }),
 	]),
 ];
 console.log(shared.name);
@@ -39,7 +39,7 @@ describe("splitPrefetch", () => {
 				"",
 			].join("\n"),
 			'import { api } from "./api.ts";\nexport default function ({ params, prefetch }) { prefetch(api.one(params.id)); };\n',
-			'import { shared } from "./api.ts";\nexport default (shared.plan);\n',
+			'import { shared } from "./api.ts";\nexport default (shared);\n',
 		]);
 	});
 
@@ -82,6 +82,22 @@ describe("splitPrefetch", () => {
 		).toBeUndefined();
 	});
 
+	it("leaves in place a property read, an arrow that reads `this` or a private name, and `undefined`", () => {
+		const keep = (value: string): string =>
+			`${head}import { hooks } from "./hooks.ts";\nexport function make() { return [route("a", "/a", { client: () => import("./a.tsx"), ${value} })]; }\n`;
+
+		expect(split(keep("prefetch: hooks.plan"))).toBeUndefined();
+		expect(
+			split(keep("prefetch: ({ prefetch }) => prefetch({ queryKey: [this.tenant] })")),
+		).toBeUndefined();
+		expect(split(keep("prefetch: undefined"))).toBeUndefined();
+		// A method has its own `this`: the stub calls it as a method of the route.
+		expect(
+			split(keep("prefetch({ prefetch }) { prefetch({ queryKey: [this.id, hooks.key] }); }"))
+				?.chunks,
+		).toHaveLength(1);
+	});
+
 	it("keeps an import that other code reads: in a parameter default, or in a JSX tag", () => {
 		const shadowed = `${head}import { key } from "./key.ts";
 function read(k = key) { const key = "inside"; return k; }
@@ -93,8 +109,11 @@ export const render = () => <Widget />;
 export default [route("a", "/a", { client: () => import("./a.jsx"), prefetch: () => Widget.plan() })];
 `;
 
+		const member = jsx.replaceAll("Widget", "icons").replace("<icons />", "<icons.Add />");
+
 		expect(split(shadowed)?.code).toContain('import { key } from "./key.ts";');
 		expect(split(jsx, "routes.jsx")?.code).toContain('import { Widget } from "./widget.jsx";');
+		expect(split(member, "routes.jsx")?.code).toContain('import { icons } from "./widget.jsx";');
 	});
 
 	it("moves a shorthand prefetch, with a stub name that the file does not use", () => {
@@ -107,6 +126,19 @@ export default [route("a", "/a", { client: () => import("./a.tsx"), prefetch })]
 			'import { prefetch } from "./prefetch.ts";\nexport default (prefetch);\n',
 		]);
 		expect(out?.code).toContain('import("./a.tsx"), ..._$0() })];');
+	});
+
+	it("writes a stub that reads no global, and fits a property with a line break", () => {
+		const out = split(`${head}import { plan } from "./plan.ts";
+const Object = {};
+const $0 = 1, _$0 = 2, __$0 = 3;
+export default [route("a", "/a", { client: () => import("./a.tsx"), prefetch:
+	plan })];
+`);
+
+		expect(out?.code).not.toContain("Object.assign");
+		expect(out?.code).toContain("prefetch.__ebiLoad = load;");
+		expect(out?.code).toMatch(/import\("\.\/a\.tsx"\), \.\.\.___\$0\(\)\n +\}\)\];/u);
 	});
 
 	it("leaves a file with no prefetch as it is", () => {
