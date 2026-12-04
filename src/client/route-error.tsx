@@ -117,6 +117,8 @@ type BoundaryProps = {
 	fallback: ComponentType | undefined;
 	resetKey: unknown;
 	children: ReactNode;
+	/** Renders beside the fallback, such as a mark that tells the router which route it replaces. */
+	mark?: ReactNode;
 };
 type BoundaryState = { error: { value: unknown; resetKey: unknown } | null };
 
@@ -155,6 +157,7 @@ export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> 
 		const Fallback = this.props.fallback ?? DefaultErrorPage;
 		return (
 			<WithRouteError value={error.value}>
+				{this.props.mark}
 				<Fallback />
 			</WithRouteError>
 		);

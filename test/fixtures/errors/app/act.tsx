@@ -46,7 +46,17 @@ export default function Act(): ReactNode {
 				<input type="hidden" name="kind" value="forbidden" />
 				<button type="submit">Forbid</button>
 			</form>
-			<FetcherForm />
+			{/* Why `/docs`: its route has no action, so the server answers a raw 405. */}
+			<form method="post" id="no-action" action="/docs">
+				<button type="submit">Nowhere</button>
+			</form>
+			<form method="post" id="created">
+				<input type="hidden" name="kind" value="created" />
+				<button type="submit">Create</button>
+			</form>
+			<FetcherForm id="fetcher" kind="forbidden" />
+			<FetcherForm id="fetcher-no-action" kind="forbidden" action="/docs" />
+			<FetcherForm id="fetcher-created" kind="created" />
 		</>
 	);
 }

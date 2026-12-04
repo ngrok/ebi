@@ -66,12 +66,15 @@ The root layout renders the whole document. `Outlet` is where the child route go
 // app/root.tsx
 import { Outlet } from "@ngrok/ebi/client";
 
+export function meta() {
+	return [{ title: "My app" }];
+}
+
 export default function Root() {
 	return (
 		<html lang="en">
 			<head>
 				<meta charSet="utf-8" />
-				<title>My app</title>
 			</head>
 			<body>
 				<Outlet />

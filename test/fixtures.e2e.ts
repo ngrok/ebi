@@ -431,6 +431,61 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("the head has one title, of the deepest route, after each client navigation and back", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		const head = async (): Promise<{ titles: string[]; descriptions: number }> =>
+			page.evaluate(() => ({
+				titles: [...document.head.querySelectorAll("title")].map((title) => title.textContent),
+				descriptions: document.head.querySelectorAll('meta[name="description"]').length,
+			}));
+
+		await expect(head()).resolves.toStrictEqual({ titles: ["About"], descriptions: 1 });
+
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("h1:text('Pricing')");
+		});
+
+		// Why: a client navigation fetches a payload, and a document load would fetch the page.
+		expect(during.filter((path) => path === "/pricing")).toStrictEqual([]);
+		await expect(head()).resolves.toStrictEqual({ titles: ["ebi site fixture"], descriptions: 1 });
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(head()).resolves.toStrictEqual({ titles: ["About"], descriptions: 1 });
+		await expect(page.title()).resolves.toBe("About");
+
+		await page.close();
+	});
+
+	it("a prefetched click shows a page whose stylesheet follows its canonical link", async () => {
+		const { page } = await openPage("site", "/");
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await hover(page, "/about");
+		await page.click('a[href="/about"]');
+		await page.waitForSelector("h1:text('About')");
+
+		expect(errors).toStrictEqual([]);
+		await expect(
+			page.evaluate(() => document.head.querySelectorAll('link[rel="canonical"]').length),
+		).resolves.toBe(1);
+
+		await page.close();
+	});
+
+	it("a 404 page has only the error page's head tags", async () => {
+		const response = await fetch(`${base("site")}/no-such-page`);
+		// Why the head only: the Flight payload in the body still names the layout's tags.
+		const head = (await response.text()).split("</head>")[0] ?? "";
+
+		expect(response.status).toBe(404);
+		expect(head.match(/<title>[^<]*<\/title>/gu)).toStrictEqual(["<title>404 Not Found</title>"]);
+		expect(head).not.toContain('name="description"');
+		expect(head.match(/<meta name="robots"[^>]*>/gu)).toHaveLength(1);
+	});
+
 	it("a component that compares the location during render sees one change for each navigation", async () => {
 		const { page } = await openPage("site", "/");
 		const errors: string[] = [];
@@ -633,17 +688,100 @@ describe("site", () => {
 		},
 	);
 
-	it("a link that keeps the offset keeps it through a redirect", async () => {
+	it("a push that redirects pushes the target, keeps the offset, and back returns to the page before", async () => {
 		const { page } = await openPage("site", "/about");
+		const length = await page.evaluate(() => history.length);
+		// Why: the push must leave the entry on screen as it is, with the app's own state in it.
 		await page.evaluate(() => {
+			history.replaceState({ ...(history.state as object), app: "kept" }, "");
 			globalThis.scrollTo(0, 1200);
 			document.querySelector<HTMLElement>("#keep-scroll-moved")?.click();
 		});
 		await page.waitForSelector("h1:text('Pricing')");
 
 		await expect(
-			page.evaluate(() => [location.pathname, globalThis.scrollY]),
-		).resolves.toStrictEqual(["/pricing", 1200]);
+			page.evaluate(() => [location.pathname, globalThis.scrollY, history.length]),
+		).resolves.toStrictEqual(["/pricing", 1200, length + 1]);
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname,
+				globalThis.scrollY,
+				(history.state as { app?: string }).app,
+			]),
+		).resolves.toStrictEqual(["/about", 1200, "kept"]);
+
+		await page.close();
+	});
+
+	it("a replace that redirects stays a replace", async () => {
+		const { page } = await openPage("site", "/about");
+		const length = await page.evaluate(() => history.length);
+		await page.click("#replace-moved");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => [location.pathname, history.length])).resolves.toStrictEqual([
+			"/pricing",
+			length,
+		]);
+
+		await page.close();
+	});
+
+	it("a redirect on back replaces the entry that the visitor went to", async () => {
+		const { page } = await openPage("site", "/about");
+		// Why the router's state: back to `/moved` must look like back to an entry that the router added.
+		await page.evaluate(() => {
+			const { idx } = history.state as { idx: number };
+			history.pushState({ ebi: 1, idx: idx + 1 }, "", "/moved");
+			history.pushState({ ebi: 2, idx: idx + 2 }, "", "/about#again");
+		});
+		const length = await page.evaluate(() => history.length);
+		await page.goBack();
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(page.evaluate(() => [location.pathname, history.length])).resolves.toStrictEqual([
+			"/pricing",
+			length,
+		]);
+
+		// Why each URL: a push in place of the replace would drop `/about#again` and keep the length.
+		const where = async (): Promise<string> =>
+			page.evaluate(() => location.pathname + location.hash);
+		await page.goBack();
+		await page.waitForFunction(() => location.pathname === "/about");
+
+		await expect(where()).resolves.toBe("/about");
+
+		await page.goForward();
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(where()).resolves.toBe("/pricing");
+
+		await page.goForward();
+		await page.waitForFunction(() => location.hash === "#again");
+
+		await expect(where()).resolves.toBe("/about#again");
+
+		await page.close();
+	});
+
+	it("a replace that redirects to a document replaces the entry", async () => {
+		const { page } = await openPage("site", "/pricing");
+		const length = await page.evaluate(() => history.length);
+		// Why the mark: the check must read the new document. Why `/pricing`: Chrome turns a load of the
+		// URL on screen into a replace.
+		await page.evaluate(() => {
+			Reflect.set(globalThis, "ebiOldDocument", true);
+		});
+		await page.click("#replace-leave");
+		await page.waitForFunction(() => Reflect.get(globalThis, "ebiOldDocument") !== true);
+		await page.waitForSelector("h1:text('About')");
+
+		await expect(page.evaluate(() => history.length)).resolves.toBe(length);
 
 		await page.close();
 	});
@@ -1085,6 +1223,102 @@ describe("app", () => {
 		});
 
 		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a page whose query misses the budget keeps its own title and robots tag in the server HTML", async () => {
+		const html = await (await fetch(`${base("app")}/slow/report`)).text();
+		const head = html.split("</head>")[0] ?? "";
+
+		expect(head.match(/<title>[^<]*<\/title>/gu)).toStrictEqual(["<title>Slow report</title>"]);
+		expect(head.match(/<meta name="robots"[^>]*>/gu)).toStrictEqual([
+			'<meta name="robots" content="noindex"/>',
+		]);
+	});
+
+	it("a page whose query misses the budget has one title after it renders in the browser", async () => {
+		const { page } = await openPage("app", "/slow/report");
+		await page.waitForSelector("#slow-report");
+
+		await expect(
+			page.evaluate(() =>
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+			),
+		).resolves.toStrictEqual(["Slow report"]);
+
+		await page.close();
+	});
+
+	it("a page that renders in the browser under a layout leaves its head tags behind after a click away", async () => {
+		const { page } = await openPage("app", "/slow/framed");
+		await page.waitForSelector("#slow-report");
+		const head = async (): Promise<string[][]> =>
+			page.evaluate(() => [
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+				...['meta[name="robots"]', 'meta[name="description"]', 'link[rel="canonical"]'].map(
+					(selector) =>
+						[...document.querySelectorAll(selector)].map(
+							(tag) => tag.getAttribute("content") ?? tag.getAttribute("href") ?? "",
+						),
+				),
+			]);
+
+		await expect(head()).resolves.toStrictEqual([
+			["Slow report"],
+			["noindex"],
+			["Reports"],
+			["/slow"],
+		]);
+
+		await hover(page, "/usage");
+		await page.click('a[href="/usage"]');
+		await page.waitForSelector("#usage");
+
+		await expect(head()).resolves.toStrictEqual([["Console"], ["index"], [], []]);
+
+		await page.goBack();
+		await page.waitForSelector("#slow-report");
+
+		await expect(head()).resolves.toStrictEqual([
+			["Slow report"],
+			["noindex"],
+			["Reports"],
+			["/slow"],
+		]);
+
+		await page.goForward();
+		await page.waitForSelector("#usage");
+
+		await expect(head()).resolves.toStrictEqual([["Console"], ["index"], [], []]);
+
+		await page.close();
+	});
+
+	it("a page that its boundary replaces in the browser leaves the layout's head tags", async () => {
+		const { page } = await openPage("app", "/slow/broken");
+		await page.waitForSelector("#report-error");
+		const head = async (): Promise<string[][]> =>
+			page.evaluate(() => [
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+				[...document.querySelectorAll('meta[name="robots"]')]
+					.map((meta) => meta.getAttribute("content") ?? "")
+					.toSorted(),
+			]);
+
+		// Why `noindex`: ebi marks each error page. The layout's tags stay, and the page's go.
+		await expect(head()).resolves.toStrictEqual([["Console"], ["index", "noindex"]]);
+
+		// Back renders the kept page again, and the page that works now sets its own tags again.
+		await page.evaluate(() => {
+			Reflect.set(globalThis, "ebiReportWorks", true);
+		});
+		await page.click('a[href="/usage"]');
+		await page.waitForFunction(() => location.pathname === "/usage");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Broken report')");
+
+		await expect(head()).resolves.toStrictEqual([["Broken report"], ["noindex"]]);
 
 		await page.close();
 	});
@@ -2113,6 +2347,48 @@ export default function Write({ params, loaderData }) {
 			// The router sent the form, not the browser.
 			expect((await posted).headers()["x-ebi"]).toBe("action");
 			await expect(page.content()).resolves.not.toContain("the mail server is down");
+
+			await page.close();
+		}
+	});
+
+	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {
+		for (const [form, text] of [
+			["#no-action", "405"],
+			["#fetcher-no-action", "405"],
+			["#created", null],
+			["#fetcher-created", null],
+		] as const) {
+			const { page } = await openPage("errors", "/docs/act");
+			const errors: string[] = [];
+			page.on("pageerror", (error) => errors.push(error.message));
+			// Why: a document load of the page would clear it.
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
+			const isPost = (request: Request): boolean => request.method() === "POST";
+			// Why both: the router cancels the body of an answer that is not Flight, so it can fail.
+			const settled = Promise.race([
+				page.waitForEvent("requestfinished", isPost),
+				page.waitForEvent("requestfailed", isPost),
+			]);
+			await page.click(`${form} button`);
+			await settled;
+			if (text != null) {
+				await page.waitForSelector(`#docs-error:text('${text}')`);
+			}
+			await page.waitForLoadState("networkidle");
+
+			// The page stays, with no document load and no error in the browser.
+			expect({
+				act: await page.locator("#act").count(),
+				kept: await page.evaluate(() => "kept" in globalThis),
+				path: new URL(page.url()).pathname,
+				errors,
+			}).toStrictEqual({
+				act: text == null ? 1 : 0,
+				kept: true,
+				path: "/docs/act",
+				errors: [],
+			});
 
 			await page.close();
 		}

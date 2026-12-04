@@ -116,31 +116,24 @@ const findMatches = compileRoutes(routes);
 /** The server's default time budget for a page's streamed queries on a document load. */
 const QUERY_BUDGET_MS = 300;
 
-function metaElement(descriptor: MetaDescriptor, index: number): ReactElement | null {
-	if (typeof descriptor.title === "string") {
-		return <title key={index}>{descriptor.title}</title>;
-	}
-	if (descriptor.tagName === "link") {
-		const { tagName: _tagName, ...attributes } = descriptor;
-		return <link key={index} {...attributes} />;
-	}
-	if ("script:ld+json" in descriptor) {
-		return (
-			<script
-				key={index}
-				type="application/ld+json"
-				// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON; `JSON.stringify` output holds no markup that could close the tag except `</`, which we escape.
-				dangerouslySetInnerHTML={{
-					__html: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
-				}}
-			/>
-		);
-	}
-	// The document sets its own charset.
-	if ("charSet" in descriptor) {
+/**
+ * A JSON-LD descriptor as a script in the page. Why here: the router renders each other `meta` tag
+ * into the head, and React puts no `<script>` in the head.
+ */
+function jsonLdElement(descriptor: MetaDescriptor, index: number): ReactElement | null {
+	if (!("script:ld+json" in descriptor)) {
 		return null;
 	}
-	return <meta key={index} {...descriptor} />;
+	return (
+		<script
+			key={index}
+			type="application/ld+json"
+			// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON; `JSON.stringify` output holds no markup that could close the tag except `</`, which we escape.
+			dangerouslySetInnerHTML={{
+				__html: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
+			}}
+		/>
+	);
 }
 
 type ServerComponent = ComponentType<{
@@ -284,9 +277,13 @@ async function renderSegment({
 		boundary,
 		data: loaderData,
 		handle: module.handle,
+		// Why a copy: Flight sends plain objects only, and `meta` can build one with no prototype.
+		head: meta
+			?.filter((descriptor) => !("script:ld+json" in descriptor))
+			.map((descriptor) => Object.fromEntries(Object.entries(descriptor))),
 		element: (
 			<RouteData id={route.id} loaderData={loaderData} actionData={actionData}>
-				{meta?.map((descriptor, index) => metaElement(descriptor, index))}
+				{meta?.map((descriptor, index) => jsonLdElement(descriptor, index))}
 				<Component params={params} loaderData={loaderData} actionData={actionData} />
 			</RouteData>
 		),
@@ -332,6 +329,7 @@ async function documentPayload({
 	actionError,
 	prerendering = false,
 	sample = false,
+	resuming = false,
 }: {
 	url: URL;
 	request: Request;
@@ -342,6 +340,8 @@ async function documentPayload({
 	prerendering?: boolean;
 	/** Whether the params of the leaf are stand-ins of the build. A layout has no params. */
 	sample?: boolean;
+	/** The request resumes a PPR shell. */
+	resuming?: boolean;
 }): Promise<Payload> {
 	return {
 		segments: await Promise.all(
@@ -360,6 +360,7 @@ async function documentPayload({
 		queries: actionError == null ? serverQueries(leaf, { prerendering, search: url.search }) : null,
 		url: url.pathname + url.search,
 		segmentDirectory,
+		shell: prerendering || resuming,
 	};
 }
 
@@ -726,10 +727,18 @@ async function pageResponse({
 			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
-		const payload = await documentPayload({ url, request, matches, leaf, actionData, actionError });
+		const payload = await documentPayload({
+			url,
+			request,
+			matches,
+			leaf,
+			actionData,
+			actionError,
+			resuming: shell != null,
+		});
 		const failed = payload.segments.find((segment) => segment.error != null)?.error;
 		if (failed != null) {
-			return await renderDocument(payload);
+			return await renderDocument({ ...payload, shell: false });
 		}
 		if (shell != null) {
 			const flight = renderToReadableStream(payload, flightOptions);

@@ -37,6 +37,23 @@ export default [
 			route("crumbs", "/crumbs", { server: () => import("./app/crumbs-page.tsx") }),
 			route("crumbs-client", "/crumbs/client", { client: () => import("./app/crumbs-client.tsx") }),
 			route("deep", "/deep", { client: () => import("./app/deep.tsx") }),
+			route("slow-report", "/slow/report", {
+				server: () => import("./app/slow-report.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(endpointQueries.slow());
+				},
+				queryTimeoutMs: 20,
+			}),
+			route("broken-report", "/slow/broken", { server: () => import("./app/broken-report.tsx") }),
+			layout("report-frame", { server: () => import("./app/report-frame.tsx") }, [
+				route("slow-framed", "/slow/framed", {
+					server: () => import("./app/slow-report.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(endpointQueries.slow());
+					},
+					queryTimeoutMs: 20,
+				}),
+			]),
 			route("slow", "/slow", {
 				client: () => import("./app/slow.tsx"),
 				prefetch: ({ prefetch }) => {

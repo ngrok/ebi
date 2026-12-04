@@ -38,8 +38,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 93.6: scroll restoration adds 0.8 KB, so back and forward restore each visit's offset, also
 		// after a reload, and a link opens at its fragment, also when a PPR hole renders it. Why 93.7:
 		// `preventScrollReset` adds 0.1 KB, so a link or `navigate()` keeps the offset, also through a
-		// redirect.
-		jsGzipKB: 93.7,
+		// redirect. Why 94.5: the router renders the page's head tags, 0.8 KB, so a page has one title
+		// after each navigation, and a page whose query misses the budget keeps its title in the server
+		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
+		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
+		jsGzipKB: 94.6,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -66,8 +69,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 93.6: scroll restoration adds 0.8 KB, so back and forward restore each visit's offset, also
 		// after a reload, and a link opens at its fragment, also when a PPR hole renders it. Why 93.7:
 		// `preventScrollReset` adds 0.1 KB, so a link or `navigate()` keeps the offset, also through a
-		// redirect.
-		jsGzipKB: 93.7,
+		// redirect. Why 94.5: the router renders the page's head tags, 0.8 KB, so a page has one title
+		// after each navigation, and a page whose query misses the budget keeps its title in the server
+		// HTML. Why 94.6: the status of an action's answer that is not Flight adds 0.1 KB (96,738 →
+		// 96,843 bytes), so a 403, 405, or 500 shows the route's boundary and a 2xx leaves the page.
+		jsGzipKB: 94.6,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

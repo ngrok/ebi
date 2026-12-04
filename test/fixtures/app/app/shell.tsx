@@ -2,7 +2,13 @@ import { Suspense } from "react";
 import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { data } from "../../../../dist/server/index.js";
+
+/** Why: a page under the shell replaces this title, also when the page renders in the browser. */
+export function meta(): MetaDescriptor[] {
+	return [{ title: "Console" }, { name: "robots", content: "index" }];
+}
 
 /** Rotates the session cookie of a signed-in request, as the dashboard's auth layout does. The prerender has no cookie, so it sets none. */
 export async function loader({ request }: { request: Request }): Promise<unknown> {

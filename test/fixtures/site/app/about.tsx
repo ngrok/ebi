@@ -2,6 +2,17 @@ import type { ReactNode } from "react";
 
 import { Link } from "../../../../dist/client/index.js";
 import { Link as CompatLink } from "../../../../dist/compat/react-router.js";
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
+
+export function meta(): MetaDescriptor[] {
+	// Why a stylesheet after a canonical link: the router keys each head tag, and a click must not
+	// hand the stylesheet's React key to the canonical link.
+	return [
+		{ tagName: "link", rel: "canonical", href: "https://example.com/about" },
+		{ tagName: "link", rel: "stylesheet", precedence: "default", href: "data:text/css,h1{}" },
+		{ title: "About" },
+	];
+}
 
 export default function About(): ReactNode {
 	return (
