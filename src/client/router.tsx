@@ -10,8 +10,12 @@ import {
 	useCallback,
 	useContext,
 	useEffect,
+	useInsertionEffect,
+	useLayoutEffect,
 	useMemo,
+	useRef,
 	useState,
+	useSyncExternalStore,
 } from "react";
 import type { ComponentProps, ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
 import routes, { segmentDirectory } from "virtual:ebi/routes";
@@ -128,12 +132,112 @@ function loadClient(id: string): Promise<ClientModule> {
 	return loaded;
 }
 
+/**
+ * The router's API and the page on screen. Its value changes with each navigation, so React shows
+ * one page in each tree, and a component that mounts during a navigation reads the page on screen.
+ */
 const RouterContext = createContext<RouterApi | null>(null);
+
+/**
+ * A value that each hook keeps in its own state. `first` is the value of the document's HTML. Why
+ * not the router's context: the navigation state changes urgently, so a pending indicator shows at
+ * once. In the context, that update would render each island that has not hydrated again in the
+ * browser. In a store, it renders only the components that read it.
+ */
+type Store<T> = { first: T; value: T; listeners: Set<() => void> };
+
+function createStore<T>(value: T): Store<T> {
+	return { first: value, value, listeners: new Set() };
+}
+
+/** Sets a store, and renders each component that reads it. */
+function setStore<T>(store: Store<T>, next: SetStateAction<T>): void {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a store never holds a function, so a function is an updater.
+	const value = typeof next === "function" ? (next as (current: T) => T)(store.value) : next;
+	if (Object.is(value, store.value)) {
+		return;
+	}
+	store.value = value;
+	for (const listener of store.listeners) {
+		listener();
+	}
+}
+
+function subscribeToNothing(): () => void {
+	return () => {};
+}
+
+/** A store's value for one component. During hydration it is the document's first value. */
+function useStore<T>(store: Store<T>): T {
+	const subscribe = useCallback(
+		(listener: () => void) => {
+			store.listeners.add(listener);
+			return () => {
+				store.listeners.delete(listener);
+			};
+		},
+		[store],
+	);
+	return useSyncExternalStore(
+		subscribe,
+		() => store.value,
+		() => store.first,
+	);
+}
+
+/**
+ * The number of mounted components that still show the document's first page after a navigation.
+ * Why: a `<Navigate>` that mounts under one of them must wait, because its parent chose it with the
+ * first page.
+ */
+const pinnedReaders = createStore(0);
+
+/**
+ * The page on screen for one component. Why the first page as the server snapshot: a Suspense
+ * boundary can hydrate after a navigation commits. Its HTML holds the document's first page, so it
+ * hydrates with that page, and React then renders it again with the current one (#76). With no
+ * router, as for an `<Outlet />` outside one, it is `undefined`.
+ */
+function useViewOf(router: RouterApi | null): View | undefined {
+	// Why a pin: React moves a hydrated component from the server snapshot to the current one in a
+	// sync render. That render can replace an island inside it that has not hydrated, or show a
+	// fallback over its content. So a component that hydrates after a navigation keeps the first
+	// page, and moves to the current page in a transition.
+	const pin = useRef<View | undefined>(undefined);
+	const [unpinned, setUnpinned] = useState(false);
+	useLayoutEffect(() => {
+		if (pin.current == null || unpinned) {
+			return;
+		}
+		setStore(pinnedReaders, (count) => count + 1);
+		return () => {
+			setStore(pinnedReaders, (count) => count - 1);
+		};
+	}, [unpinned]);
+	useEffect(() => {
+		if (pin.current != null && !unpinned) {
+			startTransition(() => {
+				setUnpinned(true);
+			});
+		}
+	}, [unpinned]);
+	return useSyncExternalStore(
+		subscribeToNothing,
+		() => (unpinned ? undefined : pin.current) ?? router?.view,
+		() => {
+			// React reads the server snapshot only while it hydrates this component.
+			if (router != null && router.view !== router.first) {
+				pin.current = router.first;
+			}
+			return router?.first;
+		},
+	);
+}
 
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
 export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
 	const module = use(loadClient(id));
-	const resetKey = useContext(RouterContext)?.url.href ?? "";
+	const resetKey = useView().url.href;
 	const page = <module.default params={params} />;
 	return module.ErrorBoundary == null ? (
 		page
@@ -254,6 +358,10 @@ async function waitFor(path: string): Promise<Loaded | undefined> {
 	return taken?.work ?? fetchView(path, navigationAbort.signal);
 }
 
+/** The count of navigations and submits that set a pending navigation state. */
+let pendingOps = 0;
+/** The pending operation whose commit sets the navigation state to `idle`, if any. */
+let settleAt: number | null = null;
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
 /** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
@@ -655,24 +763,29 @@ async function fillHoles(
 	return undefined;
 }
 
-type RouterApi = {
+/** The page on screen, as the hooks read it. */
+type View = Omit<State, "url"> & {
 	url: URL;
 	location: Location;
-	segments: Segment[];
-	/** The page route and its params. */
-	leaf: Payload["leaf"];
-	navigation: Navigation;
+	/** Where the page's route error renders, if it has one. */
+	plan: ErrorPlan | undefined;
+};
+
+type RouterApi = {
+	view: View;
+	/** The view of the document's HTML. It never changes. */
+	first: View;
+	navigation: Store<Navigation>;
 	navigate: (to: string, options?: NavigateOptions) => void;
 	prefetch: (to: string) => void;
 };
 
-const OutletContext = createContext<{
-	segments: Segment[];
-	depth: number;
-	queries?: Payload["queries"];
-	/** Where the payload's route error renders, if it has one. */
-	plan?: ErrorPlan | undefined;
-}>({ segments: [], depth: 0 });
+/** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
+const outletDepths: { depth: number }[] = [];
+function outletAt(depth: number): { depth: number } {
+	return (outletDepths[depth] ??= { depth });
+}
+const OutletContext = createContext<{ depth: number }>(outletAt(0));
 
 /** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
 export const CLIENT_RENDER_DIGEST = "ebi-client-render";
@@ -699,22 +812,26 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
  */
 const segmentComponents = {
 	EbiSegment({ depth }: { depth: number }): ReactNode {
-		const outlet = useContext(OutletContext);
-		const segment = outlet.segments[depth];
+		const view = useViewOf(useContext(RouterContext));
+		// Why: an `<Outlet />` outside a router renders nothing.
+		if (view == null) {
+			return null;
+		}
+		const { segments, queries, plan } = view;
+		const segment = segments[depth];
 		if (segment == null) {
 			return null;
 		}
-		const { plan } = outlet;
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
 				return <RenderBoundary boundary={plan.boundary} error={plan.error} />;
 			}
 			return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
 		}
-		const isLeaf = depth === outlet.segments.length - 1;
+		const isLeaf = depth === segments.length - 1;
 		// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
-		if (isLeaf && outlet.queries != null) {
-			const entries = use(outlet.queries);
+		if (isLeaf && queries != null) {
+			const entries = use(queries);
 			// A query missed the server's budget. The server hands this boundary to the client, which renders it
 			// fresh and resumes the server's request. Hydrating it instead would race the late data.
 			if (!isBrowser && entries.some((entry) => !entry.ok && entry.late != null)) {
@@ -722,10 +839,7 @@ const segmentComponents = {
 			}
 		}
 		const content = (
-			<OutletContext
-				key={isLeaf ? segment.key : segment.id}
-				value={{ ...outlet, depth: depth + 1 }}
-			>
+			<OutletContext key={isLeaf ? segment.key : segment.id} value={outletAt(depth + 1)}>
 				{
 					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
 					segment.element as ReactNode
@@ -741,7 +855,7 @@ const segmentComponents = {
 				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 				fallback={segment.boundary as ComponentType | undefined}
 				// Why the segments: each commit, such as a navigation or a dev refresh, makes a new list.
-				resetKey={outlet.segments}
+				resetKey={segments}
 			>
 				{content}
 			</RouteErrorBoundary>
@@ -850,7 +964,28 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			queries: initial.queries,
 		};
 	});
-	const [navigation, setNavigation] = useState<Navigation>({ state: "idle" });
+	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
+	// Why urgent: a pending indicator and a disabled submit button must show at once. A transition
+	// waits for each other transition, such as a page that suspends.
+	const setNavigation = useCallback(
+		(next: SetStateAction<Navigation>): void => {
+			// Why a count: a newer submit, such as one from the next page's layout effect, keeps its
+			// state when the commit before it settles.
+			if (typeof next !== "function" && next.state !== "idle") {
+				pendingOps += 1;
+			}
+			setStore(navigation, next);
+		},
+		[navigation],
+	);
+	// Why at the commit: the navigation state stays `loading` or `submitting` until its page is on
+	// screen, and a component that reads it never sees `idle` beside the old page.
+	useLayoutEffect(() => {
+		if (settleAt === pendingOps) {
+			settleAt = null;
+			setStore(navigation, { state: "idle" });
+		}
+	}, [state, navigation]);
 
 	const navigate = useCallback(
 		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
@@ -899,8 +1034,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			moveEntry({ pop, replace, href: target.href });
 			const committed = loaded;
 			shown = committed;
+			settleAt = pendingOps;
 			startTransition(() => {
-				setNavigation({ state: "idle" });
 				setState({
 					url: path,
 					segments: committed,
@@ -981,6 +1116,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			event.preventDefault();
+			// Why: the click owns the navigation. Its link's intent timer would ask for the same page again.
+			if (pending?.anchor === anchor) {
+				clearTimeout(pending.timer);
+			}
 			void navigate(anchor.href);
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
@@ -1027,8 +1166,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			forgetPages();
 			// The new leaf segment carries the action's result, so the page on screen is current again.
 			shownIsCurrent = true;
+			settleAt = pendingOps;
 			startTransition(() => {
-				setNavigation({ state: "idle" });
 				setState((current) => {
 					const segments = [...current.segments.slice(0, -1), ...payload.segments];
 					shown = segments;
@@ -1143,43 +1282,52 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	}, [routeError]);
 
 	const url = useMemo(() => new URL(state.url, "http://ebi.local"), [state.url]);
-	// Why not `location`: that name would hide `window.location`, which the handlers above use.
+	// Why not `location`: that name would hide `window.location`, which the handlers above use. Why
+	// frozen: a caller's change must not reach the first view, which hydration reads.
 	const routerLocation = useMemo<Location>(
-		() => ({
-			pathname: url.pathname,
-			search: url.search,
-			hash: url.hash,
-			state: null,
-			key: url.pathname + url.search,
-		}),
+		() =>
+			Object.freeze({
+				pathname: url.pathname,
+				search: url.search,
+				hash: url.hash,
+				state: null,
+				key: url.pathname + url.search,
+			}),
 		[url],
 	);
-	const api = useMemo<RouterApi>(
+	// Why frozen: a caller's change to the params must not reach the first view, which hydration reads.
+	const leaf = useMemo(
+		() => Object.freeze({ ...state.leaf, params: Object.freeze({ ...state.leaf.params }) }),
+		[state.leaf],
+	);
+	const view = useMemo<View>(
 		() => ({
 			url,
 			location: routerLocation,
 			segments: state.segments,
-			leaf: state.leaf,
-			navigation,
-			navigate: (to, options) => {
-				void navigate(to, options);
-			},
-			prefetch,
+			leaf,
+			queries: state.queries,
+			plan,
 		}),
-		[url, routerLocation, state.segments, state.leaf, navigation, navigate, prefetch],
+		[url, routerLocation, state.segments, leaf, state.queries, plan],
+	);
+	const [first] = useState(view);
+	// Why stable: a hook such as `useFetcher` keeps one value across navigations.
+	const navigateTo = useCallback(
+		(to: string, options?: NavigateOptions): void => {
+			void navigate(to, options);
+		},
+		[navigate],
+	);
+	const router = useMemo<RouterApi>(
+		() => ({ view, first, navigation, navigate: navigateTo, prefetch }),
+		[view, first, navigation, navigateTo, prefetch],
 	);
 
 	return (
-		<RouterContext value={api}>
+		<RouterContext value={router}>
 			<QueryClientProvider client={client}>
-				<OutletContext
-					value={{
-						segments: state.segments,
-						depth: 0,
-						queries: state.queries,
-						plan,
-					}}
-				>
+				<OutletContext value={outletAt(0)}>
 					<SegmentAt depth={0} />
 				</OutletContext>
 			</QueryClientProvider>
@@ -1197,12 +1345,21 @@ function useRouter(): RouterApi {
 	return router;
 }
 
+/** The page on screen. */
+function useView(): View {
+	const view = useViewOf(useContext(RouterContext));
+	if (view == null) {
+		throw new EbiError({ code: "EBI_NO_ROUTER" });
+	}
+	return view;
+}
+
 export type Location = {
-	pathname: string;
-	search: string;
-	hash: string;
-	state: null;
-	key: string;
+	readonly pathname: string;
+	readonly search: string;
+	readonly hash: string;
+	readonly state: null;
+	readonly key: string;
 };
 
 /**
@@ -1210,16 +1367,19 @@ export type Location = {
  * navigation, as in React Router, so a component can compare it with a stored location during render.
  */
 export function useLocation(): Location {
-	return useRouter().location;
+	return useView().location;
 }
 
 export function useSearchParams(): [
 	URLSearchParams,
 	(next: URLSearchParams | Record<string, string>) => void,
 ] {
-	const { url, navigate } = useRouter();
+	const { navigate } = useRouter();
+	const { url } = useView();
+	// Why a copy: a caller can change it in place, as React Router allows, and the view must not change.
+	const params = useMemo(() => new URLSearchParams(url.search), [url]);
 	return [
-		url.searchParams,
+		params,
 		(next) => {
 			navigate(`${url.pathname}?${new URLSearchParams(next).toString()}`);
 		},
@@ -1233,9 +1393,9 @@ export function useSearchParams(): [
  * const { endpointId } = useParams<"/endpoints/:endpointId">();
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the page; the type comes from the route table.
-export function useParams<Path extends RoutePath = RoutePath>(): PathParams<Path> {
+export function useParams<Path extends RoutePath = RoutePath>(): Readonly<PathParams<Path>> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the router matched the page by this pattern, so it has these params.
-	return useRouter().leaf.params as PathParams<Path>;
+	return useView().leaf.params as PathParams<Path>;
 }
 
 /**
@@ -1247,7 +1407,7 @@ export function useParams<Path extends RoutePath = RoutePath>(): PathParams<Path
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the page; the type comes from its schema.
 export function useSearch<Path extends RoutePath = RoutePath>(): SearchOutput<Path> {
-	const { url, leaf } = useRouter();
+	const { url, leaf } = useView();
 	const page = routesById.get(leaf.id);
 	const search = url.search;
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `routeSearch` validated the params with this page's schema.
@@ -1258,7 +1418,7 @@ export function useSearch<Path extends RoutePath = RoutePath>(): SearchOutput<Pa
 }
 
 export function useNavigation(): Navigation {
-	return useRouter().navigation;
+	return useStore(useRouter().navigation);
 }
 
 export function useNavigate(): (to: string | number, options?: NavigateOptions) => void {
@@ -1303,7 +1463,7 @@ export function NavLink({ to, className, end = false, ...rest }: NavLinkProps): 
 export type UIMatch = {
 	id: string;
 	pathname: string;
-	params: Params;
+	params: Readonly<Params>;
 	data: unknown;
 	loaderData: unknown;
 	handle: unknown;
@@ -1314,7 +1474,7 @@ export type UIMatch = {
  * route's `handle` comes in the payload as a client reference; a client route's comes from its module.
  */
 export function useMatches(): UIMatch[] {
-	const { url, segments, leaf } = useRouter();
+	const { url, segments, leaf } = useView();
 	return segments.map((segment) => ({
 		id: segment.id,
 		pathname: url.pathname,
@@ -1331,7 +1491,7 @@ export function useMatches(): UIMatch[] {
 /** The loader data of a route in the current page, by route id, or `undefined`. */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of that route's loader data.
 export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
-	const { segments } = useRouter();
+	const { segments } = useView();
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
 	return segments.find((segment) => segment.id === id)?.data as T | undefined;
 }
@@ -1355,11 +1515,22 @@ export type Fetcher<T> = {
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
-	const { url, navigate } = useRouter();
+	const { navigate } = useRouter();
+	const { url } = useView();
+	// Why a ref: `Form` keeps one component type, so `submit` cannot depend on the page. It sends to
+	// the page that this component shows, which can differ from the address bar during a navigation.
+	const shownUrl = useRef(url);
+	// Why an insertion effect: it runs before each layout effect, so a child that submits from its
+	// own layout effect sends to the new page.
+	useInsertionEffect(() => {
+		shownUrl.current = url;
+	}, [url]);
 	const [state, setState] = useState<FetcherState>({ state: "idle" });
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
-			const action = new URL(options.action ?? url.pathname + url.search, location.href);
+			// Why the page as the base: a relative action belongs to the page that this component shows.
+			const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
+			const action = new URL(options.action ?? page.href, page);
 			const form = body instanceof FormData ? body : new FormData();
 			if (!(body instanceof FormData)) {
 				for (const [name, value] of Object.entries(body)) {
@@ -1392,7 +1563,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					reportError(error);
 				});
 		},
-		[url, navigate],
+		[navigate],
 	);
 	const Form = useMemo(
 		() =>
@@ -1409,9 +1580,21 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							event.preventDefault();
 							const element = event.currentTarget;
 							const { submitter } = event.nativeEvent;
-							submit(new FormData(element, submitter), {
-								action: formTarget(element, submitter).action.href,
-							});
+							// Why the attributes: the browser resolves `form.action` against the address
+							// bar, which can show the next page during a navigation.
+							const raw =
+								submitter?.hasAttribute("formaction") === true
+									? submitter.getAttribute("formaction")
+									: element.getAttribute("action");
+							// Why the base: a page with `<base href>` resolves a relative action against it.
+							const base = document.querySelector("base[href]") == null ? null : document.baseURI;
+							if (raw == null || raw === "") {
+								submit(new FormData(element, submitter));
+							} else {
+								submit(new FormData(element, submitter), {
+									action: base == null ? raw : new URL(raw, base).href,
+								});
+							}
 						}}
 					/>
 				);
@@ -1430,9 +1613,17 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 
 /** Navigates when it renders, as React Router's `<Navigate>` does. */
 export function Navigate({ to, replace = false }: { to: string; replace?: boolean }): null {
-	const { navigate } = useRouter();
+	const { navigate, view } = useRouter();
+	// Why: a guard that hydrates after a navigation renders first with the document's first page.
+	// It renders again with the current page, and only that render decides. Why a boolean: the guard
+	// navigates once, not again on each later commit.
+	const rendered = useView();
+	const pinned = useStore(pinnedReaders);
+	const ready = rendered === view && pinned === 0;
 	useEffect(() => {
-		navigate(to, { replace });
-	}, [navigate, to, replace]);
+		if (ready) {
+			navigate(to, { replace });
+		}
+	}, [navigate, ready, to, replace]);
 	return null;
 }

@@ -50,11 +50,17 @@ type Sample = Vitals & {
 	prefetchedRequests: number;
 	/** ebi only: a cold click into a client route whose module imports a chain of three chunks. */
 	chainColdMs: number;
+	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
+	hydratingMs: number;
 };
+
+/** How long the island of the hydrating row waits to hydrate after the click. */
+const HYDRATE_MS = 1000;
 
 async function openPage(
 	browser: Browser,
 	url: string,
+	before?: (page: Page) => Promise<void>,
 ): Promise<{ page: Page; requests: string[]; scripts: Buffer[] }> {
 	const context = await browser.newContext(
 		values.slow
@@ -90,6 +96,7 @@ async function openPage(
 			);
 		}
 	});
+	await before?.(page);
 	await page.goto(url, { waitUntil: "networkidle" });
 	return { page, requests, scripts };
 }
@@ -121,7 +128,11 @@ async function timeClick(page: Page, href: string, selector: string): Promise<nu
 	return page.evaluate(async () => Reflect.get(globalThis, "__ebiClick") as Promise<number>);
 }
 
-async function measure(browser: Browser, variant: Variant, url: string): Promise<Sample> {
+async function measure(
+	browser: Browser,
+	variant: Variant,
+	{ url, heldUrl }: { url: string; heldUrl: string },
+): Promise<Sample> {
 	const target = "/endpoints/ep_0003";
 	const done = "#endpoint";
 	// Cold: a document load, then a click with no hover, so nothing was prefetched.
@@ -156,6 +167,69 @@ async function measure(browser: Browser, variant: Variant, url: string): Promise
 		chainColdMs = await timeClick(chain.page, "/deep", "#deep");
 		await chain.page.context().close();
 	}
+	// Why: React holds a navigation until a dehydrated boundary in its path hydrates, except where a
+	// bug in its bailout commits around the boundary (#76). The held fixture's island reads the
+	// location, and a gate makes it wait HYDRATE_MS after the click. A time near HYDRATE_MS shows the
+	// hold. A run where the island was not held is not counted.
+	let hydratingMs = Number.NaN;
+	if (variant.fixture === "app") {
+		const held = await openPage(browser, `${heldUrl}/held/one`, async (page) => {
+			await page.addInitScript(() => {
+				const release: Record<string, () => void> = {};
+				const gates = {
+					url: new Promise<void>((resolve) => {
+						release.url = resolve;
+					}),
+				};
+				Object.assign(globalThis, { ebiGates: gates, ebiRelease: release });
+			});
+		});
+		// Why the response: the click must take a prefetch that is done, as in the prefetched row.
+		const prefetched = held.page.waitForResponse(
+			async (response) =>
+				new URL(response.url()).pathname.startsWith("/_ebi/rsc") &&
+				(await response.finished()) == null,
+		);
+		await held.page.hover('a[href="/held/two"]');
+		await prefetched;
+		// Why in the click: the island must wait HYDRATE_MS after the click, not after this call.
+		// Why the node: a run counts only while the island's own server element waits.
+		const heldBefore = await held.page.evaluate((ms) => {
+			const island = document.querySelector("#url-note:not([data-hydrated])");
+			Reflect.set(globalThis, "ebiIsland", island);
+			document.addEventListener(
+				"click",
+				() => {
+					setTimeout(() => {
+						Reflect.set(
+							globalThis,
+							"ebiHeldAtRelease",
+							island instanceof HTMLElement &&
+								island.isConnected &&
+								island.dataset.hydrated == null,
+						);
+						(Reflect.get(Reflect.get(globalThis, "ebiRelease") as object, "url") as () => void)();
+					}, ms);
+				},
+				{ capture: true, once: true },
+			);
+			return island != null;
+		}, HYDRATE_MS);
+		const ms = await timeClick(held.page, "/held/two", '#held-page[data-page="two"]');
+		// The row counts only when the island waited until the page showed, or the page waited for it.
+		const { heldAtCommit, heldAtRelease } = await held.page.evaluate(() => {
+			const island = Reflect.get(globalThis, "ebiIsland") as Element | null;
+			return {
+				heldAtCommit:
+					island instanceof HTMLElement && island.isConnected && island.dataset.hydrated == null,
+				heldAtRelease: Reflect.get(globalThis, "ebiHeldAtRelease") === true,
+			};
+		});
+		if (heldBefore && (heldAtCommit || (ms >= HYDRATE_MS && heldAtRelease))) {
+			hydratingMs = ms;
+		}
+		await held.page.context().close();
+	}
 	return {
 		...load,
 		inpMs,
@@ -166,6 +240,7 @@ async function measure(browser: Browser, variant: Variant, url: string): Promise
 		prefetchedMs,
 		prefetchedRequests,
 		chainColdMs,
+		hydratingMs,
 	};
 }
 
@@ -256,7 +331,9 @@ for (const variant of variants) {
 	// oxlint-disable-next-line no-await-in-loop -- the builds prerender in this process, one at a time.
 	await buildFixture(variant.fixture);
 }
+await buildFixture("held");
 const served = await Promise.all(variants.map(async (variant) => serveFixture(variant.fixture)));
+const heldServer = await serveFixture("held");
 const browser = await chromium.launch(
 	process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 );
@@ -266,7 +343,9 @@ try {
 	for (let round = 0; round < rounds; round += 1) {
 		for (const [index, variant] of variants.entries()) {
 			// oxlint-disable-next-line no-await-in-loop -- one page at a time, so the variants share no CPU.
-			samples.push(await measure(browser, variant, served[index]?.url ?? ""));
+			samples.push(
+				await measure(browser, variant, { url: served[index]?.url ?? "", heldUrl: heldServer.url }),
+			);
 		}
 	}
 	// Why desktop only: the mobile profile throttles the browser, not the server.
@@ -281,6 +360,7 @@ try {
 	for (const server of served) {
 		server.close();
 	}
+	heldServer.close();
 }
 
 type Row = Record<Metric, number> & { variant: string };
@@ -328,6 +408,16 @@ const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
 const chainMiss = chainMs > chainBudgetMs[profile];
+const hydratingMs = Math.round(
+	median(
+		samples
+			.filter((sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs))
+			.map((sample) => sample.hydratingMs),
+	),
+);
+const hydratingRuns = samples.filter(
+	(sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs),
+).length;
 function tableRow(cells: string[]): string {
 	return `| ${cells.join(" | ")} |`;
 }
@@ -355,6 +445,8 @@ process.stdout.write(
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
+		"",
+		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
 		"",
 		...(servers.length === 0
 			? []
