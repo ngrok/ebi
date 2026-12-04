@@ -1174,7 +1174,13 @@ const segmentComponents = {
 			depth,
 		).filter((descriptor) => view.shell === true || !isDocumentTag(descriptor));
 		const content = (
-			<OutletContext key={isLeaf ? segment.key : segment.id} value={outletAt(depth + 1)}>
+			<OutletContext
+				// Why the route id on the server: the segment key has the pathname, which the build does not
+				// have, and a PPR shell resumes only when the request renders the keys of the build. In the
+				// browser, the segment key mounts a page again for each URL.
+				key={isLeaf && isBrowser ? segment.key : segment.id}
+				value={outletAt(depth + 1)}
+			>
 				{head.map((descriptor) =>
 					// Why the place in the route's own list: a filter must not give one tag the key of another,
 					// and React refuses to turn a stylesheet into another link.

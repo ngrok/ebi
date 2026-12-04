@@ -396,6 +396,78 @@ describe("site", () => {
 		await expect(response.text()).resolves.toContain('<h1 id="named">Named</h1>');
 	});
 
+	it("a partial prerender of a route with a param resumes its shell for each URL", async () => {
+		const response = await fetch(`${base("site")}/items/7`);
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+
+		const html = await response.text();
+		const fallback = html.indexOf("Loading item");
+		const hole = html.search(/Item (?:<!-- -->)?7/u);
+		const shells = readFileSync(
+			join(fixturesDirectory, "site", "build", "server", "rsc", "__ebi_ppr.js"),
+			"utf8",
+		);
+
+		// Why the shell of the build: a request can render the fallback too, and then the request uses
+		// no key of the build.
+		expect(shells).toContain(String.raw`<p id=\"item\">Loading item</p>`);
+		// The shell comes first, with the fallback, then the server sends the hole. `$RX` is React's
+		// script for a boundary that the browser must render.
+		expect({ fallback: fallback !== -1, holeAfterFallback: hole > fallback }).toStrictEqual({
+			fallback: true,
+			holeAfterFallback: true,
+		});
+		expect(html).not.toContain("$RX");
+	});
+
+	it("a resumed shell of a route with a param hydrates with no error", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("site")}/items/7`);
+		// Why the fiber key: React sets it on a node when it hydrates the node, and React reports the
+		// error of a boundary before the content of that boundary is on screen.
+		await page.waitForFunction(() => {
+			const item = document.querySelector("#item");
+			return (
+				item?.textContent === "Item 7" &&
+				Object.keys(item).some((key) => key.startsWith("__reactFiber"))
+			);
+		});
+
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a navigation to another param of one route mounts the page again, with no form of the page before", async () => {
+		const { page, requests } = await openPage("site", "/items/1");
+		// Why: the fallback of item 1 must be gone before the check waits for the fallback of the new item.
+		await page.waitForSelector("#save:text('Save item 1')");
+		await page.fill("#note", "typed");
+		try {
+			const during = await requestsDuring(requests, async () => {
+				await coldClick(page, "/items/held");
+				await page.waitForURL("**/items/held");
+				// The detail of the new page waits, so the page shows its fallback.
+				await page.waitForSelector("#item:text('Loading item')");
+			});
+
+			// Why: a form of item 1 that stays on screen at the URL of the new item posts to the new item.
+			await expect(page.locator("#save").count()).resolves.toBe(0);
+			await expect(page.inputValue("#note")).resolves.toBe("");
+			expect(during).toStrictEqual(["/items/held/_ebi?_ebi_key=item%40%2Fitems%2Fheld"]);
+		} finally {
+			// Why here: a check that fails must not leave the request of the page open for the next checks.
+			await fetch(`${base("site")}/items-release`);
+		}
+
+		await expect(page.locator("#save").textContent()).resolves.toBe("Save item held");
+
+		await page.close();
+	});
+
 	it("a document request renders its server components one time", async () => {
 		async function renders(): Promise<number> {
 			const html = await (await fetch(`${base("site")}/renders`)).text();
