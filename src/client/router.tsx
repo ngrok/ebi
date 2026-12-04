@@ -10,7 +10,9 @@ import {
 	useCallback,
 	useContext,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
+	useRef,
 	useState,
 	useSyncExternalStore,
 } from "react";
@@ -22,6 +24,7 @@ import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { compileRoutes, SEGMENT_PARTIAL, segmentFile, walkRoutes } from "../core/routes.js";
 import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
+import type { ErrorPlan } from "./route-error.js";
 import type {
 	Match,
 	NavPayload,
@@ -129,14 +132,31 @@ function loadClient(id: string): Promise<ClientModule> {
 }
 
 /**
- * The router's API. Its value never changes. Why: React marks each Suspense boundary that waits to
- * hydrate under a context whose value changes, so a navigation would wait for those boundaries, or
- * an urgent update would render them again in the browser and lose their typed input (#76). The
- * hooks read the page from the router's stores instead.
+ * The router's API and the page on screen. Its value changes with each navigation, so React shows
+ * one page in each tree, and a component that mounts during a navigation reads the page on screen.
  */
 const RouterContext = createContext<RouterApi | null>(null);
 
-/** A value that each hook keeps in its own state. `first` is the value of the document's HTML. */
+/**
+ * The page on screen for one component. Why the first page as the server snapshot: a Suspense
+ * boundary can hydrate after a navigation commits. Its HTML holds the document's first page, so it
+ * hydrates with that page, and React then renders it again with the current one (#76). With no
+ * router, as for an `<Outlet />` outside one, it is `undefined`.
+ */
+function useViewOf(router: RouterApi | null): View | undefined {
+	return useSyncExternalStore(
+		subscribeToNothing,
+		() => router?.view,
+		() => router?.first,
+	);
+}
+
+/**
+ * A value that each hook keeps in its own state. `first` is the value of the document's HTML. Why
+ * not the router's context: an update that is not in a transition, such as a cold click's loading
+ * state, must not change a context above a boundary that waits to hydrate. React would render that
+ * boundary again in the browser and lose its typed input.
+ */
 type Store<T> = { first: T; value: T; listeners: Set<Dispatch<SetStateAction<T>>> };
 
 function createStore<T>(value: T): Store<T> {
@@ -146,7 +166,11 @@ function createStore<T>(value: T): Store<T> {
 /** Sets a store. Inside `startTransition`, each hook's update is part of the transition. */
 function setStore<T>(store: Store<T>, next: SetStateAction<T>): void {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a store never holds a function, so a function is an updater.
-	store.value = typeof next === "function" ? (next as (current: T) => T)(store.value) : next;
+	const value = typeof next === "function" ? (next as (current: T) => T)(store.value) : next;
+	if (Object.is(value, store.value)) {
+		return;
+	}
+	store.value = value;
 	for (const listener of store.listeners) {
 		listener(store.value);
 	}
@@ -674,7 +698,7 @@ type State = {
 async function fillHoles(
 	path: string,
 	page: readonly Segment[],
-	setState: (next: SetStateAction<State>) => void,
+	setState: Dispatch<SetStateAction<State>>,
 ): Promise<Redirect | undefined> {
 	const keys = page.filter((segment) => shells.has(segment)).map((segment) => segment.key);
 	if (keys.length === 0) {
@@ -705,33 +729,23 @@ async function fillHoles(
 }
 
 /** The page on screen, as the hooks read it. */
-type View = Omit<State, "url"> & { path: string; url: URL; location: Location };
-
-function viewOf(state: State): View {
-	const url = new URL(state.url, "http://ebi.local");
-	return {
-		...state,
-		path: state.url,
-		url,
-		// Why frozen: a caller's change must not reach the first view, which hydration reads.
-		location: Object.freeze({
-			pathname: url.pathname,
-			search: url.search,
-			hash: url.hash,
-			state: null,
-			key: url.pathname + url.search,
-		}),
-	};
-}
+type View = Omit<State, "url"> & {
+	url: URL;
+	location: Location;
+	/** Where the page's route error renders, if it has one. */
+	plan: ErrorPlan | undefined;
+};
 
 type RouterApi = {
-	view: Store<View>;
+	view: View;
+	/** The view of the document's HTML. It never changes. */
+	first: View;
 	navigation: Store<Navigation>;
 	navigate: (to: string, options?: NavigateOptions) => void;
 	prefetch: (to: string) => void;
 };
 
-/** The depth of each outlet. Why one object for each depth: the context value never changes (see `RouterContext`). */
+/** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
 const outletDepths: { depth: number }[] = [];
 function outletAt(depth: number): { depth: number } {
 	return (outletDepths[depth] ??= { depth });
@@ -763,18 +777,12 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
  */
 const segmentComponents = {
 	EbiSegment({ depth }: { depth: number }): ReactNode {
-		const { segments, queries } = useView();
-		const plan = errorPlan(segments, boundaryOf);
-		const routeError = depth === 0 ? plan?.error : undefined;
-		// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
-		// `EbiError`. The boundary still renders under it, as it does in production.
-		useEffect(() => {
-			if (import.meta.env.DEV && routeError?.kind === "error") {
-				void import("./dev-overlay.js").then(async ({ showDevOverlay }) =>
-					showDevOverlay(routeError),
-				);
-			}
-		}, [routeError]);
+		const view = useViewOf(useContext(RouterContext));
+		// Why: an `<Outlet />` outside a router renders nothing.
+		if (view == null) {
+			return null;
+		}
+		const { segments, queries, plan } = view;
 		const segment = segments[depth];
 		if (segment == null) {
 			return null;
@@ -893,7 +901,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(() =>
 		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
 	);
-	const [api] = useState<{ view: Store<View>; navigation: Store<Navigation> }>(() => {
+	const [state, setState] = useState<State>(() => {
 		// Why here: the payload arrives once, and the page's queries must hold their data before the
 		// page renders. A settled promise seeds at once; else this callback runs before React's own.
 		const queries = initial.queries as ReadablePromise<readonly QueryEntry[]> | null | undefined;
@@ -915,30 +923,22 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			);
 		}
 		return {
-			view: createStore(
-				viewOf({
-					url: initial.url,
-					segments: initial.segments,
-					leaf: initial.leaf,
-					queries: initial.queries,
-				}),
-			),
-			navigation: createStore<Navigation>({ state: "idle" }),
+			url: initial.url,
+			segments: initial.segments,
+			leaf: initial.leaf,
+			queries: initial.queries,
 		};
 	});
-	const setState = useCallback(
-		(next: SetStateAction<State>): void => {
-			const { path, segments, leaf, queries } = api.view.value;
-			const current = { url: path, segments, leaf, queries };
-			setStore(api.view, viewOf(typeof next === "function" ? next(current) : next));
-		},
-		[api],
-	);
+	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
+	// Why a transition: a component that renders a Suspense boundary that waits to hydrate can read
+	// the navigation state. An urgent update to it would render that boundary again in the browser.
 	const setNavigation = useCallback(
 		(next: SetStateAction<Navigation>): void => {
-			setStore(api.navigation, next);
+			startTransition(() => {
+				setStore(navigation, next);
+			});
 		},
-		[api],
+		[navigation],
 	);
 
 	const navigate = useCallback(
@@ -1070,6 +1070,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			event.preventDefault();
+			// Why: the click owns the navigation. Its link's intent timer would ask for the same page again.
+			if (pending != null) {
+				clearTimeout(pending.timer);
+			}
 			void navigate(anchor.href);
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
@@ -1219,15 +1223,54 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, [navigate]);
 
-	const router = useMemo<RouterApi>(
+	const plan = errorPlan(state.segments, boundaryOf);
+	const routeError = plan?.error;
+	// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
+	// `EbiError`. The boundary still renders under it, as it does in production.
+	useEffect(() => {
+		if (import.meta.env.DEV && routeError?.kind === "error") {
+			void import("./dev-overlay.js").then(async ({ showDevOverlay }) =>
+				showDevOverlay(routeError),
+			);
+		}
+	}, [routeError]);
+
+	const url = useMemo(() => new URL(state.url, "http://ebi.local"), [state.url]);
+	// Why not `location`: that name would hide `window.location`, which the handlers above use. Why
+	// frozen: a caller's change must not reach the first view, which hydration reads.
+	const routerLocation = useMemo<Location>(
+		() =>
+			Object.freeze({
+				pathname: url.pathname,
+				search: url.search,
+				hash: url.hash,
+				state: null,
+				key: url.pathname + url.search,
+			}),
+		[url],
+	);
+	const view = useMemo<View>(
 		() => ({
-			...api,
-			navigate: (to, options) => {
-				void navigate(to, options);
-			},
-			prefetch,
+			url,
+			location: routerLocation,
+			segments: state.segments,
+			leaf: state.leaf,
+			queries: state.queries,
+			plan,
 		}),
-		[api, navigate, prefetch],
+		[url, routerLocation, state.segments, state.leaf, state.queries, plan],
+	);
+	const [first] = useState(view);
+	// Why stable: a hook such as `useFetcher` keeps one value across navigations.
+	const navigateTo = useCallback(
+		(to: string, options?: NavigateOptions): void => {
+			void navigate(to, options);
+		},
+		[navigate],
+	);
+	const router = useMemo<RouterApi>(
+		() => ({ view, first, navigation, navigate: navigateTo, prefetch }),
+		[view, first, navigation, navigateTo, prefetch],
 	);
 
 	return (
@@ -1253,7 +1296,11 @@ function useRouter(): RouterApi {
 
 /** The page on screen. */
 function useView(): View {
-	return useStore(useRouter().view);
+	const view = useViewOf(useContext(RouterContext));
+	if (view == null) {
+		throw new EbiError({ code: "EBI_NO_ROUTER" });
+	}
+	return view;
 }
 
 export type Location = {
@@ -1283,7 +1330,7 @@ export function useSearchParams(): [
 	return [
 		params,
 		(next) => {
-			navigate(`${location.pathname}?${new URLSearchParams(next).toString()}`);
+			navigate(`${url.pathname}?${new URLSearchParams(next).toString()}`);
 		},
 	];
 }
@@ -1418,11 +1465,18 @@ export type Fetcher<T> = {
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
 	const { navigate } = useRouter();
+	const { url } = useView();
+	// Why a ref: `Form` keeps one component type, so `submit` cannot depend on the page. It sends to
+	// the page that this component shows, which can differ from the address bar during a navigation.
+	const shownUrl = useRef(url);
+	useLayoutEffect(() => {
+		shownUrl.current = url;
+	}, [url]);
 	const [state, setState] = useState<FetcherState>({ state: "idle" });
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
-			// Why the window's URL: `Form` must keep its component type, so `submit` reads no view.
-			const action = new URL(options.action ?? location.href, location.href);
+			const page = shownUrl.current;
+			const action = new URL(options.action ?? page.pathname + page.search, location.href);
 			const form = body instanceof FormData ? body : new FormData();
 			if (!(body instanceof FormData)) {
 				for (const [name, value] of Object.entries(body)) {
@@ -1494,11 +1548,11 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 /** Navigates when it renders, as React Router's `<Navigate>` does. */
 export function Navigate({ to, replace = false }: { to: string; replace?: boolean }): null {
 	const { navigate, view } = useRouter();
-	const rendered = useStore(view);
+	const rendered = useView();
 	useEffect(() => {
 		// Why: a guard that hydrates after a navigation renders first with the document's first page.
 		// It renders again with the current page, and only that render decides.
-		if (rendered === view.value) {
+		if (rendered === view) {
 			navigate(to, { replace });
 		}
 	}, [navigate, view, rendered, to, replace]);
