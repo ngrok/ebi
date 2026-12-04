@@ -44,8 +44,16 @@ const html = [
 	'ass="a">hi</div>',
 	"</body></html>",
 ];
-// Why these chunks: text with `</script>` and `<!--` to escape, and bytes that are not UTF-8.
-const flight = ['0:["$","div",null,{"children":"</script><!--"}]\n', new Uint8Array([255, 254, 1])];
+// Why these chunks: text with `</script>` and `<!--` to escape, a character that two chunks
+// split, bytes that are not UTF-8, and a byte that looks like the start of a character and is not.
+const flight = [
+	'0:["$","div",null,{"children":"</script><!--"}]\n',
+	Uint8Array.of(226, 130),
+	Uint8Array.of(172),
+	Uint8Array.of(255, 254, 1),
+	Uint8Array.of(255),
+	"1:{}\n",
+];
 
 describe("injectFlight", () => {
 	it.each([

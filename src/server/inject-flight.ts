@@ -51,23 +51,42 @@ function bytesScript(bytes: Uint8Array, nonce: string | undefined): Uint8Array {
 	return script(`Uint8Array.from(atob(${JSON.stringify(base64)}), m => m.codePointAt(0))`, nonce);
 }
 
+/** Whether `next` can follow the lead byte `lead` in UTF-8. Four lead bytes limit the byte after them. */
+function canFollow(lead: number, next: number): boolean {
+	if (lead === 224) {
+		return next >= 160;
+	}
+	if (lead === 237) {
+		return next <= 159;
+	}
+	if (lead === 240) {
+		return next >= 144;
+	}
+	return lead !== 244 || next <= 143;
+}
+
 /**
- * The count of bytes at the end of a chunk that can start a character and do not complete it: a
- * lead byte, then fewer bytes than the lead byte needs.
+ * The count of bytes at the end of a chunk that start a character and do not complete it: a lead
+ * byte, then fewer bytes than the lead byte needs. It is 0 when the bytes cannot start a character,
+ * such as 255, so a binary chunk that ends with them goes out at once.
  */
 function heldCount(bytes: Uint8Array): number {
 	for (let back = 1; back <= 3 && back <= bytes.length; back++) {
-		const byte = bytes[bytes.length - back] ?? 0;
-		if (byte < 128) {
+		const at = bytes.length - back;
+		const lead = bytes[at] ?? 0;
+		if (lead < 128) {
 			return 0;
 		}
-		// A lead byte: `110xxxxx` starts 2 bytes, `1110xxxx` starts 3, and `11110xxx` starts 4.
-		if (byte >= 192) {
+		if (lead >= 192) {
+			// A lead byte: `110xxxxx` starts 2 bytes, `1110xxxx` starts 3, and `11110xxx` starts 4.
 			let size = 2;
-			if (byte >= 224) {
-				size = byte >= 240 ? 4 : 3;
+			if (lead >= 224) {
+				size = lead >= 240 ? 4 : 3;
 			}
-			return back < size ? back : 0;
+			// UTF-8 has no lead byte below 194 or above 244.
+			const valid =
+				lead >= 194 && lead <= 244 && (back === 1 || canFollow(lead, bytes[at + 1] ?? 0));
+			return valid && back < size ? back : 0;
 		}
 	}
 	return 0;
