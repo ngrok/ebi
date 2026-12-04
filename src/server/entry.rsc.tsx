@@ -24,6 +24,7 @@ import {
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
 	segmentFile,
+	staticListFile,
 	staticPaths,
 	walkRoutes,
 } from "../core/routes.js";
@@ -547,7 +548,9 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 
 async function handle(request: Request, url: URL, nonce: string | undefined): Promise<Response> {
 	if (url.pathname === "/_ebi/rsc") {
-		return navigationPayload(request, url);
+		return url.searchParams.has("document")
+			? pageDocument(request, url, nonce)
+			: navigationPayload(request, url);
 	}
 	const matches = findMatches(url.pathname + url.search);
 	const leaf = matches?.at(-1);
@@ -559,19 +562,47 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 		: pageResponse({ request, url, nonce, matches, leaf });
 }
 
-/** A page's document, or its action's answer. */
+/**
+ * The whole document of a page, for the browser runtime's swap: no PPR shell, so no hole waits on a
+ * reveal script. Why on the payload endpoint: auth middleware already answers a request there as
+ * data, with a 401 or a redirect, so it needs no rule for the runtime.
+ */
+async function pageDocument(
+	request: Request,
+	url: URL,
+	nonce: string | undefined,
+): Promise<Response> {
+	const target = new URL(url.searchParams.get("path") ?? "/", url);
+	const matches = findMatches(target.pathname + target.search);
+	const leaf = matches?.at(-1);
+	if (matches == null || leaf == null || leaf.route.kind === "resource") {
+		return notFoundDocument({ url: target, request });
+	}
+	return pageResponse({
+		request: new Request(target, { headers: request.headers }),
+		url: target,
+		nonce,
+		matches,
+		leaf,
+		whole: true,
+	});
+}
+
+/** A page's document, or its action's answer. `whole` renders it with no PPR shell. */
 async function pageResponse({
 	request,
 	url,
 	nonce,
 	matches,
 	leaf,
+	whole = false,
 }: {
 	request: Request;
 	url: URL;
 	nonce: string | undefined;
 	matches: readonly Match[];
 	leaf: Match;
+	whole?: boolean;
 }): Promise<Response> {
 	let actionData: unknown;
 	if (request.method === "POST") {
@@ -607,7 +638,7 @@ async function pageResponse({
 
 	// PPR: the prerendered shell goes out at once; the request renders only the holes.
 	const shell =
-		request.method === "GET" && !url.searchParams.has("__noppr")
+		request.method === "GET" && !whole && !url.searchParams.has("__noppr")
 			? pprManifest[leaf.route.id]
 			: undefined;
 	try {
@@ -903,6 +934,7 @@ export async function build(): Promise<{
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
+	const statics: string[] = [];
 	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
 	for (const route of walkRoutes(routes)) {
 		if (typeof route.server === "function") {
@@ -964,6 +996,7 @@ export async function build(): Promise<{
 				placeholder,
 			};
 		} else if (!isParam) {
+			statics.push(path);
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
@@ -992,6 +1025,11 @@ export async function build(): Promise<{
 			});
 		}
 	}
+	files.push({
+		path: staticListFile(segmentDirectory),
+		data: statics.join("\n"),
+		log: `static list ${statics.length} pages`,
+	});
 	return { files, ppr, prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null) };
 }
 

@@ -80,8 +80,17 @@ function base(name: Fixture): string {
 }
 
 /** A fresh page and a list of the paths that it requests from the fixture's origin. */
-async function openPage(name: Fixture, path: string): Promise<{ page: Page; requests: string[] }> {
+async function openPage(
+	name: Fixture,
+	path: string,
+	storage: Record<string, string> = {},
+): Promise<{ page: Page; requests: string[] }> {
 	const page = await browser.newPage();
+	await page.addInitScript((items) => {
+		for (const [key, value] of Object.entries(items)) {
+			localStorage.setItem(key, value);
+		}
+	}, storage);
 	const requests: string[] = [];
 	page.on("request", (request) => {
 		const url = new URL(request.url());
@@ -91,6 +100,16 @@ async function openPage(name: Fixture, path: string): Promise<{ page: Page; requ
 	});
 	await page.goto(base(name) + path, { waitUntil: "networkidle" });
 	return { page, requests };
+}
+
+/**
+ * Opens `/store`, which boots React at idle, and waits for the boot. Why: a page with no reason to
+ * boot swaps HTML, so a test of the React router must start on a page that boots.
+ */
+async function openBooted(name: Fixture): Promise<{ page: Page; requests: string[] }> {
+	const opened = await openPage(name, "/store", { theme: "dark" });
+	await opened.page.waitForSelector("#stored-theme:text-is('dark')");
+	return opened;
 }
 
 /** Hovers a link as a person does, and waits until its prefetch settles. */
@@ -293,7 +312,7 @@ describe("site", () => {
 	});
 
 	it("a component that compares the location during render sees one change for each navigation", async () => {
-		const { page } = await openPage("site", "/");
+		const { page } = await openBooted("site");
 		const errors: string[] = [];
 		page.on("pageerror", (error) => errors.push(error.message));
 		await page.click('a[href="/about"]');
@@ -307,6 +326,24 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a page that reads an external store boots React at idle and shows the stored value", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			localStorage.setItem("theme", "dark");
+		});
+		await page.goto(`${base("site")}/store`, { waitUntil: "networkidle" });
+		const modes = await page.$$eval('meta[name="ebi-boot"]', (metas) =>
+			metas.map((meta) => meta.getAttribute("content")),
+		);
+
+		expect(Math.max(...modes.map(Number))).toBe(2);
+		await expect(
+			page.waitForSelector("#stored-theme:text-is('dark')", { timeout: 5000 }),
+		).resolves.not.toBeNull();
+
+		await page.close();
+	});
+
 	it("a cold navigation to a partial prerender fetches its shell and its hole", async () => {
 		const { page, requests } = await openPage("site", "/");
 		const during = await requestsDuring(requests, async () => {
@@ -314,10 +351,9 @@ describe("site", () => {
 			await page.waitForSelector("#region:text('Prices for')");
 		});
 
-		expect(during.toSorted()).toStrictEqual([
-			"/_ebi/rsc?path=%2Fpricing&keys=pricing%40%2Fpricing",
-			expect.stringMatching(/^\/assets\/ebi\/[\da-f]{16}\/pricing~40~2Fpricing\.rsc$/u),
-		]);
+		// One request: the page's HTML, with its holes filled, from the endpoint that auth treats as
+		// data. The page boots no React.
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fpricing&document"]);
 
 		await page.close();
 	});
@@ -369,7 +405,7 @@ describe("site", () => {
 	});
 
 	it("back after an action fetches the page again and shows the new data", async () => {
-		const { page, requests } = await openPage("site", "/");
+		const { page, requests } = await openBooted("site");
 		await coldClick(page, "/contact");
 		await page.waitForSelector("#subscribed:text('not subscribed')");
 		await page.fill("input[name=email]", "a@example.com");
@@ -415,7 +451,9 @@ describe("site", () => {
 	it("an action that answers after the visitor left the page changes nothing", async () => {
 		// The invalid email answers with the form's segments, and the valid one with a redirect.
 		for (const email of ["nobody", "a@example.com"]) {
-			const { page } = await openPage("site", "/contact");
+			const { page } = await openBooted("site");
+			await coldClick(page, "/contact");
+			await page.waitForSelector("input[name=email]");
 			let release = (): void => undefined;
 			const released = new Promise<void>((resolve) => {
 				release = resolve;
@@ -453,13 +491,42 @@ describe("site", () => {
 });
 
 describe("app", () => {
+	it("a page with no event handler loads one script and no React, until the tab wakes", async () => {
+		const { page, requests } = await openPage("app", "/endpoints");
+		const scripts = (): string[] => requests.filter((path) => path.endsWith(".js"));
+
+		expect(scripts()).toHaveLength(1);
+
+		// The page's query refetches on focus, so focus boots React.
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForLoadState("networkidle");
+
+		expect(scripts().some((path) => path.includes("/boot-"))).toBe(true);
+		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("a suspending client route with no Suspense boundary runs its query once", async () => {
 		const { page } = await openPage("app", "/live");
+		// Why focus: the page has no event handler, so React boots only when the tab wakes.
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForFunction(() => Reflect.get(globalThis, "liveCalls") != null);
 		await page.waitForSelector("#live:text('live data')");
 		await page.waitForTimeout(500);
 		const onLoad = await page.evaluate(() => Reflect.get(globalThis, "liveCalls") as number);
 
-		await page.goto(`${base("app")}/usage`);
+		// Why `/endpoints` and focus: the router handles the click only once React boots, and that page
+		// boots on wake.
+		await page.goto(`${base("app")}/endpoints`);
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForLoadState("networkidle");
 		// Why a new link: the fixture's nav has none to `/live`, and the router handles any same-origin link.
 		await page.evaluate(() => {
 			const link = document.createElement("a");
@@ -782,6 +849,16 @@ describe("app", () => {
 
 	it("a click on a link that is no longer the hovered one starts cold and shows only its page", async () => {
 		const { page, requests } = await openPage("app", "/endpoints");
+		// Why focus: the page boots React on wake, and this checks the React router's prefetch. Why the
+		// wait: React hydrates after the boot chunk loads, and a link added before that is a mismatch
+		// that React removes. The only sign of the hydration is React's own key on the node.
+		await page.evaluate(() => {
+			dispatchEvent(new Event("focus"));
+		});
+		await page.waitForFunction(() => {
+			const nav = document.querySelector("nav");
+			return nav != null && Object.keys(nav).some((key) => key.startsWith("__reactFiber$"));
+		});
 		await page.evaluate(() => {
 			document
 				.querySelector("nav")
@@ -836,7 +913,7 @@ describe("app", () => {
 			await page.waitForSelector("#usage");
 		});
 
-		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&keys=usage%40%2Fusage"]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fusage&document"]);
 
 		await page.close();
 	});
@@ -1023,9 +1100,7 @@ describe("errors", () => {
 			await page.waitForSelector("#docs-error:text('404 Not Found')");
 		});
 
-		expect(during).toStrictEqual([
-			"/_ebi/rsc?path=%2Fdocs%2Fmissing&keys=missing%40%2Fdocs%2Fmissing",
-		]);
+		expect(during).toStrictEqual(["/_ebi/rsc?path=%2Fdocs%2Fmissing&document"]);
 
 		await coldClick(page, "/docs");
 		await page.waitForSelector("#index");
@@ -1252,6 +1327,113 @@ describe("site on app-server", () => {
 		expect(valid.headers.get("location")).toBe("/thanks");
 	});
 
+	it("with no React, idle prefetches the static pages in view, marks them as prefetches, and the click makes no request", async () => {
+		const page = await browser.newPage();
+		const sent: Request[] = [];
+		const requests: string[] = [];
+		page.on("request", (request) => {
+			sent.push(request);
+			const url = new URL(request.url());
+			requests.push(url.pathname + url.search);
+		});
+		await page.goto(`${base("site-app-server")}/`);
+		await page.waitForFunction(
+			() =>
+				(performance.getEntriesByType("resource") as PerformanceResourceTiming[]).filter(
+					(entry) => /\/(?:about|dark)$/u.test(entry.name) && entry.responseEnd > 0,
+				).length === 2,
+		);
+		const idle = sent
+			.filter((request) => !request.isNavigationRequest())
+			.map((request) => `${new URL(request.url()).pathname} ${request.headers().purpose ?? ""}`)
+			.filter((line) => !line.includes("/assets/"))
+			.toSorted();
+
+		// The static pages in view, and no page that a server renders (`/pricing`, `/contact`).
+		expect(idle).toStrictEqual(["/about prefetch", "/dark prefetch"]);
+
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/about");
+			await page.waitForSelector("h1:text('About')");
+		});
+		await page.close();
+
+		const log = servers["site-app-server"]?.output?.() ?? "";
+
+		expect(during).toStrictEqual([]);
+		expect(log).toMatch(
+			/"http\.purpose":"prefetch"[^\n]*"\/about"|"\/about"[^\n]*"http\.purpose":"prefetch"/u,
+		);
+	});
+
+	it("with no React and Save-Data, idle prefetches nothing", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			Object.defineProperty(navigator, "connection", { value: { saveData: true } });
+		});
+		const pages: string[] = [];
+		page.on("request", (request) => {
+			const { pathname } = new URL(request.url());
+			if (!pathname.startsWith("/assets/")) {
+				pages.push(pathname);
+			}
+		});
+		await page.goto(`${base("site-app-server")}/`, { waitUntil: "networkidle" });
+		await page.waitForTimeout(500);
+		await page.close();
+
+		expect(pages).toStrictEqual(["/"]);
+	});
+
+	it("with no React, a press on a link with no click stays on the page", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			Object.defineProperty(navigator, "connection", { value: { saveData: true } });
+		});
+		await page.goto(`${base("site-app-server")}/`, { waitUntil: "networkidle" });
+		const started = page.waitForRequest((request) => request.url().includes("path=%2Fcontact&"));
+		const box = await page.locator('a[href="/contact"]').boundingBox();
+		await page.mouse.move((box?.x ?? 0) + 2, (box?.y ?? 0) + 2);
+		await page.mouse.down();
+		await started;
+		// Why a move off the link: the release is not on it, so no click follows.
+		await page.mouse.move(5, 400);
+		await page.mouse.up();
+		await page.waitForTimeout(300);
+
+		expect(new URL(page.url()).pathname).toBe("/");
+		await expect(page.textContent("h1")).resolves.toBe("Home");
+
+		await page.close();
+	});
+
+	it("with no React, marks the link of a navigation in flight, and back shows it at rest", async () => {
+		const { page } = await openPage("site-app-server", "/");
+		let release = (): void => undefined;
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await page.route("**/_ebi/rsc?path=%2Fcontact*", async (route) => {
+			await released;
+			await route.fallback();
+		});
+		const link = page.locator('a[href="/contact"]');
+		const marks = async (): Promise<(string | null | undefined)[]> =>
+			link.evaluate((element) => [element.dataset.pending, element.getAttribute("aria-busy")]);
+		await coldClick(page, "/contact");
+
+		await expect.poll(marks).toStrictEqual(["", "true"]);
+
+		release();
+		await page.waitForURL((url) => url.pathname === "/contact");
+		await page.goBack();
+		await page.waitForURL((url) => url.pathname === "/");
+
+		await expect(marks()).resolves.toStrictEqual([undefined, null]);
+
+		await page.close();
+	});
+
 	it("makes no request on a prefetched navigation", async () => {
 		const { page, requests } = await openPage("site-app-server", "/");
 		await hover(page, "/about");
@@ -1266,7 +1448,7 @@ describe("site on app-server", () => {
 	});
 
 	it("sends a segment file with an immutable cache", async () => {
-		const { page, requests } = await openPage("site-app-server", "/");
+		const { page, requests } = await openBooted("site-app-server");
 		const during = await requestsDuring(requests, async () => {
 			await coldClick(page, "/about");
 			await page.waitForSelector("h1:text('About')");
@@ -1282,15 +1464,64 @@ describe("site on app-server", () => {
 	});
 });
 
+describe("theme on a page swap", () => {
+	/** The theme state on `<html>`, and whether the document is the one the test opened. */
+	async function themeOf(page: Page): Promise<string> {
+		return page.evaluate(() => {
+			const root = document.documentElement;
+			const forced: unknown = Reflect.get(root, "forcedTheme");
+			return `${root.className || "-"} ${root.dataset.theme ?? "-"} ${typeof forced === "string" ? forced : "-"} ${root.dataset.forced ?? "-"}`;
+		});
+	}
+	const dark = "dark dark dark dark";
+	const light = "- light - -";
+
+	it("forced, plain, and forced again: the state on <html> is the page's, with no CSP violation", async () => {
+		for (const [start, steps] of [
+			["/contact", ["/dark", "/about", "/dark/live", "/"]],
+			["/", ["/dark", "/about", "/dark/live", "/contact"]],
+			["/dark/live", ["/", "/dark", "/contact", "/dark/live"]],
+		] as const) {
+			const page = await browser.newPage();
+			const violations: string[] = [];
+			page.on("console", (message) => {
+				if (message.text().includes("Content Security Policy")) {
+					violations.push(message.text());
+				}
+			});
+			await page.goto(base("site-app-server") + start, { waitUntil: "networkidle" });
+			const seen: string[] = [await themeOf(page)];
+			for (const step of steps) {
+				await coldClick(page, step);
+				await page.waitForURL((url) => url.pathname === step);
+				await page.waitForLoadState("networkidle");
+				seen.push(await themeOf(page));
+			}
+			await page.goBack();
+			await page.waitForLoadState("networkidle");
+			seen.push(await themeOf(page));
+			await page.goForward();
+			await page.waitForLoadState("networkidle");
+			seen.push(await themeOf(page));
+			const theme = (path: string): string => (path.startsWith("/dark") ? dark : light);
+			const last = steps.at(-1) ?? "";
+			const beforeLast = steps.at(-2) ?? "";
+
+			expect({ start, seen, violations }).toStrictEqual({
+				start,
+				seen: [theme(start), ...steps.map((step) => theme(step)), theme(beforeLast), theme(last)],
+				violations: [],
+			});
+
+			await page.close();
+		}
+	});
+});
+
 describe("auth on app-server", () => {
 	const login = "https://login.example.test/";
 	const toLogin = `GET ${login} document`;
 
-	/**
-	 * A fixture page, and a function that lists each request that it made since, on any origin, as
-	 * `METHOD where kind`. Why its own list: `openPage` records only the fixture's origin, and a login
-	 * request must show.
-	 */
 	/** The request that a redirect chain starts with. */
 	const first = (sent: Request): Request => {
 		const from = sent.redirectedFrom();
@@ -1299,8 +1530,19 @@ describe("auth on app-server", () => {
 	/** The path of the request that marks when the old page's timers ran. See `untilLogin`. */
 	const settled = "/settled";
 
-	async function openWatched(path: string): Promise<{ page: Page; requests: () => string[] }> {
-		const { page } = await openPage("site-app-server", path);
+	/**
+	 * A fixture page, and a function that lists each request that it made since, on any origin, as
+	 * `METHOD where kind`. Why its own list: `openPage` records only the fixture's origin, and a login
+	 * request must show. With `boot`, it waits until `/store` boots React, so the router navigates.
+	 */
+	async function openWatched(
+		path: string,
+		{ boot = true }: { boot?: boolean } = {},
+	): Promise<{ page: Page; requests: () => string[] }> {
+		const { page } = await openPage("site-app-server", path, { theme: "dark" });
+		if (boot) {
+			await page.waitForSelector("#stored-theme:text-is('dark')");
+		}
 		const sent: Request[] = [];
 		page.on("request", (request) => {
 			sent.push(request);
@@ -1405,14 +1647,55 @@ describe("auth on app-server", () => {
 	}
 
 	const contactPayload = "GET /_ebi/rsc?path=%2Fcontact&keys=contact%40%2Fcontact fetch";
+	const contactDocument = "/_ebi/rsc?path=%2Fcontact&document";
+
+	it("with no React, a prefetch neither keeps nor follows a 401 or a redirect, and the click loads the document", async () => {
+		for (const session of ["ended", "moved"] as const) {
+			const { page, requests: all } = await openWatched("/", { boot: false });
+			// Why without assets: the runtime fetches the list of static pages, a build file, on intent.
+			const requests = (): string[] => all().filter((request) => !request.includes(" /assets/"));
+			await setSession(page, session);
+			// Why the response, not `prefetch`: the runtime drops a 401 unread, so it never finishes.
+			const answered = page.waitForResponse((response) => response.url().endsWith(contactDocument));
+			await page.hover('a[href="/contact"]');
+			await answered;
+
+			expect({ session, requests: requests() }).toStrictEqual({
+				session,
+				requests: [`GET ${contactDocument} fetch`],
+			});
+			expect(page.url()).toBe(`${base("site-app-server")}/`);
+
+			await untilLogin(page, 'a[href="/contact"]');
+
+			expect(requests()).toStrictEqual([
+				`GET ${contactDocument} fetch`,
+				"GET /contact document",
+				toLogin,
+			]);
+
+			await page.close();
+		}
+	});
+
+	it("with no React, a form posts as a document, and its 401 redirect goes to the login page", async () => {
+		const { page, requests } = await openWatched("/contact", { boot: false });
+		await setSession(page, "ended");
+		await page.fill('input[name="email"]', "a@example.com");
+		await untilLogin(page, 'button[type="submit"]');
+
+		expect(requests()).toStrictEqual(["POST /contact document", toLogin]);
+
+		await page.close();
+	});
 
 	it("loads the document of a link whose payload gets a 401, and keeps no prefetch of it", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await setSession(page, "ended");
 		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
 
 		expect(requests()).toStrictEqual([contactPayload]);
-		expect(page.url()).toBe(`${base("site-app-server")}/`);
+		expect(page.url()).toBe(`${base("site-app-server")}/store`);
 
 		await untilLogin(page, 'a[href="/contact"]');
 
@@ -1428,7 +1711,7 @@ describe("auth on app-server", () => {
 	});
 
 	it("loads the document of a link whose payload gets a redirect, and does not follow it in a prefetch", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await setSession(page, "moved");
 		await prefetch(page, "/contact", /\/_ebi\/rsc\?path=%2Fcontact&/u);
 
@@ -1447,7 +1730,7 @@ describe("auth on app-server", () => {
 	});
 
 	it("does not follow a redirect of a segment file in a prefetch", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await setSession(page, "moved");
 		await prefetch(page, "/about", /\/_ebi\/rsc\?path=%2Fabout&/u);
 
@@ -1461,7 +1744,7 @@ describe("auth on app-server", () => {
 	});
 
 	it("loads the document of a PPR page whose holes get a 401", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await prefetch(page, "/pricing", /\/assets\/ebi\//u);
 		await setSession(page, "ended");
 		const start = requests().length;
@@ -1477,7 +1760,7 @@ describe("auth on app-server", () => {
 	});
 
 	it("loads the form's target as a document when its action gets a 401", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await addForm(page, "/contact");
 		await setSession(page, "ended");
 		await untilLogin(page, "text=Post it");
@@ -1489,21 +1772,22 @@ describe("auth on app-server", () => {
 	});
 
 	it("loads the document of a page with a fragment whose action gets a 401", async () => {
-		const { page, requests } = await openWatched("/contact#email");
+		const { page, requests } = await openWatched("/store#email");
+		// Why an empty target: the form posts to the page's own URL, which has the fragment.
+		await addForm(page, "");
 		await setSession(page, "ended");
-		await page.fill('input[name="email"]', "a@example.com");
-		await untilLogin(page, 'button[type="submit"]');
+		await untilLogin(page, "text=Post it");
 
-		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
+		expect(requests()).toStrictEqual(["POST /store fetch", "GET /store document", toLogin]);
 
 		await page.close();
 	});
 
 	it("loads the form's target as a document when middleware redirects its action", async () => {
-		const { page, requests } = await openWatched("/contact");
+		const { page, requests } = await openWatched("/store");
+		await addForm(page, "/contact");
 		await setSession(page, "moved");
-		await page.fill('input[name="email"]', "a@example.com");
-		await untilLogin(page, 'button[type="submit"]');
+		await untilLogin(page, "text=Post it");
 
 		// Why a GET: the redirect does not show that the action did not run, so it must not run again.
 		expect(requests()).toStrictEqual(["POST /contact fetch", "GET /contact document", toLogin]);
@@ -1512,13 +1796,13 @@ describe("auth on app-server", () => {
 	});
 
 	it("sends a loader's redirect to another origin to the document, and a prefetch does not follow it", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await addLink(page, "/sign-in");
 		await prefetch(page, "/sign-in", /\/_ebi\/rsc\?path=%2Fsign-in&/u);
 		const payload = "GET /_ebi/rsc?path=%2Fsign-in&keys=sign-in%40%2Fsign-in fetch";
 
 		expect(requests()).toStrictEqual([payload]);
-		expect(page.url()).toBe(`${base("site-app-server")}/`);
+		expect(page.url()).toBe(`${base("site-app-server")}/store`);
 
 		await untilLogin(page, 'a[href="/sign-in"]');
 
@@ -1529,13 +1813,13 @@ describe("auth on app-server", () => {
 	});
 
 	it("follows a loader's document redirect on a click, and not in a prefetch", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await addLink(page, "/leave");
 		await prefetch(page, "/leave", /\/_ebi\/rsc\?path=%2Fleave&/u);
 		const payload = "GET /_ebi/rsc?path=%2Fleave&keys=leave%40%2Fleave fetch";
 
 		expect(requests()).toStrictEqual([payload]);
-		expect(page.url()).toBe(`${base("site-app-server")}/`);
+		expect(page.url()).toBe(`${base("site-app-server")}/store`);
 
 		await Promise.all([page.waitForURL(/\/about$/u), page.click('a[href="/leave"]')]);
 
@@ -1546,7 +1830,7 @@ describe("auth on app-server", () => {
 	});
 
 	it("lets the browser send a form whose submit button asks for a GET", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await addForm(page, "/contact");
 		await page.$eval("form button", (button) => {
 			button.setAttribute("formmethod", "get");
@@ -1559,7 +1843,7 @@ describe("auth on app-server", () => {
 	});
 
 	it("sends an action's redirect to another origin to the document", async () => {
-		const { page, requests } = await openWatched("/");
+		const { page, requests } = await openWatched("/store");
 		await addForm(page, "/sign-in");
 		await untilLogin(page, "text=Post it");
 
@@ -1579,7 +1863,7 @@ describe("site on Vercel", () => {
 	});
 
 	it("a prefetched navigation reaches only the CDN, and a cold PPR one calls the function for its hole", async () => {
-		const { page, requests } = await openPage("site-vercel", "/");
+		const { page, requests } = await openBooted("site-vercel");
 		const answeredBy: string[] = [];
 		page.on("response", (response) => {
 			const url = new URL(response.url());

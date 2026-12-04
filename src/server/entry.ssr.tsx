@@ -9,8 +9,18 @@ import { prerender } from "react-dom/static.edge";
 import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
+import { resourcePattern, staticListFile } from "../core/routes.js";
 import type { Payload } from "../core/routes.js";
 import { injectFlight } from "./inject-flight.js";
+import routes, { segmentDirectory } from "virtual:ebi/routes";
+
+import { bootMarker, markBoot, probeRender } from "./probe.js";
+import type { BootMode } from "./probe.js";
+
+/** A render's boot probe. Why the load mode in development: each page boots React there, so HMR works. */
+function newProbe(): { mode: BootMode } {
+	return { mode: import.meta.env.DEV ? 3 : 0 };
+}
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
 setErrorCatalog(errors);
@@ -23,7 +33,12 @@ function root(flight: ReadableStream<Uint8Array>): ReactNode {
 	let payload: Promise<Payload> | undefined;
 	function SsrRoot(): ReactNode {
 		payload ??= createFromReadableStream<Payload>(flight);
-		return <Router initial={use(payload)} />;
+		const initial = use(payload);
+		// A page with streamed queries boots React on wake, so TanStack Query can refetch on focus.
+		if (initial.queries != null) {
+			markBoot(1);
+		}
+		return <Router initial={initial} />;
 	}
 	return <SsrRoot />;
 }
@@ -95,23 +110,113 @@ export async function renderHtml(
 	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const html = await renderToReadableStream(root(forHtml), {
-		bootstrapScriptContent: bootstrapScriptContent(),
-		nonce,
-		// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
-		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
-		onError(error, info) {
-			const digest = onError(error);
-			if (digest !== CLIENT_RENDER_DIGEST) {
-				onRenderError?.(error, segmentDepth(info.componentStack));
-			}
-			return digest;
-		},
-	});
+	const probe = newProbe();
+	const html = await probeRender(probe, async () =>
+		renderToReadableStream(root(forHtml), {
+			bootstrapScriptContent: bootstrapScriptContent(),
+			nonce,
+			// A no-JS form POST waits for the whole page, so no content sits in hidden segments.
+			...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
+			onError(error, info) {
+				const digest = onError(error);
+				// The browser renders a boundary that the server handed off, so the page boots at load.
+				if (digest === CLIENT_RENDER_DIGEST) {
+					probe.mode = 3;
+				} else {
+					onRenderError?.(error, segmentDepth(info.componentStack));
+				}
+				return digest;
+			},
+		}),
+	);
 	if (allReady) {
 		await html.allReady;
 	}
-	return html.pipeThrough(injectFlight(forBrowser, { nonce }));
+	return html.pipeThrough(withBoot(probe)).pipeThrough(injectFlight(forBrowser, { nonce }));
+}
+
+/** Matches each `modulepreload` link that plugin-rsc puts in the head for client code. */
+const MODULE_PRELOAD = /<link rel="modulepreload"[^>]*>/gu;
+
+/**
+ * Removes the head's module preloads, and writes the boot marker after the document. Why remove the
+ * preloads: they fetch React and the router on every page, and a page that never boots React needs
+ * neither. The browser runtime imports them only when the page boots.
+ */
+function withBoot(
+	probe: { mode: BootMode },
+	{ head = true }: { head?: boolean } = {},
+): TransformStream<Uint8Array, Uint8Array> {
+	const decoder = new TextDecoder();
+	const encoder = new TextEncoder();
+	let inHead = head;
+	let held = "";
+	return new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			if (!inHead) {
+				controller.enqueue(chunk);
+				return;
+			}
+			held += decoder.decode(chunk, { stream: true });
+			const end = held.indexOf("</head>");
+			if (end === -1) {
+				return;
+			}
+			inHead = false;
+			controller.enqueue(encoder.encode(withHead(held, probe.mode)));
+			held = "";
+		},
+		flush(controller) {
+			if (held !== "") {
+				controller.enqueue(encoder.encode(withHead(held, probe.mode)));
+			}
+			controller.enqueue(encoder.encode(bootMarker(probe.mode)));
+		},
+	});
+}
+
+/** The boot chunk's URL. The Vite plugin writes it in the build. */
+const BOOT_URL = "__EBI_BOOT__";
+
+/**
+ * The paths of the resource routes, for the browser runtime: a link to one loads as a document, with
+ * no prefetch. Why in the page: the runtime has no route table. Why `""` in development: the routes
+ * file can change, and each page boots the React router there, which reads the live table.
+ */
+const RESOURCES = import.meta.env.DEV ? "" : resourcePattern(routes);
+const RESOURCES_META =
+	RESOURCES === ""
+		? ""
+		: `<meta name="ebi-resources" content="${RESOURCES.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">`;
+
+/**
+ * Where the browser runtime finds the list of pages with a static HTML file: it fetches one of them
+ * from the host, and each other page from the payload endpoint, which auth already treats as data.
+ * Why a file and not the list: the list grows with the site, and each document would carry it. The
+ * file is in the build's own directory, so the browser caches it as immutable. `""` in development,
+ * where each page boots the React router.
+ */
+const STATIC_META = import.meta.env.DEV
+	? ""
+	: `<meta name="ebi-static" content="${staticListFile(segmentDirectory)}">`;
+
+/**
+ * The head for a boot mode that is known when the head goes out. A page that boots at load keeps
+ * its preloads, gets the boot chunk's, and says so in the head, so the runtime boots at once. Each
+ * other page loads none of them.
+ */
+function withHead(html: string, mode: BootMode): string {
+	const end = html.indexOf("</head>");
+	if (end === -1) {
+		return html;
+	}
+	// Why a preload of the runtime on the other pages: the bootstrap script is at the end of the body,
+	// so its fetch would wait for the whole body. A click before the runtime runs loads a document.
+	const head =
+		mode === 3
+			? `${html.slice(0, end)}<link rel="modulepreload" href="${BOOT_URL}" crossorigin=""/>${bootMarker(3)}`
+			: `${html.slice(0, end).replaceAll(MODULE_PRELOAD, "")}<link rel="modulepreload" href="${getClientEntryUrl()}" crossorigin=""/>`;
+	return head + RESOURCES_META + STATIC_META + html.slice(end);
 }
 
 /** An inline script with no attribute, or only an `id`, and its text. */
@@ -218,15 +323,18 @@ export async function prerenderHtml({
 	placeholder: string;
 }): Promise<{ prelude: string; postponed: PostponedState | null } | null> {
 	const controller = new AbortController();
-	const pending = prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
-		...PRERENDER_OPTIONS,
-		signal: controller.signal,
-		onError(error) {
-			if (!controller.signal.aborted) {
-				onError(error);
-			}
-		},
-	});
+	const probe = newProbe();
+	const pending = probeRender(probe, async () =>
+		prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
+			...PRERENDER_OPTIONS,
+			signal: controller.signal,
+			onError(error) {
+				if (!controller.signal.aborted) {
+					onError(error);
+				}
+			},
+		}),
+	);
 	if (partial) {
 		setTimeout(() => {
 			controller.abort(new Error("ebi: html cutoff"));
@@ -239,10 +347,19 @@ export async function prerenderHtml({
 			withoutPaintMark(await new Response(result.prelude).text()),
 			placeholder,
 		);
-		return prelude == null ? null : { prelude, postponed: result.postponed };
+		// Why the marker in the prelude: the shell's own parts count too, and the runtime takes the
+		// highest marker of the document.
+		return prelude == null
+			? null
+			: {
+					prelude: withHead(prelude, probe.mode) + bootMarker(probe.mode),
+					postponed: result.postponed,
+				};
 	}
 	// A static page carries its own Flight data for hydration.
-	const withData = result.prelude.pipeThrough(injectFlight(bytesStream(flight)));
+	const withData = result.prelude
+		.pipeThrough(withBoot(probe))
+		.pipeThrough(injectFlight(bytesStream(flight)));
 	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
 	return {
 		prelude: withNonce(await new Response(withData).text(), { placeholder, nonce: undefined }),
@@ -255,8 +372,23 @@ export async function resumeHtml(
 	{ postponed, nonce }: { postponed: PostponedState; nonce?: string | undefined },
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const resumed = await resume(root(forHtml), postponed, { nonce, onError });
-	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));
+	const probe = newProbe();
+	const resumed = await probeRender(probe, async () =>
+		resume(root(forHtml), postponed, {
+			nonce,
+			onError(error) {
+				const digest = onError(error);
+				if (digest === CLIENT_RENDER_DIGEST) {
+					probe.mode = 3;
+				}
+				return digest;
+			},
+		}),
+	);
+	// Why no head: the prelude already went out with its head.
+	return resumed
+		.pipeThrough(withBoot(probe, { head: false }))
+		.pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 
 /** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */

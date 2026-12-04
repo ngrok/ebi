@@ -19,7 +19,8 @@ export type Metric =
 	| "prefetchedRequests";
 
 export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
-	// CI medians: TTFB 3, FCP 32, LCP 316 (before the PPR reveal fix), TBT 0, INP 16, cold 36, prefetched 17.
+	// Orb medians with React on demand: TTFB 4, FCP 28, LCP 68, TBT 0, INP 16, JS 1.5 KB, cold 43
+	// with 1 request, prefetched 2.
 	desktop: {
 		ttfbMs: 25,
 		fcpMs: 100,
@@ -27,22 +28,15 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 30,
 		inpMs: 50,
-		// Why 91.5: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
-		// route matcher adds 0.7 KB. The matcher makes each match 100 to 200 times faster on a table of
-		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
-		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
-		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
-		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 93.9: the hidden
-		// render of a prefetched page adds 0.8 KB, so a prefetched click paints in its first frame, and
-		// the routes of its fixture checks add 0.2 KB to the route table.
-		jsGzipKB: 93.9,
+		// Why 3: the page has no event handler, so it loads only the runtime, about 2.9 KB.
+		jsGzipKB: 3,
 		coldMs: 60,
-		coldRequests: 2,
-		// Why 10: a prefetched page renders hidden on intent, and the click shows it in its own task.
+		coldRequests: 1,
 		prefetchedMs: 10,
 		prefetchedRequests: 0,
 	},
-	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
+	// Orb medians with React on demand: TTFB 151, FCP 220, LCP 220, TBT 0, INP 16, JS 1.5 KB, cold 183
+	// with 1 request, prefetched 12.
 	mobile: {
 		ttfbMs: 200,
 		fcpMs: 300,
@@ -50,18 +44,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		cls: 0.01,
 		tbtMs: 80,
 		inpMs: 80,
-		// Why 91.5: the browser no longer loads the error catalog (91.5 → 90.0 KB), and the compiled
-		// route matcher adds 0.7 KB. The matcher makes each match 100 to 200 times faster on a table of
-		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
-		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
-		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
-		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 93.9: the hidden
-		// render of a prefetched page adds 0.8 KB, so a prefetched click paints in its first frame, and
-		// the routes of its fixture checks add 0.2 KB to the route table.
-		jsGzipKB: 93.9,
+		// Why 3: the page has no event handler, so it loads only the runtime, about 2.9 KB.
+		jsGzipKB: 3,
 		coldMs: 250,
-		coldRequests: 2,
-		prefetchedMs: 30,
+		coldRequests: 1,
+		prefetchedMs: 25,
 		prefetchedRequests: 0,
 	},
 };
@@ -73,6 +60,13 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
  * document twice: the Flight payload, then the HTML from it.
  */
 export const serverCpuVsBest = 1.6;
+
+/**
+ * The most gzip KB that a document of the large static site fixture may weigh. Why 1.2: a page is
+ * 0.9 KB, and the head points to the build's list of static pages instead of holding it. The list of
+ * 500 pages would add 4.4 KB to each document.
+ */
+export const largeSiteDocumentGzipKB = 1.2;
 
 /**
  * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of

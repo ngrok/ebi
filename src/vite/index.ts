@@ -40,6 +40,8 @@ const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
+/** The browser runtime's stand-in for the boot chunk's file name. */
+const BOOT_PLACEHOLDER = "__EBI_BOOT__";
 const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
 /** A React Query module, which needs the provider that the stub does not give. */
@@ -150,6 +152,73 @@ const ROUTES_EVENT = "ebi:routes";
 const CLIENT_IMPORT = /client:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
 const SERVER_IMPORT = /server:\s*\(\)\s*=>\s*import\([^)]*\)/gu;
 
+/**
+ * The ssr environment's probes of `react` and its JSX runtimes. They record what only React can do in
+ * the browser (`src/server/probe.ts`), so a page that needs none of it ships no React.
+ */
+const PROBE = "\0ebi:probe/";
+const PROBED = new Set(["react", "react/jsx-runtime", "react/jsx-dev-runtime"]);
+/**
+ * Importers that keep the real `react`: React itself, and framework code whose effects only keep
+ * data fresh (TanStack Query) or run the router (ebi). The boot mode covers those on its own.
+ */
+const UNPROBED =
+	/[/\\]node_modules[/\\](?:react|react-dom|scheduler|@tanstack[/\\][^/\\]+|@vitejs[/\\]plugin-rsc|react-server-dom-[^/\\]+)[/\\]/u;
+const packageRoot = path.join(import.meta.dirname, "..") + path.sep;
+
+/**
+ * The source of a probe module. `real` is the id that the app's import would have resolved to.
+ */
+async function probeModule(name: string, real: string): Promise<string> {
+	const probe = JSON.stringify(packageFile("server/probe"));
+	const source = JSON.stringify(real);
+	if (name === "react") {
+		// oxlint-disable-next-line typescript/no-unsafe-assignment -- the names of React's exports, read from the app's own React.
+		const exports: Record<string, unknown> = await import(
+			pathToFileURL(real.split("?")[0] ?? real).href
+		);
+		const wrapped = new Set([
+			"useEffect",
+			"useLayoutEffect",
+			"useSyncExternalStore",
+			"createElement",
+			"default",
+		]);
+		const names = Object.keys(exports).filter(
+			(exported) => !wrapped.has(exported) && /^[A-Za-z_$][\w$]*$/u.test(exported),
+		);
+		return [
+			// Why the default export first: React is CommonJS, and its namespace can lack the named exports.
+			`import * as N from ${source};`,
+			"const R = N.default ?? N;",
+			`import { markBoot, probeProps } from ${probe};`,
+			...names.map((exported) => `export const ${exported} = R.${exported};`),
+			"export function useEffect(effect, deps) { markBoot(3); return R.useEffect(effect, deps); }",
+			"export function useLayoutEffect(effect, deps) { markBoot(3); return R.useLayoutEffect(effect, deps); }",
+			"export function useSyncExternalStore(subscribe, client, server) { markBoot(2); return R.useSyncExternalStore(subscribe, client, server); }",
+			`export function createElement(type, props, ...children) { if (typeof type === "string") probeProps(props); return R.createElement(type, props, ...children); }`,
+			"export default { ...R, useEffect, useLayoutEffect, useSyncExternalStore, createElement };",
+		].join("\n");
+	}
+	if (name === "react/jsx-dev-runtime") {
+		return [
+			`import * as M from ${source};`,
+			"const J = M.default ?? M;",
+			`import { probeProps } from ${probe};`,
+			"export const Fragment = J.Fragment;",
+			`export function jsxDEV(type, props, ...rest) { if (typeof type === "string") probeProps(props); return J.jsxDEV(type, props, ...rest); }`,
+		].join("\n");
+	}
+	return [
+		`import * as M from ${source};`,
+		"const J = M.default ?? M;",
+		`import { probeProps } from ${probe};`,
+		"export const Fragment = J.Fragment;",
+		`export function jsx(type, props, key) { if (typeof type === "string") probeProps(props); return J.jsx(type, props, key); }`,
+		`export function jsxs(type, props, key) { if (typeof type === "string") probeProps(props); return J.jsxs(type, props, key); }`,
+	].join("\n");
+}
+
 /** The server environments and their entries, which the dev server loads before the first request. */
 const serverEntries = [
 	["rsc", "server/entry.rsc"],
@@ -185,6 +254,8 @@ export function ebi({
 }): Plugin[] {
 	assertAllowedOrigins(allowedActionOrigins);
 	let routesFile = "";
+	let bootChunk = "";
+	let bootUrl = "";
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
@@ -212,6 +283,36 @@ export function ebi({
 	}
 	let withQuery = true;
 	return [
+		{
+			// Why first: Vite's own resolver would otherwise resolve `react` before this plugin sees it.
+			name: "ebi:probe",
+			enforce: "pre",
+			// Why only the build: in development, each page boots React, so HMR keeps client state. The
+			// probe's wrapper of `react` also met the dev optimizer's second copy of React.
+			apply: "build",
+			applyToEnvironment: (environment) => environment.name === "ssr",
+			async resolveId(id, importer) {
+				if (
+					!PROBED.has(id) ||
+					importer == null ||
+					importer.startsWith(PROBE) ||
+					importer.startsWith(packageRoot) ||
+					UNPROBED.test(importer)
+				) {
+					return null;
+				}
+				const real = await this.resolve(id, importer, { skipSelf: true });
+				return real == null ? null : `${PROBE}${id}?${real.id}`;
+			},
+			async load(id) {
+				if (!id.startsWith(PROBE)) {
+					return null;
+				}
+				const rest = id.slice(PROBE.length);
+				const split = rest.indexOf("?");
+				return probeModule(rest.slice(0, split), rest.slice(split + 1));
+			},
+		},
 		{
 			name: "ebi",
 			config: (userConfig, { command }) => {
@@ -363,17 +464,44 @@ export function ebi({
 				}
 				if (id === `\0${QUERY}`) {
 					const from = withQuery ? TANSTACK_QUERY : packageFile("query/off");
+					if (withQuery && this.environment.name === "ssr") {
+						// Why: a query that a client component runs during the render, such as with
+						// `useSuspenseQuery`, refetches on focus in the browser. The page must boot React on wake.
+						// The probe does not see it, because TanStack Query keeps the real `react` (UNPROBED).
+						return [
+							`import { QueryClient as Base } from ${JSON.stringify(from)};`,
+							`import { markBoot } from ${JSON.stringify(packageFile("server/probe"))};`,
+							`export { QueryClientProvider, useQueryClient } from ${JSON.stringify(from)};`,
+							"export class QueryClient extends Base {",
+							"\tconstructor(config) {",
+							"\t\tsuper(config);",
+							"\t\tconst cache = this.getQueryCache();",
+							"\t\tconst build = cache.build.bind(cache);",
+							"\t\tcache.build = (...args) => { markBoot(1); return build(...args); };",
+							"\t}",
+							"}",
+						].join("\n");
+					}
 					return `export { QueryClient, QueryClientProvider, useQueryClient } from ${JSON.stringify(from)};`;
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
 			transform(code, id) {
+				// In development, the boot import is the module's file on the dev server.
+				if (this.environment.mode === "dev" && code.includes(BOOT_PLACEHOLDER)) {
+					return code.replaceAll(BOOT_PLACEHOLDER, `/@fs${packageFile("client/boot")}`);
+				}
 				if (id !== routesFile) {
 					return null;
 				}
 				return this.environment.name === "rsc"
 					? code.replaceAll(CLIENT_IMPORT, "client: true")
 					: code.replaceAll(SERVER_IMPORT, "server: true");
+			},
+			buildStart() {
+				if (this.environment.name === "client" && this.environment.mode === "build") {
+					bootChunk = this.emitFile({ type: "chunk", id: packageFile("client/boot") });
+				}
 			},
 			renderChunk(code, chunk) {
 				if (!code.includes(PPR)) {
@@ -383,6 +511,21 @@ export function ebi({
 				return {
 					code: code.replaceAll(PPR, relative.startsWith(".") ? relative : `./${relative}`),
 				};
+			},
+			// Why after the bundle: the boot chunk's file name is known only now. The ssr build runs after
+			// the client build, so the ssr entry gets the same URL for its head.
+			generateBundle(_options, bundle) {
+				if (this.environment.name === "client" && bootChunk !== "") {
+					bootUrl = this.environment.config.base + this.getFileName(bootChunk);
+				}
+				if (bootUrl === "") {
+					return;
+				}
+				for (const chunk of Object.values(bundle)) {
+					if (chunk.type === "chunk" && chunk.code.includes(BOOT_PLACEHOLDER)) {
+						chunk.code = chunk.code.replaceAll(BOOT_PLACEHOLDER, bootUrl);
+					}
+				}
 			},
 			buildApp: {
 				order: "post",

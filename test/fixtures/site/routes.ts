@@ -15,5 +15,10 @@ export default [
 		route("sign-in", "/sign-in", { server: () => import("./app/sign-in.tsx") }),
 		route("leave", "/leave", { server: () => import("./app/leave.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
+		route("store", "/store", { server: () => import("./app/store.tsx"), prerender: true }),
+	]),
+	layout("forced", { server: () => import("./app/forced-root.tsx") }, [
+		route("dark", "/dark", { server: () => import("./app/dark.tsx"), prerender: true }),
+		route("dark-live", "/dark/live", { server: () => import("./app/dark-live.tsx") }),
 	]),
 ];
