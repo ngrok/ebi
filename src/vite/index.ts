@@ -1,13 +1,15 @@
 import fs from "node:fs";
+import type { ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
 import { isRunnableDevEnvironment, loadEnv, normalizePath } from "vite";
-import type { Plugin } from "vite";
+import type { ErrorPayload, Plugin } from "vite";
 
-import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
+import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/errors.js";
 import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
@@ -54,6 +56,8 @@ function isOwnFile(id: string): boolean {
 
 const ROUTES = "virtual:ebi/routes";
 const APP_SERVER = "virtual:ebi/app-server";
+/** The plugin that `app-server start` adds to the Vite config. */
+const APP_SERVER_START = "@ngrok/app-server:http-server";
 const PPR = "virtual:ebi/ppr-manifest";
 const PPR_FILE = "__ebi_ppr.js";
 const QUERY = "virtual:ebi/query";
@@ -164,6 +168,35 @@ const serverEntries = [
 	["ssr", "server/entry.ssr"],
 ] as const;
 
+/** The fields of a Rollup or Vite error that Vite's overlay shows. */
+type ViteErrorFields = {
+	message?: unknown;
+	stack?: unknown;
+	id?: string;
+	frame?: string;
+	plugin?: string;
+	pluginCode?: string;
+	loc?: { file?: string; line: number; column: number };
+};
+
+/** An error in the shape of Vite's overlay payload, as Vite's own error middleware sends it. */
+function viteError(error: unknown): ErrorPayload["err"] {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- each field is optional, and Vite's overlay reads only these.
+	const fields = (typeof error === "object" && error != null ? error : {}) as ViteErrorFields;
+	// Why the fields and not `instanceof Error`: Vite passes a Rollup diagnostic, such as one from
+	// `this.error({ message })`, as a plain object.
+	const message = typeof fields.message === "string" ? fields.message : String(error);
+	return {
+		message: overlayMessage(stripVTControlCharacters(message)),
+		stack: stripVTControlCharacters(typeof fields.stack === "string" ? fields.stack : ""),
+		frame: stripVTControlCharacters(fields.frame ?? ""),
+		...(fields.id != null && { id: fields.id }),
+		...(fields.plugin != null && { plugin: fields.plugin }),
+		...(fields.pluginCode != null && { pluginCode: fields.pluginCode }),
+		...(fields.loc != null && { loc: fields.loc }),
+	};
+}
+
 /**
  * The ebi Vite plugin: plugin-rsc with ebi's entries, the route table as a virtual module, and the
  * build step that writes static pages, segment payloads, and PPR shells.
@@ -221,6 +254,20 @@ export function ebi({
 	// Why 16 hex digits: the directory is cached as immutable, so two builds must not share one.
 	const buildId = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
 	let appRoot = "";
+	/**
+	 * Why `serverHandler` off: in development, plugin-rsc's handler sits in Vite's middleware, so it
+	 * answers each page before app-server's pipeline reaches the ebi adapter, and the page lacks the
+	 * CSP nonce. `vite preview` keeps it (see `configurePreviewServer`), because app-server does not
+	 * serve a preview. plugin-rsc reads the option in each server hook.
+	 */
+	const rscOptions: Parameters<typeof rsc>[0] = {
+		serverHandler: false,
+		entries: {
+			client: packageFile("client/entry.browser"),
+			rsc: packageFile(serverEntries[0][1]),
+			ssr: packageFile(serverEntries[1][1]),
+		},
+	};
 	/** The files that decide whether Query is on, from the last check. */
 	let sources = new Set<string>();
 	/**
@@ -314,6 +361,14 @@ export function ebi({
 			// opens is fast. Why clear the cache after an error: the module runner keeps a failed module, so
 			// a passing failure, such as a database that is not up yet, would fail each request.
 			configureServer(server) {
+				// Why: plugin-rsc's own request handler is off, so that app-server's pipeline sends each page
+				// to the ebi adapter. Under `vite dev`, no server would answer a page. Why at `listen`: Vitest
+				// and other tools load modules through the dev server and never listen.
+				if (!server.config.plugins.some((plugin) => plugin.name === APP_SERVER_START)) {
+					server.listen = async () => {
+						throw new EbiError({ code: "EBI_DEV_NEEDS_APP_SERVER" });
+					};
+				}
 				// Why a restart: the first route `prefetch`, or the removal of the last one, changes which
 				// module `virtual:ebi/query` is, and each environment has already loaded it. Why each event
 				// and the real path: an editor can save by a delete and a new file, and a file can be a
@@ -332,7 +387,7 @@ export function ebi({
 				});
 				check();
 				server.watcher.once("ready", check);
-				server.httpServer?.once("listening", () => {
+				function warm(): void {
 					for (const [name, entry] of serverEntries) {
 						const environment = server.environments[name];
 						if (environment != null && isRunnableDevEnvironment(environment)) {
@@ -343,7 +398,53 @@ export function ebi({
 							});
 						}
 					}
-				});
+				}
+				// Why both: after a restart, app-server's HTTP server already listens, and the new runners
+				// must still load React's server code and drop a failed import.
+				if (server.httpServer?.listening === true) {
+					warm();
+				} else {
+					server.httpServer?.once("listening", warm);
+				}
+				// Why: app-server runs Vite in middleware mode. There, Vite's error middleware logs a failed
+				// request, such as a module that does not transform, and then calls `next()` with no error.
+				// The pipeline goes on, and the ebi adapter answers 404. Why a returned hook: Vite adds its
+				// error middleware after the hooks that `configureServer` returns, so this one runs first.
+				return () => {
+					if (server.config.server.middlewareMode === false) {
+						return;
+					}
+					server.middlewares.use(
+						// oxlint-disable-next-line eslint/max-params -- Connect calls a middleware with four parameters only for an error.
+						(
+							error: unknown,
+							_request: unknown,
+							response: ServerResponse,
+							next: (error: unknown) => void,
+						) => {
+							// Why only a plugin error: Vite marks an error from a plugin hook, such as a module that
+							// fails to transform, with the plugin's name. Any other error goes on to the error
+							// handlers that come after this one.
+							if (typeof error !== "object" || error == null || !("plugin" in error)) {
+								next(error);
+								return;
+							}
+							const err = viteError(error);
+							server.config.logger.error(`${err.message}\n${err.frame}`, {
+								timestamp: true,
+								...(error instanceof Error && { error }),
+							});
+							server.environments.client.hot.send({ type: "error", err });
+							response.statusCode = 500;
+							response.setHeader("content-type", "text/plain;charset=utf-8");
+							response.end(err.message);
+						},
+					);
+				};
+			},
+			// Why: plugin-rsc's preview handler serves the build. This hook runs before plugin-rsc's.
+			configurePreviewServer() {
+				delete rscOptions.serverHandler;
 			},
 			// Why: plugin-rsc reads each `"use client"` directive before the bundler does, so the bundler's
 			// warning that it may drop the directive does not apply.
@@ -406,9 +507,26 @@ export function ebi({
 				if (id === `\0${APP_SERVER}`) {
 					// Why `loadModule` for each request: app-server's entry runs in the ssr environment, and
 					// the handler in the rsc environment. In development, each call gets the module after HMR.
+					// Why the catch in development: the handler cannot answer when its own module fails to load,
+					// such as for a route table that throws, so this answer carries the overlay instead.
+					const devError = JSON.stringify(packageFile("server/dev-error", ".ts"));
 					return [
 						`const rsc = () => import.meta.viteRsc.loadModule("rsc", "index");`,
-						"export default { fetch: async (request, context) => (await rsc()).default.fetch(request, context) };",
+						...(this.environment.mode === "dev"
+							? [
+									`import { devErrorDocument } from ${devError};`,
+									"export default { fetch: async (request, context) => {",
+									"\tlet handler;",
+									"\ttry { handler = (await rsc()).default; } catch (error) {",
+									"\t\tconsole.error(error);",
+									"\t\treturn devErrorDocument(error, context?.nonce);",
+									"\t}",
+									"\treturn handler.fetch(request, context);",
+									"} };",
+								]
+							: [
+									"export default { fetch: async (request, context) => (await rsc()).default.fetch(request, context) };",
+								]),
 						"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 					].join("\n");
 				}
@@ -534,13 +652,7 @@ export function ebi({
 				});
 			},
 		},
-		...rsc({
-			entries: {
-				client: packageFile("client/entry.browser"),
-				rsc: packageFile(serverEntries[0][1]),
-				ssr: packageFile(serverEntries[1][1]),
-			},
-		}),
+		...rsc(rscOptions),
 		// Why: React Fast Refresh. An edit to a client component keeps its state instead of reloading the page.
 		...react(),
 	];

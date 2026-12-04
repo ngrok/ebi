@@ -1,4 +1,4 @@
-// Measures `vite dev` on a copy of the dev fixture: the time to start the server, the time to the first
+// Measures `app-server start` on a copy of the dev fixture: the time to start the server, the time to the first
 // page with a cold and a warm dependency cache, and the time from a save to the update in the page.
 // The time of a page opened later shows what a person sees after they click the URL.
 // Run `pnpm run build` first.
@@ -10,15 +10,12 @@ import { parseArgs } from "node:util";
 
 import { chromium } from "playwright";
 import type { Page } from "playwright";
-import { createServer } from "vite";
-
-import { fixturesDirectory } from "./harness.ts";
+import { fixturesDirectory, startDev } from "./harness.ts";
 
 const { values } = parseArgs({
 	options: { rounds: { type: "string", default: "5" }, json: { type: "string" } },
 });
 const rounds = Number(values.rounds);
-process.env.NODE_ENV = "development";
 
 const root = join(fixturesDirectory, ".dev-bench");
 
@@ -33,7 +30,7 @@ const browser = await chromium.launch(
 
 type Start = { listenMs: number; firstPageMs: number; laterPageMs: number };
 
-/** How long a person takes to open the URL that `vite dev` prints. */
+/** How long a person takes to open the URL that `app-server start` prints. */
 const OPEN_DELAY_MS = 2000;
 
 /**
@@ -43,18 +40,21 @@ const OPEN_DELAY_MS = 2000;
 async function start(): Promise<Start> {
 	async function run(delayMs: number): Promise<{ listenMs: number; pageMs: number }> {
 		const before = performance.now();
-		const server = await createServer({ root, logLevel: "silent", server: { port: 0 } });
-		await server.listen();
-		const listenMs = performance.now() - before;
-		const tab = await browser.newPage();
-		await tab.waitForTimeout(delayMs);
-		const opened = delayMs === 0 ? before : performance.now();
-		await tab.goto(server.resolvedUrls?.local[0] ?? "", { waitUntil: "load" });
-		await tab.waitForSelector("#page-counter");
-		const pageMs = performance.now() - opened;
-		await tab.close();
-		await server.close();
-		return { listenMs, pageMs };
+		const server = await startDev(root);
+		// Why `finally`: the server is a child process, which outlives this one.
+		try {
+			const listenMs = performance.now() - before;
+			const tab = await browser.newPage();
+			await tab.waitForTimeout(delayMs);
+			const opened = delayMs === 0 ? before : performance.now();
+			await tab.goto(server.url, { waitUntil: "load" });
+			await tab.waitForSelector("#page-counter");
+			const pageMs = performance.now() - opened;
+			await tab.close();
+			return { listenMs, pageMs };
+		} finally {
+			await server.close();
+		}
 	}
 	const atOnce = await run(0);
 	const later = await run(OPEN_DELAY_MS);
@@ -142,27 +142,29 @@ for (let round = 0; round < rounds; round += 1) {
 	warm.push(await start());
 }
 
-const server = await createServer({ root, logLevel: "silent", server: { port: 0 } });
-await server.listen();
-const page = await browser.newPage();
-await page.goto(server.resolvedUrls?.local[0] ?? "", { waitUntil: "networkidle" });
+const server = await startDev(root);
 const updates: Record<string, number[]> = {};
-for (const edit of edits) {
-	updates[edit.name] = [];
-	for (let round = 0; round < rounds; round += 1) {
-		// Why the swap back: each round edits the file again, so each save changes it.
-		const forward = round % 2 === 0;
-		// Why the pause: Vite's file watcher drops a change to a file within 50 ms of the last one.
-		await page.waitForTimeout(100);
-		const elapsed = await update(
-			page,
-			forward ? edit : { ...edit, from: edit.to, to: edit.from, shows: edit.showsBack },
-		);
-		updates[edit.name]?.push(elapsed);
+try {
+	const page = await browser.newPage();
+	await page.goto(server.url, { waitUntil: "networkidle" });
+	for (const edit of edits) {
+		updates[edit.name] = [];
+		for (let round = 0; round < rounds; round += 1) {
+			// Why the swap back: each round edits the file again, so each save changes it.
+			const forward = round % 2 === 0;
+			// Why the pause: Vite's file watcher drops a change to a file within 50 ms of the last one.
+			await page.waitForTimeout(100);
+			const elapsed = await update(
+				page,
+				forward ? edit : { ...edit, from: edit.to, to: edit.from, shows: edit.showsBack },
+			);
+			updates[edit.name]?.push(elapsed);
+		}
 	}
+} finally {
+	await browser.close();
+	await server.close();
 }
-await browser.close();
-await server.close();
 rmSync(root, { recursive: true, force: true });
 
 const result = {
@@ -180,7 +182,7 @@ function ms(value: number): string {
 	return `${Math.round(value)} ms`;
 }
 const lines = [
-	`Dev fixture, \`vite dev\`, median of ${rounds} rounds (cold start: 1 round)`,
+	`Dev fixture, \`app-server start\`, median of ${rounds} rounds (cold start: 1 round)`,
 	"",
 	"| Measure | Time |",
 	"| --- | ---: |",

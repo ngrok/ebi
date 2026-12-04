@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite dev",
+    "dev": "app-server start",
     "build": "vite build",
     "start": "node build/server/app-server.js",
     "typecheck": "tsc"

@@ -21,5 +21,5 @@ pnpm exec ebi explain <code>  # the cause and the fix of an EBI_ error code
 - `app/routes.ts` is the one source of URLs. Read `ebi routes --json` before you edit it, and add a page with `ebi add route <id> <path>`.
 - Choose a server route for content and forms, and a client route for interactive pages with TanStack Query.
 - Write links as plain `<a href>`. The router prefetches on hover and focus.
-- Use mantle components before you write your own. In a server component, import Phosphor icons from `@phosphor-icons/react/dist/ssr`.
+- Use mantle components before you write your own. In a server component, import Phosphor icons from `@phosphor-icons/react/dist/ssr`. In a client component, import each icon from its own path, such as `@phosphor-icons/react/Globe`, not from `@phosphor-icons/react`: the package root makes the first dev start about 13 s slower.
 - After a change, run `pnpm run build` and fix each `EBI_` code that it prints.

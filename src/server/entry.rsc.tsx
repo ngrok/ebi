@@ -9,7 +9,7 @@ import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
 
 import { ClientRoute, RouteData } from "../client/router.js";
-import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/errors.js";
+import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import {
 	errorDigest,
 	isRedirect,
@@ -41,6 +41,7 @@ import type {
 import { routeSearch } from "../core/href.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
+import { devErrorDocument } from "./dev-error.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { addResponseInit, isPrerendering, neverResolves, scope } from "./request.js";
 import { isData } from "../core/data.js";
@@ -776,30 +777,6 @@ async function handler(
 		console.error(error);
 		return devErrorDocument(error, nonce);
 	}
-}
-
-/**
- * The page for an error that no route handled, in development. The body states the error as text,
- * for a person with no JavaScript and for an agent that reads the response. The script opens Vite's
- * error overlay, and reloads the page after the next server edit.
- */
-function devErrorDocument(error: unknown, nonce: string | undefined): Response {
-	const message = overlayMessage(error instanceof Error ? error.message : String(error));
-	const details = {
-		message,
-		stack: error instanceof Error ? (error.stack ?? "") : "",
-		plugin: "ebi",
-	};
-	// Why the escape: the JSON goes inside a script element, which `</script>` would close.
-	const json = JSON.stringify(details).replaceAll("<", String.raw`\u003c`);
-	const text = message.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
-	const script = [
-		`import { ErrorOverlay, createHotContext } from "${import.meta.env.BASE_URL}@vite/client";`,
-		`document.body.append(new ErrorOverlay(${json}));`,
-		'createHotContext("/@ebi/error").on("rsc:update", () => location.reload());',
-	].join("\n");
-	const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Server error</title></head><body><pre id="ebi-error">${text}</pre><script type="module"${nonce == null ? "" : ` nonce="${nonce}"`}>${script}</script></body></html>`;
-	return new Response(html, { status: 500, headers: htmlHeaders });
 }
 
 /**

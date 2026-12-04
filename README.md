@@ -15,7 +15,7 @@ A React Server Components framework on [Vite](https://vite.dev) for marketing si
 ## Install
 
 ```sh
-pnpm add -E @ngrok/ebi @vitejs/plugin-rsc react react-dom vite
+pnpm add -E @ngrok/ebi @ngrok/app-server @vitejs/plugin-rsc react react-dom vite
 pnpm add -E @tanstack/react-query # for client routes with queries
 ```
 
@@ -23,10 +23,14 @@ pnpm add -E @tanstack/react-query # for client routes with queries
 
 ```ts
 // vite.config.ts
+import { appServer } from "@ngrok/app-server/vite";
+import { ebiAdapter } from "@ngrok/ebi/app-server/vite";
 import { ebi } from "@ngrok/ebi/vite";
 import { defineConfig } from "vite";
 
-export default defineConfig({ plugins: [ebi({ routes: "./app/routes.ts" })] });
+export default defineConfig({
+	plugins: [ebi({ routes: "./app/routes.ts" }), appServer({ framework: ebiAdapter() })],
+});
 ```
 
 ```ts
@@ -53,11 +57,11 @@ export default [
 - `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
-Run `vite dev` and `vite build`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
+Run `app-server start` in development and `vite build` for production. `app-server start` runs Vite inside the `@ngrok/app-server` pipeline, so development gets the same headers, CSP, and plugins as production. Plain `vite dev` stops with `EBI_DEV_NEEDS_APP_SERVER`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
 
 ## Develop
 
-`vite dev` updates the page in place after each save. The page keeps its client state and its TanStack Query cache:
+`app-server start` updates the page in place after each save. The page keeps its client state and its TanStack Query cache:
 
 - A server component, a server layout, or a loader: the router fetches the page's server segments again and renders them in place.
 - A client component or a client route: React Fast Refresh swaps the component and keeps its state.
@@ -68,14 +72,14 @@ An error opens Vite's error overlay. For an `EbiError`, the overlay shows the co
 
 The dev server loads React's server code as soon as it listens, so the first page that you open is fast. `pnpm run bench:dev` measures the dev server on the dev fixture:
 
-| Measure                                                           |   Time |
-| ----------------------------------------------------------------- | -----: |
-| Page opened 2 s after the server starts, from the click           | 123 ms |
-| Page opened at once, from the start (warm dependency cache)       | 873 ms |
-| Update after a save: server page, server layout, client component |  31 ms |
-| Update after a save: CSS                                          |  12 ms |
+| Measure                                                           |     Time |
+| ----------------------------------------------------------------- | -------: |
+| Page opened 2 s after the server starts, from the click           |   224 ms |
+| Page opened at once, from the start (warm dependency cache)       |  1425 ms |
+| Update after a save: server page, server layout, client component | 30–41 ms |
+| Update after a save: CSS                                          |    13 ms |
 
-How we measured: medians of 5 rounds, Chromium on one Linux machine. An update runs from the file write to the DOM change that the page sees.
+How we measured: `app-server start`, medians of 5 rounds, Chromium on one Linux machine. An update runs from the file write to the DOM change that the page sees.
 
 ## Typed links and search params
 

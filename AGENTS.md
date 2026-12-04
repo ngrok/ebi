@@ -53,7 +53,7 @@ Short, named rules for how to work. They are the methods that meet the [north st
 - [Migrate callers, then delete](./docs/principles/migrate-callers-then-delete.md) (code): no two paths for one job.
 - [Fix root causes](./docs/principles/fix-root-causes.md) (code): fix the cause, not the symptom.
 - [One pipeline for development and production](./docs/principles/one-pipeline.md) (code): a stage differs only where its job differs.
-- [Stay close to Vite](./docs/principles/stay-close-to-vite.md) (code, prose): an app runs `vite dev` and `vite build`.
+- [Stay close to Vite](./docs/principles/stay-close-to-vite.md) (code, prose): an app runs `app-server start` (Vite inside `@ngrok/app-server`) and `vite build`.
 - [Add no round trips to a navigation](./docs/principles/zero-round-trip-navigation.md) (code): a prefetched navigation makes no request.
 - [Ship no unused JavaScript](./docs/principles/ship-no-unused-js.md) (code): a page loads only the client code it runs.
 - [Stream, don't buffer](./docs/principles/stream-dont-buffer.md) (code): send the shell first, then each hole as it settles.

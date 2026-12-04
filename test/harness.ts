@@ -2,13 +2,14 @@
 // file of the client build when one matches, as a CDN does, and else calls the app's handler. A
 // Next.js baseline runs on `next start` instead.
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { createBuilder } from "vite";
 
@@ -172,6 +173,65 @@ async function serveWithAppServer(name: string): Promise<Served> {
 			child.kill();
 		},
 	};
+}
+
+/** A dev server of `app-server start`: its URL and a function that stops it. */
+export type DevServer = { url: string; close: () => Promise<void> };
+
+const appServerCli = join(
+	fileURLToPath(new URL(".", import.meta.resolve("@ngrok/app-server"))),
+	"cli.js",
+);
+
+/** How long `startDev` waits for the server to listen. A cold start takes about 2 s. */
+const DEV_START_TIMEOUT_MS = 60_000;
+
+/**
+ * Runs `app-server start` in `root`, as an app's `dev` script does, and resolves once the server
+ * listens. Why port 0 and a preload: the server binds a free port itself and reports it, so the
+ * test never reaches another process on a port that it picked first.
+ */
+export async function startDev(root: string, env: Record<string, string> = {}): Promise<DevServer> {
+	const child = spawn(
+		process.execPath,
+		["--import", fileURLToPath(new URL("report-port.ts", import.meta.url)), appServerCli, "start"],
+		{
+			cwd: root,
+			env: { ...process.env, NODE_ENV: "development", PORT: "0", HOST: "127.0.0.1", ...env },
+			// Why no stdout: it has an access-log line for each request.
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+		},
+	);
+	const running = (): boolean => child.exitCode == null && child.signalCode == null;
+	const close = async (): Promise<void> => {
+		if (running()) {
+			const exited = once(child, "exit");
+			child.kill("SIGTERM");
+			await exited;
+		}
+	};
+	try {
+		const port = await new Promise<number>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(
+					new Error(`app-server start in ${root} did not listen in ${DEV_START_TIMEOUT_MS} ms`),
+				);
+			}, DEV_START_TIMEOUT_MS);
+			child.once("message", (message: { port: number }) => {
+				clearTimeout(timer);
+				resolve(message.port);
+			});
+			child.once("exit", (code) => {
+				clearTimeout(timer);
+				reject(new Error(`app-server start in ${root} exited with ${String(code)}`));
+			});
+		});
+		child.disconnect();
+		return { url: `http://127.0.0.1:${port}`, close };
+	} catch (error) {
+		await close();
+		throw error;
+	}
 }
 
 /** Starts `next start` for a built Next.js fixture, and resolves with its URL once it is ready. */
