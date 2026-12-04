@@ -39,6 +39,31 @@ A layout is always a server route. A client component inside a server route is a
 
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
+## Outlet context
+
+A layout passes a value to its child route with `<Outlet context={value} />`. The child reads it with `useOutletContext()`. Each `Outlet` passes only its own context: a route under an `Outlet` with no `context` gets `undefined`, the root route gets `null`, and a route's error boundary gets the context of the outlet that renders the route.
+
+```tsx
+"use client";
+import { useState } from "react";
+import { Outlet, useOutletContext } from "@ngrok/ebi/client";
+
+type EndpointContext = { endpoint: Endpoint; tab: string; setTab: (tab: string) => void };
+
+export function EndpointFrame({ endpoint }: { endpoint: Endpoint }) {
+	const [tab, setTab] = useState("overview");
+	return <Outlet context={{ endpoint, tab, setTab } satisfies EndpointContext} />;
+}
+
+// The child route:
+export default function EndpointTraffic() {
+	const { endpoint, setTab } = useOutletContext<EndpointContext>();
+	// ...
+}
+```
+
+A context with state or functions comes from a client component of the layout, as above. A server layout can pass only values that a server component can send to a client component, such as plain objects, strings, and dates; React's error names the value that it cannot send. `useOutlet()` returns the child route's element, or `null` on a page with no child route and in an error boundary.
+
 ## Links and navigation
 
 A link is a plain `<a href>`. The router enhances it from a document listener, so a server component renders links with no client code.
