@@ -139,7 +139,9 @@ jobs:
         run: pnpm run build
 
       - name: Install Chromium 🌐
-        run: pnpm exec playwright install --with-deps chromium
+        # Why no `--with-deps`: the runner image ships Google Chrome, so it has Chromium's system
+        # libraries. The apt mirror stalled this step until the job timed out on #44 and #64.
+        run: pnpm exec playwright install chromium
 
       - name: Fixture check 🧪
         run: pnpm run test:fixtures
@@ -180,7 +182,9 @@ jobs:
         run: pnpm --silent run bench:micro --check >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Chromium 🌐
-        run: pnpm exec playwright install --with-deps chromium
+        # Why no `--with-deps`: the runner image ships Google Chrome, so it has Chromium's system
+        # libraries. The apt mirror stalled this step until the job timed out on #44 and #64.
+        run: pnpm exec playwright install chromium
 
       - name: Benchmark 📊
         env:
