@@ -3,6 +3,7 @@ import type { ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { Worker } from "node:worker_threads";
 
 import react from "@vitejs/plugin-react";
 import rsc from "@vitejs/plugin-rsc";
@@ -212,6 +213,35 @@ function viteError(error: unknown): ErrorPayload["err"] {
 		...(fields.pluginCode != null && { pluginCode: fields.pluginCode }),
 		...(fields.loc != null && { loc: fields.loc }),
 	};
+}
+
+/**
+ * Runs the `build` export of the rsc entry at `entry` in a worker thread. Why a worker: Node keeps
+ * each module it imports for the life of the process, by URL. A second build in one process, such
+ * as a test or a script that builds two apps, would get the first build's module and prerender the
+ * first build's route table. A worker has its own module cache, so each build loads its own files.
+ */
+async function prerenderInWorker(entry: string): ReturnType<typeof build> {
+	const worker = new Worker(packageFile("vite/prerender-worker", ".ts"), { workerData: { entry } });
+	type Message =
+		| { result: Awaited<ReturnType<typeof build>> }
+		| { error: { message: string; stack?: string; name?: string; code?: string } };
+	try {
+		// Why `exit` too: a worker that the process ends sends no message and no error.
+		const message = await new Promise<Message>((resolve, reject) => {
+			worker.once("message", resolve);
+			worker.once("error", reject);
+			worker.once("exit", (code) => {
+				reject(new Error(`ebi: the prerender worker exited with ${String(code)}`));
+			});
+		});
+		if ("error" in message) {
+			throw Object.assign(new Error(message.error.message), message.error);
+		}
+		return message.result;
+	} finally {
+		await worker.terminate();
+	}
 }
 
 /**
@@ -598,11 +628,9 @@ export function ebi({
 					const root = path.resolve(builder.config.root, outDir);
 					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
-					// oxlint-disable-next-line typescript/no-unsafe-assignment -- `import()` of a built file has no type; it is this package's rsc entry.
-					const entry: { build: typeof build } = await import(
-						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href
+					const { files, ppr, prefetch } = await prerenderInWorker(
+						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href,
 					);
-					const { files, ppr, prefetch } = await entry.build();
 					// Why: the text scan can miss a `prefetch`, such as one from a file that an alias names. A
 					// page that prefetches needs Query, so the build stops instead of shipping the stub.
 					if (prefetch && !withQuery) {

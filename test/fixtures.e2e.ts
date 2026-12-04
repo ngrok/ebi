@@ -2325,6 +2325,30 @@ export default function Write({ params, loaderData }) {
 		}
 	});
 
+	it("a second build in one process prerenders its own route table", async () => {
+		const root = join(fixturesDirectory, ".build-twice");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "site"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		try {
+			await buildFixture(".build-twice");
+			writeFileSync(
+				routesFile,
+				readFileSync(routesFile, "utf8").replace('"/about"', '"/about-us"'),
+			);
+			await buildFixture(".build-twice");
+			const pages = readdirSync(join(root, "build", "client"));
+
+			expect(pages).toContain("about-us");
+			expect(pages).not.toContain("about");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a server route's handle that is not a client reference stops the build", async () => {
 		const root = join(fixturesDirectory, ".handle-fail");
 		rmSync(root, { recursive: true, force: true });

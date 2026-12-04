@@ -187,6 +187,8 @@ test/fixtures/.dev-warm
 test/fixtures/.dev-mantle
 # The copy of the errors fixture that `test/fixtures.e2e.ts` builds with a failing prerender
 test/fixtures/.prerender-fail
+# The copy of the site fixture that `test/fixtures.e2e.ts` builds two times in one process
+test/fixtures/.build-twice
 test/fixtures/.dev-bench
 test/fixtures/*/.vercel
 
