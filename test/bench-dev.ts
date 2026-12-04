@@ -41,16 +41,20 @@ async function start(): Promise<Start> {
 	async function run(delayMs: number): Promise<{ listenMs: number; pageMs: number }> {
 		const before = performance.now();
 		const server = await startDev(root);
-		const listenMs = performance.now() - before;
-		const tab = await browser.newPage();
-		await tab.waitForTimeout(delayMs);
-		const opened = delayMs === 0 ? before : performance.now();
-		await tab.goto(server.url, { waitUntil: "load" });
-		await tab.waitForSelector("#page-counter");
-		const pageMs = performance.now() - opened;
-		await tab.close();
-		await server.close();
-		return { listenMs, pageMs };
+		// Why `finally`: the server is a child process, which outlives this one.
+		try {
+			const listenMs = performance.now() - before;
+			const tab = await browser.newPage();
+			await tab.waitForTimeout(delayMs);
+			const opened = delayMs === 0 ? before : performance.now();
+			await tab.goto(server.url, { waitUntil: "load" });
+			await tab.waitForSelector("#page-counter");
+			const pageMs = performance.now() - opened;
+			await tab.close();
+			return { listenMs, pageMs };
+		} finally {
+			await server.close();
+		}
 	}
 	const atOnce = await run(0);
 	const later = await run(OPEN_DELAY_MS);
@@ -139,25 +143,28 @@ for (let round = 0; round < rounds; round += 1) {
 }
 
 const server = await startDev(root);
-const page = await browser.newPage();
-await page.goto(server.url, { waitUntil: "networkidle" });
 const updates: Record<string, number[]> = {};
-for (const edit of edits) {
-	updates[edit.name] = [];
-	for (let round = 0; round < rounds; round += 1) {
-		// Why the swap back: each round edits the file again, so each save changes it.
-		const forward = round % 2 === 0;
-		// Why the pause: Vite's file watcher drops a change to a file within 50 ms of the last one.
-		await page.waitForTimeout(100);
-		const elapsed = await update(
-			page,
-			forward ? edit : { ...edit, from: edit.to, to: edit.from, shows: edit.showsBack },
-		);
-		updates[edit.name]?.push(elapsed);
+try {
+	const page = await browser.newPage();
+	await page.goto(server.url, { waitUntil: "networkidle" });
+	for (const edit of edits) {
+		updates[edit.name] = [];
+		for (let round = 0; round < rounds; round += 1) {
+			// Why the swap back: each round edits the file again, so each save changes it.
+			const forward = round % 2 === 0;
+			// Why the pause: Vite's file watcher drops a change to a file within 50 ms of the last one.
+			await page.waitForTimeout(100);
+			const elapsed = await update(
+				page,
+				forward ? edit : { ...edit, from: edit.to, to: edit.from, shows: edit.showsBack },
+			);
+			updates[edit.name]?.push(elapsed);
+		}
 	}
+} finally {
+	await browser.close();
+	await server.close();
 }
-await browser.close();
-await server.close();
 rmSync(root, { recursive: true, force: true });
 
 const result = {

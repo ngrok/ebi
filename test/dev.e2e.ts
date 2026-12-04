@@ -13,7 +13,7 @@ import { fixturesDirectory, startDev } from "./harness.ts";
 import type { DevServer } from "./harness.ts";
 
 const root = join(fixturesDirectory, ".dev-work");
-let server: DevServer;
+let server: DevServer | undefined;
 let browser: Browser;
 let base = "";
 
@@ -28,8 +28,10 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+	// Why the server first: it is a child process that outlives the tests, and `browser` is unset when
+	// Chromium fails to launch.
+	await server?.close();
 	await browser.close();
-	await server.close();
 	rmSync(root, { recursive: true, force: true });
 });
 
@@ -125,12 +127,21 @@ describe("app-server start", () => {
 		await page.close();
 	});
 
-	it("plain `vite dev` stops with EBI_DEV_NEEDS_APP_SERVER, which names the command and the plugin", async () => {
-		const failed = createServer({ root, logLevel: "silent", server: { port: 0, watch: null } });
+	it("plain `vite dev` stops with EBI_DEV_NEEDS_APP_SERVER at listen, and a server that never listens loads", async () => {
+		// Why the server loads: Vitest makes one from the app's config to load modules, and never listens.
+		const loaded = await createServer({
+			root,
+			logLevel: "silent",
+			server: { port: 0, watch: null },
+		});
 
-		await expect(failed).rejects.toThrow(
-			/^EBI_DEV_NEEDS_APP_SERVER: [^]*`appServer\(\{ framework: ebiAdapter\(\) \}\)`[^]*`app-server start`/u,
-		);
+		try {
+			await expect(loaded.listen()).rejects.toThrow(
+				/^EBI_DEV_NEEDS_APP_SERVER: [^]*`appServer\(\{ framework: ebiAdapter\(\) \}\)`[^]*`app-server start`/u,
+			);
+		} finally {
+			await loaded.close();
+		}
 	});
 
 	it("an edit to a server page renders in place and keeps client state", async () => {
@@ -331,7 +342,8 @@ describe("app-server start", () => {
 		// Why a 500 and not only a failure: under app-server, a module that fails must not fall
 		// through to the page router's 404.
 		await boardModule(
-			(response, body) => response.status === 500 && body.includes("EBI_QUERY_OFF"),
+			(response, body) =>
+				response.status === 500 && body.includes("Run `ebi explain EBI_QUERY_OFF` for more."),
 		);
 		const page = await browser.newPage();
 		await page.goto(`${base}/board`, { waitUntil: "networkidle" });

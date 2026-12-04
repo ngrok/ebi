@@ -23,7 +23,7 @@ ebi needs Node.js 26 LTS and Vite 8, and an app that is ESM only. Its `package.j
 Write each config file as ESM, such as `vite.config.ts`. Do not use `.cjs` or `.cts` files, `require`, `module.exports`, `__dirname`, or `__filename`. Use `import` and `import.meta.dirname`.
 
 ```sh
-pnpm add -E @ngrok/ebi @vitejs/plugin-rsc react react-dom vite
+pnpm add -E @ngrok/ebi @ngrok/app-server @vitejs/plugin-rsc react react-dom vite
 pnpm add -E @tanstack/react-query # only for client routes with queries
 ```
 
@@ -31,10 +31,14 @@ pnpm add -E @tanstack/react-query # only for client routes with queries
 
 ```ts
 // vite.config.ts
+import { appServer } from "@ngrok/app-server/vite";
+import { ebiAdapter } from "@ngrok/ebi/app-server/vite";
 import { ebi } from "@ngrok/ebi/vite";
 import { defineConfig } from "vite";
 
-export default defineConfig({ plugins: [ebi({ routes: "./app/routes.ts" })] });
+export default defineConfig({
+	plugins: [ebi({ routes: "./app/routes.ts" }), appServer({ framework: ebiAdapter() })],
+});
 ```
 
 `ebi()` adds plugin-rsc, so do not add it again. `outDir` is `build` unless you set it.

@@ -6,7 +6,6 @@ import { once } from "node:events";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { connect, createServer as createTcpServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -184,65 +183,55 @@ const appServerCli = join(
 	"cli.js",
 );
 
-/** A TCP port that no server uses now. */
-async function freePort(): Promise<number> {
-	const probe = createTcpServer();
-	await new Promise<void>((resolve) => {
-		probe.listen(0, "127.0.0.1", resolve);
-	});
-	const { port } = probe.address() as AddressInfo;
-	await new Promise((resolve) => {
-		probe.close(resolve);
-	});
-	return port;
-}
-
-/** Whether a TCP connection to `port` opens. */
-async function accepts(port: number): Promise<boolean> {
-	return new Promise((resolve) => {
-		const socket = connect(port, "127.0.0.1");
-		socket.once("connect", () => {
-			socket.destroy();
-			resolve(true);
-		});
-		socket.once("error", () => {
-			resolve(false);
-		});
-	});
-}
+/** How long `startDev` waits for the server to listen. A cold start takes about 2 s. */
+const DEV_START_TIMEOUT_MS = 60_000;
 
 /**
  * Runs `app-server start` in `root`, as an app's `dev` script does, and resolves once the server
- * accepts connections. Why a port from the test: the fixtures log only warnings, so the CLI prints
- * no URL.
+ * listens. Why port 0 and a preload: the server binds a free port itself and reports it, so the
+ * test never reaches another process on a port that it picked first.
  */
 export async function startDev(root: string, env: Record<string, string> = {}): Promise<DevServer> {
-	const port = await freePort();
-	const child = spawn(process.execPath, [appServerCli, "start"], {
-		cwd: root,
-		env: { ...process.env, NODE_ENV: "development", PORT: String(port), HOST: "127.0.0.1", ...env },
-		// Why no stdout: it has an access-log line for each request.
-		stdio: ["ignore", "ignore", "inherit"],
-	});
-	const running = (): boolean => child.exitCode == null && child.signalCode == null;
-	while (!(await accepts(port))) {
-		if (!running()) {
-			throw new Error(`app-server start in ${root} exited with ${String(child.exitCode)}`);
-		}
-		await new Promise((resolve) => {
-			setTimeout(resolve, 5);
-		});
-	}
-	return {
-		url: `http://127.0.0.1:${port}`,
-		close: async () => {
-			if (running()) {
-				const exited = once(child, "exit");
-				child.kill("SIGTERM");
-				await exited;
-			}
+	const child = spawn(
+		process.execPath,
+		["--import", fileURLToPath(new URL("report-port.ts", import.meta.url)), appServerCli, "start"],
+		{
+			cwd: root,
+			env: { ...process.env, NODE_ENV: "development", PORT: "0", HOST: "127.0.0.1", ...env },
+			// Why no stdout: it has an access-log line for each request.
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
 		},
+	);
+	const running = (): boolean => child.exitCode == null && child.signalCode == null;
+	const close = async (): Promise<void> => {
+		if (running()) {
+			const exited = once(child, "exit");
+			child.kill("SIGTERM");
+			await exited;
+		}
 	};
+	try {
+		const port = await new Promise<number>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(
+					new Error(`app-server start in ${root} did not listen in ${DEV_START_TIMEOUT_MS} ms`),
+				);
+			}, DEV_START_TIMEOUT_MS);
+			child.once("message", (message: { port: number }) => {
+				clearTimeout(timer);
+				resolve(message.port);
+			});
+			child.once("exit", (code) => {
+				clearTimeout(timer);
+				reject(new Error(`app-server start in ${root} exited with ${String(code)}`));
+			});
+		});
+		child.disconnect();
+		return { url: `http://127.0.0.1:${port}`, close };
+	} catch (error) {
+		await close();
+		throw error;
+	}
 }
 
 /** Starts `next start` for a built Next.js fixture, and resolves with its URL once it is ready. */

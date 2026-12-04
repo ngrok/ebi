@@ -15,7 +15,7 @@ A React Server Components framework on [Vite](https://vite.dev) for marketing si
 ## Install
 
 ```sh
-pnpm add -E @ngrok/ebi @vitejs/plugin-rsc react react-dom vite
+pnpm add -E @ngrok/ebi @ngrok/app-server @vitejs/plugin-rsc react react-dom vite
 pnpm add -E @tanstack/react-query # for client routes with queries
 ```
 
@@ -23,10 +23,14 @@ pnpm add -E @tanstack/react-query # for client routes with queries
 
 ```ts
 // vite.config.ts
+import { appServer } from "@ngrok/app-server/vite";
+import { ebiAdapter } from "@ngrok/ebi/app-server/vite";
 import { ebi } from "@ngrok/ebi/vite";
 import { defineConfig } from "vite";
 
-export default defineConfig({ plugins: [ebi({ routes: "./app/routes.ts" })] });
+export default defineConfig({
+	plugins: [ebi({ routes: "./app/routes.ts" }), appServer({ framework: ebiAdapter() })],
+});
 ```
 
 ```ts
@@ -68,14 +72,14 @@ An error opens Vite's error overlay. For an `EbiError`, the overlay shows the co
 
 The dev server loads React's server code as soon as it listens, so the first page that you open is fast. `pnpm run bench:dev` measures the dev server on the dev fixture:
 
-| Measure                                                           |   Time |
-| ----------------------------------------------------------------- | -----: |
-| Page opened 2 s after the server starts, from the click           | 123 ms |
-| Page opened at once, from the start (warm dependency cache)       | 873 ms |
-| Update after a save: server page, server layout, client component |  31 ms |
-| Update after a save: CSS                                          |  12 ms |
+| Measure                                                           |     Time |
+| ----------------------------------------------------------------- | -------: |
+| Page opened 2 s after the server starts, from the click           |   224 ms |
+| Page opened at once, from the start (warm dependency cache)       |  1425 ms |
+| Update after a save: server page, server layout, client component | 30–41 ms |
+| Update after a save: CSS                                          |    13 ms |
 
-How we measured: medians of 5 rounds, Chromium on one Linux machine. An update runs from the file write to the DOM change that the page sees.
+How we measured: `app-server start`, medians of 5 rounds, Chromium on one Linux machine. An update runs from the file write to the DOM change that the page sees.
 
 ## Typed links and search params
 
