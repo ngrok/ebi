@@ -1,10 +1,12 @@
 // A React Router-shaped module for code shared with React Router apps. An ebi app aliases
 // `react-router` to it. Links and forms are plain HTML: the router enhances them from document
 // listeners, so a server component can render them with no client code.
+import { useMemo } from "react";
 import type { ComponentProps, ReactNode } from "react";
 
-import { matchPath as matchPattern } from "../core/routes.js";
-import type { Params } from "../core/routes.js";
+import { useLocation } from "../client/router.js";
+import { decodePath, matchPath } from "./match.js";
+import type { ParamParseKey, PathMatch, PathPattern } from "./match.js";
 
 export { data } from "../core/data.js";
 export {
@@ -12,6 +14,23 @@ export {
 	redirect,
 	redirectDocument,
 } from "./redirect.js";
+export {
+	//,
+	matchPath,
+	matchRoutes,
+	parsePath,
+} from "./match.js";
+export type {
+	//,
+	Location,
+	ParamParseKey,
+	Params,
+	ParsedPath,
+	PathMatch,
+	PathPattern,
+	RouteMatch,
+	RouteObject,
+} from "./match.js";
 export {
 	Navigate,
 	NavLink,
@@ -119,13 +138,19 @@ export function Form({
 	return <form method={method.toLowerCase()} {...rest} />;
 }
 
-export function matchPath(
-	pattern: string | { path: string; end?: boolean },
-	pathname: string,
-): { params: Params; pathname: string; pattern: string } | null {
-	const path = typeof pattern === "string" ? pattern : pattern.path;
-	const params = matchPattern(path, pathname);
-	return params == null ? null : { params, pathname, pattern: path };
+/**
+ * Matches the current pathname to a pattern, as React Router's `useMatch`. Returns `null` when it
+ * does not match.
+ *
+ * @example
+ * const onSettings = useMatch("/settings/*") != null;
+ */
+export function useMatch<Path extends string>(
+	pattern: PathPattern<Path> | Path,
+): PathMatch<ParamParseKey<Path>> | null {
+	const { pathname } = useLocation();
+	// Why the memo: React Router keeps one result while the pathname and pattern stay the same.
+	return useMemo(() => matchPath(pattern, decodePath(pathname)), [pathname, pattern]);
 }
 
 /** The document head and scripts: ebi renders them itself, so these render nothing. */
