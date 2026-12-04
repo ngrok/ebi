@@ -30,15 +30,21 @@ export type PrefetchFn = (args: PrefetchArgs) => void;
 
 export type ServerRouteModule = {
 	default: unknown;
-	/** Runs on the server before the component. At build time for a prerendered route. */
-	loader?: (args: { params: Params; search: unknown; request: Request; url: URL }) => unknown;
+	/**
+	 * Runs on the server before the component. At build time for a prerendered route. Why a method:
+	 * a loader typed with `LoaderArgs<Path>` names its own params, and a method's parameter is
+	 * bivariant, so the module still fits `route()`.
+	 */
+	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance above is the point.
+	loader?(args: { params: Params; search: unknown; request: Request; url: URL }): unknown;
 	/**
 	 * Handles a POST to the route, with or without client JavaScript. Return a `Response` to redirect.
 	 * `formData` is the parsed body of an `application/x-www-form-urlencoded` or `multipart/form-data`
 	 * post. For another body, such as JSON or a native `text/plain` form, it is empty: read the body
-	 * from `request`.
+	 * from `request`. A method for the same reason as `loader`.
 	 */
-	action?: (args: { params: Params; request: Request; url: URL; formData: FormData }) => unknown;
+	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance of `loader`.
+	action?(args: { params: Params; request: Request; url: URL; formData: FormData }): unknown;
 	meta?: (args: {
 		loaderData: unknown;
 		params: Params;
@@ -54,55 +60,68 @@ export type ServerRouteModule = {
 
 export type MetaDescriptor = Record<string, unknown>;
 
+/** The params of a page's path pattern. With no path, such as for a layout, any params. */
+type ParamsAt<Path extends string> = [Path] extends [never] ? Params : PathParams<Path>;
+
 /**
- * What a server route's `loader` gets, as React Router's `Route.LoaderArgs`. Name the page's path
- * pattern to type `params` and `search` from the registered route table.
+ * What a server route's `loader` gets, as React Router's `Route.LoaderArgs`. Name a page's path
+ * pattern to type `params` and `search` from the registered route table. With no path, as for a
+ * layout, `params` is any params and `search` is the raw search params.
  *
  * @example
  * export async function loader({ params, search }: LoaderArgs<"/endpoints/:endpointId">) {}
  */
-export type LoaderArgs<Path extends string = RoutePath> = {
-	params: PathParams<Path>;
+export type LoaderArgs<Path extends RoutePath = never> = {
+	params: ParamsAt<Path>;
 	/** The search params, validated by the page's `search` schema. */
-	search: SearchOutput<Path>;
+	search: [Path] extends [never] ? SearchRecord : SearchOutput<Path>;
 	request: Request;
 	url: URL;
 };
 
 /**
- * What a server route's `action` gets, as React Router's `Route.ActionArgs`. Name the page's path
+ * What a server route's `action` gets, as React Router's `Route.ActionArgs`. Name a page's path
  * pattern to type `params`.
  *
  * @example
  * export async function action({ params, formData }: ActionArgs<"/endpoints/:endpointId">) {}
  */
-export type ActionArgs<Path extends string = RoutePath> = {
-	params: PathParams<Path>;
+export type ActionArgs<Path extends RoutePath = never> = {
+	params: ParamsAt<Path>;
 	request: Request;
 	url: URL;
 	/** The parsed body of a URL-encoded or multipart post. Empty for another body: read `request`. */
 	formData: FormData;
 };
 
-/** The value that a page gets from a loader or action: `data()` unwrapped, a redirect left out. */
+/**
+ * The value that a page gets from a loader or action: `data()` unwrapped, a `Response` left out.
+ * Why React Router's shape too: a module that imports `data` from `react-router` gets ebi's `data()`
+ * through the alias, but TypeScript reads React Router's type.
+ */
 type RouteValue<Fn> = Fn extends (...args: never[]) => infer Result
 	? Awaited<Result> extends infer Value
-		? Value extends DataWithResponseInit<infer Inner>
-			? Inner
-			: Exclude<Value, Response>
+		? Exclude<
+				Value extends DataWithResponseInit<infer Inner>
+					? Inner
+					: Value extends { type: "DataWithResponseInit"; data: infer Inner }
+						? Inner
+						: Value,
+				Response
+			>
 		: never
 	: undefined;
 
 /**
  * The props of a server route's component, as React Router's `Route.ComponentProps`. The types of
- * `loaderData` and `actionData` come from the module's `loader` and `action`. Name the page's path
+ * `loaderData` and `actionData` come from the module's `loader` and `action`. Name a page's path
  * pattern to type `params`.
  *
  * @example
  * export default function Endpoint({ loaderData }: RouteProps<typeof import("./endpoint")>) {}
  */
-export type RouteProps<Module, Path extends string = RoutePath> = {
-	params: PathParams<Path>;
+export type RouteProps<Module, Path extends RoutePath = never> = {
+	params: ParamsAt<Path>;
 	loaderData: Module extends { loader: infer Loader } ? RouteValue<Loader> : undefined;
 	/** `undefined` until the route's action answers. */
 	actionData: (Module extends { action: infer Action } ? RouteValue<Action> : never) | undefined;
