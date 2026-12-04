@@ -424,7 +424,8 @@ function withResponseInit(
 	for (const cookie of cookies) {
 		headers.append("set-cookie", cookie);
 	}
-	if (cookies.length > 0) {
+	// Why the merged cookies: a redirect can set its own cookie under a layout with a public policy.
+	if (headers.getSetCookie().length > 0) {
 		headers.set("cache-control", "private, no-store");
 	}
 	// Why only over a 200: an error, a redirect, or a 404 keeps its own status.

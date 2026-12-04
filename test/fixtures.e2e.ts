@@ -1191,6 +1191,17 @@ describe("app", () => {
 		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
 	});
 
+	it("a redirect that sets a cookie is not cached, also under a layout with a public cache", async () => {
+		const response = await fetch(`${base("app")}/usage?leave`, {
+			headers: { cookie: "shared=1" },
+			redirect: "manual",
+		});
+
+		expect(response.status).toBe(302);
+		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
+		expect(response.headers.get("cache-control")).toBe("private, no-store");
+	});
+
 	it("a prerendered route's loader that sets headers stops the build", async () => {
 		const root = join(fixturesDirectory, ".headers-fail");
 		rmSync(root, { recursive: true, force: true });

@@ -189,7 +189,7 @@ Segment files are public, immutable files under the assets directory, as each Ja
 | Navigation payload (`<page>/_ebi`) and action answer | `private, no-store`                                |
 | 405                                                  | `no-store`                                         |
 
-A `Response` that an action returns and a redirect from a loader get `private, no-store` when they have no `Cache-Control`. A redirect to the client router keeps its `Set-Cookie` headers. A loader's other `Response` renders the route's `ErrorBoundary` with its status. A route under `/api/` sets its own cache header.
+A `Response` that an action returns and a redirect from a loader get `private, no-store` when they have no `Cache-Control`. A redirect to the client router keeps its `Set-Cookie` headers, and no other header. Give each such cookie a `Path`: the router gets a loader's redirect from `/_ebi/rsc`, and a cookie with no `Path` then applies only under `/_ebi`. A response that sets a cookie gets `private, no-store`, also when a layout sets a public `Cache-Control`. A loader's other `Response` renders the route's `ErrorBoundary` with its status. A route under `/api/` sets its own cache header.
 
 The router keeps navigation payloads in memory, so the browser's HTTP cache needs none of them. `no-store` does not clear that memory: after a logout, go to the next page with a full document load, such as a redirect from a form with no JavaScript or `location.assign()`. The browser can also restore an earlier page from its back/forward cache with no request. On a page that shows private data, reload when a `pageshow` event has `persisted: true`.
 
