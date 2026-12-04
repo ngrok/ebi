@@ -31,11 +31,13 @@ export type Scope = {
 
 export const scope = new AsyncLocalStorage<Scope>();
 
-const never = new Promise<never>(() => {});
-
 /**
  * Marks the rest of a server component as request-time. Await it before you read request data.
  * At build time it never resolves, so the nearest Suspense fallback goes into the static shell (PPR).
+ *
+ * Why a new promise for each call at build time: a component that waits for a promise stays in
+ * memory as long as the promise does. One promise for the module would keep each component of the
+ * build that called `dynamic()`, with what it holds, until the build ends.
  *
  * @example
  * async function Usage() { await dynamic(); return <Numbers data={await getUsage(request())} />; }
@@ -45,7 +47,9 @@ export async function dynamic(): Promise<void> {
 	if (s?.prerender) {
 		s.prerender.dynamicReached = true;
 		s.prerender.onDynamic();
-		return never;
+		return new Promise<never>(() => {
+			// Never settles: the build cuts off the render.
+		});
 	}
 	return undefined;
 }
