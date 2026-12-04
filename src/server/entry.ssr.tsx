@@ -19,6 +19,7 @@ import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
 import type { BuiltPage, Payload, QueryEntry } from "../core/routes.js";
 import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
+import { queriesHole } from "./queries-hole.js";
 import { shellStream } from "./shell-stream.js";
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
@@ -244,17 +245,6 @@ function withoutPaintMark(prelude: string): string {
 	return mark == null
 		? prelude
 		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
-}
-
-/**
- * The queries of a page in a prerender: a hole that each request fills. Why a new promise for each
- * prerender: React keeps each render that waits for a promise on the promise, with its Query
- * client, so one promise for the module would keep each prerender of the build in memory.
- */
-async function queriesHole(): Promise<never> {
-	return new Promise<never>(() => {
-		// Never settles: the hole stays open until the prerender aborts.
-	});
 }
 
 /** An inline script. Why `escapeScript`: the text can hold `</script`. */
