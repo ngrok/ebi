@@ -9,7 +9,7 @@ export const errors = {
 	},
 	EBI_ROUTE_NO_MODULE: {
 		cause: "A route has neither `server` nor `client`.",
-		fix: "Add `server: () => import(...)` for a server route or `client: () => import(...)` for a client route.",
+		fix: "Add `server: () => import(...)` for a server route or `client: () => import(...)` for a client route. A layout takes `server` only.",
 	},
 	EBI_ROUTE_BOTH_MODULES: {
 		cause: "A route has both `server` and `client`.",

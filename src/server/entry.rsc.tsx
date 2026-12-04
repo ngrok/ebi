@@ -40,6 +40,7 @@ import type {
 	ServerRouteModule,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
+import { validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
@@ -92,6 +93,21 @@ export type PprManifest = Record<
 	string,
 	{ prelude: string; postponed: string; placeholder: string } | null
 >;
+
+/**
+ * The error of a bad route table, in development. Why not thrown there: the handler renders it as a
+ * page that reloads after the fix. In a build, the plugin loads this entry to prerender, so the
+ * throw stops the build.
+ */
+let tableError: EbiError | undefined;
+try {
+	validateRoutes(routes);
+} catch (error) {
+	if (!import.meta.env.DEV || !(error instanceof EbiError)) {
+		throw error;
+	}
+	tableError = error;
+}
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
@@ -835,6 +851,9 @@ async function handler(
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
 	try {
+		if (tableError != null) {
+			throw tableError;
+		}
 		const collected = { headers: new Headers() };
 		const response = await scope.run({ request, nonce, response: collected }, async () => {
 			try {

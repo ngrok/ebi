@@ -307,6 +307,25 @@ describe("app-server start", () => {
 		await page.close();
 	});
 
+	it("a bad route table shows its code and fix, and the page reloads after the fix", async () => {
+		edit("routes.ts", 'route("slow", ', 'route("home", ');
+
+		// The server picks up the new table.
+		await expect.poll(async () => (await fetch(base)).status).toBe(500);
+
+		const page = await browser.newPage();
+		await page.goto(base, { waitUntil: "networkidle" });
+
+		await expect(overlay(page)).resolves.toMatch(
+			/EBI_ROUTE_DUPLICATE_ID[^]*Fix: Give each route a unique id/u,
+		);
+
+		edit("routes.ts", 'route("home", "/slow"', 'route("slow", "/slow"');
+		await page.waitForSelector("#server-text");
+
+		await page.close();
+	});
+
 	it("a loader error opens the overlay, and the fix renders in place", async () => {
 		const { page } = await openPage("/broken");
 
