@@ -1,7 +1,7 @@
 import { runInNewContext } from "node:vm";
 
 import { injectRSCPayload } from "rsc-html-stream/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { injectFlight } from "./inject-flight.ts";
 
@@ -148,9 +148,12 @@ describe("injectFlight", () => {
 	});
 
 	it("gives the host no chunk that another document uses", async () => {
+		// Why its own module: a shared chunk that this check detaches must not fail the checks after it.
+		vi.resetModules();
+		const fresh = await import("./inject-flight.ts");
 		const chunks = async (): Promise<Uint8Array[]> => {
 			const read: Uint8Array[] = [];
-			for await (const chunk of streamOf(html).pipeThrough(injectFlight(streamOf(flight)))) {
+			for await (const chunk of streamOf(html).pipeThrough(fresh.injectFlight(streamOf(flight)))) {
 				read.push(chunk);
 			}
 			return read;
