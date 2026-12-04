@@ -158,15 +158,6 @@ export function isPrerendering(): boolean {
 	return scope.getStore()?.prerender != null;
 }
 
-export async function neverResolves<T>(): Promise<T> {
-	const s = scope.getStore();
-	if (s?.prerender) {
-		s.prerender.dynamicReached = true;
-		s.prerender.onDynamic();
-	}
-	return never;
-}
-
 /** Throw it from a loader or action to redirect. */
 export function redirect(to: string, status = 302): Response {
 	return new Response(null, { status, headers: { location: to } });

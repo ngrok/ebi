@@ -231,6 +231,139 @@ describe("withFlight", () => {
 		expect(rows.cancelled()).toBe("gone");
 	});
 
+	it.each([
+		["an empty head", new Uint8Array(0), undefined],
+		["an empty first chunk of the render", undefined, new Uint8Array(0)],
+	])("sends no script before the HTML, with %s", async (_name, head, first) => {
+		const render = manual();
+		const out = withFlight({
+			...(head != null && { head }),
+			html: render.stream,
+			flight: streamOf(["0:{}\n"]),
+			scripts: [encoder.encode("<script>built</script>")],
+		});
+		if (first != null) {
+			render.controller.enqueue(first);
+		}
+		// Why the timer: the scripts are ready by then, and only the HTML holds them back.
+		setTimeout(() => {
+			render.controller.enqueue(encoder.encode("<!DOCTYPE html><p>page</p>"));
+			render.controller.close();
+		}, 5);
+
+		await expect(text(out)).resolves.toBe(
+			String.raw`<!DOCTYPE html><p>page</p><script>built</script><script>(self.__FLIGHT_DATA||=[]).push("0:{}\n")</script></body></html>`,
+		);
+	});
+
+	it("cancels a render that opens after the Flight stream fails, with no read of it", async () => {
+		const opened = Promise.withResolvers<ReadableStream<Uint8Array>>();
+		const rows = manual();
+		const failure = new Error("the Flight stream failed");
+		const out = withFlight({ html: opened.promise, flight: rows.stream }).getReader();
+		const read = out.read().catch((error: unknown) => error);
+		rows.controller.error(failure);
+		const thrown = await read;
+		let pulls = 0;
+		let reason: unknown;
+		const render = new ReadableStream<Uint8Array>(
+			{
+				pull() {
+					pulls += 1;
+				},
+				cancel(why) {
+					reason = why;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		opened.resolve(render);
+		await new Promise((resolve) => {
+			setImmediate(resolve);
+		});
+
+		expect(thrown).toBe(failure);
+		expect({ pulls, reason }).toStrictEqual({ pulls: 0, reason: failure });
+	});
+
+	it("a cancel does not wait for a render that has not opened", async () => {
+		const opened = Promise.withResolvers<ReadableStream<Uint8Array>>();
+		const rows = manual();
+		const out = withFlight({
+			head: encoder.encode("<p>shell</p>"),
+			html: opened.promise,
+			flight: rows.stream,
+		}).getReader();
+		await out.read();
+
+		await out.cancel("gone");
+		const render = manual();
+		opened.resolve(render.stream);
+		await new Promise((resolve) => {
+			setImmediate(resolve);
+		});
+
+		expect(rows.cancelled()).toBe("gone");
+		expect(render.cancelled()).toBe("gone");
+	});
+
+	it("stops the reads of the Flight data while its scripts wait for the HTML", async () => {
+		const render = manual();
+		const row = encoder.encode(`${"x".repeat(8191)}\n`);
+		let pulls = 0;
+		const rows = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					pulls += 1;
+					if (pulls > 64) {
+						controller.close();
+					} else {
+						controller.enqueue(row);
+					}
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		let pullsWithNoHtml = 0;
+		// Why the timer: with no limit, the reads of each row are done by then.
+		setTimeout(() => {
+			pullsWithNoHtml = pulls;
+			render.controller.enqueue(encoder.encode("<p>page</p>"));
+			render.controller.close();
+		}, 5);
+
+		const received = await text(withFlight({ html: render.stream, flight: rows }));
+
+		// 8 rows of 8 KB reach the limit of 64 KB. Each row is still in the document, in order.
+		expect(pullsWithNoHtml).toBe(8);
+		expect(received.split(".push(")).toHaveLength(65);
+		expect(pushedBytes(received)).toHaveLength(64 * row.length);
+	});
+
+	it("gives the host no chunk that another document uses", async () => {
+		const scripts = [encoder.encode("<script>built</script>")];
+		const chunks = async (): Promise<Uint8Array[]> => {
+			const render = manual();
+			const rows = manual();
+			const out = withFlight({ html: render.stream, flight: rows.stream, scripts }).getReader();
+			render.controller.enqueue(encoder.encode("<p>page</p>"));
+			const read = [(await out.read()).value];
+			// The closing tags then go out alone, in a chunk of their own.
+			render.controller.close();
+			rows.controller.close();
+			read.push((await out.read()).value);
+			return read.filter((chunk) => chunk != null);
+		};
+		// As a host that transfers each chunk to another thread: the chunk's memory is then detached.
+		for (const chunk of await chunks()) {
+			structuredClone(chunk, { transfer: [chunk.buffer] });
+		}
+
+		const again = (await chunks()).map((chunk) => decoder.decode(chunk));
+
+		expect(again).toStrictEqual(["<p>page</p><script>built</script>", "</body></html>"]);
+	});
+
 	it("writes the Flight data of an HTML stream with no chunk", async () => {
 		const out = await text(withFlight({ html: streamOf([]), flight: streamOf(["1:{}\n"]) }));
 

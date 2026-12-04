@@ -635,8 +635,8 @@ export type Payload = NavPayload & {
 };
 
 /**
- * The name of the global that holds the build's Flight text of a document's layouts, in order. The
- * payload's `segments` then holds only the page. Why a list apart from the document's Flight data:
- * the server writes it with no render.
+ * The name of the global that holds the Flight text of the build's document, when a PPR document
+ * takes its layouts from it. The payload's `segments` then holds only the page. Why apart from the
+ * document's Flight data: the server writes the text with no render.
  */
-export const BUILT_SEGMENTS = "__EBI_BUILT";
+export const BUILT_DOCUMENT = "__EBI_BUILT";

@@ -47,8 +47,8 @@ import { validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
-import type { BuiltPage, prerenderHtml, renderHtml, resumeHtml } from "./entry.ssr.js";
-import { addResponseInit, isPrerendering, loaderParams, neverResolves, scope } from "./request.js";
+import type { prerenderHtml, renderHtml, resumeHtml } from "./entry.ssr.js";
+import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
@@ -98,15 +98,27 @@ export type PprManifest = Record<
 		postponed: string;
 		placeholder: string;
 		/**
-		 * The page's layouts as the build rendered them, when a request can use them as they are. See
-		 * `builtPage`.
+		 * What the layouts got in the render that made the shell. Absent when JSON does not hold a tag's
+		 * value as it is, so a request cannot compare its tags with them. See `shellUse`.
 		 */
-		layouts?: BuiltLayout[];
+		layouts?: LayoutInputs | undefined;
+		/**
+		 * The Flight text of the render that made the shell, when a request can take its layouts from
+		 * it. See `shellUse`.
+		 */
+		flight?: string | undefined;
 	} | null
 >;
 
-/** A layout segment of the build: its Flight text, and what its `meta` returned, as JSON. */
-type BuiltLayout = { key: string; flight: string; meta: string };
+/**
+ * What the layouts of a document got from their loaders and their `meta`, as text that a request
+ * compares with the build's.
+ *
+ * `data` has one letter for each layout: `u` for `undefined`, `n` for `null`, and `d` for data. Why
+ * `u` and `n` apart: `useRouteLoaderData` returns the value. `meta` is the JSON of each layout's
+ * tags.
+ */
+type LayoutInputs = { data: string; meta: string };
 
 /**
  * What the `meta` of each rendered segment returned. Why apart from the segment: Flight sends each
@@ -115,42 +127,78 @@ type BuiltLayout = { key: string; flight: string; meta: string };
  */
 const segmentMeta = new WeakMap<Segment, readonly MetaDescriptor[]>();
 
-/** What a segment's `meta` returned, as the text that a request compares with the build's. */
-function metaText(segment: Segment): string {
-	return JSON.stringify(segmentMeta.get(segment) ?? null);
+/** Whether JSON holds a value as it is. It does not hold a `bigint`, `undefined`, or a `Date`. */
+function isJson(value: unknown): boolean {
+	if (typeof value === "string" || typeof value === "boolean") {
+		return true;
+	}
+	if (typeof value === "number") {
+		return Number.isFinite(value);
+	}
+	if (typeof value !== "object") {
+		return false;
+	}
+	// Why `null` only: the type of `undefined` is not `object`.
+	if (value == null) {
+		return true;
+	}
+	if (Array.isArray(value)) {
+		return value.every((item) => isJson(item));
+	}
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return (
+		(prototype == null || prototype === Object.prototype) &&
+		Object.values(value).every((item) => isJson(item))
+	);
 }
 
 /**
- * The document of a PPR page whose layouts are the build's, or `undefined` when the request must
- * render its layouts. Then the request renders no layout to Flight, and the ssr side decodes none.
- *
- * Why it is correct: the shell's HTML is the build's, so each layout outside a hole must match the
- * build, or hydration fails. The build stored only a layout with no `dynamic()` hole, no `nonce()`,
- * and no loader data, so its output holds no value of a request. Its loader and its `meta` still run
- * on each request. Why the checks here: a layout whose loader returns data on this request, or
- * whose `meta` returns other tags for this URL, renders for this request.
+ * The inputs of a document's layouts, or `undefined` when JSON does not hold a tag's value as it is,
+ * such as a `bigint`. Why: two values that differ must never give the same text.
  */
-function builtPage(
-	shell: NonNullable<PprManifest[string]>,
-	payload: Payload,
-): BuiltPage | undefined {
-	const { layouts } = shell;
-	const page = payload.segments.at(-1);
-	if (layouts == null || page == null || payload.segments.length !== layouts.length + 1) {
+function layoutInputs(payload: Payload): LayoutInputs | undefined {
+	const layouts = payload.segments.slice(0, -1);
+	const tags = layouts.map((layout) => segmentMeta.get(layout) ?? null);
+	if (!isJson(tags)) {
 		return undefined;
 	}
-	for (const [index, layout] of layouts.entries()) {
-		const segment = payload.segments[index];
-		if (
-			segment == null ||
-			segment.key !== layout.key ||
-			segment.data != null ||
-			metaText(segment) !== layout.meta
-		) {
-			return undefined;
+	const data = layouts.map((layout) => {
+		// oxlint-disable-next-line ebi/prefer-null-check -- `undefined` and `null` differ here: `useRouteLoaderData` returns the value.
+		if (layout.data === undefined) {
+			return "u";
 		}
+		return layout.data == null ? "n" : "d";
+	});
+	return { data: data.join(""), meta: JSON.stringify(tags) };
+}
+
+/**
+ * How a request uses the shell of its page:
+ * - `"built"`: it resumes the shell and takes its layouts from the build's Flight text. The request
+ *   then renders no layout to Flight.
+ * - `"render"`: it resumes the shell and renders its layouts.
+ * - `"stale"`: it renders the whole document, because the shell's HTML holds tags of a layout that
+ *   this request must not send. Why: a crawler reads the HTML, such as a `robots` tag.
+ *
+ * Why `"built"` is correct: the text is the Flight of the render that made the shell's HTML, so the
+ * two hold the same output, such as each `useId`. The build stored it only when no layout has a
+ * `dynamic()` hole, reads `nonce()`, or has loader data, so it holds no value of a request. Each
+ * loader and each `meta` still runs on each request, and a layout that gets other data than at build
+ * time renders for the request.
+ */
+function shellUse(
+	shell: NonNullable<PprManifest[string]>,
+	payload: Payload,
+): "built" | "render" | "stale" {
+	// The build could not write its tags as text. The request resumes the shell, as before.
+	if (shell.layouts == null) {
+		return "render";
 	}
-	return { payload: { ...payload, segments: [page] }, layouts };
+	const inputs = layoutInputs(payload);
+	if (inputs?.meta !== shell.layouts.meta) {
+		return "stale";
+	}
+	return shell.flight != null && inputs.data === shell.layouts.data ? "built" : "render";
 }
 
 /**
@@ -352,18 +400,12 @@ async function renderSegment({
 	return segment;
 }
 
-/** The page's declared queries, with the route's time budget. In a prerender they are a dynamic hole. */
+/** The page's declared queries, with the route's time budget. */
 // oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
-function serverQueries(
-	leaf: Match,
-	{ prerendering, search }: { prerendering: boolean; search: string },
-): Promise<QueryEntry[]> | null {
+function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | null {
 	const { route } = leaf;
 	if (route.prefetch == null) {
 		return null;
-	}
-	if (prerendering) {
-		return neverResolves();
 	}
 	let parsed: unknown;
 	try {
@@ -416,8 +458,9 @@ async function documentPayload({
 			}),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
-		// Why none after an action's error: the page does not render, so its queries must not run.
-		queries: actionError == null ? serverQueries(leaf, { prerendering, search: url.search }) : null,
+		// Why none after an action's error: the page does not render, so its queries must not run. Why
+		// none in a prerender: the build has no data, and the ssr side puts the hole in their place.
+		queries: actionError == null && !prerendering ? serverQueries(leaf, url.search) : null,
 		url: url.pathname + url.search,
 		segmentDirectory,
 		shell: prerendering || resuming,
@@ -919,15 +962,7 @@ async function pageResponse({
 			return await renderDocument({ ...payload, shell: false });
 		}
 		if (shell != null) {
-			const built = builtPage(shell, payload);
-			const flight = renderToReadableStream(built?.payload ?? payload, flightOptions);
-			const html = await ssr();
-			// Why a parse for each request: React writes to the state while it resumes.
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
-			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(await html.resumeHtml({ shell, postponed, nonce, flight, built }), {
-				headers: { ...htmlHeaders, "x-ebi": "ppr" },
-			});
+			return await shellDocument({ shell, payload, nonce });
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -936,6 +971,35 @@ async function pageResponse({
 		}
 		throw error;
 	}
+}
+
+/** The document of a page with a PPR shell: the shell with its resumed holes, or a new render. */
+async function shellDocument({
+	shell,
+	payload,
+	nonce,
+}: {
+	shell: NonNullable<PprManifest[string]>;
+	payload: Payload;
+	nonce: string | undefined;
+}): Promise<Response> {
+	const use = shellUse(shell, payload);
+	if (use === "stale") {
+		return renderDocument({ ...payload, shell: false });
+	}
+	const page = payload.segments.at(-1);
+	const built = use === "built" && page != null ? shell.flight : undefined;
+	// Why only the page's segment: the browser and the ssr side take the layouts from the build.
+	const flight = renderToReadableStream(
+		built == null || page == null ? payload : { ...payload, segments: [page] },
+		flightOptions,
+	);
+	const html = await ssr();
+	// Why a parse for each request: React writes to the state while it resumes.
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
+	const postponed = JSON.parse(shell.postponed) as PostponedState;
+	const body = html.resumeHtml({ shell, postponed, nonce, flight, built });
+	return new Response(body, { headers: { ...htmlHeaders, "x-ebi": "ppr" } });
 }
 
 /**
@@ -1164,22 +1228,39 @@ async function prerenderPayload({
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
- * A layout of the build for the PPR manifest, or `undefined` when each request must render it: its
- * render reached `dynamic()` or read `nonce()`, its loader returned data, or its Flight holds bytes
- * that are not text.
+ * What the PPR manifest keeps of the render that made a shell: the inputs of its layouts, and its
+ * Flight text when a request can take its layouts from it. The text is absent when a layout reached
+ * `dynamic()`, read `nonce()`, or got loader data, or when the Flight holds bytes that are not text.
+ *
+ * Why `partial` shows a hole of a layout: the page is a client route, which renders nothing here,
+ * and the queries are not in this render. Why a render with no hole is whole: React ends it only
+ * when each part has settled.
  */
-function builtLayout(
-	key: string,
-	out: { bytes: Uint8Array; partial: boolean; nonceRead: boolean; segment: Segment | undefined },
-): BuiltLayout | undefined {
-	const { segment } = out;
-	if (out.partial || out.nonceRead || segment == null || segment.data != null) {
-		return undefined;
+function builtShell({
+	flight,
+	leaf,
+	payload,
+}: {
+	flight: { bytes: Uint8Array; partial: boolean; nonceRead: boolean };
+	leaf: Match;
+	payload: Payload | undefined;
+}): { layouts?: LayoutInputs | undefined; flight?: string | undefined } {
+	const layouts = payload == null ? undefined : layoutInputs(payload);
+	// Why only a client page: the request then renders one segment, `ClientRoute`, and each other
+	// segment of the document is the build's.
+	const reusable =
+		leaf.route.client != null &&
+		layouts != null &&
+		!layouts.data.includes("d") &&
+		!flight.partial &&
+		!flight.nonceRead;
+	if (!reusable) {
+		return { layouts };
 	}
 	try {
-		return { key, flight: utf8.decode(out.bytes), meta: metaText(segment) };
+		return { layouts, flight: utf8.decode(flight.bytes) };
 	} catch {
-		return undefined;
+		return { layouts };
 	}
 }
 
@@ -1286,8 +1367,6 @@ export async function build(): Promise<{
 }> {
 	const files: BuildFile[] = [];
 	const ppr: PprManifest = {};
-	/** Each layout that the build rendered, by its key. `undefined` for one that each request renders. */
-	const layoutsDone = new Map<string, BuiltLayout | undefined>();
 	const segmentsDone = new Set<string>();
 	// Why random: static output that holds one of these values took it from a build-time URL, and no
 	// page content holds it by chance. Why only digits: a change of case or of separators keeps them.
@@ -1307,51 +1386,6 @@ export async function build(): Promise<{
 		}
 		if (text.includes(originToken)) {
 			throw new EbiError({ code: "EBI_PRERENDER_ORIGIN", detail });
-		}
-	};
-	/** Writes the segment files of a page for client navigation from a CDN, and keeps its layouts. Client routes need none. */
-	const writeSegments = async ({
-		matches,
-		leaf,
-		url,
-		request,
-		placeholder,
-		isParam,
-	}: {
-		matches: readonly Match[];
-		leaf: Match;
-		url: URL;
-		request: Request;
-		placeholder: string;
-		isParam: boolean;
-	}): Promise<void> => {
-		const segments = matches.filter(
-			(match) =>
-				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
-		);
-		for (const match of segments) {
-			segmentsDone.add(match.key);
-			let segment: Segment | undefined;
-			const out = await prerenderPayload({
-				render: async () => {
-					segment = await renderSegment({ match, url, request });
-					return segment;
-				},
-				request,
-				nonce: placeholder,
-			});
-			checkStatic(out.bytes, match.route);
-			if (match !== leaf) {
-				layoutsDone.set(match.key, builtLayout(match.key, { ...out, segment }));
-			}
-			const data = new Uint8Array(out.bytes.length + 1);
-			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
-			data.set(out.bytes, 1);
-			files.push({
-				path: segmentFile(match.key, { directory: segmentDirectory }),
-				data,
-				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
-			});
 		}
 	};
 	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
@@ -1391,24 +1425,28 @@ export async function build(): Promise<{
 		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
 		// each request's nonce. The build makes it after the content exists.
 		const placeholder = crypto.randomUUID();
+		let payload: Payload | undefined;
 		const flight = await prerenderPayload({
-			render: async () =>
-				documentPayload({ url, request, matches, leaf, prerendering: true, sample: isParam }),
+			render: async () => {
+				payload = await documentPayload({
+					url,
+					request,
+					matches,
+					leaf,
+					prerendering: true,
+					sample: isParam,
+				});
+				return payload;
+			},
 			request,
 			nonce: placeholder,
 		});
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
 			partial: flight.partial,
+			queries: leaf.route.prefetch != null,
 			placeholder,
 		});
-		await writeSegments({ matches, leaf, url, request, placeholder, isParam });
-		// Why only a client page: its segment is `ClientRoute`, which the ssr side and the browser make
-		// with no Flight. Why each layout: the document then holds no segment that a request rendered.
-		const layouts =
-			leaf.route.client == null
-				? []
-				: matches.slice(0, -1).flatMap((match) => layoutsDone.get(match.key) ?? []);
 		if (page == null) {
 			ppr[leaf.route.id] = null;
 			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
@@ -1425,7 +1463,7 @@ export async function build(): Promise<{
 				prelude: page.prelude,
 				postponed: JSON.stringify(page.postponed),
 				placeholder,
-				...(leaf.route.client != null && layouts.length === matches.length - 1 && { layouts }),
+				...builtShell({ flight, leaf, payload }),
 			};
 		} else if (!isParam) {
 			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
@@ -1436,6 +1474,28 @@ export async function build(): Promise<{
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
 				log: `static html ${path}`,
+			});
+		}
+		// Segment files for client navigation from a CDN. Client routes need none.
+		const segments = matches.filter(
+			(match) =>
+				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
+		);
+		for (const match of segments) {
+			segmentsDone.add(match.key);
+			const out = await prerenderPayload({
+				render: async () => renderSegment({ match, url, request }),
+				request,
+				nonce: placeholder,
+			});
+			checkStatic(out.bytes, match.route);
+			const data = new Uint8Array(out.bytes.length + 1);
+			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
+			data.set(out.bytes, 1);
+			files.push({
+				path: segmentFile(match.key, { directory: segmentDirectory }),
+				data,
+				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
 			});
 		}
 	}

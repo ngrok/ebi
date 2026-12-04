@@ -51,8 +51,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.7: the browser reads a PPR document's layouts from the build's
-		// Flight text, 0.1 KB (100,274 → 100,386 bytes over the fixture's chunks). The server then
-		// renders no layout to Flight and decodes none for each request: about 21% less server CPU.
+		// Flight text, 0.1 KB (97,842 → 97,946 bytes). A request then renders no layout to Flight:
+		// about 5% less server CPU.
 		jsGzipKB: 95.7,
 		coldMs: 60,
 		coldRequests: 2,
@@ -93,8 +93,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.7: the browser reads a PPR document's layouts from the build's
-		// Flight text, 0.1 KB (100,274 → 100,386 bytes over the fixture's chunks). The server then
-		// renders no layout to Flight and decodes none for each request: about 21% less server CPU.
+		// Flight text, 0.1 KB (97,842 → 97,946 bytes). A request then renders no layout to Flight:
+		// about 5% less server CPU.
 		jsGzipKB: 95.7,
 		coldMs: 250,
 		coldRequests: 2,
