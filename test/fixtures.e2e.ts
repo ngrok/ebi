@@ -1320,6 +1320,38 @@ describe("errors", () => {
 		}
 	});
 
+	it("the React Compiler in the rsc environment stops the build, and outside it builds", async () => {
+		const root = join(fixturesDirectory, ".compiler-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		// A stand-in for the compiler: it adds the runtime import to the docs layout, a server module,
+		// and to the client route, which the browser and the server render load. Why at the end: a
+		// directive such as "use client" must stay first.
+		const configFile = join(root, "vite.config.js");
+		const config = readFileSync(configFile, "utf8");
+		const withCompiler = (scope: string): string =>
+			config.replace(
+				"plugins: [",
+				`plugins: [{ name: "compiler"${scope}, transform: (code, id) => /\\/app\\/(docs|client)\\.tsx$/u.test(id) ? \`\${code}\\nimport { c } from "react/compiler-runtime";\\nvoid c;\\n\` : null }, `,
+			);
+		try {
+			writeFileSync(configFile, withCompiler(""));
+
+			await expect(buildFixture(".compiler-fail")).rejects.toThrow(
+				/EBI_COMPILER_IN_RSC.*app\/docs\.tsx/u,
+			);
+
+			writeFileSync(configFile, withCompiler(', applyToEnvironment: (env) => env.name !== "rsc"'));
+
+			await expect(buildFixture(".compiler-fail")).resolves.toBeUndefined();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a server route's handle that is not a client reference stops the build", async () => {
 		const root = join(fixturesDirectory, ".handle-fail");
 		rmSync(root, { recursive: true, force: true });

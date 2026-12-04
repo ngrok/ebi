@@ -534,6 +534,27 @@ export function ebi({
 				});
 			},
 		},
+		{
+			// Why: the React Compiler's memo cache is a hook, and server components cannot call hooks, so
+			// a compiled server component fails only when it renders. Why `resolveId`: each compiled
+			// module imports the runtime, whatever the order of the plugins. Why `pre`: as for Query. Why
+			// only app modules: the fix is the app's compiler config, and a package's compiled hook that
+			// the server never calls does no harm.
+			name: "ebi:compiler-in-rsc",
+			enforce: "pre",
+			resolveId(id, importer, options) {
+				if (
+					id === "react/compiler-runtime" &&
+					this.environment.name === "rsc" &&
+					Reflect.get(options, "scan") !== true &&
+					importer != null &&
+					isAppModule(importer)
+				) {
+					throw new EbiError({ code: "EBI_COMPILER_IN_RSC", detail: `imported by ${importer}` });
+				}
+				return null;
+			},
+		},
 		...rsc({
 			entries: {
 				client: packageFile("client/entry.browser"),
