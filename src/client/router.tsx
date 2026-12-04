@@ -545,7 +545,8 @@ function indexOf(state: unknown): number | undefined {
 
 /** A page that `fetchView` loaded: its segments, and the keys of shells whose holes need a fetch. */
 /** A loader's redirect. `document`: load the target as a document, as `redirectDocument` asks. */
-type Redirect = { to: string; document: boolean };
+/** `reload`: a failed read of a page's holes, which loads the page's own document in its entry. */
+type Redirect = { to: string; document: boolean; reload?: boolean };
 
 type Loaded = Segment[] | Redirect;
 
@@ -609,6 +610,25 @@ let pendingOps = 0;
 let settleAt: number | null = null;
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
+/** The navigation that waits for its page's read, if one does. */
+let readingNavigation: number | undefined;
+/**
+ * Set when a document redirect leaves a page that back or forward showed. Why: that page's entry
+ * stays in history, and its next document restores the saved offset only with manual restoration.
+ */
+let keepManualScroll = false;
+
+/** Waits for the page's read of navigation `id`, which is the reading navigation until it answers. */
+async function readFor(id: number, path: string): ReturnType<typeof waitFor> {
+	readingNavigation = id;
+	try {
+		return await waitFor(path);
+	} finally {
+		if (readingNavigation === id) {
+			readingNavigation = undefined;
+		}
+	}
+}
 /** The pending navigation that adds a history entry, if any. A dev refresh goes there again. */
 let pendingNavigation: { href: string; options: NavigateOptions } | null = null;
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
@@ -966,8 +986,8 @@ function moveEntry({
 
 /**
  * Readies the history for a redirect that a navigation gets before its commit. On back or forward,
- * the redirect replaces the entry that the visitor went to, so that entry must be the current one
- * first. A push leaves the entry on screen as it is, and then pushes the target, as in React Router.
+ * the target goes after the entry that the visitor went to, so that entry must be the current one
+ * first. A push leaves the entry on screen as it is. Then the target is pushed, as in React Router.
  */
 function enterRedirect({ pop }: { pop: boolean }): void {
 	if (pop) {
@@ -1084,7 +1104,7 @@ async function fillHoles(
 		filled = await fetchDynamic(path, keys);
 	} catch {
 		// Why the origin: a path that starts with `//` would name a host.
-		return { to: location.origin + path, document: true };
+		return { to: location.origin + path, document: true, reload: true };
 	}
 	if (!Array.isArray(filled)) {
 		return filled;
@@ -1521,7 +1541,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			if (loaded == null) {
 				setNavigation({ state: "loading", location: path });
 				try {
-					loaded = await waitFor(path);
+					loaded = await readFor(id, path);
 				} catch {
 					// The payload failed: a document load still works, and shows the server's error page.
 					if (id === latestNavigation) {
@@ -1542,7 +1562,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			if (!Array.isArray(loaded)) {
 				enterRedirect({ pop });
-				await follow(loaded, mode);
+				// Why not `mode`: on back or forward, React Router pushes the target after the entry that the
+				// visitor went to.
+				await follow(loaded, { replace });
 				return;
 			}
 			pendingNavigation = null;
@@ -1566,13 +1588,16 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				});
 			});
 			const hole = await fillHoles(path, committed, setState);
-			// Why replace: the page committed, so its entry is the one that the redirect replaces.
+			// Why replace: the page committed, so its entry is the one that the redirect replaces. Why
+			// push on back or forward: React Router pushes a loader's target after the entry.
 			if (hole != null && id === latestNavigation) {
-				await follow(hole, { replace: true });
+				await follow(hole, { replace: !pop });
 			}
 
-			async function follow(redirect: Redirect, options: { replace: boolean }): Promise<void> {
+			async function follow(redirect: Redirect, entry: { replace: boolean }): Promise<void> {
+				const options = { replace: entry.replace || redirect.reload === true };
 				if (redirect.document) {
+					keepManualScroll = pop && !options.replace;
 					loadDocument(redirect.to, options);
 				} else {
 					await navigate(redirect.to, { ...options, preventScrollReset });
@@ -1725,11 +1750,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				await navigate(payload.redirect);
 				return;
 			}
+			// Why the page on screen stays out of the kept pages (`forgetPages` marks it so): it shows the
+			// action's result, and back to its entry must load the page again with no action data, as in
+			// React Router.
 			forgetPages();
-			// The new leaf segment carries the action's result, so the page on screen is current again. Why
-			// only for its own entry: while back or forward waits for a redirect target, `currentEntry` is
-			// the popped entry, whose page never committed.
-			shownIsCurrent = currentEntry === shownState?.at.entry;
 			settleAt = pendingOps;
 			startTransition(() => {
 				setState((current) => {
@@ -1777,6 +1801,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				scrollOffsets = null;
 				history.scrollRestoration = "manual";
 				leaving = false;
+				keepManualScroll = false;
 				guard?.reset();
 				setNavigation({ state: "idle" });
 			}
@@ -1800,8 +1825,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				void navigate(location.href, { pop: true });
 				return;
 			}
-			// Back to the page on screen while the next page waits to render: that navigation ends.
-			if (currentEntry !== shownAt.entry) {
+			// Back to the page on screen while the next page waits to render or to be read, such as
+			// forward before a back's read answers: that navigation ends.
+			if (currentEntry !== shownAt.entry || readingNavigation === latestNavigation) {
 				cancelPending?.();
 			}
 			currentIndex = index ?? currentIndex;
@@ -1832,7 +1858,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			} catch {
 				// Why: storage can be off or full.
 			}
-			history.scrollRestoration = "auto";
+			// Why not for an entry that a redirect left on back or forward: its page is not on screen, so
+			// its next document restores the saved offset, which needs manual restoration.
+			if (entryOf(history.state) === shownAt.entry && !keepManualScroll) {
+				history.scrollRestoration = "auto";
+			}
 		};
 		const onHash = (): void => {
 			if (history.state == null) {

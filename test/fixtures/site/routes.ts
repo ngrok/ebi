@@ -28,6 +28,7 @@ export default [
 			server: () => import("./app/password-forgot.tsx"),
 		}),
 		route("files", "/files/*", { server: () => import("./app/files.tsx") }),
+		route("again", "/again", { server: () => import("./app/again.tsx") }),
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 	]),
