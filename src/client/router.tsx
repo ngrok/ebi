@@ -729,18 +729,24 @@ async function fetchDynamic(
 	keys: readonly string[],
 	signal?: AbortSignal,
 ): Promise<Loaded> {
-	const [pathname = "/", search = ""] = path.split(/(?=\?)/u, 2);
-	const params = new URLSearchParams(search);
+	const at = path.indexOf("?");
+	const pathname = at === -1 ? path : path.slice(0, at);
+	// Why the raw search: a loader reads the same `url.search` as on a document load.
+	const search = at === -1 ? "" : path.slice(at + 1);
 	// The page's own search must not hold the param: the server answers its document with a 400.
-	if (params.has(PAYLOAD_KEY)) {
+	if (new URLSearchParams(search).has(PAYLOAD_KEY)) {
 		return { to: location.origin + path, document: true };
 	}
-	for (const key of keys) {
-		params.append(PAYLOAD_KEY, key);
-	}
+	const query = [
+		...(search === "" ? [] : [search]),
+		...keys.map((key) => `${PAYLOAD_KEY}=${encodeURIComponent(key)}`),
+	].join("&");
 	// Why the page's own path: a cookie with a `Path` under it, such as `Path=/password`, reaches
-	// the request. Why the origin: a path that starts with `//` would name a host.
-	const url = `${location.origin}${pathname.replace(/\/?$/u, "/")}${PAYLOAD_SEGMENT}?${params}`;
+	// the request. Why `/_ebi` after a trailing slash too: `/blog/` and `/blog` can be two pages,
+	// so the server gets the page's path back as it is. Why the origin: a path that starts with
+	// `//` would name a host.
+	const base = pathname === "/" ? "" : pathname;
+	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
 		headers: { accept: "text/x-component" },

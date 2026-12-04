@@ -936,6 +936,29 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a navigation payload keeps the page's trailing slash and its raw search", async () => {
+		const { page, requests } = await openPage("site", "/");
+		await page.evaluate(() => {
+			const anchor = document.createElement("a");
+			anchor.href = "/tags/x/?q=why?&flag&s=a~b";
+			anchor.textContent = "Slash";
+			document.body.prepend(anchor);
+		});
+		const during = await requestsDuring(requests, async () => {
+			await coldClick(page, "/tags/x/?q=why?&flag&s=a~b");
+			await page.waitForSelector("h1:text('Tag x')");
+		});
+
+		// One payload with the page's segment, so no document load, and the search as it was.
+		expect(during).toStrictEqual([
+			expect.stringMatching(
+				/^\/tags\/x\/\/_ebi\?q=why\?&flag&s=a~b&_ebi_key=tag%40%2Ftags%2Fx%2F[^&]+$/u,
+			),
+		]);
+
+		await page.close();
+	});
+
 	it("a cookie scoped to a path above the page reaches a client navigation", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await page

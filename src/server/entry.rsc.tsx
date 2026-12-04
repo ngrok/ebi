@@ -468,10 +468,15 @@ function redirectPayload(value: unknown): Response | null {
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
-	// The page's URL: the request's, with no `/_ebi` at the end and no key params.
+	// The page's URL: the request's, with no `/_ebi` at the end and no key params. Why the raw
+	// search: a loader reads the same `url.search` as on a document load.
 	const target = new URL(url);
 	target.pathname = url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1) || "/";
-	target.searchParams.delete(PAYLOAD_KEY);
+	target.search = url.search
+		.slice(1)
+		.split("&")
+		.filter((part) => part !== "" && part.split("=", 1)[0] !== PAYLOAD_KEY)
+		.join("&");
 	const matches = findMatches(target.pathname + target.search);
 	if (matches == null) {
 		return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
