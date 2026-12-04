@@ -32,6 +32,9 @@ export default [
 		layout("shaky", { server: () => import("./app/shaky.tsx") }, [
 			route("shaky-page", "/shaky", { server: () => import("./app/shaky-page.tsx") }),
 		]),
+		layout("twice", { server: () => import("./app/twice-layout.tsx") }, [
+			route("twice-page", "/twice", { server: () => import("./app/twice-page.tsx") }),
+		]),
 		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
 			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),
 		]),

@@ -51,7 +51,7 @@ export const errors = {
 	},
 	EBI_HANDLE_ERROR_FORM: {
 		cause:
-			"The routes file exports `handleError` in a form that the build cannot remove from the browser bundle, such as an export list, a re-export, or an assignment after the declaration.",
+			"The routes file exports `handleError` in a form that the build cannot remove from the browser bundle, such as an export list, a re-export, `export *`, a destructured binding, or an assignment after the declaration.",
 		fix: "Declare it in the routes file as `export function handleError(error, info) { ... }` or `export const handleError: HandleError = (error, info) => { ... };`, and read it nowhere else in the file.",
 	},
 	EBI_RESOURCE_CLIENT: {

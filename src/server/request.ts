@@ -12,6 +12,8 @@ export type Scope = {
 	onError?: ((error: unknown) => void) | undefined;
 	/** Each error that the request reported, with its digest, so each one goes out once. */
 	reported?: Map<unknown, string | undefined>;
+	/** The route of each error that goes to the handler, for its report there. */
+	failedRoutes?: Map<unknown, { routeId: string; params: Params }>;
 	/** The status and headers that loaders and actions set with `data()`, for the response. */
 	response?: { headers: Headers; status?: number };
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */

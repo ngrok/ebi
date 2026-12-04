@@ -3713,6 +3713,72 @@ export default function Write({ params, loaderData }) {
 		expect(leaked).toStrictEqual([]);
 	});
 
+	it("handleError gives each request its own params when two requests throw one error", async () => {
+		await Promise.all([load("/boom/41?pair&probe=pair"), load("/boom/42?pair&probe=pair")]);
+		const handled: { url: string; params: { itemId?: string } }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const pairs = handled
+			.filter((entry) => entry.url.endsWith("probe=pair"))
+			.map(({ url, params }) => [new URL(url).pathname, params.itemId])
+			.toSorted(([first = ""], [second = ""]) => first.localeCompare(second));
+
+		expect(pairs).toStrictEqual([
+			["/boom/41", "41"],
+			["/boom/42", "42"],
+		]);
+	});
+
+	it("a prerendered client route whose search schema throws stops the build", async () => {
+		const root = join(fixturesDirectory, ".prerender-schema-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				"search: tabSearch,",
+				"search: tabSearch,\n\t\t\t\tprerender: true,",
+			),
+		);
+		const searchFile = join(root, "app", "search.ts");
+		writeFileSync(
+			searchFile,
+			readFileSync(searchFile, "utf8").replace(
+				"validate: (value) => {",
+				'validate: (value) => {\n\t\t\tif (value != null) {\n\t\t\t\tthrow new Error("the schema broke");\n\t\t\t}',
+			),
+		);
+		try {
+			await expect(buildFixture(".prerender-schema-fail")).rejects.toThrow(
+				"EBI_PRERENDER_ROUTE_ERROR",
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("handleError gets each segment that fails, once, with its own route", async () => {
+		const { status } = await load("/twice?probe=twice");
+		const handled: { message: string; url: string; routeId?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const probed = handled.filter((entry) => entry.url.endsWith("probe=twice"));
+
+		expect(status).toBe(500);
+		expect(
+			probed
+				.map(({ message, routeId }) => ({ message, routeId }))
+				.toSorted((a, b) => a.message.localeCompare(b.message)),
+		).toStrictEqual([
+			{ message: "the layout meta failed", routeId: "twice" },
+			{ message: "the page meta failed", routeId: "twice-page" },
+		]);
+	});
+
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
 		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
 			fetch(`${base("errors")}/docs/act`, {

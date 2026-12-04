@@ -304,13 +304,64 @@ function declaredNames(statement: Node): string[] | undefined {
 	}
 	if (declaration.type === "VariableDeclaration" && Array.isArray(declaration.declarations)) {
 		const names = declaration.declarations.map((declarator: unknown) =>
-			isNode(declarator) && isNode(declarator.id) ? declarator.id.name : undefined,
+			isNode(declarator) ? bindingNames(declarator.id) : undefined,
 		);
-		return names.every((name) => typeof name === "string")
-			? names.filter((name) => typeof name === "string")
-			: undefined;
+		return names.every((list) => list != null) ? names.flat() : undefined;
 	}
 	return undefined;
+}
+
+/**
+ * The names that a binding pattern declares, such as `a` and `b` in `{ a, b: [b] }`, or
+ * `undefined` for a pattern with a default value, which runs code.
+ */
+function bindingNames(pattern: unknown): string[] | undefined {
+	if (!isNode(pattern)) {
+		return undefined;
+	}
+	if (pattern.type === "Identifier") {
+		return typeof pattern.name === "string" ? [pattern.name] : undefined;
+	}
+	let parts: unknown[] = [];
+	if (pattern.type === "ObjectPattern" && Array.isArray(pattern.properties)) {
+		parts = pattern.properties.map((property: unknown) =>
+			isNode(property) && property.type === "Property" ? property.value : property,
+		);
+	} else if (pattern.type === "ArrayPattern" && Array.isArray(pattern.elements)) {
+		parts = pattern.elements.filter((element: unknown) => element != null);
+	} else if (pattern.type === "RestElement") {
+		parts = [pattern.argument];
+	} else {
+		return undefined;
+	}
+	const names = parts.map((part) => bindingNames(part));
+	return names.every((list) => list != null) ? names.flat() : undefined;
+}
+
+/** The expressions that run no code when a variable gets them. */
+const QUIET_VALUES = new Set([
+	"ArrowFunctionExpression",
+	"FunctionExpression",
+	"Identifier",
+	"Literal",
+]);
+
+/**
+ * Whether the build can drop a statement with no change to what the rest of the file does. Why: a
+ * value that only the hook reads can still change the route table when it runs, such as
+ * `const count = routes.push(page)`.
+ */
+function isQuiet(statement: Node): boolean {
+	if (statement.type === "ImportDeclaration" || statement.type === "FunctionDeclaration") {
+		return true;
+	}
+	if (statement.type !== "VariableDeclaration" || !Array.isArray(statement.declarations)) {
+		return false;
+	}
+	return statement.declarations.every(
+		(declarator: unknown) =>
+			isNode(declarator) && isNode(declarator.init) && QUIET_VALUES.has(declarator.init.type),
+	);
 }
 
 /** The field of each node type that names a property or a label, not a binding. */
@@ -373,13 +424,21 @@ function serverOnlyStatements(program: Node, filename: string): Node[] {
 	const refuse = (): never => {
 		throw new EbiError({ code: "EBI_HANDLE_ERROR_FORM", detail: filename });
 	};
+	/** The name that an export specifier gives, also a quoted one: `export { x as "y" }`. */
+	const exportedAs = (node: unknown): unknown => {
+		if (!isNode(node)) {
+			return undefined;
+		}
+		return node.type === "Literal" ? node.value : node.name;
+	};
+	// Why `export *` too: the build cannot see whether the other module exports `handleError`.
 	const exportsHook = (statement: Node): boolean => {
+		if (statement.type === "ExportAllDeclaration") {
+			return statement.exported == null || exportedAs(statement.exported) === "handleError";
+		}
 		const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
 		return specifiers.some(
-			(specifier) =>
-				isNode(specifier) &&
-				isNode(specifier.exported) &&
-				specifier.exported.name === "handleError",
+			(specifier) => isNode(specifier) && exportedAs(specifier.exported) === "handleError",
 		);
 	};
 	const hook = statements.find(
@@ -400,10 +459,15 @@ function serverOnlyStatements(program: Node, filename: string): Node[] {
 		? declaration.declarations
 		: [];
 	const declarator = declarators[0];
-	// One binding with its value in the declaration: a later assignment would stay in the bundle.
+	// One plain name with its value in the declaration. Why: a later assignment would stay in the
+	// bundle, and a pattern such as `{ capture: handleError }` can declare other names.
 	if (
 		declarators.length > 1 ||
-		(declaration.type === "VariableDeclaration" && (!isNode(declarator) || declarator.init == null))
+		(declaration.type === "VariableDeclaration" &&
+			(!isNode(declarator) ||
+				declarator.init == null ||
+				!isNode(declarator.id) ||
+				declarator.id.type !== "Identifier"))
 	) {
 		refuse();
 	}
@@ -414,13 +478,7 @@ function serverOnlyStatements(program: Node, filename: string): Node[] {
 		refuse();
 	}
 	const dropped = [hook];
-	const candidates = statements.filter(
-		(statement) =>
-			statement.type === "ImportDeclaration" ||
-			statement.type === "FunctionDeclaration" ||
-			statement.type === "ClassDeclaration" ||
-			statement.type === "VariableDeclaration",
-	);
+	const candidates = statements.filter((statement) => isQuiet(statement));
 	let grew = true;
 	while (grew) {
 		grew = false;
