@@ -67,11 +67,11 @@ export function href(pattern: string, params: Record<string, string | number> = 
 type LinkProps = Omit<ComponentProps<"a">, "href"> & {
 	to: To;
 	reloadDocument?: boolean;
-	// React Router props that ebi accepts and ignores: the router prefetches on intent and resets scroll itself.
+	preventScrollReset?: boolean;
+	// React Router props that ebi accepts and ignores: the router prefetches on intent.
 	prefetch?: string;
 	viewTransition?: boolean;
 	replace?: boolean;
-	preventScrollReset?: boolean;
 	discover?: string;
 	state?: unknown;
 };
@@ -82,12 +82,19 @@ export function Link({
 	prefetch: _prefetch,
 	viewTransition: _viewTransition,
 	replace: _replace,
-	preventScrollReset: _preventScrollReset,
+	preventScrollReset = false,
 	discover: _discover,
 	state: _state,
 	...rest
 }: LinkProps): ReactNode {
-	return <a href={createPath(to)} data-reload={reloadDocument ? "" : undefined} {...rest} />;
+	return (
+		<a
+			href={createPath(to)}
+			data-reload={reloadDocument ? "" : undefined}
+			data-keep-scroll={preventScrollReset ? "" : undefined}
+			{...rest}
+		/>
+	);
 }
 
 type FormProps = ComponentProps<"form"> & { navigate?: boolean; replace?: boolean };

@@ -558,6 +558,70 @@ describe("site", () => {
 		});
 	});
 
+	it.each(["#keep-scroll-link", "#keep-scroll-compat", "#keep-scroll-navigate"])(
+		"%s keeps the offset, and back and forward still restore each page's own",
+		async (selector) => {
+			const { page } = await openPage("site", "/about");
+			await page.evaluate(() => {
+				globalThis.scrollTo(0, 1200);
+			});
+			await page.evaluate((target) => {
+				document.querySelector<HTMLElement>(target)?.click();
+			}, selector);
+			await page.waitForSelector("h1:text('Pricing')");
+
+			await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1200);
+
+			await page.evaluate(() => {
+				globalThis.scrollTo(0, 500);
+			});
+			await page.goBack();
+			await page.waitForSelector("h1:text('About')");
+
+			await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(1200);
+
+			await page.goForward();
+			await page.waitForSelector("h1:text('Pricing')");
+
+			await expect(page.evaluate(() => globalThis.scrollY)).resolves.toBe(500);
+
+			await page.close();
+		},
+	);
+
+	it("a link that keeps the offset keeps it through a redirect", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			globalThis.scrollTo(0, 1200);
+			document.querySelector<HTMLElement>("#keep-scroll-moved")?.click();
+		});
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(
+			page.evaluate(() => [location.pathname, globalThis.scrollY]),
+		).resolves.toStrictEqual(["/pricing", 1200]);
+
+		await page.close();
+	});
+
+	it("a link that keeps the offset goes to the fragment of the next page", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			globalThis.scrollTo(0, 1200);
+		});
+		await coldClick(page, "/pricing#plans");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForFunction(() => globalThis.scrollY !== 1200);
+
+		await expect(
+			page.evaluate(
+				() => Math.abs(document.querySelector("#plans")?.getBoundingClientRect().top ?? 99) < 1,
+			),
+		).resolves.toBe(true);
+
+		await page.close();
+	});
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {

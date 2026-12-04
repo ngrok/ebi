@@ -325,7 +325,20 @@ let shownIndex = 0;
  * How the commit of `path` scrolls. Why kept past one commit: a PPR page can be too short for its
  * offset, or lack its fragment, until a hole fills. Input from the visitor drops it.
  */
-let pendingScroll: { path: string; index: number; restore: boolean } | null = null;
+let pendingScroll: { path: string; index: number; mode: ScrollMode } | null = null;
+/**
+ * `restore` goes to the entry's saved offset, `reset` to the fragment or the top, and `keep` leaves
+ * the offset where it is.
+ */
+type ScrollMode = "restore" | "reset" | "keep";
+
+/** Back and forward restore. Else a navigation resets, unless it asks to keep the offset. */
+function scrollMode({ pop, keep }: { pop: boolean; keep: boolean | undefined }): ScrollMode {
+	if (pop) {
+		return "restore";
+	}
+	return keep === true ? "keep" : "reset";
+}
 
 /** Watches the page grow while a scroll waits, such as for a hole. Why one: it exists only then. */
 let scrollWatch: ResizeObserver | null = null;
@@ -335,10 +348,18 @@ let scrollWatch: ResizeObserver | null = null;
  * navigation that has not committed scrolls in its own commit.
  */
 function startScroll(next: NonNullable<typeof pendingScroll>): void {
-	// Why: the watcher of the scroll before must not apply this one to the old page.
+	endScroll();
+	pendingScroll = next;
+}
+
+/**
+ * Ends the scroll that waits, and its watcher. Why at the start of a navigation too: a hole of the
+ * page that the visitor leaves must not scroll it, and a navigation that keeps the offset keeps that.
+ */
+function endScroll(): void {
 	scrollWatch?.disconnect();
 	scrollWatch = null;
-	pendingScroll = next;
+	pendingScroll = null;
 }
 
 function settleScroll(): void {
@@ -393,8 +414,8 @@ function saveScroll(): void {
  * page cannot show the offset or the element yet. Why instant: a CSS `scroll-behavior: smooth`
  * would start an animation from the old page's offset.
  */
-function applyScroll({ restore, index }: { restore: boolean; index: number }): boolean {
-	const saved = restore ? offsets().get(index) : undefined;
+function applyScroll({ mode, index }: { mode: ScrollMode; index: number }): boolean {
+	const saved = mode === "restore" ? offsets().get(index) : undefined;
 	if (saved != null) {
 		globalThis.scrollTo({ left: saved[0], top: saved[1], behavior: "instant" });
 		return (
@@ -404,6 +425,11 @@ function applyScroll({ restore, index }: { restore: boolean; index: number }): b
 	const found = fragmentTarget(location.hash);
 	// Why: the hidden prefetched page can hold an element with the same id, and it has no box.
 	const target = found != null && found.getClientRects().length > 0 ? found : null;
+	// Why the fragment first: React Router also goes to the fragment's element on a navigation that keeps
+	// the offset. With no element, keep waits for nothing.
+	if (target == null && mode === "keep") {
+		return true;
+	}
 	if (target == null) {
 		globalThis.scrollTo({ left: 0, top: 0, behavior: "instant" });
 		// Why `#top`: HTML sends it to the top of the page when no element has that id.
@@ -508,8 +534,8 @@ let pendingOps = 0;
 let settleAt: number | null = null;
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
-/** The URL of the pending navigation that adds a history entry, if any. A dev refresh goes there. */
-let pendingHref: string | null = null;
+/** The pending navigation that adds a history entry, if any. A dev refresh goes there again. */
+let pendingNavigation: { href: string; options: NavigateOptions } | null = null;
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
 let leaving = false;
 
@@ -531,7 +557,7 @@ function loadDocument(href: string): void {
 	// Why: an older navigation must not replace this document load, or keep its request open.
 	latestNavigation += 1;
 	navigationAbort?.abort();
-	pendingHref = null;
+	pendingNavigation = null;
 	// Why: the page stays until the next one answers, and an intent timer, such as from the click's
 	// focus, must not fetch again in that time.
 	leaving = true;
@@ -870,7 +896,11 @@ type Navigation = {
 	formAction?: string;
 	location?: string;
 };
-type NavigateOptions = { replace?: boolean };
+type NavigateOptions = {
+	replace?: boolean;
+	/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
+	preventScrollReset?: boolean | undefined;
+};
 type State = {
 	url: string;
 	segments: Segment[];
@@ -1109,7 +1139,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why: a return from another document to an entry that the router left does not get the
 			// browser's restoration, so the router restores it.
 			if (history.scrollRestoration === "manual") {
-				pendingScroll = { path: initial.url, index: currentIndex, restore: true };
+				pendingScroll = { path: initial.url, index: currentIndex, mode: "restore" };
 			}
 			const existing: unknown = history.state;
 			history.replaceState(
@@ -1152,7 +1182,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	}, [state, navigation]);
 
 	const navigate = useCallback(
-		async (to: string, { replace = false, pop = false } = {}): Promise<void> => {
+		async (
+			to: string,
+			{
+				replace = false,
+				pop = false,
+				preventScrollReset,
+			}: NavigateOptions & { pop?: boolean } = {},
+		): Promise<void> => {
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
 			const matches = routerMatches(target, { replace });
@@ -1162,7 +1199,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			const id = ++latestNavigation;
 			navigationAbort?.abort();
-			pendingHref = pop ? null : target.href;
+			endScroll();
+			pendingNavigation = pop
+				? null
+				: { href: target.href, options: { replace, preventScrollReset } };
 			prefetchQueries(path, client);
 			let loaded = viewWithNoWait({ path, matches, pop });
 			if (loaded == null) {
@@ -1194,9 +1234,13 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				await follow(loaded);
 				return;
 			}
-			pendingHref = null;
+			pendingNavigation = null;
 			moveEntry({ pop, replace, href: target.href });
-			startScroll({ path, index: currentIndex, restore: pop });
+			startScroll({
+				path,
+				index: currentIndex,
+				mode: scrollMode({ pop, keep: preventScrollReset }),
+			});
 			const committed = loaded;
 			shown = committed;
 			settleAt = pendingOps;
@@ -1216,7 +1260,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				if (redirect.document) {
 					loadDocument(redirect.to);
 				} else {
-					await navigate(redirect.to, { replace: true });
+					await navigate(redirect.to, { replace: true, preventScrollReset });
 				}
 			}
 		},
@@ -1285,7 +1329,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			if (pending?.anchor === anchor) {
 				clearTimeout(pending.timer);
 			}
-			void navigate(anchor.href);
+			void navigate(anchor.href, { preventScrollReset: anchor.dataset.keepScroll != null });
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
@@ -1393,7 +1437,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				startScroll({
 					path: location.pathname + location.search,
 					index: currentIndex,
-					restore: true,
+					mode: "restore",
 				});
 				settleScroll();
 			}
@@ -1483,7 +1527,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			shown = [];
 			shownIsCurrent = false;
 			saveScroll();
-			void (pendingHref == null ? navigate(location.href, { pop: true }) : navigate(pendingHref));
+			void (pendingNavigation == null
+				? navigate(location.href, { pop: true })
+				: navigate(pendingNavigation.href, pendingNavigation.options));
 		};
 		const swapRoutes = (): void => {
 			routesById = indexRoutes();
