@@ -21,9 +21,9 @@ const list = route("endpoints", "/endpoints", {
 	},
 });
 
-const repeated = `?${Array.from({ length: 256 }, () => "tag=x").join("&")}`;
+const repeated = `?${Array.from({ length: 4096 }, () => "tag=x").join("&")}`;
 
-/** Budgets in units of the control (64 character codes summed). Local medians: 1.0, 7.4, 3.9, 180, and 1.8. */
+/** Budgets in units of the control (64 character codes summed). Local medians: 1.0, 7.4, 3.9, 3300, and 1.8. */
 export const cases: MicroCase[] = [
 	{ name: "href of a static page", run: () => href.buildHref("/endpoints"), budget: 4 },
 	{
@@ -41,10 +41,11 @@ export const cases: MicroCase[] = [
 		budget: 8,
 	},
 	{
-		// Why: the cost of a param that repeats must grow with its count, not with the count squared.
-		name: "parse a search param that repeats 256 times",
+		// Why 4,096 values: the cost must grow with the count, not with the count squared. At this
+		// count, code that copies the array for each value measured 40,000 or more.
+		name: "parse a search param that repeats 4,096 times",
 		run: () => href.routeSearch(list, repeated),
-		budget: 400,
+		budget: 7000,
 	},
 	{
 		name: "segment file of a page",

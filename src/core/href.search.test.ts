@@ -36,10 +36,12 @@ describe("searchRecord with a param named as an `Object.prototype` member", () =
 		]);
 	});
 
-	it("gives a page with no schema only strings and arrays of strings", () => {
+	it("gives a page with no schema each param under its own name", () => {
 		const page = route("list", "/list", { server: true });
-		const values = Object.values(routeSearch(page, "?toString=1&constructor=2") as object);
 
-		expect(values).toStrictEqual(["1", "2"]);
+		expect(routeSearch(page, "?toString=1&constructor=2")).toStrictEqual({
+			toString: "1",
+			constructor: "2",
+		});
 	});
 });
