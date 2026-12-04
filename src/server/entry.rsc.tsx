@@ -314,6 +314,7 @@ async function documentPayload({
 		leaf: { id: leaf.route.id, params: leaf.params },
 		queries: serverQueries(leaf, { prerendering, search: url.search }),
 		url: url.pathname + url.search,
+		segmentDirectory,
 	};
 }
 
@@ -721,6 +722,7 @@ async function notFoundPayload({ url, request }: { url: URL; request: Request })
 		segments: [...layoutSegment, { id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error }],
 		leaf: { id: NOT_FOUND_ID, params: {} },
 		url: url.pathname + url.search,
+		segmentDirectory,
 	};
 }
 
