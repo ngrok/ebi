@@ -60,6 +60,8 @@ const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
 /** A React Query module, which needs the provider that the stub does not give. */
 const REACT_QUERY_MODULE = /[\\/]@tanstack[\\/]react-query[\\/]/u;
+/** An import of the React Compiler runtime. Compiler targets 17 and 18 import `react-compiler-runtime`. */
+const COMPILER_RUNTIME = /["'](?:react\/compiler-runtime|react-compiler-runtime)["']/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
 /** A static import or re-export of a relative path: `from "./x"` or `import "./x"`. */
@@ -241,6 +243,8 @@ export function ebi({
 		return [...found.values()].some((text) => PREFETCH.test(text)) && hasReactQuery(appRoot);
 	}
 	let withQuery = true;
+	/** The rsc modules whose source imports the compiler runtime, kept from one transform hook to the next. */
+	const compiledSources = new Set<string>();
 	return [
 		{
 			name: "ebi",
@@ -535,24 +539,35 @@ export function ebi({
 			},
 		},
 		{
-			// Why: the React Compiler's memo cache is a hook, and server components cannot call hooks, so
-			// a compiled server component fails only when it renders. Why `resolveId`: each compiled
-			// module imports the runtime, whatever the order of the plugins. Why `pre`: as for Query. Why
-			// only app modules: the fix is the app's compiler config, and a package's compiled hook that
-			// the server never calls does no harm.
+			// Why: the React Compiler's memo cache reads React's client internals, which the rsc build lacks,
+			// so a compiled server component fails only when it renders. Why the source first: a module
+			// that ships compiled, such as a linked package, is not the app compiler's work.
+			name: "ebi:compiler-in-rsc-source",
+			applyToEnvironment: (environment) => environment.name === "rsc",
+			transform: {
+				order: "pre",
+				filter: { code: COMPILER_RUNTIME },
+				handler(_code, id) {
+					compiledSources.add(id);
+					return null;
+				},
+			},
+		},
+		{
+			// Why the code after every plugin, not `resolveId`: an alias or an external hides the import from
+			// the resolver. Why after plugin-rsc: it replaces a compiled `"use client"` module with a
+			// reference, and a reference is safe to render.
 			name: "ebi:compiler-in-rsc",
-			enforce: "pre",
-			resolveId(id, importer, options) {
-				if (
-					id === "react/compiler-runtime" &&
-					this.environment.name === "rsc" &&
-					Reflect.get(options, "scan") !== true &&
-					importer != null &&
-					isAppModule(importer)
-				) {
-					throw new EbiError({ code: "EBI_COMPILER_IN_RSC", detail: `imported by ${importer}` });
-				}
-				return null;
+			applyToEnvironment: (environment) => environment.name === "rsc",
+			transform: {
+				order: "post",
+				filter: { code: COMPILER_RUNTIME },
+				handler(_code, id) {
+					if (!compiledSources.delete(id)) {
+						throw new EbiError({ code: "EBI_COMPILER_IN_RSC", detail: `in ${id}` });
+					}
+					return null;
+				},
 			},
 		},
 		...rsc({

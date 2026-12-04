@@ -117,8 +117,8 @@ export const errors = {
 	},
 	EBI_COMPILER_IN_RSC: {
 		cause:
-			"The React Compiler compiled a module for the server components environment. Its memo cache is a hook, and a server component cannot call hooks.",
-		fix: 'Skip the `rsc` environment in the compiler plugin: give it `applyToEnvironment: (env) => env.name !== "rsc"`. The compiler still compiles each `"use client"` module for the browser and the server render.',
+			"The React Compiler compiled a module for the server components environment. Its memo cache reads React's client internals, which the server components build does not have.",
+		fix: 'Skip the `rsc` environment in the compiler plugin, as with `applyToEnvironment: (env) => env.name !== "rsc"`. If the plugin has its own `applyToEnvironment`, such as `@rolldown/plugin-babel`, keep it: return `env.name !== "rsc" && own(env)`. Each `"use client"` module still compiles for the browser and the server render.',
 	},
 	EBI_ERROR_BOUNDARY_NOT_CLIENT: {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
