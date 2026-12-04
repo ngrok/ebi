@@ -19,6 +19,8 @@ export type Scope = {
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */
 	prerender?: {
 		dynamicReached: boolean;
+		/** A server component read `nonce()`, so its output holds the placeholder. */
+		nonceRead?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
@@ -118,7 +120,11 @@ export function loaderParams(params: Params, routeId: string): Params {
  */
 export function nonce(): string | undefined {
 	const s = scope.getStore();
-	return s?.prerender == null ? s?.nonce : s.prerender.nonce;
+	if (s?.prerender == null) {
+		return s?.nonce;
+	}
+	s.prerender.nonceRead = true;
+	return s.prerender.nonce;
 }
 
 /**
@@ -156,15 +162,6 @@ export function addResponseInit(
 
 export function isPrerendering(): boolean {
 	return scope.getStore()?.prerender != null;
-}
-
-export async function neverResolves<T>(): Promise<T> {
-	const s = scope.getStore();
-	if (s?.prerender) {
-		s.prerender.dynamicReached = true;
-		s.prerender.onDynamic();
-	}
-	return never;
 }
 
 /** Throw it from a loader or action to redirect. */

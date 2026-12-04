@@ -86,6 +86,8 @@ One declaration drives three things:
 - **Navigation:** a click starts the queries at the same time as the route's code, not after it mounts.
 - **Document load:** the server runs the queries and streams the results into the HTML. The browser makes no API request on the first load.
 
+On a prerendered page, the server sends query data that JSON holds as JSON text, with no Flight render. Other data, such as a `Date`, a `Map`, or `undefined`, goes out as Flight data, which costs the server more for each request.
+
 The router provides the `QueryClient`. Its default `staleTime` is 30 seconds.
 
 ### The app's own client

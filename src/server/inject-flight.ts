@@ -34,7 +34,7 @@ function withoutTrailer(chunk: Uint8Array): Uint8Array {
  * Escapes `<!--` and `</script` in script text. Why not `<\/script`: `0</script/` is valid JS (a
  * regular expression), and that escape would change it.
  */
-function escapeScript(code: string): string {
+export function escapeScript(code: string): string {
 	return code
 		.replaceAll("<!--", String.raw`<\!--`)
 		.replaceAll(/<\/(?<tag>script)/giu, String.raw`</\$<tag>`);

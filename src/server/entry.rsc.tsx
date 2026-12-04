@@ -33,6 +33,7 @@ import {
 	walkRoutes,
 } from "../core/routes.js";
 import type {
+	BuiltPage,
 	Match,
 	MetaDescriptor,
 	NavPayload,
@@ -49,8 +50,9 @@ import { validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
-import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
-import { addResponseInit, isPrerendering, loaderParams, neverResolves, scope } from "./request.js";
+import type { prerenderHtml, renderHtml, resumeBuilt, resumeHtml, stitch } from "./entry.ssr.js";
+import { isJson } from "./json.js";
+import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import type { Scope } from "./request.js";
 import { isData } from "../core/data.js";
 
@@ -60,6 +62,7 @@ type Ssr = {
 	renderHtml: typeof renderHtml;
 	prerenderHtml: typeof prerenderHtml;
 	resumeHtml: typeof resumeHtml;
+	resumeBuilt: typeof resumeBuilt;
 	stitch: typeof stitch;
 };
 let ssrModule: Promise<Ssr> | undefined;
@@ -98,7 +101,18 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
  */
 export type PprManifest = Record<
 	string,
-	{ prelude: string; postponed: string; placeholder: string; meta: string } | null
+	{
+		prelude: string;
+		postponed: string;
+		placeholder: string;
+		meta: string;
+		/**
+		 * The build's document, when a request can take its layouts from it: its Flight text, and the
+		 * `layoutData` of its render. `prelude` then ends with the script that gives the browser the
+		 * text. See `builtPage`.
+		 */
+		built?: { flight: string; data: string } | undefined;
+	} | null
 >;
 
 /**
@@ -158,6 +172,49 @@ function metaText(payload: Payload): string | undefined {
 		tags.push(1, segmentJsonLd.get(segment) ?? 0);
 	}
 	return JSON.stringify(tags);
+}
+
+/**
+ * What each layout of a document got from its loader, one letter for each: `u` for `undefined`, `n`
+ * for `null`, and `d` for data. Why `u` and `n` apart: `useRouteLoaderData` returns the value.
+ */
+function layoutData(payload: Payload): string {
+	return payload.segments
+		.slice(0, -1)
+		.map((layout) => {
+			// oxlint-disable-next-line ebi/prefer-null-check -- `undefined` and `null` differ here: `useRouteLoaderData` returns the value.
+			if (layout.data === undefined) {
+				return "u";
+			}
+			return layout.data == null ? "n" : "d";
+		})
+		.join("");
+}
+
+/**
+ * The page of a request that takes its layouts from the build's document, or `undefined` when the
+ * request must render them.
+ *
+ * Why the build's layouts are correct: their Flight text is of the render that made the shell's
+ * HTML, so the two hold the same output, such as each `useId`. The build kept the text only for a
+ * client page whose layouts have no `dynamic()` hole, read no `nonce()`, and got no loader data, so
+ * it holds no value of a request. Each loader and each `meta` still runs for the request. A layout
+ * that gets other data than at build time renders for the request.
+ */
+function builtPage(
+	shell: NonNullable<PprManifest[string]>,
+	payload: Payload,
+): BuiltPage | undefined {
+	const page = payload.segments.at(-1);
+	if (shell.built == null || page == null || layoutData(payload) !== shell.built.data) {
+		return undefined;
+	}
+	return {
+		leaf: payload.leaf,
+		key: page.key,
+		url: payload.url,
+		...(payload.queries != null && { sent: [] }),
+	};
 }
 
 /**
@@ -401,18 +458,12 @@ async function renderSegment({
 	return segment;
 }
 
-/** The page's declared queries, with the route's time budget. In a prerender they are a dynamic hole. */
+/** The page's declared queries, with the route's time budget. */
 // oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
-function serverQueries(
-	leaf: Match,
-	{ prerendering, search }: { prerendering: boolean; search: string },
-): Promise<QueryEntry[]> | null {
+function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | null {
 	const { route } = leaf;
 	if (route.prefetch == null) {
 		return null;
-	}
-	if (prerendering) {
-		return neverResolves();
 	}
 	let parsed: unknown;
 	try {
@@ -465,8 +516,9 @@ async function documentPayload({
 			}),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
-		// Why none after an action's error: the page does not render, so its queries must not run.
-		queries: actionError == null ? serverQueries(leaf, { prerendering, search: url.search }) : null,
+		// Why none after an action's error: the page does not render, so its queries must not run. Why
+		// none in a prerender: the build has no data, and the ssr side puts the hole in their place.
+		queries: actionError == null && !prerendering ? serverQueries(leaf, url.search) : null,
 		url: url.pathname + url.search,
 		segmentDirectory,
 		shell: prerendering || resuming,
@@ -699,6 +751,25 @@ function htmlErrorReporter(): (error: unknown) => void {
 	return (error) => {
 		reportServerError(error, {}, store);
 	};
+}
+
+/**
+ * The queries of a `BuiltPage` for the ssr side: their JSON text, or their Flight data when JSON
+ * cannot hold them. Why Flight then: it sends a value such as a `Date`, the promise of a query that
+ * missed its budget, and the error of a `prefetch` that threw.
+ */
+async function queryData(
+	queries: Promise<QueryEntry[]>,
+): Promise<string | ReadableStream<Uint8Array>> {
+	try {
+		const entries = await queries;
+		if (entries.every((entry) => entry.ok) && isJson(entries)) {
+			return JSON.stringify(entries);
+		}
+	} catch {
+		// Flight sends the error to the page's boundary.
+	}
+	return renderToReadableStream(queries, flightOptions());
 }
 
 function flightResponse(payload: NavPayload): Response {
@@ -1275,24 +1346,8 @@ async function pageResponse({
 		if (failed != null) {
 			return await renderDocument({ ...payload, shell: false });
 		}
-		// Why: the HTML of the shell holds the tags of the build, and a crawler reads the HTML, not the
-		// tags that the browser sets after hydration. An example is a `robots` tag for one URL.
-		if (shell != null && metaText(payload) !== shell.meta) {
-			return await renderDocument({ ...payload, shell: false });
-		}
 		if (shell != null) {
-			const flight = renderToReadableStream(payload, flightOptions());
-			const html = await ssr();
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
-			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			const report = htmlErrorReporter();
-			const resumed = html.resumeHtml(flight, { postponed, nonce, onServerError: report });
-			// Why: React can reject the resume before it calls `onError`, and the body then ends after
-			// the shell.
-			resumed.catch(report);
-			return new Response(html.stitch(shell, resumed, { nonce }), {
-				headers: { ...htmlHeaders, "x-ebi": "ppr" },
-			});
+			return await shellDocument({ shell, payload, nonce });
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -1301,6 +1356,49 @@ async function pageResponse({
 		}
 		throw error;
 	}
+}
+
+/** The document of a page with a PPR shell: the shell with its resumed holes, or a new render. */
+async function shellDocument({
+	shell,
+	payload,
+	nonce,
+}: {
+	shell: NonNullable<PprManifest[string]>;
+	payload: Payload;
+	nonce: string | undefined;
+}): Promise<Response> {
+	// Why: the HTML of the shell holds the tags of the build, and a crawler reads the HTML, not the
+	// tags that the browser sets after hydration. An example is a `robots` tag for one URL.
+	if (metaText(payload) !== shell.meta) {
+		return renderDocument({ ...payload, shell: false });
+	}
+	const html = await ssr();
+	// Why a parse for each request: React writes to the state while it resumes.
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
+	const postponed = JSON.parse(shell.postponed) as PostponedState;
+	const page = builtPage(shell, payload);
+	const report = htmlErrorReporter();
+	if (page == null || shell.built == null) {
+		const flight = renderToReadableStream(payload, flightOptions());
+		const resumed = html.resumeHtml(flight, { postponed, nonce, onServerError: report });
+		// Why: React can reject the resume before it calls `onError`, and the body then ends after
+		// the shell.
+		resumed.catch(report);
+		return new Response(html.stitch(shell, resumed, { nonce }), {
+			headers: { ...htmlHeaders, "x-ebi": "ppr" },
+		});
+	}
+	const body = html.resumeBuilt({
+					shell,
+					postponed,
+					nonce,
+					onServerError: report,
+					built: shell.built.flight,
+					page,
+					queries: payload.queries == null ? null : queryData(payload.queries),
+				});
+	return new Response(body, { headers: { ...htmlHeaders, "x-ebi": "ppr" } });
 }
 
 /**
@@ -1516,11 +1614,18 @@ async function prerenderPayload<Value>({
 	render: () => Promise<Value>;
 	request: Request;
 	nonce: string;
-}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean; value: Value }> {
+}): Promise<{
+	bytes: Uint8Array<ArrayBuffer>;
+	partial: boolean;
+	/** A server component read `nonce()`, so the data holds the placeholder. */
+	nonceRead: boolean;
+	value: Value;
+}> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
 		dynamicReached: false,
+		nonceRead: false,
 		nonce,
 		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
@@ -1565,7 +1670,12 @@ async function prerenderPayload<Value>({
 		throw failure;
 	}
 	const bytes = new Uint8Array(await new Response(result.flight.prelude).arrayBuffer());
-	return { bytes, partial: prerender.dynamicReached, value: result.value };
+	return {
+		bytes,
+		partial: prerender.dynamicReached,
+		nonceRead: prerender.nonceRead,
+		value: result.value,
+	};
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
@@ -1666,6 +1776,24 @@ function buildToken(): string {
 }
 
 /**
+ * Whether a request can take its layouts from a document of the build (see `builtPage`). Why only a
+ * client page: the request then makes one segment, `ClientRoute`, with no render. Why `partial`
+ * shows a hole of a layout: a client page renders nothing here, and the queries are not in this
+ * render.
+ */
+function isReusable(
+	leaf: Match,
+	flight: { partial: boolean; nonceRead: boolean; value: Payload },
+): boolean {
+	return (
+		leaf.route.client != null &&
+		!flight.partial &&
+		!flight.nonceRead &&
+		!layoutData(flight.value).includes("d")
+	);
+}
+
+/**
  * The shell of a page with holes. `null`, with a notice, when a request cannot tell whether its tags
  * are the tags in the shell (see `metaText`).
  */
@@ -1675,12 +1803,15 @@ function shellOf({
 	postponed,
 	placeholder,
 	payload,
+	built,
 }: {
 	path: string;
 	prelude: string;
 	postponed: PostponedState;
 	placeholder: string;
 	payload: Payload;
+	/** The build's document, when a request can take its layouts from it. */
+	built: { flight: string; script: string } | undefined;
 }): PprManifest[string] {
 	const meta = metaText(payload);
 	if (meta == null) {
@@ -1690,7 +1821,16 @@ function shellOf({
 		);
 		return null;
 	}
-	return { prelude, postponed: JSON.stringify(postponed), placeholder, meta };
+	const shell = { prelude, postponed: JSON.stringify(postponed), placeholder, meta };
+	// Why the script is not in the checked prelude: the text holds the URL of the build's page, which
+	// the browser drops with that page's segment.
+	return built == null
+		? shell
+		: {
+				...shell,
+				prelude: prelude + built.script,
+				built: { flight: built.flight, data: layoutData(payload) },
+			};
 }
 
 /**
@@ -1774,6 +1914,8 @@ export async function build(): Promise<{
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
 			partial: flight.partial,
+			queries: leaf.route.prefetch != null,
+			reusable: isReusable(leaf, flight),
 			placeholder,
 		});
 		if (page == null) {
@@ -1794,6 +1936,7 @@ export async function build(): Promise<{
 				postponed: page.postponed,
 				placeholder,
 				payload: flight.value,
+				built: page.built,
 			});
 		} else if (!isParam) {
 			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not

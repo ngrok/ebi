@@ -44,7 +44,8 @@ beforeAll(async () => {
 	await buildFixture("mantle");
 	await buildFixture("held");
 	await buildFixture("mdx");
-	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx] = await Promise.all([
+	await buildFixture("layouts");
+	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx, layouts] = await Promise.all([
 		serveFixture("site"),
 		serveFixture("app"),
 		serveFixture("site-app-server"),
@@ -53,7 +54,9 @@ beforeAll(async () => {
 		serveFixture("mantle"),
 		serveFixture("held"),
 		serveFixture("mdx"),
+		serveFixture("layouts"),
 	]);
+	servers.layouts = layouts;
 	servers.held = held;
 	servers.site = site;
 	servers.errors = errors;
@@ -96,7 +99,8 @@ type Fixture =
 	| "site-vercel"
 	| "mantle"
 	| "held"
-	| "mdx";
+	| "mdx"
+	| "layouts";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -3065,6 +3069,48 @@ describe("app", () => {
 		await expect(response.text()).resolves.toMatch(/https:\/\/app-19\.ngrok\.app/u);
 	});
 
+	it("a PPR document of a client page takes its layouts from the build and sends no Flight data", async () => {
+		const response = await fetch(`${base("app")}/endpoints`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).toContain("self.__EBI_BUILT=");
+		expect(html).toContain('self.__EBI_PAGE.sent.push("');
+		expect(html).not.toContain("__FLIGHT_DATA");
+		// The server renders the rows into HTML from the same text that the browser parses.
+		expect(html.match(/href="\/endpoints\/ep_\d+"/gu)).toHaveLength(20);
+	});
+
+	it.each([
+		{ path: "/endpoints", selector: 'a[href="/endpoints/ep_0019"]' },
+		// A route with params: the build's document has the build's params, and the page has its own.
+		{ path: "/endpoints/ep_0003", selector: "#endpoint:text('https://app-3.ngrok.app')" },
+	])(
+		"$path hydrates on the build's layouts with no error, and its links navigate",
+		async ({ path, selector }) => {
+			const page = await browser.newPage();
+			const errors: string[] = [];
+			page.on("console", (message) => {
+				if (message.type() === "error") {
+					errors.push(message.text());
+				}
+			});
+			page.on("pageerror", (error) => {
+				errors.push(String(error));
+			});
+			await page.goto(`${base("app")}${path}`, { waitUntil: "networkidle" });
+			const built = await page.evaluate(() => typeof Reflect.get(globalThis, "__EBI_PAGE"));
+			await page.waitForSelector(selector);
+			await page.click('a[href="/usage"]');
+			await page.waitForSelector("#usage");
+
+			expect(built).toBe("object");
+			expect(errors).toStrictEqual([]);
+
+			await page.close();
+		},
+	);
+
 	it("a resumed PPR shell sends the Set-Cookie of its loaders", async () => {
 		const signedIn = await fetch(`${base("app")}/endpoints`, {
 			headers: { cookie: "session=abc" },
@@ -3505,6 +3551,128 @@ describe("app", () => {
 		expect(requests.filter((path) => path.startsWith("/api/"))).toStrictEqual([]);
 
 		await page.close();
+	});
+});
+
+describe("layouts", () => {
+	/** The text of each `<p>` and `<b>` of the fixture, by its id. */
+	function texts(html: string): Record<string, string> {
+		return Object.fromEntries(
+			[...html.matchAll(/<[pb] id="(?<id>[\w-]+)">(?<text>[^<]*)</gu)].map((match) => [
+				match.groups?.id ?? "",
+				match.groups?.text ?? "",
+			]),
+		);
+	}
+
+	/** Opens a page and returns its texts after hydration, with each console error. */
+	async function hydrated(path: string): Promise<{ shown: unknown; errors: string[] }> {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		await page.goto(`${base("layouts")}${path}`, { waitUntil: "networkidle" });
+		const shown = await page.evaluate(() => ({
+			built: typeof Reflect.get(globalThis, "__EBI_PAGE"),
+			ids: [
+				document.querySelector("#outer-id")?.textContent,
+				document.querySelector("#inner-id")?.textContent,
+			],
+			shape: document.querySelector("#shape")?.textContent,
+			items: document.querySelector("#items")?.textContent,
+		}));
+		await page.close();
+		return { shown, errors };
+	}
+
+	it("a request renders no Flight for a client page whose layouts are the build's", async () => {
+		const first = await fetch(`${base("layouts")}/plain`);
+		const second = await fetch(`${base("layouts")}/plain`);
+		const html = [await first.text(), await second.text()];
+
+		expect(first.headers.get("x-ebi")).toBe("ppr");
+		expect(html[0]).toContain("self.__EBI_BUILT=");
+		// The queries go out as JSON text, and the document has no Flight data of the request.
+		expect(html[0]).toContain('self.__EBI_PAGE.sent.push("');
+		expect(html[0]).not.toContain("__FLIGHT_DATA");
+		// Why two requests: the layout's context is an iterator, which one render uses up.
+		expect(html.map((text) => texts(text))).toStrictEqual(
+			Array.from({ length: 2 }, () => ({
+				"outer-id": "_S_1_",
+				"inner-id": "_S_2_",
+				shape: "round",
+				items: "pear",
+				"loader-data": "null",
+			})),
+		);
+	});
+
+	it("query data that JSON does not hold goes out as Flight data", async () => {
+		const response = await fetch(`${base("layouts")}/probe`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).toContain("self.__EBI_PAGE=");
+		// The script tells the browser to read the queries from the Flight data.
+		expect(html).toContain("self.__EBI_PAGE.sent.push(0)");
+		expect(html).toContain("__FLIGHT_DATA");
+		// Why the entries: the server must render what the browser decodes from Flight.
+		expect(texts(html).shape).toBe("x,1");
+	});
+
+	it.each([
+		{ name: "JSON text", path: "/plain", shape: "round" },
+		{ name: "Flight data", path: "/probe", shape: "x,1" },
+		{ name: "the promise of a late query", path: "/late", shape: "ready" },
+	])(
+		"a page with the build's layouts hydrates its queries from $name with no error",
+		async ({ path, shape }) => {
+			const { shown, errors } = await hydrated(path);
+
+			expect(shown).toStrictEqual({
+				built: "object",
+				ids: ["_S_1_", "_S_2_"],
+				shape,
+				items: "pear",
+			});
+			expect(errors).toStrictEqual([]);
+		},
+	);
+
+	it("a shell with an empty prelude renders its layouts for the request, after the doctype", async () => {
+		const response = await fetch(`${base("layouts")}/bare`);
+		const html = await response.text();
+
+		const page = await browser.newPage();
+		await page.goto(`${base("layouts")}/bare`, { waitUntil: "networkidle" });
+		const mode = await page.evaluate(() => document.compatMode);
+		await page.close();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		// Why not the build's layouts: their script would go out before the doctype, which puts the
+		// document in quirks mode (`BackCompat`).
+		expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
+		expect(html).not.toContain("__EBI_BUILT");
+		expect(mode).toBe("CSS1Compat");
+	});
+
+	it.each([
+		["`undefined` in place of the build's `null`", "?undef", "undefined"],
+		["data", "?data", "real"],
+	])("a layout whose loader returns %s renders for the request", async (_name, search, data) => {
+		const response = await fetch(`${base("layouts")}/plain${search}`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).not.toContain("__EBI_PAGE");
+		expect(html).toContain("__FLIGHT_DATA");
+		expect(texts(html)["loader-data"]).toBe(data);
 	});
 });
 
