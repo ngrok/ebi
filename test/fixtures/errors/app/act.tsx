@@ -3,10 +3,17 @@ import type { ReactNode } from "react";
 import { FetcherForm } from "./act-fetcher.tsx";
 
 /** Throws or returns what the form's `kind` asks for. */
-export function action({ formData }: { formData: FormData }): Response {
+export async function action({ formData }: { formData: FormData }): Promise<Response> {
 	const kind = formData.get("kind");
 	if (kind === "created") {
 		return new Response("made", { status: 201, headers: { location: "/docs/act/1" } });
+	}
+	if (kind === "read") {
+		// Why: an action can read an upstream error, as to log it, before it throws it.
+		const upstream = new Response("invalid", { status: 422 });
+		await upstream.text();
+		// oxlint-disable-next-line typescript/only-throw-error -- an action throws a `Response` for its status.
+		throw upstream;
 	}
 	// oxlint-disable-next-line typescript/only-throw-error -- an action throws a `Response` for its status.
 	throw kind === "forbidden"
@@ -14,7 +21,13 @@ export function action({ formData }: { formData: FormData }): Response {
 		: kind === "busy"
 			? new Response("later", {
 					status: 429,
-					headers: { "retry-after": "5", "set-cookie": "tries=1; Path=/" },
+					headers: {
+						"retry-after": "5",
+						"set-cookie": "tries=1; Path=/",
+						// Why: these are for the body that the error page replaces.
+						"cache-control": "public, max-age=60",
+						location: "/docs",
+					},
 				})
 			: kind === "reset"
 				? new Response(null, { status: 205 })

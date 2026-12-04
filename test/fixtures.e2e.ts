@@ -1383,15 +1383,23 @@ describe("errors", () => {
 		expect(html).not.toContain("the mail server is down");
 		expect({
 			// A thrown error `Response` keeps its headers on the error page.
-			busy: [busy.status, busy.headers.get("retry-after"), ...busy.headers.getSetCookie()],
+			busy: [
+				busy.status,
+				busy.headers.get("retry-after"),
+				busy.headers.get("cache-control"),
+				busy.headers.get("location"),
+				...busy.headers.getSetCookie(),
+			],
 			busyPage: /id="docs-error">429/u.test(await busy.text()),
 			// A status with no body, and a 201 with a `Location`, go out as they are.
 			reset: (await post("reset")).status,
+			read: (await post("read")).status,
 			created: [created.status, created.headers.get("location")],
 		}).toStrictEqual({
-			busy: [429, "5", "tries=1; Path=/"],
+			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
 			busyPage: true,
 			reset: 205,
+			read: 422,
 			created: [201, "/docs/act/1"],
 		});
 	});

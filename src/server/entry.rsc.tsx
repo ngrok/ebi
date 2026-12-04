@@ -506,25 +506,24 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	}
 }
 
-/** The headers that describe a response's body; the page replaces the body. */
-const BODY_HEADERS = new Set(["content-type", "content-length", "content-encoding"]);
-
 /**
- * Keeps the headers of an action's thrown error `Response`, such as `Set-Cookie` and `Retry-After`,
- * for the error page that replaces it, and cancels its body, which no one reads.
+ * Keeps the `Set-Cookie` and `Retry-After` headers of an action's thrown error `Response` for the
+ * error page that replaces it, and cancels its body, which no one reads. Why no other header: each
+ * other one, such as `Location`, `Cache-Control`, or `Content-Disposition`, is for the body that
+ * the page replaces.
  */
 function keepErrorHeaders(response: Response, leaf: Match): void {
 	const headers = new Headers();
-	for (const [name, value] of response.headers) {
-		if (!BODY_HEADERS.has(name) && name !== "set-cookie") {
-			headers.set(name, value);
-		}
-	}
 	for (const cookie of response.headers.getSetCookie()) {
 		headers.append("set-cookie", cookie);
 	}
+	const retryAfter = response.headers.get("retry-after");
+	if (retryAfter != null) {
+		headers.set("retry-after", retryAfter);
+	}
 	addResponseInit({ headers }, `route \`${leaf.route.id}\``);
-	void response.body?.cancel();
+	// Why the catch: the action can have read the body, and a read body refuses to cancel.
+	response.body?.cancel().catch(() => undefined);
 }
 
 /**

@@ -1539,6 +1539,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		shownUrl.current = url;
 	}, [url]);
 	const [state, setState] = useState<FetcherState>({ state: "idle" });
+	// Why: a newer submit owns the fetcher, so the answer of an older one changes nothing.
+	const latest = useRef(0);
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
 			// Why the page as the base: a relative action belongs to the page that this component shows.
@@ -1552,9 +1554,14 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			}
 			const formAction = action.pathname + action.search;
 			setState((current) => ({ ...current, state: "submitting", formAction }));
+			latest.current += 1;
+			const sent = latest.current;
 			void fetchPayload(action, { method: "POST", body: form, headers: { "x-ebi": "action" } })
 				.then((payload) => {
 					forgetPages();
+					if (sent !== latest.current) {
+						return null;
+					}
 					const failed = payload.segments.find((segment) => segment.error != null)?.error;
 					if (failed != null) {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
@@ -1571,6 +1578,9 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					return null;
 				})
 				.catch((error: unknown) => {
+					if (sent !== latest.current) {
+						return;
+					}
 					setState({ state: "idle", formAction });
 					// The session ended: a document load of the action's target gets the server's answer,
 					// such as a redirect to its login page.
