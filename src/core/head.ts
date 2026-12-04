@@ -1,5 +1,10 @@
 import type { MetaDescriptor } from "./routes.js";
 
+/** The words of a descriptor's `rel`, which HTML compares without case. None for no text. */
+export function relOf(descriptor: MetaDescriptor): string[] {
+	return typeof descriptor.rel === "string" ? descriptor.rel.toLowerCase().split(/\s+/u) : [];
+}
+
 /**
  * The tags that a descriptor sets, so a deeper segment can replace it: the title, a `<meta>` by its
  * `name`, `property`, and `httpEquiv`, and the canonical link. HTML compares these without case.
@@ -8,9 +13,7 @@ import type { MetaDescriptor } from "./routes.js";
  */
 export function headKeys(descriptor: MetaDescriptor): string[] {
 	if (descriptor.tagName === "link") {
-		const rel =
-			typeof descriptor.rel === "string" ? descriptor.rel.toLowerCase().split(/\s+/u) : [];
-		return rel.includes("canonical") ? ["link:canonical"] : [];
+		return relOf(descriptor).includes("canonical") ? ["link:canonical"] : [];
 	}
 	if (typeof descriptor.title === "string") {
 		return ["title"];
@@ -26,17 +29,21 @@ export function headKeys(descriptor: MetaDescriptor): string[] {
 }
 
 /**
- * A tag of the whole document, which the router root renders: not a link with a `stylesheet` rel,
- * which keeps its place in the cascade, and not an `itemProp`, which keeps its microdata scope.
+ * A tag of the whole document, which the router root renders and React moves to the head: not a
+ * link with a `stylesheet` rel, which keeps its place in the cascade, and not an `itemProp`, which
+ * keeps its microdata scope. Why not a link with no `rel` or no `href`, such as an image preload
+ * with only `imageSrcSet`: React leaves that link in its place, so the HTML of a PPR shell, which
+ * has each document tag in the head, would not match the page that React hydrates.
  */
 export function isDocumentTag(descriptor: MetaDescriptor): boolean {
+	const rel = relOf(descriptor);
 	return (
 		descriptor.itemProp == null &&
-		!(
-			descriptor.tagName === "link" &&
-			typeof descriptor.rel === "string" &&
-			descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet")
-		)
+		(descriptor.tagName !== "link" ||
+			(rel.length > 0 &&
+				!rel.includes("stylesheet") &&
+				typeof descriptor.href === "string" &&
+				descriptor.href !== ""))
 	);
 }
 

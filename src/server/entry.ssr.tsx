@@ -408,11 +408,15 @@ export async function prerenderHtml({
 	}
 	// A static page carries its own Flight data for hydration.
 	const withData = result.prelude.pipeThrough(injectFlight(bytesStream(flight)));
-	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
-	const page = withNonce(await new Response(withData).text(), { placeholder, nonce: undefined });
+	const page = await new Response(withData).text();
 	return {
-		// Why: a page whose hole did not render is static, and its prerender has the mark.
-		prelude: shell ? page.replace(mark, () => tagsHtml(segments)) : page,
+		// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
+		// Why the tags first: a page whose hole did not render is static, its prerender has the mark,
+		// and a tag can have the placeholder as its `nonce`.
+		prelude: withNonce(shell ? page.replace(mark, () => tagsHtml(segments)) : page, {
+			placeholder,
+			nonce: undefined,
+		}),
 		postponed: null,
 	};
 }

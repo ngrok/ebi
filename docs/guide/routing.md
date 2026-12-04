@@ -178,7 +178,7 @@ export function meta({ loaderData }) {
 - A layout stays on screen across a navigation, and so do its tags. Put a tag that depends on the URL, such as a canonical link, in the page's `meta`.
 - A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
 - A PPR shell holds no title, `<meta>`, or link of `meta` but a stylesheet link. Each request writes its own into the `<head>` of the shell, so a prerendered page can set a `robots` tag for one search param, and a prerendered route with params can put a param or the pathname in a tag, such as a canonical link.
-- A stylesheet link, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
+- A stylesheet link, a link with no `href`, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A tag whose value is an object, such as a `URLSearchParams`, also gives the request a whole render. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
 - Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Errors and not-found pages

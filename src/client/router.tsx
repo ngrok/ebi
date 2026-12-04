@@ -32,7 +32,7 @@ import routes from "virtual:ebi/routes";
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
-import { isDocumentTag, segmentHead } from "../core/head.js";
+import { isDocumentTag, relOf, segmentHead } from "../core/head.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	compileRoutes,
@@ -1607,12 +1607,8 @@ let browserQueryClient: QueryClient | undefined;
 
 /** A `meta` descriptor as a head tag. React puts a `<title>`, `<meta>`, or `<link>` into the head. */
 function isStylesheet(descriptor: MetaDescriptor): boolean {
-	return (
-		descriptor.tagName === "link" &&
-		typeof descriptor.rel === "string" &&
-		descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet") &&
-		!descriptor.rel.toLowerCase().split(/\s+/u).includes("alternate")
-	);
+	const rel = relOf(descriptor);
+	return descriptor.tagName === "link" && rel.includes("stylesheet") && !rel.includes("alternate");
 }
 
 /**
@@ -1662,7 +1658,14 @@ function headElement(descriptor: MetaDescriptor, index: string): ReactElement | 
 	if (rest.charSet != null) {
 		return null;
 	}
-	return <meta {...rest} key={index} />;
+	// Why text: React finds the tag of the server's HTML by its `content`, and it reads a `0` as no
+	// content. The browser would add a second tag and leave the first in the head.
+	const { content } = rest;
+	const attributes =
+		typeof content === "number" || typeof content === "bigint"
+			? { ...rest, content: String(content) }
+			: rest;
+	return <meta {...attributes} key={index} />;
 }
 
 /**

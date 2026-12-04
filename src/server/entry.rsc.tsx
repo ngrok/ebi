@@ -11,7 +11,7 @@ import routes, { allowedActionOrigins, handleError, segmentDirectory } from "vir
 
 import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
-import { isDocumentTag } from "../core/head.js";
+import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
 	decodeErrorDigest,
 	errorDigest,
@@ -122,6 +122,12 @@ export type PprManifest = Record<
 		/** The `metaText` of the tags and the JSON-LD that `prelude` holds in their places. */
 		placed: string;
 		/**
+		 * A tag that `prelude` holds in its place has a key that another tag can replace, such as a
+		 * link that is the canonical link and a stylesheet. `placed` is then the text of the tags that
+		 * render, after each replacement.
+		 */
+		keyed?: true | undefined;
+		/**
 		 * The build's document, when a request can take its layouts from it: its Flight text, and the
 		 * `layoutData` of its render. `prelude` then holds the script that gives the browser the text,
 		 * and `at` is the place in `prelude` of the script with the request's page. See `builtPage`.
@@ -167,11 +173,20 @@ function valueText(value: unknown): readonly [string, string] | null | false {
  * Why from `head` and the scripts' text, not from what `meta` returned: they are what the document
  * renders, and the app can change its own objects after it returns them. `undefined` when a tag has
  * a value that is not a primitive, such as an object: the app can change it before the render.
+ *
+ * With `rendered`, the text has only the tags that render: not a tag that a deeper segment's tag
+ * replaces. Why not for each request: only a placed tag with a key can lose its place to a tag of
+ * the other kind (see `placedKeyed`), and the scan of each deeper segment costs each request.
  */
-function metaText(payload: Payload, kind: "document" | "placed"): string | undefined {
+function metaText(
+	payload: Payload,
+	kind: "document" | "placed",
+	rendered = false,
+): string | undefined {
 	const tags: unknown[] = [];
-	for (const segment of payload.segments) {
-		const head = (segment.head ?? []).filter(
+	const lists = rendered ? payload.segments.map((segment) => segment.head) : undefined;
+	for (const [depth, segment] of payload.segments.entries()) {
+		const head = (lists == null ? (segment.head ?? []) : segmentHead(lists, depth)).filter(
 			(descriptor) => isDocumentTag(descriptor) === (kind === "document"),
 		);
 		for (const descriptor of head) {
@@ -193,6 +208,19 @@ function metaText(payload: Payload, kind: "document" | "placed"): string | undef
 		tags.push(1, (kind === "placed" ? segmentJsonLd.get(segment) : undefined) ?? 0);
 	}
 	return JSON.stringify(tags);
+}
+
+/**
+ * Whether a tag that stays in its segment has a key, so a deeper segment's tag can replace it: a
+ * link that is the canonical link and also a stylesheet, or has no `href`.
+ */
+function placedKeyed(payload: Payload): boolean {
+	return payload.segments.some(
+		(segment) =>
+			segment.head?.some(
+				(descriptor) => !isDocumentTag(descriptor) && headKeys(descriptor).length > 0,
+			) === true,
+	);
 }
 
 /**
@@ -1409,15 +1437,29 @@ async function shellDocument({
 }): Promise<Response> {
 	// Why: the HTML of the shell holds these tags of the build in their places, and a crawler reads
 	// the HTML, not the tags that the browser sets after hydration.
-	if (metaText(payload, "placed") !== shell.placed) {
+	if (metaText(payload, "placed", shell.keyed) !== shell.placed) {
+		return renderDocument(payload);
+	}
+	// The request's document tags, such as its title and its `robots` tag, for the head of the shell.
+	const text = metaText(payload, "document");
+	// Why: the browser gets each value from the Flight data, which can give an object another text
+	// than the object has here. A new render reads the Flight data too.
+	if (text == null) {
 		return renderDocument(payload);
 	}
 	const html = await ssr();
-	// The request's document tags, such as its title and its `robots` tag, for the head of the shell.
-	const text = metaText(payload, "document");
-	const sameTags = shell.tags != null && text != null && text === shell.tags.text;
+	const sameTags = shell.tags != null && text === shell.tags.text;
+	let tags = shell.tags?.html;
 	// Why not for a shell with no head: the request's render then writes its tags with the document.
-	const tags = shell.tags == null || sameTags ? shell.tags?.html : html.tagsHtml(payload.segments);
+	if (shell.tags != null && !sameTags) {
+		try {
+			tags = html.tagsHtml(payload.segments);
+		} catch {
+			// Why: React refuses the tag, such as one with text as its `style`. A new render throws the
+			// same error where the route's `ErrorBoundary` gets it.
+			return renderDocument(payload);
+		}
+	}
 	// Why a parse for each request: React writes to the state while it resumes.
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 	const postponed = JSON.parse(shell.postponed) as PostponedState;
@@ -1867,7 +1909,8 @@ function shellOf({
 	/** Where the document tags go in `prelude`, and the HTML of the build's tags. */
 	tags: { at: number; html: string } | undefined;
 }): PprManifest[string] {
-	const placed = metaText(payload, "placed");
+	const keyed = placedKeyed(payload);
+	const placed = metaText(payload, "placed", keyed);
 	if (placed == null) {
 		// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
 		console.warn(
@@ -1880,6 +1923,7 @@ function shellOf({
 		postponed: JSON.stringify(postponed),
 		placeholder,
 		placed,
+		...(keyed && { keyed }),
 		...(tags != null && { tags: { ...tags, text: metaText(payload, "document") } }),
 	};
 	// Why the script is not in the checked prelude: the text holds the URL of the build's page, which

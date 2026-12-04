@@ -400,6 +400,14 @@ describe("site", () => {
 			pattern: /<script type="application\/ld\+json">[^<]*/gu,
 			tags: ['<script type="application/ld+json">{"offer":"sale"}'],
 		},
+		// Why a new render: the browser gets the object from the Flight data, which can give it another
+		// text than the server's object has.
+		{
+			tag: "a tag whose value is an object, here one that holds itself",
+			path: "/pricing?loop",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="[object Object]"/>'],
+		},
 	])("a request with $tag gets a new render, not the shell", async ({ path, pattern, tags }) => {
 		const response = await fetch(`${base("site")}${path}`, { headers: { "x-region": "eu" } });
 		const html = await response.text();
@@ -431,12 +439,6 @@ describe("site", () => {
 			path: "/pricing?big",
 			pattern: /<meta name="rank"[^>]*>/gu,
 			tags: ['<meta name="rank" content="2"/>'],
-		},
-		{
-			tag: "a tag whose value is an object that holds itself",
-			path: "/pricing?loop",
-			pattern: /<meta name="rank"[^>]*>/gu,
-			tags: ['<meta name="rank" content="[object Object]"/>'],
 		},
 	])(
 		"a request with $tag keeps the shell, with its own tag in the head",
@@ -3889,6 +3891,91 @@ describe("layouts", () => {
 			expect(errors).toStrictEqual([]);
 		},
 	);
+
+	it("a request's link that React leaves in its place hydrates with no new render", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		// Why the mark: a new render of the page in the browser makes a new input.
+		await page.goto(`${base("layouts")}/tagged?srcset`, { waitUntil: "commit" });
+		await page.waitForSelector("#draft");
+		await page.evaluate(() => {
+			Reflect.set(document.querySelector("#draft") ?? {}, "ebiFirst", true);
+		});
+		await page.waitForLoadState("networkidle");
+		const state = await page.evaluate(() => ({
+			first: Reflect.get(document.querySelector("#draft") ?? {}, "ebiFirst") === true,
+			links: document.querySelectorAll('link[rel="preload"][imagesrcset]').length,
+		}));
+		await page.close();
+
+		expect(errors).toStrictEqual([]);
+		expect(state).toStrictEqual({ first: true, links: 1 });
+	});
+
+	it.each([
+		{ name: "a number that is 0", search: "", tag: 'meta[property="product:price:amount"]' },
+		{ name: "an object", search: "?object", tag: 'meta[name="edition"]' },
+	])(
+		"a tag with $name as its content has one copy after hydration, and none on the next page",
+		async ({ search, tag }) => {
+			const page = await browser.newPage();
+			await page.goto(`${base("layouts")}/tagged${search}`, { waitUntil: "networkidle" });
+			const count = async (): Promise<number> =>
+				page.evaluate((selector) => document.querySelectorAll(selector).length, tag);
+			const first = await count();
+			await page.evaluate(() => {
+				const link = document.createElement("a");
+				link.href = "/plain";
+				document.body.append(link);
+				link.click();
+			});
+			await page.waitForSelector("#shape");
+			const next = await count();
+			await page.close();
+
+			expect({ first, next }).toStrictEqual({ first: 1, next: 0 });
+		},
+	);
+
+	it("a page's own canonical link of a request replaces its layout's in the shell", async () => {
+		const canonical = async (path: string): Promise<RegExpMatchArray | null> =>
+			(await (await fetch(`${base("layouts")}${path}`)).text()).match(
+				/<link rel="canonical[^>]*>/gu,
+			);
+
+		await expect(canonical("/sheeted")).resolves.toStrictEqual([
+			'<link rel="canonical stylesheet" href="data:text/css,"/>',
+		]);
+		await expect(canonical("/sheeted?own")).resolves.toStrictEqual([
+			'<link rel="canonical" href="/sheeted"/>',
+		]);
+	});
+
+	it("a static page whose prerender had a place for the tags keeps no nonce of the build", async () => {
+		const html = await (await fetch(`${base("layouts")}/shut`)).text();
+
+		expect(html.match(/<title>[^<]*<\/title>/gu)).toStrictEqual(["<title>Closed</title>"]);
+		expect(html.match(/<link rel="preload"[^>]*>/gu)).toStrictEqual([
+			'<link rel="preload" as="image" href="/closed.png"/>',
+		]);
+	});
+
+	it("a request's tag that React refuses renders the document's error page", async () => {
+		const response = await fetch(`${base("layouts")}/tagged?style`);
+		const html = await response.text();
+
+		expect(response.status).toBe(500);
+		expect(response.headers.get("content-type")).toContain("text/html");
+		expect(html).toContain("<html");
+	});
 
 	it("a shell with an empty prelude renders its layouts for the request, after the doctype", async () => {
 		const response = await fetch(`${base("layouts")}/bare`);
