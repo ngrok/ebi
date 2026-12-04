@@ -8,6 +8,7 @@ export default [
 		route("gallery", "/gallery", { server: () => import("./app/gallery.tsx"), prerender: true }),
 		route("contact", "/contact", { server: () => import("./app/contact.tsx") }),
 		route("steps", "/steps", { server: () => import("./app/steps.tsx") }),
+		route("body", "/body", { server: () => import("./app/body.tsx") }),
 		route("gone", "/gone", { server: () => import("./app/gone.tsx") }),
 		route("renders", "/renders", { server: () => import("./app/renders.tsx") }),
 		resource("feed", "/feed.xml", { server: () => import("./app/feed.ts"), prerender: true }),

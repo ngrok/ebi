@@ -31,7 +31,11 @@ export type ServerRouteModule = {
 	default: unknown;
 	/** Runs on the server before the component. At build time for a prerendered route. */
 	loader?: (args: { params: Params; search: unknown; request: Request; url: URL }) => unknown;
-	/** Handles a POST to the route, with or without client JavaScript. Return a `Response` to redirect. */
+	/**
+	 * Handles a POST to the route, with or without client JavaScript. Return a `Response` to redirect.
+	 * `formData` is the parsed body of a form post, and empty for another body, such as JSON. Read
+	 * that body from `request`.
+	 */
 	action?: (args: { params: Params; request: Request; url: URL; formData: FormData }) => unknown;
 	meta?: (args: {
 		loaderData: unknown;

@@ -450,6 +450,9 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	}
 }
 
+/** A content type that `Request.formData()` parses. */
+const FORM_BODY = /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-data)\s*(?:;|$)/iu;
+
 /** Runs the leaf route's action. Returns its data, or the `Response` it returned or threw. */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
 	const module =
@@ -457,8 +460,11 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	if (module?.action == null) {
 		throw new EbiError({ code: "EBI_ACTION_MISSING", detail: `route \`${leaf.route.id}\`` });
 	}
-	// Why a clone: the action may read the body itself, as React Router's actions do.
-	const formData = await request.clone().formData();
+	// Why a clone: the action may read the body itself, as React Router's actions do. Why only a form
+	// body: a JSON or binary body is not form data, and the action reads it from `request`.
+	const formData = FORM_BODY.test(request.headers.get("content-type") ?? "")
+		? await request.clone().formData()
+		: new FormData();
 	try {
 		const result = await module.action({ params: leaf.params, request, formData, url });
 		if (isData(result)) {

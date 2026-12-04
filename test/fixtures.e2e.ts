@@ -187,6 +187,28 @@ describe("site", () => {
 		expect([thrown.status, thrown.headers.get("x-echo")]).toStrictEqual([409, "thrown"]);
 	});
 
+	it("a page action gets a JSON or binary body untouched, and a form post's fields", async () => {
+		const at = base("site");
+		const post = async (body: BodyInit, type: string): Promise<string> => {
+			const response = await fetch(`${at}/body`, {
+				method: "POST",
+				headers: { origin: at, "content-type": type },
+				body,
+			});
+			return `${response.status} ${/id="body">(?<body>[^<]*)</u.exec(await response.text())?.groups?.body}`;
+		};
+
+		expect({
+			json: await post('{"a":1}', "application/json"),
+			proto: await post(new Uint8Array([10, 0, 255]), "application/proto"),
+			form: await post("note=hi", "application/x-www-form-urlencoded"),
+		}).toStrictEqual({
+			json: "200 keys= bytes=123,34,97,34,58,49,125",
+			proto: "200 keys= bytes=10,0,255",
+			form: "200 keys=note bytes=110,111,116,101,61,104,105",
+		});
+	});
+
 	it("a resource refuses a POST whose Origin is another site, before its action runs", async () => {
 		const response = await fetch(`${base("site")}/echo/ada`, {
 			method: "POST",
