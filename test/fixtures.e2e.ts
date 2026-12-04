@@ -1595,6 +1595,30 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a hover on a link to an intent: false route prefetches nothing; the click loads the page", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/quiet";
+			link.textContent = "Quiet";
+			document.body.prepend(link);
+		});
+
+		const hovered = await requestsDuring(requests, async () => {
+			await hover(page, "/quiet");
+		});
+		const clicked = await requestsDuring(requests, async () => {
+			await page.click('a[href="/quiet"]');
+			await page.waitForSelector("#quiet");
+		});
+
+		expect(hovered).toStrictEqual([]);
+		expect(clicked.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+		await expect(page.textContent("#quiet")).resolves.toBe("Quiet quiet");
+
+		await page.close();
+	});
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {

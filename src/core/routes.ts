@@ -94,6 +94,11 @@ export type RouteDef = {
 	prerender?: boolean;
 	/** The server's time budget for streamed queries on a document load. After it, the client resumes them. */
 	queryTimeoutMs?: number;
+	/**
+	 * `false`: hover, focus, and touch do not prefetch the page's payload or run its `prefetch`, so
+	 * its loader runs only on the click. A client route still loads its module. Pages only.
+	 */
+	intent?: false;
 	children?: readonly RouteDef[];
 };
 
@@ -103,10 +108,11 @@ type SearchOf<Schema> = Schema extends StandardSchemaV1 ? InferOutput<Schema> : 
 type CommonOptions = Pick<RouteDef, "server" | "client" | "prerender" | "queryTimeoutMs">;
 
 /** The options of `route()`, typed by the page's path and search schema. */
-export type RouteOptions<Path extends string, Schema> = CommonOptions & {
-	search?: Schema;
-	prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
-};
+export type RouteOptions<Path extends string, Schema> = CommonOptions &
+	Pick<RouteDef, "intent"> & {
+		search?: Schema;
+		prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
+	};
 
 /** The options of `layout()`. A layout has no params and no search schema of its own. */
 export type LayoutOptions = CommonOptions & {
