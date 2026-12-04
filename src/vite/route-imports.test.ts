@@ -145,4 +145,21 @@ describe("dropRouteImports", () => {
 		expect(out).toContain("\u2029");
 		expect(out).toHaveLength(code.length);
 	});
+
+	it.each(["routes.jsx", "routes.tsx?view=routes", "routes.js"])(
+		"parses JSX in %s",
+		async (filename) => {
+			const code = `${head}export const icon = <i />;\npage("p", "/", { server: () => import("./p") });\n`;
+
+			await expect(
+				dropRouteImports(code, { drop: "server", filename, isEbi: async () => true }),
+			).resolves.toMatch(/server: true +\}/u);
+		},
+	);
+
+	it("reads a parenthesized literal key", async () => {
+		await expect(
+			drop(`${head}page("p", "/", { [("server")]: () => import("./p") });`, "server"),
+		).resolves.toMatch(/\[\("server"\)\]: true +\}/u);
+	});
 });

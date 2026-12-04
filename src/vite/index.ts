@@ -193,7 +193,10 @@ export function ebi({
 }): Plugin[] {
 	assertAllowedOrigins(allowedActionOrigins);
 	let routesFile = "";
-	let routesIds = new Set<string>();
+	/** The configured routes file, by its path and its real path. */
+	let configuredIds = new Set<string>();
+	/** The ID of the routes file that each environment resolves, with the configured ones. */
+	const routesIds = new Map<string, Set<string>>();
 	let segmentDirectory = "";
 	// Why here and not in `configResolved`: a build resolves the config once for each environment, and
 	// each environment must name the same directory.
@@ -266,7 +269,9 @@ export function ebi({
 				appRoot = config.root;
 				routesFile = path.resolve(config.root, routes);
 				// Why both: Vite names a module by its real path, and a routes path can be a symlink.
-				routesIds = new Set([routesFile, realPath(routesFile)].map((file) => normalizePath(file)));
+				configuredIds = new Set(
+					[routesFile, realPath(routesFile)].map((file) => normalizePath(file)),
+				);
 				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
 				// from `process.env`. Without the `.env` files, a static page drops what they configure.
 				// A value that the environment already sets wins.
@@ -341,12 +346,6 @@ export function ebi({
 			},
 			async load(id) {
 				if (id === `\0${ROUTES}`) {
-					// Why resolve, in each environment before it imports the file: Vite can name the routes
-					// file by another path than the config gives, such as `routes.ts` for `./routes.js`.
-					const resolved = await this.resolve(routesFile);
-					if (resolved != null) {
-						routesIds.add(normalizePath(resolved.id.replace(/\?.*$/su, "")));
-					}
 					const file = JSON.stringify(routesFile);
 					const lines = [
 						`import * as app from ${file};`,
@@ -403,10 +402,26 @@ export function ebi({
 				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
+			// Why resolve: Vite can name the routes file by another path than the config gives, such as
+			// `routes.ts` for `./routes.js`. Why in `buildStart`, for each environment, with the routes
+			// module as the importer: it runs before any transform, so no request can cache the file
+			// unchanged, and it resolves the file as the routes module imports it.
+			perEnvironmentStartEndDuringDev: true,
+			async buildStart() {
+				const ids = new Set(configuredIds);
+				const resolved = await this.resolve(routesFile, `\0${ROUTES}`);
+				if (resolved != null) {
+					ids.add(resolved.id);
+				}
+				routesIds.set(this.environment.name, ids);
+			},
 			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
 			// TypeScript transform runs first, so `as` and `satisfies` are gone.
+			// Why also without the query: Vite adds one, such as `?import`, to the same file. A query
+			// that the resolved ID has itself must match exactly.
 			async transform(code, id) {
-				if (!routesIds.has(id.replace(/\?.*$/su, ""))) {
+				const ids = routesIds.get(this.environment.name) ?? configuredIds;
+				if (!ids.has(id) && !ids.has(id.replace(/\?.*$/su, ""))) {
 					return null;
 				}
 				const out = await dropRouteImports(code, {

@@ -11,11 +11,24 @@
 // Why the form check only in the options of `route`, `layout`, and `resource` from ebi: those are
 // the objects that are certainly routes. A form this file cannot see, or a call it does not
 // recognize, passes here, and `assertDropped` checks the loaded table in the server environments.
+// The limit: only this file is rewritten. An import in options from another module stays in each
+// bundle, and `assertDropped` sees it only if its route is in the table when the server loads it,
+// not when a flag leaves the route out. So `EBI_ROUTE_IMPORT_FORM` asks for inline options.
+import path from "node:path";
+
 import { parseSync } from "vite";
 
 import { EbiError } from "../core/errors.js";
 
 type Node = Record<string, unknown> & { type: string; start: number; end: number };
+
+/** The parser language of each extension. Why `jsx` for the rest: it also reads plain JavaScript. */
+const LANGS: Record<string, "ts" | "tsx"> = {
+	".ts": "ts",
+	".mts": "ts",
+	".cts": "ts",
+	".tsx": "tsx",
+};
 
 /** The index of the options argument of each route function. */
 const OPTIONS_ARGUMENT: Record<string, number> = { route: 2, layout: 1, resource: 2 };
@@ -85,7 +98,7 @@ function keyName(property: Node): string | null {
 	if (property.computed !== true && isNode(property.key) && property.key.type === "Identifier") {
 		return typeof property.key.name === "string" ? property.key.name : null;
 	}
-	return staticString(property.key) ?? null;
+	return staticString(unwrap(property.key)) ?? null;
 }
 
 type Functions = {
@@ -274,7 +287,9 @@ export async function dropRouteImports(
 		isEbi: (source: string) => Promise<boolean>;
 	},
 ): Promise<string> {
-	const parsed = parseSync(filename, code, { lang: /\.[cm]?tsx$/u.test(filename) ? "tsx" : "ts" });
+	const extension = path.extname(filename.replace(/\?.*$/su, ""));
+	const lang = LANGS[extension] ?? "jsx";
+	const parsed = parseSync(filename, code, { lang });
 	const [error] = parsed.errors;
 	if (error != null) {
 		throw new SyntaxError(`${filename}: ${error.codeframe ?? error.message}`);
