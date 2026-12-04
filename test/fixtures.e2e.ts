@@ -3068,7 +3068,7 @@ describe("errors", () => {
 		);
 		try {
 			await expect(buildFixture(".prerender-redirect")).rejects.toThrow(
-				"route `old` redirected to `/docs` at build time",
+				/EBI_PRERENDER_ROUTE_ERROR[\s\S]*route `old` redirected to `\/docs` at build time/u,
 			);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
