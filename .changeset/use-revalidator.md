@@ -11,3 +11,5 @@ After an action, the loaders of the page's layouts run again too, not only the p
 **Breaking:** a client form that posts to another page now commits that page at its URL, with its layouts, as in React Router. Before, the target's page showed at the current URL under the current layouts.
 
 After an action, the loaders read a GET request with the cookies that the action set, and the action's status, headers, and cookies win over its layouts'. An older revalidation or form answer no longer replaces newer data.
+
+A client form submit now sends after the form submits and fetcher submits that are on their way, so the newest action's answer shows, and every successful action's reload lands. When an earlier action's reload is still pending, the form's answer holds the page and its layouts, also for a 4xx.

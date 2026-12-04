@@ -630,14 +630,87 @@ let latestNavigation = 0;
  * screen yet, so a revalidation of the old page must wait.
  */
 let committedNavigation = 0;
-/** The `revalidate()` calls that wait: each ends when navigation `id`, or a newer one, commits. */
+/**
+ * The `revalidate()` calls that wait for the navigation or submit on its way: each ends when
+ * navigation `id`, or a newer one, commits or ends.
+ */
 const revalidations: { id: number; resolve: () => void }[] = [];
+/**
+ * The reloads that wait for a fresh read that starts after them, such as a mutation's. The next
+ * navigation or submit takes them, and reads fresh.
+ */
+const owed: (() => void)[] = [];
+/** The navigation or submit that took the owed reloads. Its commit ends them; a newer one takes them over. */
+let carrier: { id: number; waiters: (() => void)[] } | undefined;
+/** The navigation on its way when it is a quiet read, which a newer reload can replace. */
+let quietRead: number | undefined;
+/** Loads the page on screen again, fresh. The router sets it. */
+let reloadShown: (() => void) | undefined;
 /** The state of `useRevalidator()`: `loading` while a call waits. */
 const revalidation = createStore<"idle" | "loading">("idle");
-/** A mutation's reload that waits for the navigation on its way, whose read can be older. */
-let reloadAfterCommit = false;
+/** The router started a document load, so this page is leaving. It then prefetches nothing. */
+let leaving = false;
+/** The writes on their way: a form submit sends after them, so its answer is the newest. */
+const writes = new Set<Promise<undefined>>();
 
-/** Marks navigation `id` as committed or ended, and ends each revalidation that it covers. */
+/** Adds a write on its way. Call the result once its answer asked for its reload. */
+function startWrite(): () => void {
+	const { promise, resolve } = Promise.withResolvers<undefined>();
+	writes.add(promise);
+	return () => {
+		writes.delete(promise);
+		resolve(undefined);
+	};
+}
+
+/**
+ * Gives the owed reloads to navigation `id`, which then reads fresh. Returns whether it took any. Why
+ * also a carrier's: a newer navigation replaces the read that carried them.
+ */
+function carry(id: number): boolean {
+	if (owed.length === 0 && carrier == null) {
+		return false;
+	}
+	carrier = { id, waiters: [...(carrier?.waiters ?? []), ...owed.splice(0)] };
+	return true;
+}
+
+/**
+ * Starts navigation `id`: it takes the owed reloads, and then reads fresh. Returns whether it reads
+ * fresh.
+ */
+function startNavigation(
+	id: number,
+	{ quiet, fresh }: { quiet: boolean; fresh: boolean },
+): boolean {
+	quietRead = quiet ? id : undefined;
+	// Why: an owed reload, such as a mutation's, needs a read that starts after it.
+	return carry(id) || fresh;
+}
+
+/** Ends the reloads that a commit of navigation `id` carried. */
+function commitCarried(id: number): void {
+	if (carrier == null || id < carrier.id) {
+		return;
+	}
+	const { waiters } = carrier;
+	carrier = undefined;
+	for (const resolve of waiters) {
+		resolve();
+	}
+}
+
+/** Starts the owed reloads once no navigation is on its way. */
+function drainOwed(): void {
+	if (owed.length > 0 && carrier == null && !leaving && latestNavigation === committedNavigation) {
+		reloadShown?.();
+	}
+}
+
+/**
+ * Marks navigation `id` as committed or ended, and ends each revalidation that it covers. A carrier
+ * that ended with no commit gives its reloads back, and they start once the router is idle.
+ */
 function settleNavigation(id: number): void {
 	committedNavigation = Math.max(committedNavigation, id);
 	const done = revalidations.filter((waiter) => waiter.id <= committedNavigation);
@@ -645,8 +718,23 @@ function settleNavigation(id: number): void {
 		revalidations.splice(revalidations.indexOf(waiter), 1);
 		waiter.resolve();
 	}
-	setStore(revalidation, revalidations.length > 0 ? "loading" : "idle");
+	if (carrier != null && carrier.id <= committedNavigation) {
+		owed.unshift(...carrier.waiters);
+		carrier = undefined;
+	}
+	// Why a microtask: a cancel calls this before it aborts the request on its way.
+	if (owed.length > 0) {
+		queueMicrotask(drainOwed);
+	}
+	syncRevalidation();
 }
+
+/** Sets `useRevalidator()`'s state from the reloads that wait. */
+function syncRevalidation(): void {
+	const waiting = revalidations.length > 0 || owed.length > 0 || carrier != null;
+	setStore(revalidation, waiting ? "loading" : "idle");
+}
+
 /** The navigation that waits for its page's read, if one does. */
 let readingNavigation: number | undefined;
 /**
@@ -672,8 +760,6 @@ async function readFor(
 }
 /** The pending navigation that adds a history entry, if any. A dev refresh goes there again. */
 let pendingNavigation: { href: string; options: NavigateOptions } | null = null;
-/** The router started a document load, so this page is leaving. It then prefetches nothing. */
-let leaving = false;
 
 /**
  * Loads a URL as a document, such as a login page, and ends the pending client navigation. With
@@ -1538,6 +1624,23 @@ let guard: NavigationGuard | null = null;
 let shownAt: Shown = { entry: 0, index: 0, key: "", href: "" };
 /** The state on screen. A canceled navigation sets it again, so a render that waits cannot commit. */
 let shownState: State | undefined;
+
+/**
+ * The page that a submit to `path` commits, when it is not the page on screen, and whether the
+ * submit asks for each server segment.
+ */
+function submitTarget(
+	path: string,
+	{ sentAt, carries }: { sentAt: number; carries: boolean },
+): { target: readonly Match[] | undefined; all: boolean } {
+	// Why the page on screen: on back or forward, the address bar can show the next entry first.
+	const target =
+		path === (shownState?.url ?? location.pathname + location.search)
+			? undefined
+			: findMatches(path);
+	// Why each segment for a carried reload: its commit ends that reload, as a read would.
+	return { target, all: target != null || (carries && carry(sentAt)) };
+}
 /** Ends the pending navigation and keeps the page on screen. The router sets it. */
 let cancelPending: (() => void) | undefined;
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
@@ -1668,6 +1771,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			settleAt = null;
 			setStore(navigation, IDLE);
 		}
+		commitCarried(state.nav ?? 0);
 		settleNavigation(state.nav ?? 0);
 	}, [state, navigation]);
 
@@ -1683,7 +1787,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const { preventScrollReset } = options;
 			const replace = options.replace === true;
 			const pop = options.pop === true;
-			const fresh = options.fresh === true;
 			const quiet = options.quiet === true;
 			const target = new URL(to, location.href);
 			const path = target.pathname + target.search;
@@ -1696,6 +1799,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			const id = ++latestNavigation;
 			navigationAbort?.abort();
+			const fresh = startNavigation(id, { quiet, fresh: options.fresh === true });
 			if (!quiet) {
 				endScroll();
 			}
@@ -1745,6 +1849,13 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const commit = (page: Segment[]): Segment[] => {
 				const committed = quiet ? keepClients(page) : page;
 				pendingNavigation = null;
+				// Why: the page's Flight stream still fills its Suspense boundaries, so a newer navigation
+				// or submit must not abort it.
+				navigationAbort = undefined;
+				// Why: a prefetch from during a fresh read holds the layouts from before it.
+				if (fresh) {
+					dropHandoff();
+				}
 				if (!quiet) {
 					moveEntry({ pop, replace, href: target.href });
 					startScroll({
@@ -1840,42 +1951,53 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		[client],
 	);
 
+	/** Loads the page on screen again, fresh, as a quiet navigation to its URL. */
+	const reload = useCallback((): void => {
+		keptPages.clear();
+		void navigate(shownState?.url ?? location.pathname + location.search, {
+			replace: true,
+			fresh: true,
+			quiet: true,
+		});
+	}, [navigate]);
+	useLayoutEffect(() => {
+		reloadShown = reload;
+		return () => {
+			reloadShown = undefined;
+		};
+	}, [reload]);
+
 	/**
-	 * Loads the server segments of the page on screen again, as a quiet navigation to its URL, so the
-	 * router's one owner of the page orders it with links and submits. It settles when the page with
-	 * the new data commits. With a navigation on its way, it waits for that one instead, and with
-	 * `required`, for a mutation, it then loads again.
+	 * Loads the server segments of the page on screen again, as a quiet navigation, so the router's
+	 * one owner of the page orders it with links and submits. It settles when a page with the new data
+	 * commits. A newer reload replaces a quiet read on its way. With a navigation or a submit on its
+	 * way, it waits for that one instead; with `required`, for a mutation, it then loads again, unless
+	 * a newer navigation or submit takes the reload.
 	 */
 	const revalidate = useCallback(
 		async ({ required = false }: { required?: boolean } = {}): Promise<void> => {
 			if (leaving) {
 				return;
 			}
-			if (latestNavigation === committedNavigation) {
-				keptPages.clear();
-				void navigate(shownState?.url ?? location.pathname + location.search, {
-					replace: true,
-					fresh: true,
-					quiet: true,
-				});
-			} else if (required) {
-				reloadAfterCommit = true;
+			const { promise, resolve } = Promise.withResolvers<undefined>();
+			const end = (): void => {
+				resolve(undefined);
+			};
+			const free = latestNavigation === committedNavigation || quietRead === latestNavigation;
+			if (required || free) {
+				owed.push(end);
+				// Why now: the navigation takes the owed reloads when it starts.
+				if (free) {
+					reload();
+				}
+			} else {
+				revalidations.push({ id: latestNavigation, resolve: end });
 			}
-			const id = latestNavigation;
-			setStore(revalidation, "loading");
-			await new Promise<void>((resolve) => {
-				revalidations.push({ id, resolve });
-			});
+			syncRevalidation();
+			await promise;
 		},
-		[navigate],
+		[reload],
 	);
-	// Why after the commit: a mutation's reload waited for the navigation whose read can be older.
-	useLayoutEffect(() => {
-		if (reloadAfterCommit && latestNavigation === committedNavigation) {
-			reloadAfterCommit = false;
-			void revalidate();
-		}
-	}, [state, revalidate]);
 
 	useEffect(() => {
 		// Why the anchor stays after its prefetch: one hover is one intent. Chrome sends `mouseover`
@@ -1970,18 +2092,55 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
 			const op = pendingOps;
 			// Why a navigation: the submit owns the page, as in React Router, so a navigation or a
-			// revalidation on its way ends, and a newer one makes this answer old.
-			const sentAt = ++latestNavigation;
-			navigationAbort?.abort();
-			pendingNavigation = null;
-			const path = action.pathname + action.search;
+			// revalidation on its way ends, and a newer one makes this answer old. Why not during back or
+			// forward: the browser already shows the next entry, so its page must commit there. The
+			// submit's answer shows until then, as on a page with no router.
+			const entry = entryOf(history.state);
+			const traversing = entry != null && entry !== shownAt.entry;
+			const sentAt = traversing ? latestNavigation : ++latestNavigation;
+			if (!traversing) {
+				navigationAbort?.abort();
+				pendingNavigation = null;
+			}
+			// Why after the writes on their way: their answers can ask for a reload, which this answer
+			// then carries, and the newest action's answer shows.
+			const earlier = [...writes];
+			const done = startWrite();
+			try {
+				if (earlier.length > 0) {
+					await Promise.all(earlier);
+				}
+				await send(action, body, { op, sentAt, traversing });
+			} finally {
+				done();
+			}
+		}
+		async function send(
+			action: URL,
+			body: FormData,
+			{ op, sentAt, traversing }: { op: number; sentAt: number; traversing: boolean },
+		): Promise<void> {
 			// A POST to another page is a navigation to it, as in React Router: the answer holds each of
-			// its server segments, and the page commits at its URL. Why the page on screen: on back or
-			// forward, the address bar can show the next entry first.
-			let target =
-				path === (shownState?.url ?? location.pathname + location.search)
-					? undefined
-					: findMatches(path);
+			// its server segments, and the page commits at its URL.
+			// Why not during back or forward: that navigation's own read carries the reloads.
+			const planned = submitTarget(action.pathname + action.search, {
+				sentAt,
+				carries: !traversing && sentAt === latestNavigation,
+			});
+			/** Ends this submit's navigation. Why not during back or forward: that navigation is still on its way. */
+			const end = (): void => {
+				if (!traversing) {
+					settleNavigation(sentAt);
+				}
+			};
+			/**
+			 * Whether a newer navigation or submit owns the page, or the back or forward that this submit
+			 * left on its way committed, so this answer is old.
+			 */
+			const old = (): boolean =>
+				sentAt !== latestNavigation || (traversing && committedNavigation >= sentAt);
+			let { target } = planned;
+			const { all } = planned;
 			/** Sets `idle` only when this submit still owns the navigation state. */
 			const idle = (): void => {
 				setNavigation((current) => (opOf.get(current) === op ? IDLE : current));
@@ -1991,14 +2150,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				payload = await fetchPayload(action, {
 					method: "POST",
 					body,
-					headers: { "x-ebi": "action", ...(target != null && { "x-ebi-page": "all" }) },
+					headers: { "x-ebi": "action", ...(all && { "x-ebi-page": "all" }) },
 				});
 			} catch (error) {
 				// The session ended, or middleware redirected the POST, as to a login page: a document load
 				// of the form's target gets the server's answer. Why not send the form again: a redirect
 				// does not show that the action did not run.
 				if (!(error instanceof NoPayloadError)) {
-					settleNavigation(sentAt);
+					end();
 					throw error;
 				}
 				// Why forget, also for a page that is gone or a redirect: the action can have run.
@@ -2015,21 +2174,29 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// action, so it must not count as current for back.
 				if (failed == null) {
 					idle();
-					settleNavigation(sentAt);
-					// Why: the action ran, so the page loads its data again, as in React Router.
-					if (sentAt === latestNavigation) {
-						void revalidate().catch(reportError);
-					}
+					end();
+					// Why also for an old answer: the action ran, so the page loads its data again, as in
+					// React Router.
+					void revalidate({ required: true }).catch(reportError);
 					return;
 				}
 				// An error status renders the leaf's boundary on screen, as an action's thrown error does.
 				target = undefined;
 				const leaf = shown.at(-1);
 				payload = { segments: leaf == null ? [] : [{ ...leaf, element: null, error: failed }] };
+				// Why: this commit has no fresh layouts, so the reloads that it carried load after it.
+				if (!traversing && carrier?.id === sentAt) {
+					owed.unshift(...carrier.waiters);
+					carrier = undefined;
+				}
 			}
-			// Why: a newer navigation or submit owns the page, so this answer is old.
-			if (sentAt !== latestNavigation) {
+			// An old answer's redirect and result do not show, but the action ran, so the page loads its
+			// data again.
+			if (old()) {
 				idle();
+				if (payload.revalidate === true || payload.redirect != null) {
+					void revalidate({ required: true }).catch(reportError);
+				}
 				return;
 			}
 			if (payload.redirect != null) {
@@ -2041,6 +2208,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				}
 				// Why fresh: the layouts on screen are from before the action, so the target loads them too.
 				await navigate(payload.redirect, { fresh: true });
+				// A redirect to a download: no navigation took over, and the page stays with its data from
+				// before the action.
+				if (latestNavigation === sentAt) {
+					end();
+					void revalidate({ required: true }).catch(reportError);
+				}
 				return;
 			}
 			// Why the page on screen stays out of the kept pages (`forgetPages` marks it so): it shows the
@@ -2059,7 +2232,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					const layouts = withFresh(current.segments.slice(0, -1), payload.segments);
 					const segments = leaf == null ? current.segments : [...layouts, leaf];
 					shown = segments;
-					return { ...current, segments, settles: op, nav: sentAt };
+					// Why the state's own number during back or forward: that navigation is still on its way.
+					return { ...current, segments, settles: op, nav: traversing ? current.nav : sentAt };
 				});
 			});
 		}
@@ -2080,7 +2254,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			event.preventDefault();
 			// Why the form data now: the form can change while a blocker waits for the visitor.
 			const body = new FormData(form, submitter);
-			const send = (): void => {
+			const start = (): void => {
 				submit(action, body).catch((error: unknown) => {
 					setNavigation(IDLE);
 					reportError(error);
@@ -2090,8 +2264,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// to the page on screen is not a move within the page. To that page, it replaces, as in React Router.
 			const path = action.pathname + action.search;
 			const kind = path === location.pathname + location.search ? "REPLACE" : "PUSH";
-			if (guard?.push(path, kind, send) !== true) {
-				send();
+			if (guard?.push(path, kind, start) !== true) {
+				start();
 			}
 		};
 		// Why: the back/forward cache can restore the page as it was during a navigation or a submit.
@@ -2640,6 +2814,14 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			latest.current += 1;
 			const sent = latest.current;
+			// Why a write until its reload is asked for: a form submit sends after it, so the submit's
+			// answer carries that reload and shows last.
+			const done = startWrite();
+			const owe = async (): Promise<void> => {
+				const reloaded = reload();
+				done();
+				await reloaded;
+			};
 			void fetchPayload(action, {
 				method: "POST",
 				body: form,
@@ -2652,7 +2834,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					// the page all the same. Its redirect no longer counts, so the page loads in place.
 					if (!owns) {
 						if (payload.revalidate === true || payload.redirect != null) {
-							await reload();
+							await owe();
 						}
 						return null;
 					}
@@ -2682,7 +2864,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					// Why `loading`, then the page's loaders again: the action can change what the page
 					// shows, and the fetcher is idle once the page shows it.
 					setState({ state: "loading", formAction, data: payload.actionData });
-					await reload();
+					await owe();
 					if (sent === latest.current) {
 						setState({ state: "idle", formAction, data: payload.actionData });
 					}
@@ -2707,7 +2889,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						if (owns) {
 							setState((current) => ({ state: "loading", formAction, data: current.data }));
 						}
-						await reload();
+						await owe();
 						if (sent === latest.current) {
 							setState({ state: "idle", formAction });
 						}
@@ -2727,7 +2909,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					if (failed != null) {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
 					}
-				});
+				})
+				.finally(done);
 		},
 		[navigate, reload],
 	);
@@ -2797,9 +2980,10 @@ export type Revalidator = {
  * <button disabled={state === "loading"} onClick={() => void revalidate()}>Retry</button>
  */
 export function useRevalidator(): Revalidator {
-	const router = useRouter();
-	// Why a wrapper: a click handler passes its event, which must not ask for a mutation's reload.
-	const revalidate = useCallback(async () => router.revalidate(), [router]);
+	const { revalidate: run } = useRouter();
+	// Why a wrapper: a click handler passes its event, which must not ask for a mutation's reload. Why
+	// on `run`: it is stable, so an effect that depends on `revalidate` runs once, as in React Router.
+	const revalidate = useCallback(async () => run(), [run]);
 	return { revalidate, state: useStore(revalidation) };
 }
 

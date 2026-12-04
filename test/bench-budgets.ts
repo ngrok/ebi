@@ -51,12 +51,13 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
-		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3:
-		// `useRevalidator` and the revalidation after an action add 0.9 KB (12,029 → 12,936 bytes of router), so a page's
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.7:
+		// `useRevalidator` and the revalidation after an action add 1.4 KB (12,029 → 13,459 bytes of router), so a page's
 		// layouts show the data that its action changed, as in React Router. A revalidation is a quiet
 		// navigation, so the router's one navigation order decides which answer shows, and a POST to
-		// another page commits at its URL.
-		jsGzipKB: 96.3,
+		// another page commits at its URL. A form submit sends after the writes on their way, so each
+		// action's reload lands and the newest answer shows.
+		jsGzipKB: 96.7,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -96,12 +97,13 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
-		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3:
-		// `useRevalidator` and the revalidation after an action add 0.9 KB (12,029 → 12,936 bytes of router), so a page's
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.7:
+		// `useRevalidator` and the revalidation after an action add 1.4 KB (12,029 → 13,459 bytes of router), so a page's
 		// layouts show the data that its action changed, as in React Router. A revalidation is a quiet
 		// navigation, so the router's one navigation order decides which answer shows, and a POST to
-		// another page commits at its URL.
-		jsGzipKB: 96.3,
+		// another page commits at its URL. A form submit sends after the writes on their way, so each
+		// action's reload lands and the newest answer shows.
+		jsGzipKB: 96.7,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

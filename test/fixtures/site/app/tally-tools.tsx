@@ -1,16 +1,36 @@
 "use client";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { useNavigate, useRevalidator } from "../../../../dist/client/index.js";
 import { useFetcher } from "../../../../dist/compat/react-router.js";
+
+/** Reloads the page once when it mounts, as a component that refreshes its data on mount. */
+function MountRefresh(): ReactNode {
+	const { revalidate } = useRevalidator();
+	useEffect(() => {
+		void revalidate();
+	}, [revalidate]);
+	return <p id="tally-mounted">mounted</p>;
+}
 
 /** A fetcher that adds one, and a retry button, as login's email check polls. */
 export function TallyTools(): ReactNode {
 	const fetcher = useFetcher<{ added?: number; error?: string }>();
 	const revalidator = useRevalidator();
 	const navigate = useNavigate();
+	const [mounted, setMounted] = useState(false);
 	return (
 		<>
+			<button
+				type="button"
+				id="tally-mount"
+				onClick={() => {
+					setMounted(true);
+				}}
+			>
+				Mount a refresh
+			</button>
+			{mounted ? <MountRefresh /> : null}
 			<button
 				type="button"
 				id="tally-fetch"

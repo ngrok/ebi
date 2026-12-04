@@ -7,7 +7,8 @@ import { tally } from "./tally-store.ts";
 
 /**
  * Adds one. Each field asks for another answer: `fail` a 422 that changes nothing, `next` a redirect, `done` a redirect to a fragment,
- * `raw` a bare 204, `headers` a 201 with a header and a cookie, and `theme` a cookie for the layout.
+ * `raw` a bare 204, `headers` a 201 with a header and a cookie, `theme` a cookie for the layout, and
+ * `download` a redirect to a download.
  */
 export function action({ formData }: { formData: FormData }): unknown {
 	if (formData.has("fail")) {
@@ -16,6 +17,9 @@ export function action({ formData }: { formData: FormData }): unknown {
 	tally.count += 1;
 	if (formData.has("done")) {
 		return redirect("/tally#done", 303);
+	}
+	if (formData.has("download")) {
+		return redirect("/tally-file", 303);
 	}
 	if (formData.has("next")) {
 		return redirect("/tally?next", 303);
@@ -66,6 +70,7 @@ export default function TallyPage({
 			<Post id="tally-fail" name="fail" />
 			<Post id="tally-next" name="next" />
 			<Post id="tally-dark" name="theme" />
+			<Post id="tally-download" name="download" />
 			{actionData == null ? null : <p id="tally-action">{JSON.stringify(actionData)}</p>}
 			<TallyTools />
 		</>

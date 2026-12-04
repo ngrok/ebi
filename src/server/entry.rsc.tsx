@@ -897,7 +897,12 @@ async function actionAnswer({
 	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
 	// it streams, and must see the same request as the loaders.
 	const answer = async (): Promise<Response> =>
-		flightResponse({ segments: await render(), ...(actionError == null && { actionData }) });
+		flightResponse({
+			segments: await render(),
+			...(actionError == null && { actionData }),
+			// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
+			...(changed && { revalidate: true }),
+		});
 	const store = scope.getStore();
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
