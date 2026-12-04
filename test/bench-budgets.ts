@@ -32,8 +32,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
 		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
-		// data, a hover cannot cancel a click, and back fills a PPR page's holes.
-		jsGzipKB: 92.5,
+		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 92.7: stable
+		// router contexts add 0.2 KB (#76), so an island that hydrates after a navigation keeps its input.
+		jsGzipKB: 92.7,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -54,8 +55,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 200 pages, and a navigation matches up to four times. Why 92: auth redirects add 0.5 KB
 		// (#43), so a 401 or a login redirect loads the document instead of failing in place. Why 92.5:
 		// segment owners add 0.4 KB (#49). Each page has one owner, so back after an action shows new
-		// data, a hover cannot cancel a click, and back fills a PPR page's holes.
-		jsGzipKB: 92.5,
+		// data, a hover cannot cancel a click, and back fills a PPR page's holes. Why 92.7: stable
+		// router contexts add 0.2 KB (#76), so an island that hydrates after a navigation keeps its input.
+		jsGzipKB: 92.7,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
