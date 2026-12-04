@@ -1,0 +1,14 @@
+---
+title: Release notes
+summary: What changed this week
+---
+
+export function meta() {
+	return [{ title: frontmatter.title }, { name: "description", content: frontmatter.summary }];
+}
+
+# {frontmatter.title}
+
+This sentence renders on the server and ships in no script.
+
+<Counter />

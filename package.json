@@ -55,6 +55,10 @@
       "types": "./dist/app-server/vite.d.ts",
       "import": "./dist/app-server/vite.js"
     },
+    "./mdx": {
+      "types": "./dist/vite/mdx.d.ts",
+      "import": "./dist/vite/mdx.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -76,11 +80,15 @@
   "dependencies": {
     "@vitejs/plugin-react": "^6.3.1",
     "isbot": "^5",
+    "remark-frontmatter": "^5.0.0",
+    "remark-mdx-frontmatter": "^6.0.0",
     "rsc-html-stream": "0.0.8"
   },
   "devDependencies": {
     "@changesets/changelog-github": "1.0.1",
     "@changesets/cli": "3.1.0",
+    "@mdx-js/react": "3.1.1",
+    "@mdx-js/rollup": "3.1.1",
     "@ngrok/app-server": "0.5.4",
     "@ngrok/mantle": "0.100.4",
     "@ngrok/mantle-vite-plugins": "1.3.2",
@@ -111,6 +119,7 @@
     "vitest": "5.1.2"
   },
   "peerDependencies": {
+    "@mdx-js/rollup": "^3.1.0",
     "@ngrok/app-server": "^0.5.4",
     "@tanstack/react-query": "^5.100.0",
     "@vitejs/plugin-rsc": "^0.5.41",
@@ -119,6 +128,9 @@
     "vite": "^8.3.0"
   },
   "peerDependenciesMeta": {
+    "@mdx-js/rollup": {
+      "optional": true
+    },
     "@ngrok/app-server": {
       "optional": true
     },
