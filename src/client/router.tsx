@@ -187,6 +187,11 @@ function outletAt(depth: number): { depth: number } {
 	return (outletDepths[depth] ??= { depth });
 }
 const OutletContext = createContext<{ depth: number }>(outletAt(0));
+/**
+ * The `context` of the `<Outlet>` that renders the route. Why apart from `OutletContext`: that one
+ * holds one object for each depth. Why `null`: React Router gives the root route `null`.
+ */
+const OutletValueContext = createContext<unknown>(null);
 /** Tells the root that a boundary shows its fallback in place of a segment. Returns its end. */
 const CatchContext = createContext<
 	((segments: Segment[], depth: number) => () => void) | undefined
@@ -1170,7 +1175,7 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
  * and the function takes its name from the key. The server finds the name in a component stack.
  */
 const segmentComponents = {
-	EbiSegment({ depth }: { depth: number }): ReactNode {
+	EbiSegment({ depth, context }: { depth: number; context: unknown }): ReactNode {
 		const view = useViewOf(useContext(RouterContext));
 		// Why: an `<Outlet />` outside a router renders nothing.
 		if (view == null) {
@@ -1184,7 +1189,14 @@ const segmentComponents = {
 		}
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
-				return <RenderBoundary boundary={plan.boundary} error={plan.error} />;
+				return (
+					<OutletValueContext value={context}>
+						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
+						<OutletContext value={outletAt(segments.length)}>
+							<RenderBoundary boundary={plan.boundary} error={plan.error} />
+						</OutletContext>
+					</OutletValueContext>
+				);
 			}
 			return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
 		}
@@ -1228,18 +1240,23 @@ const segmentComponents = {
 		);
 		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
 		if (segment.boundary == null && depth > 0) {
-			return content;
+			return <OutletValueContext value={context}>{content}</OutletValueContext>;
 		}
 		return (
-			<RouteErrorBoundary
-				// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
-				fallback={segment.boundary as ComponentType | undefined}
-				// Why the segments: each commit, such as a navigation or a dev refresh, makes a new list.
-				resetKey={segments}
-				mark={<CatchMark register={register} segments={segments} depth={depth} />}
-			>
-				{content}
-			</RouteErrorBoundary>
+			<OutletValueContext value={context}>
+				{/* Why past the last segment: the boundary's fallback has no child route, as in React Router. */}
+				<OutletContext value={outletAt(segments.length)}>
+					<RouteErrorBoundary
+						// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+						fallback={segment.boundary as ComponentType | undefined}
+						// Why the segments: each commit, such as a navigation or a dev refresh, makes a new list.
+						resetKey={segments}
+						mark={<CatchMark register={register} segments={segments} depth={depth} />}
+					>
+						{content}
+					</RouteErrorBoundary>
+				</OutletContext>
+			</OutletValueContext>
 		);
 	},
 };
@@ -1253,9 +1270,48 @@ const SegmentAt = segmentComponents.EbiSegment;
  */
 export const SEGMENT_FRAME = `${SegmentAt.name} (`;
 
-/** Renders the child segment of the current layout. */
-export function Outlet(): ReactNode {
-	return <SegmentAt depth={useContext(OutletContext).depth} />;
+/**
+ * Renders the child route. `context` goes to that route's `useOutletContext()`, as in React Router.
+ * From a server layout, `context` crosses to the browser, so it must be serializable.
+ *
+ * @example
+ * <Outlet context={{ endpoint }} />
+ */
+export function Outlet({ context }: { context?: unknown } = {}): ReactElement | null {
+	return useOutlet(context);
+}
+
+/**
+ * The `context` of the `<Outlet>` that renders this route, as React Router's `useOutletContext`.
+ * `undefined` when that `Outlet` passes none. The type is the caller's to state.
+ *
+ * @example
+ * const { endpoint } = useOutletContext<{ endpoint: Endpoint }>();
+ */
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- React Router's signature: the caller names the shape.
+export function useOutletContext<Context = unknown>(): Context {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- React Router types it the same way: the layout and the route agree on the shape.
+	return useContext(OutletValueContext) as Context;
+}
+
+/**
+ * The child route's element, or `null` when no child route matches, as React Router's `useOutlet`.
+ * `context` goes to the child's `useOutletContext()`.
+ *
+ * @example
+ * const child = useOutlet();
+ * return child ?? <MemberList />;
+ */
+export function useOutlet(context?: unknown): ReactElement | null {
+	const { depth } = useContext(OutletContext);
+	// Why `useViewOf`: an `<Outlet />` outside a router renders nothing, and a late hydration reads
+	// the document's first page.
+	const child = useViewOf(useContext(RouterContext))?.segments[depth] != null;
+	// Why the memo: React Router returns the same element while the route and context stay.
+	return useMemo(
+		() => (child ? <SegmentAt depth={depth} context={context} /> : null),
+		[child, depth, context],
+	);
 }
 
 /** How long a pointer rests on a link before the router prefetches it. */
@@ -2093,7 +2149,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				<CatchContext value={onCatch}>
 					<OutletContext value={outletAt(0)}>
 						{documentHead}
-						<SegmentAt depth={0} />
+						<SegmentAt depth={0} context={null} />
 					</OutletContext>
 				</CatchContext>
 			</QueryClientProvider>

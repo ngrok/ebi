@@ -42,6 +42,8 @@ export {
 	useMatches,
 	useNavigate,
 	useNavigation,
+	useOutlet,
+	useOutletContext,
 	useParams,
 	useRouteLoaderData,
 	useSearchParams,

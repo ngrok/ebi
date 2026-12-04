@@ -1543,6 +1543,58 @@ describe("site", () => {
 		},
 	);
 
+	it("a client frame's outlet context reaches the page and updates it; a nested plain outlet passes none", async () => {
+		const { page } = await openPage("site", "/ctx");
+		await page.click("#bump");
+		await page.click("#bump");
+
+		await expect(page.textContent("#bump")).resolves.toBe("Count 2");
+		await expect(page.locator("#no-child").isVisible()).resolves.toBe(true);
+
+		await page.goto(`${base("site")}/ctx/inner`, { waitUntil: "networkidle" });
+
+		await expect(page.textContent("#inner-context")).resolves.toBe("undefined");
+
+		await page.close();
+	});
+
+	// Why both sources: `/ctx` passes another context object, `/ctx/plain` a plain outlet's `undefined`.
+	it.each(["/ctx", "/ctx/plain"])(
+		"a page that a click from %s shows mounts with its own page's context",
+		async (source) => {
+			const { page, requests } = await openPage("site", source);
+			await hover(page, "/ctx/state");
+
+			const during = await requestsDuring(requests, async () => {
+				await page.click('a[href="/ctx/state"]');
+				await page.waitForSelector("#ctx-initial");
+			});
+
+			expect(during).toStrictEqual([]);
+			await expect(page.textContent("#ctx-initial")).resolves.toBe("/ctx/state");
+
+			await page.close();
+		},
+	);
+
+	it("a server route's error boundary gets its outlet's context and no child route", async () => {
+		const { page } = await openPage("site", "/ctx/fail");
+
+		await expect(page.textContent("#ctx-boundary")).resolves.toBe("/ctx/fail|empty");
+
+		await page.close();
+	});
+
+	it("a server layout's outlet context goes to the page", async () => {
+		const { page } = await openPage("site", "/ctx-server");
+
+		await expect(page.textContent("#server-context")).resolves.toBe(
+			"server 1970-01-01T00:00:00.000Z",
+		);
+
+		await page.close();
+	});
+
 	it("back after a reload restores the offset of the page before it", async () => {
 		const { page } = await openPage("site", "/pricing");
 		await page.evaluate(() => {

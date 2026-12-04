@@ -48,8 +48,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// back keeps the page and its history entry.
 		// Why 95.4: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
-		// client and makes one for each request. ebi's own code is the same size.
-		jsGzipKB: 95.4,
+		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
+		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
+		// route, as in React Router.
+		jsGzipKB: 95.5,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -86,8 +88,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// back keeps the page and its history entry.
 		// Why 95.4: the fixture, not ebi, grows 0.2 KB (94.46 → 94.63 KB on one ebi build). It gets its
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
-		// client and makes one for each request. ebi's own code is the same size.
-		jsGzipKB: 95.4,
+		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
+		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
+		// route, as in React Router.
+		jsGzipKB: 95.5,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

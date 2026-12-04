@@ -14,6 +14,8 @@ export {
 	useLocation,
 	useNavigate,
 	useNavigation,
+	useOutlet,
+	useOutletContext,
 	useParams,
 	usePrefetch,
 	useSearch,

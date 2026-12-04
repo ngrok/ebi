@@ -31,5 +31,20 @@ export default [
 		route("again", "/again", { server: () => import("./app/again.tsx") }),
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
+		// Outlet context: a client frame passes it; a nested layout's `Outlet` passes none.
+		layout("ctx", { server: () => import("./app/ctx.tsx") }, [
+			route("ctx-page", "/ctx", { client: () => import("./app/ctx-page.tsx") }),
+			route("ctx-state-page", "/ctx/state", { client: () => import("./app/ctx-state-page.tsx") }),
+			route("ctx-plain-page", "/ctx/plain", { client: () => import("./app/ctx-plain-page.tsx") }),
+			route("ctx-fail", "/ctx/fail", { server: () => import("./app/ctx-fail.tsx") }),
+			layout("ctx-inner", { server: () => import("./app/ctx-inner.tsx") }, [
+				route("ctx-inner-page", "/ctx/inner", { client: () => import("./app/ctx-inner-page.tsx") }),
+			]),
+		]),
+		layout("ctx-server", { server: () => import("./app/ctx-server.tsx") }, [
+			route("ctx-server-page", "/ctx-server", {
+				client: () => import("./app/ctx-server-page.tsx"),
+			}),
+		]),
 	]),
 ];
