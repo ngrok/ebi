@@ -147,7 +147,7 @@ type ReadablePromise<T> = Promise<T> & {
 	value?: T;
 	reason?: unknown;
 };
-const clientModules = new Map<string, Promise<ClientModule>>();
+const clientModules = new Map<string, ReadablePromise<ClientModule>>();
 
 // oxlint-disable-next-line typescript/promise-function-async -- `use()` needs the same promise on each call, and an async function would wrap it in a new one.
 function loadClient(id: string): Promise<ClientModule> {
@@ -712,13 +712,16 @@ function carry(id: number): boolean {
 
 /**
  * Starts navigation `id`: it takes the owed reloads, and then reads fresh. Returns whether it reads
- * fresh.
+ * fresh. One that is not quiet ends the scroll of the navigation before it.
  */
 function startNavigation(
 	id: number,
 	{ quiet, fresh }: { quiet: boolean; fresh: boolean },
 ): boolean {
 	quietRead = quiet ? id : undefined;
+	if (!quiet) {
+		endScroll();
+	}
 	// Why: an owed reload, such as a mutation's, needs a read that starts after it.
 	return carry(id) || fresh;
 }
@@ -1267,13 +1270,26 @@ function isLoader(value: unknown): value is () => Promise<unknown> {
  */
 function loadClients(matches: readonly Match[]): void {
 	for (const match of matches) {
+		const { id } = match.route;
 		if (typeof match.route.client === "function") {
-			void loadClient(match.route.id).catch(ignore);
+			// Why: a module that failed to load, such as during a deploy, loads again at the next
+			// navigation. Why not in `loadClient`: React calls it in each render of the route, and a
+			// module that fails each time would then load without end.
+			if (clientModules.get(id)?.status === "rejected") {
+				clientModules.delete(id);
+			}
+			void loadClient(id).catch(ignore);
 		}
 	}
 }
 
-function prefetchQueries(path: string, client: QueryClient): void {
+/**
+ * Runs the `prefetch` of each route of `path`. Returns false when a `prefetch` started a navigation
+ * in its own call, such as a query function that redirects. That navigation is the newest, so the
+ * caller must stop before it loads a module or changes the history.
+ */
+function prefetchQueries(path: string, client: QueryClient): boolean {
+	const before = latestNavigation;
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
 	for (const match of findMatches(path) ?? []) {
 		const search = searchOrNull(match.route, query);
@@ -1289,6 +1305,7 @@ function prefetchQueries(path: string, client: QueryClient): void {
 			},
 		});
 	}
+	return before === latestNavigation;
 }
 
 // ---------- router ----------
@@ -1881,12 +1898,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const id = ++latestNavigation;
 			navigationAbort?.abort();
 			const fresh = startNavigation(id, { quiet, fresh: options.fresh === true });
-			if (!quiet) {
-				endScroll();
-			}
 			pendingNavigation =
 				pop || quiet ? null : { href: target.href, options: { replace, preventScrollReset } };
-			prefetchQueries(path, client);
+			if (!prefetchQueries(path, client)) {
+				return;
+			}
 			loadClients(matches);
 			let loaded = fresh ? undefined : viewWithNoWait({ path, matches, pop });
 			// The operation that this navigation's commit settles. Why read at the start: a submit that
@@ -2166,7 +2182,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				return;
 			}
 			const path = action.pathname + action.search;
-			prefetchQueries(path, client);
+			if (!prefetchQueries(path, client)) {
+				return;
+			}
 			moveEntry({ pop: false, replace: false, href: action.href });
 			startScroll({ path, index: currentIndex, mode: scrollMode({ pop: false, keep: undefined }) });
 			shown = found;
