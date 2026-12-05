@@ -8,7 +8,7 @@
 // `--slow` emulates a mobile device as Lighthouse does: a 412 × 823 viewport, 150 ms round trip,
 // 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
 // `test/bench-budgets.ts`.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
@@ -22,7 +22,7 @@ import {
 	serverCpuVsBest,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
-import { buildFixture, serveFixture } from "./harness.ts";
+import { buildFixture, cpuMs, serveFixture } from "./harness.ts";
 import { installVitals, readVitals } from "./vitals.ts";
 import type { Vitals } from "./vitals.ts";
 
@@ -258,31 +258,6 @@ type Throughput = {
 	/** CPU time that the server's processes spend on one request. */
 	cpuMsPerRequest: number;
 };
-
-/**
- * The CPU time, in ms, of a process and its children, read from `/proc`. Why the children: `next
- * start` serves from a worker process. `NaN` where there is no `/proc`.
- */
-function cpuMs(pid: number): number {
-	try {
-		// Fields 14 and 15 of `stat`, after the command name in parentheses: user and system time in ticks of 10 ms.
-		const stat = readFileSync(`/proc/${String(pid)}/stat`, "utf8");
-		const [utime = 0, stime = 0] = stat
-			.slice(stat.lastIndexOf(")") + 2)
-			.split(" ")
-			.slice(11, 13)
-			.map(Number);
-		const children = readdirSync(`/proc/${String(pid)}/task`).flatMap((task) =>
-			readFileSync(`/proc/${String(pid)}/task/${task}/children`, "utf8")
-				.split(" ")
-				.filter(Boolean)
-				.map(Number),
-		);
-		return (utime + stime) * 10 + children.reduce((sum, child) => sum + cpuMs(child), 0);
-	} catch {
-		return Number.NaN;
-	}
-}
 
 /** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
 async function hammer(url: string, ms: number): Promise<number[]> {
