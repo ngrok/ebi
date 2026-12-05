@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import { useBlocker, useNavigate } from "../../../../dist/client/index.js";
-import { useFetcher } from "../../../../dist/compat/react-router.js";
+import { useFetcher, useSubmit } from "../../../../dist/compat/react-router.js";
 
 function Guard({ dirty }: { dirty: boolean }): ReactNode {
 	// Why: a test reads the page that the predicate saw, with its fragment.
@@ -57,6 +57,8 @@ export function DraftForm(): ReactNode {
 	const [guarded, setGuarded] = useState(true);
 	const navigate = useNavigate();
 	const fetcher = useFetcher();
+	const submit = useSubmit();
+	const [note, setNote] = useState("");
 	return (
 		<>
 			<input
@@ -97,6 +99,20 @@ export function DraftForm(): ReactNode {
 			>
 				Subscribe with a fetcher
 			</button>
+			<button
+				type="button"
+				id="draft-use-submit"
+				onClick={() => {
+					void submit({ email: "a@example.com" }, { method: "post", action: "/contact" }).then(
+						() => {
+							setNote("submit ended");
+						},
+					);
+				}}
+			>
+				Subscribe with useSubmit
+			</button>
+			<p id="draft-note">{note}</p>
 			<button
 				type="button"
 				id="draft-replace"

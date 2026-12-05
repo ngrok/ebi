@@ -2,7 +2,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useNavigate, useRevalidator } from "../../../../dist/client/index.js";
-import { useFetcher } from "../../../../dist/compat/react-router.js";
+import { useFetcher, useSubmit } from "../../../../dist/compat/react-router.js";
 
 /** Reloads the page once when it mounts, as a component that refreshes its data on mount. */
 function MountRefresh(): ReactNode {
@@ -11,6 +11,139 @@ function MountRefresh(): ReactNode {
 		void revalidate();
 	}, [revalidate]);
 	return <p id="tally-mounted">mounted</p>;
+}
+
+/** Fields with a file and a line break, as a form sends them. */
+function upload(): FormData {
+	const body = new FormData();
+	body.append("note", "first\nsecond");
+	body.append("file", new File(["FILE-CONTENT"], "hello.txt"));
+	body.append("submit", "save");
+	return body;
+}
+
+/**
+ * Posts to the page from its first effect, once in a tab, as a component that saves on mount. Why
+ * once: a document POST would load the page, and its effect would post again.
+ */
+function PostOnMount(): null {
+	const submit = useSubmit();
+	useEffect(() => {
+		if (location.search === "?post-on-mount" && sessionStorage.getItem("posted") == null) {
+			sessionStorage.setItem("posted", "1");
+			void submit({}, { method: "post" });
+		}
+	}, [submit]);
+	return null;
+}
+
+/** A fetcher that loads the server count from a resource route, and `useSubmit` in each form. */
+function LoadAndSubmit(): ReactNode {
+	const loader = useFetcher<{ count: number }>();
+	const submit = useSubmit();
+	const [note, setNote] = useState("");
+	// Why: an effect that depends on `load` runs once, as login's SSO probe needs.
+	const [loadRuns, setLoadRuns] = useState(0);
+	const { load } = loader;
+	useEffect(() => {
+		setLoadRuns((runs) => runs + 1);
+	}, [load]);
+	const report = (error: unknown): void => {
+		setNote(error instanceof Error ? (error.message.split(" ")[0] ?? "") : String(error));
+	};
+	return (
+		<>
+			<button
+				type="button"
+				id="tally-load"
+				onClick={() => {
+					void loader.load("/tally-bump");
+				}}
+			>
+				Load the count
+			</button>
+			<button
+				type="button"
+				id="tally-load-missing"
+				onClick={() => {
+					void loader.load("/tally-bump?fail");
+				}}
+			>
+				Load a missing count
+			</button>
+			<button
+				type="button"
+				id="tally-load-page"
+				onClick={() => {
+					loader.load("/tally").catch(report);
+				}}
+			>
+				Load a page
+			</button>
+			<p id="tally-loaded">
+				{loader.state} {loader.data?.count}
+			</p>
+			<p id="tally-load-runs">{loadRuns}</p>
+			<button
+				type="button"
+				id="tally-submit"
+				onClick={() => {
+					void submit({}, { method: "post" }).then(() => {
+						setNote("submitted");
+					});
+				}}
+			>
+				Add with useSubmit
+			</button>
+			<button
+				type="button"
+				id="tally-submit-get"
+				onClick={() => {
+					void submit({ q: "x" }, { action: "/tally" });
+				}}
+			>
+				Search with useSubmit
+			</button>
+			<button
+				type="button"
+				id="tally-submit-resource"
+				onClick={() => {
+					void submit(null, { method: "post", action: "/tally-bump" });
+				}}
+			>
+				Bump with useSubmit
+			</button>
+			<button
+				type="button"
+				id="tally-submit-file"
+				onClick={() => {
+					void submit(upload(), { method: "post" });
+				}}
+			>
+				Upload with useSubmit
+			</button>
+			<button
+				type="button"
+				id="tally-submit-file-native"
+				onClick={() => {
+					void submit(upload(), { method: "post", action: "/echo/probe" });
+				}}
+			>
+				Upload to a resource with useSubmit
+			</button>
+			<button
+				type="button"
+				id="tally-submit-json"
+				onClick={() => {
+					submit({}, { method: "post", encType: "application/json" }).catch(report);
+				}}
+			>
+				Send JSON with useSubmit
+			</button>
+			<p id="tally-note">{note}</p>
+			<PostOnMount />
+		</>
+	);
 }
 
 /** A fetcher that adds one, and a retry button, as login's email check polls. */
@@ -31,6 +164,7 @@ export function TallyTools(): ReactNode {
 				Mount a refresh
 			</button>
 			{mounted ? <MountRefresh /> : null}
+			<LoadAndSubmit />
 			<button
 				type="button"
 				id="tally-fetch"

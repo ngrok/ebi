@@ -82,6 +82,16 @@ export const errors = {
 		cause: "A router hook ran outside the ebi router.",
 		fix: "Call router hooks only in components that render inside a route. The ebi entries render the router for you.",
 	},
+	EBI_FETCHER_LOAD_TARGET: {
+		cause:
+			"`fetcher.load()` got a URL that is not a resource route of this app, such as a page route or another origin.",
+		fix: "Load a `resource()` route whose loader returns `Response.json(...)`. A page's data reaches the browser as rendered segments, not as JSON.",
+	},
+	EBI_SUBMIT_UNSUPPORTED: {
+		cause:
+			"`useSubmit()` got an `encType` other than a form's, such as `application/json`, or a method other than GET and POST.",
+		fix: 'Submit form fields with `method: "post"`, and read them with `formData` in the action. Send a JSON body from a `fetch()` to a `resource()` route.',
+	},
 	EBI_APP_SERVER_MODULE: {
 		cause: "The app-server adapter got a server module with no `fetch` handler.",
 		fix: "Add the `ebi` Vite plugin before `appServer({ framework: ebiAdapter() })`. The plugin serves `virtual:ebi/app-server`.",
