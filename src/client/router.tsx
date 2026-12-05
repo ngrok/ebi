@@ -1044,9 +1044,8 @@ async function fetchView(
 	const modules: Promise<ClientModule>[] = [];
 	const found = new Map<string, Segment>();
 	const files: Promise<null>[] = [];
-	// The keys with no file, and the keys whose file the build did not write.
+	// The keys with no file, and then the keys whose file the build did not write.
 	const dynamicKeys: string[] = [];
-	const missed: string[] = [];
 	for (const match of matches) {
 		const reused = reuse(match, leaf, { fresh });
 		if (match.route.client != null) {
@@ -1058,7 +1057,7 @@ async function fetchView(
 			files.push(
 				fetchStatic(match.key, signal).then((file) => {
 					if (file == null) {
-						missed.push(match.key);
+						dynamicKeys.push(match.key);
 					} else {
 						found.set(slot({ id: match.route.id, key: match.key }), file);
 					}
@@ -1069,13 +1068,16 @@ async function fetchView(
 			dynamicKeys.push(match.key);
 		}
 	}
-	const fetchKeys = async (keys: string[]): ReturnType<typeof fetchDynamic> =>
-		keys.length === 0 ? [] : fetchDynamic(path, keys, signal);
-	// Why before the files: a request that needs the server starts with them, not after them.
-	const early = fetchKeys(dynamicKeys);
-	early.catch(ignore);
+	// Why before the files: a `dynamic` segment needs the server, so its request starts with them.
+	// Why only with a `dynamic` route: an app with none ships no code for it.
+	const early = EBI_DYNAMIC_ROUTES ? fetchEarly(path, dynamicKeys, signal) : undefined;
 	await Promise.all(files);
-	for (const fetched of await Promise.all([early, fetchKeys(missed)])) {
+	const redirect = EBI_DYNAMIC_ROUTES ? addFetched(found, await early) : undefined;
+	if (redirect != null) {
+		return redirect;
+	}
+	if (dynamicKeys.length > 0) {
+		const fetched = await fetchDynamic(path, dynamicKeys, signal);
 		if (!Array.isArray(fetched)) {
 			return fetched;
 		}
@@ -1086,6 +1088,37 @@ async function fetchView(
 	await Promise.all(modules);
 	const segments = matches.map((match) => found.get(slot({ id: match.route.id, key: match.key })));
 	return segments.every((segment) => segment != null) ? segments : undefined;
+}
+
+/** Starts the request for `keys` and empties them, so a later request does not repeat them. */
+async function fetchEarly(
+	path: string,
+	keys: string[],
+	signal: AbortSignal | undefined,
+): Promise<Loaded | undefined> {
+	if (keys.length === 0) {
+		return undefined;
+	}
+	const fetching = fetchDynamic(path, keys.splice(0), signal);
+	fetching.catch(ignore);
+	return fetching;
+}
+
+/** Puts the fetched segments in `found`, or gives back the redirect that a loader threw. */
+function addFetched(
+	found: Map<string, Segment>,
+	fetched: Loaded | undefined,
+): Redirect | undefined {
+	if (fetched == null) {
+		return undefined;
+	}
+	if (!Array.isArray(fetched)) {
+		return fetched;
+	}
+	for (const segment of fetched) {
+		found.set(slot(segment), segment);
+	}
+	return undefined;
 }
 
 /** Starts the one prefetch. A prefetch of the page that it already holds does nothing. */
@@ -1603,10 +1636,16 @@ export function useOutlet(context?: unknown): ReactElement | null {
 	const child = segment != null;
 	const dynamic = EBI_DYNAMIC_ROUTES ? segment?.dynamic : undefined;
 	// Why the memo: React Router returns the same element while the route and context stay.
-	return useMemo(
-		() => (child ? segmentAt(dynamic, depth, context) : null),
-		[child, dynamic, depth, context],
-	);
+	return useMemo(() => {
+		if (!child) {
+			return null;
+		}
+		return EBI_DYNAMIC_ROUTES ? (
+			segmentAt(dynamic, depth, context)
+		) : (
+			<SegmentAt depth={depth} context={context} />
+		);
+	}, [child, depth, context, dynamic]);
 }
 
 /**
@@ -2873,7 +2912,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				<CatchContext value={onCatch}>
 					<OutletContext value={outletAt(0)}>
 						{documentHead}
-						{segmentAt(state.segments[0]?.dynamic, 0, null)}
+						{EBI_DYNAMIC_ROUTES ? (
+							segmentAt(state.segments[0]?.dynamic, 0, null)
+						) : (
+							<SegmentAt depth={0} context={null} />
+						)}
 					</OutletContext>
 				</CatchContext>
 			</QueryClientProvider>
