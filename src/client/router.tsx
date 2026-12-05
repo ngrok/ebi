@@ -1700,6 +1700,21 @@ function boundaryOf(segment: Segment): unknown {
 }
 
 /**
+ * Asks for the module of each client route from the segment with a payload's error up to the root.
+ * Why: `boundaryOf` waits for one module at a time, so the modules of an error document would else
+ * load one after the other. Why each of them: the lookup reads each module up to the boundary, and
+ * each route above the boundary renders.
+ */
+function loadForError(segments: readonly Segment[]): void {
+	const index = segments.findIndex((segment) => segment.error != null);
+	for (const segment of segments.slice(0, index + 1)) {
+		if (typeof routesById.get(segment.id)?.client === "function") {
+			void loadClient(segment.id);
+		}
+	}
+}
+
+/**
  * The browser's one Query client: the document owns it. Why not `useState`: a query that suspends
  * with no `Suspense` boundary above it suspends the root, so React drops the root's state and
  * renders it again. A client in that state would be new on each retry, and each new client would
@@ -2774,6 +2789,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		settleScroll();
 	}, [state]);
 
+	loadForError(state.segments);
 	const plan = errorPlan(state.segments, boundaryOf);
 	const routeError = plan?.error;
 	// Each boundary fallback on screen for an error in the browser. Why each: two outlets can each show
@@ -3040,6 +3056,8 @@ export type UIMatch = {
 /**
  * Each segment of the current page, outermost first, with its loader data and `handle`. A server
  * route's `handle` comes in the payload as a client reference; a client route's comes from its module.
+ * Why `settled`: a module that failed to load has no `handle`, and its error must not throw in a
+ * boundary's fallback that reads the matches.
  */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useView();
@@ -3051,7 +3069,7 @@ export function useMatches(): UIMatch[] {
 		loaderData: segment.data,
 		handle:
 			typeof routesById.get(segment.id)?.client === "function"
-				? use(loadClient(segment.id)).handle
+				? use(loadClient(segment.id).settled)?.handle
 				: segment.handle,
 	}));
 }

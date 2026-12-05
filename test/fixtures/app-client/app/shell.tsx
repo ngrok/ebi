@@ -2,6 +2,7 @@ import { Suspense, useState } from "react";
 import type { ReactNode } from "react";
 
 import { Outlet, useOutlet, useRevalidator, useRouteError } from "../../../../dist/client/index.js";
+import { useMatches } from "../../../../dist/compat/react-router.js";
 import { Crumbs } from "../../app/app/crumbs.tsx";
 // Why: a client layout's styles must reach the document with its HTML, before its module runs.
 import "./shell.css";
@@ -15,12 +16,15 @@ export const handle = { crumb: (): string => "Shell" };
 export function ErrorBoundary(): ReactNode {
 	const error = useRouteError();
 	const outlet = useOutlet();
+	const matches = useMatches();
 	const { revalidate } = useRevalidator();
 	const [count, setCount] = useState(0);
 	return (
 		<>
 			<p id="shell-error">{error instanceof Error ? error.message : "unknown"}</p>
 			<p id="shell-error-outlet">{outlet == null ? "no child route" : "a child route"}</p>
+			{/* Why: a fallback can read the matches, and one of them can be a route whose module failed to load. */}
+			<p id="shell-error-matches">{matches.length}</p>
 			<button
 				type="button"
 				id="shell-error-counter"
