@@ -40,6 +40,9 @@ export default [
 		]),
 		layout("fallback", { server: () => import("./app/fallback.tsx") }, [
 			route("fallback-page", "/fallback", { server: () => import("./app/fallback-page.tsx") }),
+			layout("fallback-mid", { server: () => import("./app/fallback-mid.tsx") }, [
+				route("fallback-two", "/fallback-two", { server: () => import("./app/fallback-page.tsx") }),
+			]),
 			route("fallback-render", "/fallback-render", {
 				server: () => import("./app/fallback-render.tsx"),
 			}),
