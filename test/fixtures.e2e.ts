@@ -902,6 +902,92 @@ describe("site", () => {
 		});
 	});
 
+	it("the root's headers reach a static, a PPR, and a dynamic page on app-server and Vercel", async () => {
+		const preload = "</fonts/ebi.woff2>; rel=preload; as=font; crossorigin";
+		const sent = async (fixture: Fixture, path: string): Promise<(string | null)[]> => {
+			const response = await fetch(base(fixture) + path);
+			await response.text();
+			return [
+				response.headers.get("link"),
+				response.headers.get("x-page"),
+				response.headers.get("x-ebi"),
+			];
+		};
+		const hosts = ["site-app-server", "site-vercel"] as const;
+		const pages = { about: "/about", pricing: "/pricing", contact: "/contact" };
+		const got = Object.fromEntries(
+			await Promise.all(
+				Object.entries(pages).map(async ([name, path]) => [
+					name,
+					await Promise.all(hosts.map(async (fixture) => sent(fixture, path))),
+				]),
+			),
+		);
+
+		// `/about` is a static file, and its own `headers` keeps the root's from `parentHeaders`.
+		expect(got).toStrictEqual({
+			about: [
+				[preload, "about", null],
+				[preload, "about", null],
+			],
+			pricing: [
+				[preload, null, "ppr"],
+				[preload, null, "ppr"],
+			],
+			contact: [
+				[preload, null, null],
+				[preload, null, null],
+			],
+		});
+	});
+
+	it("each cookie goes out once in order, and a document with a cookie stays private", async () => {
+		const page = await fetch(`${base("errors")}/hdr`);
+		const missing = await fetch(`${base("errors")}/nowhere`);
+		await Promise.all([page.text(), missing.text()]);
+
+		expect({
+			cookies: page.headers.getSetCookie(),
+			cache: page.headers.get("cache-control"),
+			page: page.headers.get("x-page"),
+			missing: [missing.status, missing.headers.get("x-layout")],
+		}).toStrictEqual({
+			// The layout's loader cookie, the page's update, then the layout's own from `headers`.
+			cookies: ["view=compact; Path=/", "view=expanded; Path=/", "lang=en; Path=/"],
+			cache: "private, no-store",
+			page: "hdr",
+			missing: [404, "root"],
+		});
+	});
+
+	it("a prerendered page whose headers set a cookie stops the build", async () => {
+		const root = join(fixturesDirectory, ".prerender-cookie");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				'import("./app/index.tsx") }),',
+				'import("./app/index.tsx"), prerender: true }),',
+			),
+		);
+		writeFileSync(
+			join(root, "app", "docs.tsx"),
+			`${readFileSync(join(root, "app", "docs.tsx"), "utf8")}\nexport function headers() {\n\treturn { "set-cookie": "seen=1" };\n}\n`,
+		);
+		try {
+			await expect(buildFixture(".prerender-cookie")).rejects.toThrow(
+				/EBI_PRERENDER_SET_COOKIE.*route `docs`/su,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["#keep-scroll-link", "#keep-scroll-compat", "#keep-scroll-navigate"])(
 		"%s keeps the offset, and back and forward still restore each page's own",
 		async (selector) => {
@@ -1595,6 +1681,123 @@ describe("site", () => {
 		await page.waitForSelector("h1:text('Thanks')");
 
 		expect(posts).toStrictEqual(["/contact"]);
+
+		await page.close();
+	});
+
+	it("a fetcher's redirect after the visitor went to another page keeps that page and its draft", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		const post = await holdPost(page, "/contact");
+		await page.click("#fetcher-subscribe");
+		await post.sent;
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft?second";
+			link.textContent = "Second";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/draft?second");
+		await page.waitForFunction(() => location.search === "?second");
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+
+		const during = await requestsDuring(requests, async () => {
+			post.release();
+			await page.waitForResponse((response) => PAYLOAD.test(new URL(response.url()).pathname));
+			await settle(page);
+		});
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft?second", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+		// Why the path and search: the reload must read the page on screen, not the fetcher's.
+		expect(during.filter((path) => PAYLOAD.test(path))).toStrictEqual([
+			expect.stringMatching(/^\/draft\/_ebi\?second(?:&|$)/u),
+		]);
+
+		await page.close();
+	});
+
+	it("a fetcher's late HTTP redirect after the visitor went to another page keeps that page and its draft", async () => {
+		const { page } = await openPage("site", "/draft");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname === "/contact",
+			async (route) => {
+				if (route.request().method() !== "POST") {
+					await route.continue();
+					return;
+				}
+				sent.resolve(undefined);
+				await held.promise;
+				// Why by hand: middleware, such as a session check, answers with a plain 302.
+				await route
+					.fulfill({ status: 302, headers: { location: "/contact" } })
+					.catch(() => undefined);
+			},
+		);
+		await page.click("#fetcher-subscribe");
+		await sent.promise;
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft?second";
+			link.textContent = "Second";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/draft?second");
+		await page.waitForFunction(() => location.search === "?second");
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+
+		held.resolve(undefined);
+		await settle(page);
+		await settle(page);
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft?second", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a fetcher on the page that a navigation leaves does not redirect from the next page", async () => {
+		const { page } = await openPage("site", "/tally");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft";
+			link.textContent = "Draft";
+			document.body.prepend(link);
+		});
+		const hold = await holdPayload(page, "/draft");
+		const post = await holdPost(page, "/tally");
+		await coldClick(page, "/draft");
+		await hold.sent;
+
+		await page.click("#tally-fetch-done");
+		await post.sent;
+		hold.release();
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+		post.release();
+		await settle(page);
+		await settle(page);
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.hash,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
 
 		await page.close();
 	});

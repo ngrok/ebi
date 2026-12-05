@@ -16,6 +16,11 @@ export function meta({ url }: { url: URL }): MetaDescriptor[] {
 	];
 }
 
+/** The font preload of each page, as RR8's dashboard sends it. A static page gets it at build time. */
+export function headers(): HeadersInit {
+	return { link: "</fonts/ebi.woff2>; rel=preload; as=font; crossorigin" };
+}
+
 export default function Root(): ReactNode {
 	return (
 		<html lang="en">

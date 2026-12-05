@@ -238,6 +238,45 @@ function viteError(error: unknown): ErrorPayload["err"] {
  * as a test or a script that builds two apps, would get the first build's module and prerender the
  * first build's route table. A worker has its own module cache, so each build loads its own files.
  */
+/** The build manifest of `@ngrok/app-server` in the client build. */
+const APP_SERVER_MANIFEST = ".app-server.json";
+
+/**
+ * Puts the routes' `headers` of each static page in app-server's build manifest, which its
+ * server and its Vercel output serve with the file. Why only with app-server's plugin: with no
+ * app-server, no host reads it, and a file of that name is someone else's. A header that app-server captured for a path stays, unless the
+ * route names it too.
+ */
+function writeHostHeaders(
+	client: string,
+	{
+		headers,
+		withAppServer,
+	}: { headers: Record<string, Record<string, string>>; withAppServer: boolean },
+): void {
+	const file = path.join(client, APP_SERVER_MANIFEST);
+	if (Object.keys(headers).length === 0 || !withAppServer || !fs.existsSync(file)) {
+		return;
+	}
+	const manifest: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+	if (typeof manifest !== "object" || manifest == null) {
+		return;
+	}
+	const own: unknown = Reflect.get(manifest, "headers");
+	const recorded: Record<string, Record<string, string>> = typeof own === "object" && own != null
+		? { ...own }
+		: {};
+	for (const [page, values] of Object.entries(headers)) {
+		const merged = { ...recorded[page], ...values };
+		// Why: the host serves the file to each visitor, so a cookie in it goes to each one.
+		if (Object.keys(merged).some((name) => name.toLowerCase() === "set-cookie")) {
+			throw new EbiError({ code: "EBI_PRERENDER_SET_COOKIE", detail: `page ${page}` });
+		}
+		recorded[page] = merged;
+	}
+	fs.writeFileSync(file, `${JSON.stringify({ ...manifest, headers: recorded }, null, "\t")}\n`);
+}
+
 async function prerenderInWorker(entry: string): ReturnType<typeof build> {
 	const worker = new Worker(packageFile("vite/prerender-worker", ".ts"), { workerData: { entry } });
 	type Message =
@@ -747,7 +786,7 @@ export function ebi({
 					const root = path.resolve(builder.config.root, outDir);
 					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
-					const { files, ppr, prefetch } = await prerenderInWorker(
+					const { files, ppr, prefetch, headers } = await prerenderInWorker(
 						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href,
 					);
 					// Why: the text scan can miss a `prefetch`, such as one from a file that an alias names. A
@@ -780,6 +819,12 @@ export function ebi({
 					if (reserved != null) {
 						throw new EbiError({ code: "EBI_PUBLIC_RESERVED", detail: reserved });
 					}
+					writeHostHeaders(client, {
+						headers,
+						withAppServer: builder.config.plugins.some((plugin) =>
+							plugin.name.startsWith("@ngrok/app-server"),
+						),
+					});
 					fs.writeFileSync(sidecar, `export default ${JSON.stringify(ppr)}\n`);
 					builder.config.logger.info(`[ebi] ppr shells: ${Object.keys(ppr).join(", ") || "none"}`);
 				},
