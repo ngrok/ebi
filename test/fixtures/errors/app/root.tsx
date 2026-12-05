@@ -5,6 +5,9 @@ import { redirect } from "../../../../dist/server/index.js";
 
 export { RootBoundary as ErrorBoundary } from "./boundaries.tsx";
 
+/** The object form of `headers`, as React Router takes it. A 404 page gets it too. */
+export const headers = { "x-layout": "root" };
+
 /** Sends each URL under `/private` to the docs, as a sign-in check would. */
 export function loader({ url }: { url: URL }): Response | null {
 	return url.pathname.startsWith("/private") ? redirect("/docs") : null;

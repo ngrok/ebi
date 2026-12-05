@@ -902,6 +902,92 @@ describe("site", () => {
 		});
 	});
 
+	it("the root's headers reach a static, a PPR, and a dynamic page on app-server and Vercel", async () => {
+		const preload = "</fonts/ebi.woff2>; rel=preload; as=font; crossorigin";
+		const sent = async (fixture: Fixture, path: string): Promise<(string | null)[]> => {
+			const response = await fetch(base(fixture) + path);
+			await response.text();
+			return [
+				response.headers.get("link"),
+				response.headers.get("x-page"),
+				response.headers.get("x-ebi"),
+			];
+		};
+		const hosts = ["site-app-server", "site-vercel"] as const;
+		const pages = { about: "/about", pricing: "/pricing", contact: "/contact" };
+		const got = Object.fromEntries(
+			await Promise.all(
+				Object.entries(pages).map(async ([name, path]) => [
+					name,
+					await Promise.all(hosts.map(async (fixture) => sent(fixture, path))),
+				]),
+			),
+		);
+
+		// `/about` is a static file, and its own `headers` keeps the root's from `parentHeaders`.
+		expect(got).toStrictEqual({
+			about: [
+				[preload, "about", null],
+				[preload, "about", null],
+			],
+			pricing: [
+				[preload, null, "ppr"],
+				[preload, null, "ppr"],
+			],
+			contact: [
+				[preload, null, null],
+				[preload, null, null],
+			],
+		});
+	});
+
+	it("each cookie goes out once in order, and a document with a cookie stays private", async () => {
+		const page = await fetch(`${base("errors")}/hdr`);
+		const missing = await fetch(`${base("errors")}/nowhere`);
+		await Promise.all([page.text(), missing.text()]);
+
+		expect({
+			cookies: page.headers.getSetCookie(),
+			cache: page.headers.get("cache-control"),
+			page: page.headers.get("x-page"),
+			missing: [missing.status, missing.headers.get("x-layout")],
+		}).toStrictEqual({
+			// The layout's loader cookie, the page's update, then the layout's own from `headers`.
+			cookies: ["view=compact; Path=/", "view=expanded; Path=/", "lang=en; Path=/"],
+			cache: "private, no-store",
+			page: "hdr",
+			missing: [404, "root"],
+		});
+	});
+
+	it("a prerendered page whose headers set a cookie stops the build", async () => {
+		const root = join(fixturesDirectory, ".prerender-cookie");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				'import("./app/index.tsx") }),',
+				'import("./app/index.tsx"), prerender: true }),',
+			),
+		);
+		writeFileSync(
+			join(root, "app", "docs.tsx"),
+			`${readFileSync(join(root, "app", "docs.tsx"), "utf8")}\nexport function headers() {\n\treturn { "set-cookie": "seen=1" };\n}\n`,
+		);
+		try {
+			await expect(buildFixture(".prerender-cookie")).rejects.toThrow(
+				/EBI_PRERENDER_SET_COOKIE.*route `docs`/su,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["#keep-scroll-link", "#keep-scroll-compat", "#keep-scroll-navigate"])(
 		"%s keeps the offset, and back and forward still restore each page's own",
 		async (selector) => {
