@@ -1,8 +1,8 @@
 // Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
 // a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
 // requests that each navigation makes. The desktop run also measures each server's throughput for
-// the `/endpoints` document. Each page sends a Chrome user agent, and a Googlebot row measures the
-// bot path that crawlers get. Run `pnpm run build` first.
+// the `/endpoints` document. Each page sends a Chrome user agent, and a row loads the page with a
+// Googlebot user agent. Run `pnpm run build` first.
 //
 //   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
 //
@@ -57,7 +57,7 @@ type Sample = Vitals & {
 	chainColdMs: number;
 	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
 	hydratingMs: number;
-	/** The same document load for Googlebot, which takes the bot path. */
+	/** The same document load with a Googlebot user agent. */
 	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs">;
 };
 
@@ -65,18 +65,19 @@ type Sample = Vitals & {
 const HYDRATE_MS = 1000;
 
 /**
- * The user agent of each page: Chrome of the browser's version, for the profile's device. Why not
- * Playwright's default: it says `HeadlessChrome`, which `isbot` counts as a bot. A server then sends
- * the bot path, such as ebi's whole render before the first byte, not the page that people get.
+ * The user agent of each page: Chrome of the browser's major version, for the profile's device, as
+ * Chrome reduces it. Why not Playwright's default: it says `HeadlessChrome`, which `isbot` counts as
+ * a bot. A server can then send the bot path, such as a render that waits for each loader before the
+ * first byte, not the page that people get.
  */
 function chromeUserAgent(browser: Browser): string {
-	const version = browser.version();
+	const major = browser.version().split(".")[0] ?? "";
 	return values.slow
-		? `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Mobile Safari/537.36`
-		: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
+		? `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`
+		: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
-/** Googlebot's user agent for the profile's device, for the bot row: crawlers take the bot path. */
+/** Googlebot's user agent for the profile's device, for the row that crawlers get. */
 function googlebotUserAgent(browser: Browser): string {
 	const version = browser.version();
 	return values.slow
@@ -100,8 +101,26 @@ async function openPage(
 	});
 	const page = await context.newPage();
 	await installVitals(page);
+	const cdp = await context.newCDPSession(page);
+	// Why: the client hints (`Sec-CH-UA`, `Sec-CH-UA-Mobile`) still say `HeadlessChrome` and desktop
+	// with only the context's user agent. This sets them for the profile, with no change to the viewport.
+	const major = browser.version().split(".")[0] ?? "";
+	await cdp.send("Emulation.setUserAgentOverride", {
+		userAgent,
+		userAgentMetadata: {
+			brands: [
+				{ brand: "Chromium", version: major },
+				{ brand: "Google Chrome", version: major },
+			],
+			fullVersion: browser.version(),
+			platform: values.slow ? "Android" : "Linux",
+			platformVersion: values.slow ? "10.0.0" : "",
+			architecture: values.slow ? "" : "x86",
+			model: values.slow ? "K" : "",
+			mobile: values.slow,
+		},
+	});
 	if (values.slow) {
-		const cdp = await context.newCDPSession(page);
 		await cdp.send("Network.emulateNetworkConditions", {
 			offline: false,
 			latency: 150,
@@ -128,7 +147,11 @@ async function openPage(
 		}
 	});
 	await before?.(page);
-	await page.goto(url, { waitUntil: "networkidle" });
+	const response = await page.goto(url, { waitUntil: "networkidle" });
+	// Why: an error page also has vitals, and a row must not count it.
+	if (response?.status() !== 200) {
+		throw new Error(`${url} answered ${String(response?.status())} to ${userAgent}`);
+	}
 	return { page, requests, scripts };
 }
 
@@ -187,7 +210,7 @@ async function measure(
 	await warm.page.waitForLoadState("networkidle");
 	const prefetchedRequests = warm.requests.length - start;
 	await warm.page.context().close();
-	// Why: a crawler gets the bot path, which can wait for each loader before the first byte.
+	// Why: a server may give a crawler its bot path, which can wait for each loader before the first byte.
 	const crawled = await openPage(browser, `${url}/endpoints`, {
 		userAgent: googlebotUserAgent(browser),
 	});
@@ -600,7 +623,7 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
-		"The same document load for Googlebot, which takes the bot path. No budget.",
+		"The same document load with a Googlebot user agent, which a server may answer with its bot path. No budget.",
 		"",
 		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
 		tableRow(["---", "---:", "---:", "---:"]),
