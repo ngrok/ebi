@@ -306,6 +306,24 @@ function valueText(value: unknown): readonly [string, string] | null | false {
 	return false;
 }
 
+/** Whether a `robots` value, from a tag or an `X-Robots-Tag` header, asks search engines not to index. */
+function isNoindex(value: unknown): boolean {
+	return typeof value === "string" && /(?:^|[\s,:])(?:noindex|none)(?:$|[\s,])/iu.test(value);
+}
+
+/** Whether the page's winning `robots` tag (the deepest segment's) says `noindex`. */
+function headNoindex(payload: Payload): boolean {
+	const lists = payload.segments.map((segment) => segment.head);
+	return payload.segments.some((_, depth) =>
+		segmentHead(lists, depth).some(
+			(tag) =>
+				typeof tag.name === "string" &&
+				tag.name.toLowerCase() === "robots" &&
+				isNoindex(tag.content),
+		),
+	);
+}
+
 /**
  * One kind of the tags of each segment of a document as text, which a request compares with the
  * build's. `document` is each tag of the whole document, such as the title: a request with other
@@ -1963,20 +1981,39 @@ async function prerenderPayload<Value>({
 export type BuildFile = { path: string; data: Uint8Array | string; log: string };
 
 /** The GET body of a prerendered resource, at its own path. A status other than 200 fails the build. */
+/** The file of each prerendered resource route with no params, and its route. */
+async function resourceFiles(
+	origin: string,
+	noindex: ReadonlySet<string>,
+): Promise<(BuildFile & { route: RouteDef })[]> {
+	const out: (BuildFile & { route: RouteDef })[] = [];
+	for (const path of staticPaths(routes)) {
+		const leaf = findMatches(path)?.at(-1);
+		if (leaf?.route.kind === "resource") {
+			const url = new URL(path, origin);
+			const file = await resourceFile({ path, url, request: new Request(url), leaf, noindex });
+			out.push({ ...file, route: leaf.route });
+		}
+	}
+	return out;
+}
+
 async function resourceFile({
 	path,
 	url,
 	request,
 	leaf,
+	noindex,
 }: {
 	path: string;
 	url: URL;
 	request: Request;
 	leaf: Match;
+	noindex: ReadonlySet<string>;
 }): Promise<BuildFile> {
 	const response = await scope.run(
 		// Why no nonce: a resource file is not a document, so it has no inline script to trust.
-		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {} } },
+		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {}, noindex } },
 		async () => resourceResponse(request, url, leaf),
 	);
 	// Why a boolean: the type guard of `isRedirect` would narrow `response` to `never` below.
@@ -2147,6 +2184,8 @@ export async function build(): Promise<{
 }> {
 	const files: BuildFile[] = [];
 	const headers: Record<string, Record<string, string>> = {};
+	/** Each prerendered page that came out with `noindex`, for `sitemap()`. */
+	const noindex = new Set<string>();
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
 	// Why random: static output that holds one of these values took it from a build-time URL, and no
@@ -2184,15 +2223,6 @@ export async function build(): Promise<{
 			.map((path) => ({ path })),
 		...samplePages(marker),
 	];
-	for (const path of staticPaths(routes)) {
-		const leaf = findMatches(path)?.at(-1);
-		if (leaf?.route.kind === "resource") {
-			const url = new URL(path, origin);
-			const file = await resourceFile({ path, url, request: new Request(url), leaf });
-			checkStatic(file.data, leaf.route);
-			files.push(file);
-		}
-	}
 	for (const { path, sampleOf } of pages) {
 		const matches = findMatches(path);
 		const leaf = matches?.at(-1);
@@ -2212,6 +2242,9 @@ export async function build(): Promise<{
 			request,
 			nonce: placeholder,
 		});
+		if (!isParam && headNoindex(flight.value)) {
+			noindex.add(path);
+		}
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
 			partial: flight.partial,
@@ -2245,7 +2278,11 @@ export async function build(): Promise<{
 			// UTF-8 is base64 there.
 			checkStatic(flight.bytes, leaf.route);
 			checkStatic(page.prelude, leaf.route);
-			Object.assign(headers, await staticHeaders(path, matches, request));
+			const own = await staticHeaders(path, matches, request);
+			Object.assign(headers, own);
+			if (Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))) {
+				noindex.add(path);
+			}
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
@@ -2274,6 +2311,11 @@ export async function build(): Promise<{
 				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
 			});
 		}
+	}
+	// Why after the pages: `sitemap()` leaves out each page that came out with `noindex`.
+	for (const { route, ...file } of await resourceFiles(origin, noindex)) {
+		checkStatic(file.data, route);
+		files.push(file);
 	}
 	return {
 		files,

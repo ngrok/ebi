@@ -15,6 +15,11 @@ export default [
 		// Why this id: a lookup by route id must not find a member of `Object.prototype`.
 		route("constructor", "/named", { server: () => import("./app/named.tsx") }),
 		resource("feed", "/feed.xml", { server: () => import("./app/feed.ts"), prerender: true }),
+		route("hidden", "/hidden", { server: () => import("./app/hidden.tsx"), prerender: true }),
+		route("hidden-header", "/hidden-header", {
+			server: () => import("./app/hidden-header.tsx"),
+			prerender: true,
+		}),
 		resource("sitemap", "/sitemap.xml", {
 			server: () => import("./app/sitemap.ts"),
 			prerender: true,

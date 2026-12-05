@@ -309,7 +309,7 @@ describe("site", () => {
 		);
 	});
 
-	it("sitemap() lists the prerendered pages with no params, less exclude, then its entries", async () => {
+	it("sitemap() lists the prerendered pages with no params, less exclude and noindex pages, then its entries", async () => {
 		const response = await fetch(`${base("site")}/sitemap.xml`);
 
 		expect(response.headers.get("x-static")).toBe("1");

@@ -9,5 +9,7 @@ export const loader = sitemap({
 		{ path: "/items/a&b", lastmod: new Date(Date.UTC(2026, 11, 1)) },
 		// Why: a path that the default list has already shows once.
 		{ path: "/about" },
+		// Why: an entry for a prerendered page with `noindex` stays out too.
+		{ path: "/hidden" },
 	],
 });

@@ -7,6 +7,7 @@ import { EbiError } from "../core/errors.js";
 import type { RoutePath } from "../core/href.js";
 import { hasParams, walkRoutes } from "../core/routes.js";
 import type { RouteDef } from "../core/routes.js";
+import { scope } from "./request.js";
 
 /** One URL of a sitemap: a path of the site, and when its content last changed. */
 export type SitemapEntry = {
@@ -19,7 +20,10 @@ export type SitemapEntry = {
 export type SitemapOptions = {
 	/** The site's absolute origin, such as `https://ngrok.com`. */
 	origin: string;
-	/** Paths to leave out of the default list, such as a prerendered page with `noindex`. */
+	/**
+	 * Paths to leave out. A prerendered sitemap leaves out each prerendered page with `noindex` by
+	 * itself; a sitemap that renders on each request does not know them.
+	 */
 	exclude?: readonly RoutePath[];
 	/** The URLs that the default list does not have, such as each page of a route with params. */
 	entries?: () => Iterable<SitemapEntry> | Promise<Iterable<SitemapEntry>>;
@@ -100,8 +104,9 @@ export function defaultPaths(table: readonly RouteDef[]): string[] {
 }
 
 /**
- * A loader that writes the site's `sitemap.xml`: each prerendered page with no params, less
- * `exclude`, then each of `entries`. It escapes the URLs, drops repeats, and fails the build for a
+ * A loader that writes the site's `sitemap.xml`: each prerendered page with no params, then each of
+ * `entries`, less `exclude`. With `prerender: true` on its route, it also leaves out each prerendered
+ * page whose `robots` tag or `X-Robots-Tag` header says `noindex`. It escapes the URLs, drops repeats, and fails the build for a
  * relative origin, a path with no leading `/`, a `lastmod` that is not a date, or more than 50,000
  * URLs.
  *
@@ -117,7 +122,11 @@ export function defaultPaths(table: readonly RouteDef[]): string[] {
 export function sitemap(options: SitemapOptions): () => Promise<Response> {
 	return async () => {
 		const origin = siteOrigin(options.origin);
-		const excluded = new Set<string>(options.exclude);
+		// Why the build's record: a page that came out with `noindex` must not be in the sitemap.
+		const excluded = new Set<string>([
+			...(options.exclude ?? []),
+			...(scope.getStore()?.prerender?.noindex ?? []),
+		]);
 		const urls = new Map<string, string | undefined>();
 		for (const path of defaultPaths(routes)) {
 			if (!excluded.has(path)) {

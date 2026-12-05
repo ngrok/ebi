@@ -326,7 +326,8 @@ export const loader = sitemap({
 ```
 
 - The list starts with each page that has `prerender: true` and no params. A prerender has no session, so each of these pages is public. A page behind a sign-in is never in the default list.
-- `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both, such as a prerendered page with `noindex`: the sitemap does not read the pages' robots tags.
+- `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both.
+- A prerendered sitemap leaves out each prerendered page that came out with `noindex`, from the deepest `robots` tag of its `meta` or an `X-Robots-Tag` header of its `headers`. The build renders the pages before it writes the sitemap, so it reads what each page rendered. A sitemap with no `prerender` renders on each request and has no such record: leave a `noindex` page out with `exclude`.
 - `lastmod` is a `Date` or a W3C date, such as `2026-12-05` or `2026-12-05T10:00:00Z`.
 - The sitemap escapes each URL, lists a repeated path once, and sends `application/xml`.
 - The build stops with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` (`EBI_SITEMAP_PATH`), a `lastmod` that is not a date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`).

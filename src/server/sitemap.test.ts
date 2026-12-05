@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { errors } from "../core/errors.js";
 import { layout, resource, route } from "../core/routes.js";
+import { scope } from "./request.js";
 import { defaultPaths, sitemap, sitemapIndex } from "./sitemap.js";
 
 const page = { server: async () => ({ default: () => null }) };
@@ -107,6 +108,26 @@ describe("sitemap", () => {
 
 		expect(text).toContain("<loc>https://ngrok.com/a</loc>");
 		expect(text).not.toContain("<loc>https://ngrok.com/</loc>");
+	});
+});
+
+describe("sitemap in a prerender", () => {
+	it("leaves out each entry that the build recorded as noindex, and keeps the rest", async () => {
+		const prerender = {
+			dynamicReached: false,
+			nonce: "",
+			onDynamic: () => {},
+			noindex: new Set(["/b"]),
+		};
+		const response = await scope.run(
+			{ request: new Request("http://build.local/"), prerender },
+			async () =>
+				sitemap({ origin: "https://ngrok.com", entries: () => [{ path: "/a" }, { path: "/b" }] })(),
+		);
+		const text = await response.text();
+
+		expect(text).toContain("<loc>https://ngrok.com/a</loc>");
+		expect(text).not.toContain("<loc>https://ngrok.com/b</loc>");
 	});
 });
 
