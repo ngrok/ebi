@@ -48,6 +48,7 @@ export {
 	useRevalidator,
 	useRouteLoaderData,
 	useSearchParams,
+	useSubmit,
 } from "../client/router.js";
 export {
 	//,
@@ -60,7 +61,13 @@ export type {
 	Blocker,
 	BlockerFunction,
 } from "../client/blocker.js";
-export type { UIMatch } from "../client/router.js";
+export type {
+	//,
+	Fetcher,
+	SubmitOptions,
+	SubmitTarget,
+	UIMatch,
+} from "../client/router.js";
 
 type To = string | { pathname?: string; search?: string; hash?: string };
 

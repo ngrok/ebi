@@ -1576,6 +1576,29 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a blocker stops a useSubmit POST, and proceed sends it", async () => {
+		const { page } = await openPage("site", "/draft");
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(new URL(request.url()).pathname);
+			}
+		});
+		await page.fill("#draft", "unsaved");
+
+		await page.click("#draft-use-submit");
+		await page.waitForSelector("#blocked:text('/contact')");
+
+		expect(posts).toStrictEqual([]);
+
+		await page.click("#proceed");
+		await page.waitForSelector("h1:text('Thanks')");
+
+		expect(posts).toStrictEqual(["/contact"]);
+
+		await page.close();
+	});
+
 	it("a pointer click that a blocker stops makes no request, also after the intent delay", async () => {
 		const { page, requests } = await openPage("site", "/draft");
 		await page.fill("#draft", "unsaved");
@@ -2116,6 +2139,134 @@ describe("site", () => {
 		});
 
 		expect(during.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+
+		await page.close();
+	});
+
+	it("fetcher.load reads a resource route's JSON with no navigation", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-load");
+			await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		});
+
+		expect(during).toStrictEqual(["/tally-bump"]);
+		await expect(page.evaluate(() => location.pathname + location.search)).resolves.toBe("/tally");
+		// Why: `load` keeps one identity, so an effect that depends on it ran once.
+		await expect(page.textContent("#tally-load-runs")).resolves.toBe("1");
+
+		await page.close();
+	});
+
+	it("a newer fetcher.load wins over an older one that answers later", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/tally-bump" && url.search === "",
+			async (route) => {
+				if (route.request().method() !== "GET" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-load");
+		await sent.promise;
+		await page.waitForSelector("#tally-loaded:text('loading')");
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count + 1}")`);
+		held.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("fetcher.load of an error status renders the route's boundary", async () => {
+		const { page } = await openPage("site", "/tally");
+
+		await page.click("#tally-load-missing");
+		await page.waitForSelector("text=404");
+
+		await expect(page.locator("#tally-loaded").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("fetcher.load of a page route names EBI_FETCHER_LOAD_TARGET", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-load-page");
+			await page.waitForSelector("#tally-note:text('EBI_FETCHER_LOAD_TARGET')");
+		});
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("useSubmit posts to the page's action, and its promise ends with the new data on screen", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-submit");
+			await page.waitForSelector("#tally-note:text('submitted')");
+		});
+
+		expect(during).toStrictEqual(["/tally"]);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("useSubmit with GET navigates with the fields as the search", async () => {
+		const { page } = await openPage("site", "/tally");
+
+		await page.click("#tally-submit-get");
+		await page.waitForFunction(() => location.search === "?q=x");
+
+		await expect(page.textContent("#tally-page")).resolves.toMatch(/^Page \d+$/u);
+
+		await page.close();
+	});
+
+	it("useSubmit to a resource route posts the document, as a form does", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-submit-resource");
+		await page.waitForURL("**/tally-bump");
+
+		await expect(page.textContent("body")).resolves.toBe(JSON.stringify({ count: count + 1 }));
+
+		await page.close();
+	});
+
+	it("useSubmit with a JSON body names EBI_SUBMIT_UNSUPPORTED and sends nothing", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-submit-json");
+			await page.waitForSelector("#tally-note:text('EBI_SUBMIT_UNSUPPORTED')");
+		});
+
+		expect(during).toStrictEqual([]);
 
 		await page.close();
 	});

@@ -78,6 +78,20 @@ const { revalidate, state } = useRevalidator();
 
 The page and its layouts load in one request. Client routes keep their segments; their data is in TanStack Query. A newer call cancels an older one, and a navigation that starts first wins.
 
+`fetcher.load(href)` reads a `resource()` route with a GET and no navigation, as for a check while the visitor types. Its `data` holds the JSON of the response, or its text when the response is not JSON. A newer `load` aborts the older one, and `load` keeps one identity, so an effect can depend on it:
+
+```tsx
+const probe = useFetcher<{ enforced: boolean }>();
+const { load } = probe;
+useEffect(() => {
+	void load(`/api/sso?email=${encodeURIComponent(email)}`);
+}, [email, load]);
+```
+
+An error status renders the nearest route boundary. A page route throws `EBI_FETCHER_LOAD_TARGET`: a page's data reaches the browser as rendered segments, not as JSON. The loaders of the page run again after an action, but a loaded fetcher does not load again.
+
+`useSubmit()` from `@ngrok/ebi/react-router` submits fields from code. A POST is the same as a form's submit: a blocker can stop it, the action runs, and the page commits. The promise ends after that. A GET navigates to the action with the fields as the search. A POST to a resource route or another origin loads the document, as a form does. A JSON or text `encType`, or a method other than GET and POST, throws `EBI_SUBMIT_UNSUPPORTED`; send a JSON body with `fetch()` to a `resource()` route.
+
 ## Client routes
 
 A client route has no `action`. Send mutations with your own code, such as a TanStack Query `useMutation`, and call `queryClient.invalidateQueries` after a success.
