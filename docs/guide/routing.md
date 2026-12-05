@@ -319,26 +319,28 @@ export const loader = sitemap({
 	exclude: ["/legal/draft"],
 	entries: async () =>
 		(await posts()).map((post) => ({
-			path: href("/blog/:slug", { slug: post.slug }),
+			path: href("/blog/:slug", { params: { slug: post.slug } }),
 			lastmod: post.date,
 		})),
 });
 ```
 
-- The list starts with each page that has `prerender: true` and no params. A prerender has no session, so each of these pages is public. A page behind a sign-in is never in the default list.
+- The list starts with each page that has `prerender: true` and no params. A prerender has no session, so a page that shows a visitor's data is never in it. A host can still guard a prerendered page, such as with app-server's `beforeStatic`: put such a page in `exclude`.
 - `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both, such as a prerendered page with `noindex`: the sitemap does not read the pages' robots tags.
-- `lastmod` is a `Date` or a W3C date, such as `2026-12-05` or `2026-12-05T10:00:00Z`.
-- The sitemap escapes each URL, lists a repeated path once, and sends `application/xml`.
-- The build stops with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` (`EBI_SITEMAP_PATH`), a `lastmod` that is not a date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`).
+- `lastmod` is a `Date`, or a date or date-time that the sitemap schema takes, such as `2026-12-05` or `2026-12-05T10:00:00Z` (with seconds and a zone).
+- The sitemap percent-encodes each path, such as `/café` to `/caf%C3%A9`, then escapes it for XML. It lists a URL once, also when two spellings name it, and sends `application/xml`.
+- The sitemap checks its input each time its loader runs, with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` or with a control character (`EBI_SITEMAP_PATH`), a `lastmod` that is not a real date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`). On a route with `prerender: true` and no params, that is at build time, so a bad entry stops the build. A sitemap with no `prerender` answers each request, and bad data gives that request a 500.
 
 A site with more than 50,000 URLs, or with a sitemap for each app, lists its sitemaps with `sitemapIndex()`:
 
 ```ts
 export const loader = sitemapIndex({
 	origin: "https://ngrok.com",
-	sitemaps: ["/blog/sitemap.xml", "/docs/sitemap.xml"],
+	sitemaps: ["/sitemap-blog.xml", "/sitemap-docs.xml"],
 });
 ```
+
+Serve each sitemap at the root of the site, as in `/sitemap-docs.xml`. A sitemap at `/docs/sitemap.xml` may list only URLs under `/docs/`, and `sitemap()` starts each list with every prerendered page, so such a sitemap must `exclude` the pages outside `/docs/`.
 
 A `robots.txt` needs no helper: it is a resource loader that returns `new Response("User-agent: *\nSitemap: https://ngrok.com/sitemap.xml\n")`.
 

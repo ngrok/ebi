@@ -1,35 +1,35 @@
 // Sitemaps from the route table: a resource route's loader that writes `sitemap.xml` or a sitemap
 // index. With `prerender: true` on its route, the build writes the file, so the host serves it with
 // no function call.
-import routes from "virtual:ebi/routes";
-
 import { EbiError } from "../core/errors.js";
-import type { RoutePath } from "../core/href.js";
 import { hasParams, walkRoutes } from "../core/routes.js";
 import type { RouteDef } from "../core/routes.js";
 
 /** One URL of a sitemap: a path of the site, and when its content last changed. */
 export type SitemapEntry = {
-	/** The path, with a leading `/`, such as `href("/blog/:slug", { slug })`. */
+	/** The path, with a leading `/`, such as `href("/blog/:slug", { params: { slug } })`. */
 	path: string;
-	/** A `Date`, or a W3C date such as `2026-12-05` or `2026-12-05T10:00:00Z`. */
+	/** A `Date`, or a date such as `2026-12-05` or a date-time such as `2026-12-05T10:00:00Z`. */
 	lastmod?: Date | string;
 };
 
 export type SitemapOptions = {
 	/** The site's absolute origin, such as `https://ngrok.com`. */
 	origin: string;
-	/** Paths to leave out of the default list, such as a prerendered page with `noindex`. */
-	exclude?: readonly RoutePath[];
+	/** Paths to leave out, such as `/blog/draft` or a prerendered page behind a sign-in. */
+	exclude?: readonly string[];
 	/** The URLs that the default list does not have, such as each page of a route with params. */
 	entries?: () => Iterable<SitemapEntry> | Promise<Iterable<SitemapEntry>>;
 };
 
 /** The most URLs in one sitemap file, from the sitemaps protocol. */
 const LIMIT = 50_000;
-/** A W3C date: a year, a month, a day, then a time with a zone. */
-const W3C_DATE =
-	/^\d{4}(?:-\d{2}(?:-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?)?)?$/u;
+/**
+ * A `lastmod` that the sitemap schema takes: an `xsd:date` (`2026-12-05`) or an `xsd:dateTime` with
+ * seconds and a zone (`2026-12-05T10:00:00Z`, `2026-12-05T10:00:00.5+01:00`).
+ */
+const LASTMOD =
+	/^(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})(?:T(?<hour>\d{2}):(?<minute>\d{2}):(?<second>\d{2})(?:\.\d+)?(?:Z|[+-](?<zoneHour>\d{2}):(?<zoneMinute>\d{2})))?$/u;
 const XML_ESCAPES: Record<string, string> = {
 	"&": "&amp;",
 	"<": "&lt;",
@@ -47,23 +47,49 @@ function siteOrigin(origin: string): string {
 	return url.origin;
 }
 
-/** The absolute URL of `path`, checked: a path of the site, with a leading `/`. */
+/**
+ * The absolute URL of `path`, checked and serialized: a path of the site, with a leading `/`. Why the
+ * URL parser: it percent-encodes a space or a non-ASCII letter, as the protocol asks, and keeps an
+ * escape that is already there, so two spellings of one URL give one key. Why no control
+ * character: the parser drops a tab or a line break with no error, and XML 1.0 has no other one.
+ */
 function urlOf(origin: string, path: string): string {
-	if (!path.startsWith("/") || path.startsWith("//")) {
-		throw new EbiError({ code: "EBI_SITEMAP_PATH", detail: path });
+	// oxlint-disable-next-line no-control-regex -- the check is for control characters.
+	if (!path.startsWith("/") || path.startsWith("//") || /[\u0000-\u001F\u007F]/u.test(path)) {
+		throw new EbiError({ code: "EBI_SITEMAP_PATH", detail: JSON.stringify(path) });
 	}
-	return origin + path;
+	return new URL(path, origin).href;
+}
+
+/** Whether the parts of a `LASTMOD` match are a real date and time, such as no 30 February. */
+function realDate(groups: Record<string, string | undefined>): boolean {
+	const part = (name: string): number => Number(groups[name] ?? 0);
+	const [year, month, day] = [part("year"), part("month"), part("day")];
+	// Why `Date.UTC`: it moves a day that the month lacks into the next month, so it differs.
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return (
+		date.getUTCFullYear() === year &&
+		date.getUTCMonth() === month - 1 &&
+		date.getUTCDate() === day &&
+		part("hour") < 24 &&
+		part("minute") < 60 &&
+		part("second") < 60 &&
+		part("zoneMinute") < 60 &&
+		part("zoneHour") * 60 + part("zoneMinute") <= 14 * 60
+	);
 }
 
 /** The `lastmod` text, checked. A `Date` gives its ISO form. */
 function lastmodOf(path: string, lastmod: Date | string): string {
 	// Why the check first: `toISOString()` throws a bare `RangeError` for an invalid `Date`.
-	const valid = !Number.isNaN(new Date(lastmod).getTime());
-	const text = valid && lastmod instanceof Date ? lastmod.toISOString() : String(lastmod);
-	if (!valid || !W3C_DATE.test(text)) {
+	if (lastmod instanceof Date && !Number.isNaN(lastmod.getTime())) {
+		return lastmod.toISOString();
+	}
+	const groups = typeof lastmod === "string" ? LASTMOD.exec(lastmod)?.groups : undefined;
+	if (typeof lastmod !== "string" || groups == null || !realDate(groups)) {
 		throw new EbiError({ code: "EBI_SITEMAP_LASTMOD", detail: `${path}: ${String(lastmod)}` });
 	}
-	return text;
+	return lastmod;
 }
 
 function escapeXml(text: string): string {
@@ -86,7 +112,8 @@ function xmlFile(tag: string, item: string, urls: Map<string, string | undefined
 
 /**
  * The default URLs: each page with `prerender: true` and no params. Why only those: a prerender has
- * no session, so each one is public. A page behind a sign-in is never prerendered.
+ * no session, so its content is the same for each visitor. A host can still guard the page, such as
+ * with app-server's `beforeStatic`, so such a page goes in `exclude`.
  */
 export function defaultPaths(table: readonly RouteDef[]): string[] {
 	const paths: string[] = [];
@@ -111,22 +138,27 @@ export function defaultPaths(table: readonly RouteDef[]): string[] {
  * 	origin: "https://ngrok.com",
  * 	exclude: ["/sign-in"],
  * 	entries: async () =>
- * 		(await posts()).map((post) => ({ path: href("/blog/:slug", { slug: post.slug }), lastmod: post.date })),
+ * 		(await posts()).map((post) => ({ path: href("/blog/:slug", { params: { slug: post.slug } }), lastmod: post.date })),
  * });
  */
 export function sitemap(options: SitemapOptions): () => Promise<Response> {
 	return async () => {
+		// Why here, not at the top of the module: `@ngrok/ebi/server` must import in plain Node, such as
+		// in a test that uses `redirect`, and only the ebi Vite plugin serves this module.
+		const { default: routes } = await import("virtual:ebi/routes");
 		const origin = siteOrigin(options.origin);
-		const excluded = new Set<string>(options.exclude);
+		const excluded = new Set((options.exclude ?? []).map((path) => urlOf(origin, path)));
 		const urls = new Map<string, string | undefined>();
 		for (const path of defaultPaths(routes)) {
-			if (!excluded.has(path)) {
-				urls.set(urlOf(origin, path), undefined);
+			const url = urlOf(origin, path);
+			if (!excluded.has(url)) {
+				urls.set(url, undefined);
 			}
 		}
 		for (const { path, lastmod } of (await options.entries?.()) ?? []) {
-			if (!excluded.has(path)) {
-				urls.set(urlOf(origin, path), lastmod == null ? undefined : lastmodOf(path, lastmod));
+			const url = urlOf(origin, path);
+			if (!excluded.has(url)) {
+				urls.set(url, lastmod == null ? undefined : lastmodOf(path, lastmod));
 			}
 		}
 		return xmlFile("urlset", "url", urls);
@@ -138,7 +170,7 @@ export function sitemap(options: SitemapOptions): () => Promise<Response> {
  * URLs, or with a sitemap for each app.
  *
  * @example
- * export const loader = sitemapIndex({ origin: "https://ngrok.com", sitemaps: ["/blog/sitemap.xml", "/docs/sitemap.xml"] });
+ * export const loader = sitemapIndex({ origin: "https://ngrok.com", sitemaps: ["/sitemap-blog.xml", "/sitemap-docs.xml"] });
  */
 export function sitemapIndex({
 	origin,

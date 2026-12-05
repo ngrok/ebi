@@ -200,11 +200,12 @@ export const errors = {
 	EBI_SITEMAP_PATH: {
 		cause:
 			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`.",
-		fix: 'Give a path of the site, such as `href("/blog/:slug", { slug })`. The sitemap adds the origin.',
+		fix: 'Give a path of the site with no control character, such as `href("/blog/:slug", { params: { slug } })`. The sitemap adds the origin and percent-encodes the path.',
 	},
 	EBI_SITEMAP_LASTMOD: {
-		cause: "A sitemap entry's `lastmod` is not a `Date` or a W3C date.",
-		fix: "Pass a `Date`, or a string such as `2026-12-05` or `2026-12-05T10:00:00Z`.",
+		cause:
+			"A sitemap entry's `lastmod` is not a valid `Date`, or a date or date-time that the sitemap schema takes, such as 30 February or a date-time with no seconds.",
+		fix: "Pass a `Date`, or a string such as `2026-12-05` or `2026-12-05T10:00:00Z`, with seconds and a zone.",
 	},
 	EBI_SITEMAP_LIMIT: {
 		cause:
