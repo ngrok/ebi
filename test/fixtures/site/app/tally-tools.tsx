@@ -29,9 +29,16 @@ function upload(): FormData {
 function PostOnMount(): null {
 	const submit = useSubmit();
 	useEffect(() => {
-		if (location.search === "?post-on-mount" && sessionStorage.getItem("posted") == null) {
+		if (sessionStorage.getItem("posted") != null) {
+			return;
+		}
+		if (location.search === "?post-on-mount") {
 			sessionStorage.setItem("posted", "1");
 			void submit({}, { method: "post" });
+		}
+		if (location.search === "?json-on-mount") {
+			sessionStorage.setItem("posted", "1");
+			void submit({ add: 2 }, { method: "post", encType: "application/json" });
 		}
 	}, [submit]);
 	return null;
@@ -112,6 +119,15 @@ function LoadAndSubmit(): ReactNode {
 				}}
 			>
 				Bump with useSubmit
+			</button>
+			<button
+				type="button"
+				id="tally-submit-contact"
+				onClick={() => {
+					void submit({ email: "not-an-email" }, { method: "post", action: "/contact" });
+				}}
+			>
+				Post to another page with useSubmit
 			</button>
 			<button
 				type="button"

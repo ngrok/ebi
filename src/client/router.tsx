@@ -119,6 +119,11 @@ function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
 }
 
 /** The payload of a navigation or action request. */
+/** Whether an action's answer changed data: it asks for a reload, or it redirects. */
+function changedData(payload: NavPayload): boolean {
+	return payload.revalidate === true || payload.redirect != null;
+}
+
 async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
 	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
@@ -670,6 +675,10 @@ let committedNavigation = 0;
  * navigation `id`, or a newer one, commits or ends. A form submit's caller waits here too, as `submit`.
  */
 const revalidations: { id: number; resolve: () => void; submit?: true }[] = [];
+/** The fetcher reloads on their way. Why: `useRevalidator()` stays `loading` until they end. */
+let reloadingFetchers = 0;
+/** A mutation's navigation: its commit, or a newer one's, loads the loaded fetchers again. */
+let fetchersOwedAt: number | undefined;
 /**
  * The reloads that wait for a fresh read that starts after them, such as a mutation's. The next
  * navigation or submit takes them, and reads fresh.
@@ -767,7 +776,10 @@ function settleNavigation(id: number): void {
 /** Sets `useRevalidator()`'s state from the reloads that wait. */
 function syncRevalidation(): void {
 	const waiting =
-		revalidations.some((waiter) => waiter.submit == null) || owed.length > 0 || carrier != null;
+		revalidations.some((waiter) => waiter.submit == null) ||
+		owed.length > 0 ||
+		carrier != null ||
+		reloadingFetchers > 0;
 	setStore(revalidation, waiting ? "loading" : "idle");
 }
 
@@ -1743,12 +1755,23 @@ type SubmitBody = FormData | URLSearchParams | Blob;
  * The fetchers that loaded data with `load`: each loads it again after an action or a
  * `revalidate()`, as React Router's fetchers do.
  */
-const loadedFetchers = new Set<() => void>();
+const loadedFetchers = new Set<() => Promise<void>>();
 
-/** Loads the data of each loaded fetcher again. */
-function reloadFetchers(): void {
-	for (const again of loadedFetchers) {
-		again();
+/**
+ * Loads the data of each loaded fetcher again. Why after the page commits: only the fetchers of the
+ * page on screen load, and the commit must not replace their answers, such as an error.
+ */
+async function reloadFetchers(): Promise<void> {
+	if (loadedFetchers.size === 0) {
+		return;
+	}
+	reloadingFetchers += 1;
+	syncRevalidation();
+	try {
+		await Promise.all([...loadedFetchers].map(async (again) => again()));
+	} finally {
+		reloadingFetchers -= 1;
+		syncRevalidation();
 	}
 }
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
@@ -1880,6 +1903,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 		commitCarried(state.nav ?? 0);
 		settleNavigation(state.nav ?? 0);
+		// Why a layout effect: a fetcher that the commit removed has left `loadedFetchers` by now.
+		if (fetchersOwedAt != null && (state.nav ?? 0) >= fetchersOwedAt) {
+			fetchersOwedAt = undefined;
+			void reloadFetchers();
+		}
 	}, [state, navigation]);
 
 	const navigate = useCallback(
@@ -2086,7 +2114,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			if (leaving) {
 				return;
 			}
-			reloadFetchers();
 			const { promise, resolve } = Promise.withResolvers<undefined>();
 			const end = (): void => {
 				resolve(undefined);
@@ -2103,6 +2130,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			syncRevalidation();
 			await promise;
+			await reloadFetchers();
 		},
 		[reload],
 	);
@@ -2322,14 +2350,15 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// data again.
 			if (old()) {
 				idle();
-				if (payload.revalidate === true || payload.redirect != null) {
+				if (changedData(payload)) {
 					void revalidate({ required: true }).catch(reportError);
 				}
 				return;
 			}
-			// Why: the action can change what a loaded fetcher shows, as in React Router.
-			if (payload.revalidate === true) {
-				reloadFetchers();
+			// Why: the action can change what a loaded fetcher shows, as in React Router. The commit of
+			// this page, or of the redirect's, loads them.
+			if (changedData(payload)) {
+				fetchersOwedAt = sentAt;
 			}
 			if (payload.redirect != null) {
 				forgetPages();
@@ -3058,10 +3087,12 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState(next);
 		}
 	}, []);
-	useEffect(() => {
-		const again = (): void => {
+	// Why a layout effect: a commit that removes this fetcher removes it from the set before the
+	// router's own layout effect reloads the set.
+	useLayoutEffect(() => {
+		const again = async (): Promise<void> => {
 			if (loaded.current != null) {
-				load(loaded.current).catch(reportError);
+				await load(loaded.current).catch(reportError);
 			}
 		};
 		loadedFetchers.add(again);
@@ -3107,7 +3138,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					// Why before the check: a newer submit owns the fetcher's data, but this action changed
 					// the page all the same. Its redirect no longer counts, so the page loads in place.
 					if (!owns) {
-						if (payload.revalidate === true || payload.redirect != null) {
+						if (changedData(payload)) {
 							await owe();
 						}
 						return null;
@@ -3133,6 +3164,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							loadDocument(payload.redirect);
 						} else {
 							const to = payload.redirect;
+							// Why: the redirect's page loads the fetchers that it keeps.
+							fetchersOwedAt = latestNavigation + 1;
 							// Why fresh: the layouts on screen are from before the action.
 							unguarded(() => {
 								navigate(to, { fresh: true });
