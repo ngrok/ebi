@@ -168,6 +168,11 @@ export const errors = {
 		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
 		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',
 	},
+	EBI_PRERENDER_SET_COOKIE: {
+		cause:
+			"A prerendered page's route `headers` returned `Set-Cookie` at build time. The host serves a static page with the same headers to each visitor, such as from a CDN, so each visitor would get the cookie.",
+		fix: "Set the cookie in a loader or an action of a route that is not prerendered, or remove `prerender: true` from the page.",
+	},
 	EBI_PRERENDER_HEADERS: {
 		cause:
 			"A prerendered route's loader returned `data()` with headers at build time. A prerendered page has no response to carry them.",

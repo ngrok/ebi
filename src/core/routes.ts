@@ -81,6 +81,32 @@ export type ServerRouteModule = {
 	ErrorBoundary?: unknown;
 	/** Route data that `useMatches()` reads in the browser, such as a breadcrumb. From a `"use client"` module. */
 	handle?: unknown;
+	/**
+	 * The HTTP headers of the page's document, as React Router's `headers`: a function, or a record
+	 * of headers. The deepest route that exports it wins. A prerendered page gets them once, at build
+	 * time.
+	 */
+	headers?: ((args: HeadersArgs) => HeadersInit) | Record<string, string>;
+};
+
+/**
+ * What a route's `headers` gets, as React Router's `Route.HeadersArgs`. Each is empty when it does
+ * not apply, such as `loaderHeaders` at build time.
+ *
+ * @example
+ * export function headers({ parentHeaders }: HeadersArgs) {
+ *   return { ...Object.fromEntries(parentHeaders), "cache-control": "max-age=60" };
+ * }
+ */
+export type HeadersArgs = {
+	/** The headers that this route's loader set with `data()`. */
+	loaderHeaders: Headers;
+	/** The headers of the nearest parent route's `headers`, or of its parent's, and so on. */
+	parentHeaders: Headers;
+	/** The headers that the page's action set with `data()`. */
+	actionHeaders: Headers;
+	/** The headers of a `Response` that this route's loader or the action threw. */
+	errorHeaders: Headers;
 };
 
 export type MetaDescriptor = Record<string, unknown>;

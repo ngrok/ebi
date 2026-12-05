@@ -18,7 +18,7 @@ ebi keeps the React Router route-module shape: a default component, `loader`, `a
 | `useRevalidator`                                                                                              | The same name from `@ngrok/ebi/client`; after an action, layouts revalidate too, as with React Router's `shouldRevalidate` defaults            |
 | `useFetcher` with `fetcher.load`, `useSubmit`                                                                 | The same names from `@ngrok/ebi/react-router`; `load` reads a `resource()` route; `useSubmit` sends form fields, JSON, or text to a page route |
 | `redirect`                                                                                                    | `redirect` from `@ngrok/ebi/server`                                                                                                            |
-| `data(value, { headers })`, and the `headers` export                                                          | `data(value, { headers })` from `@ngrok/ebi/server`; move each `headers` export into its loader                                                |
+| `data(value, { headers })`, and the `headers` export                                                          | The same: `data` from `@ngrok/ebi/server`, and `headers` on a server route, see [Response headers](./routing.md#response-headers)              |
 | `ErrorBoundary`, `useRouteError`, `isRouteErrorResponse`                                                      | The same names; the hooks come from `@ngrok/ebi/client`, and `notFound()` from `@ngrok/ebi/server` sends a 404                                 |
 | `handleError` in `entry.server`                                                                               | The `handleError` export of the routes file, see [Report server errors](./routing.md#report-server-errors)                                     |
 | `<Link prefetch="intent">`                                                                                    | A plain `<a href>`, or a typed `Link` from `@ngrok/ebi/client`: every link prefetches on intent                                                |
@@ -50,7 +50,7 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, and `ScrollRes
 ## What changes in behavior
 
 - A server route sends no route code to the browser. A component that uses state or effects must be in a `"use client"` module.
-- A route module's `headers` export does nothing. Return `data(value, { headers })` from the loader instead. Each `Set-Cookie` goes out, also on a navigation, and a response that sets one is `private, no-store`.
+- A route's `headers` sets the headers of a document only, not of a navigation payload. Each `Set-Cookie` from `data()` goes out, also on a navigation, and a response that sets one is `private, no-store`. A prerendered page's `headers` cannot set a cookie.
 - `clientLoader` and `clientAction` do not exist. A client route loads data with TanStack Query.
 - A prefetched navigation makes no request. React Router makes one for each navigation.
 - A URL with no route sends a 404 and renders the outer layout's `ErrorBoundary`. See [Routing](./routing.md#errors-and-not-found-pages).

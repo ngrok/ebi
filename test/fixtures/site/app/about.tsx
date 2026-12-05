@@ -2,7 +2,12 @@ import type { ReactNode } from "react";
 
 import { Link } from "../../../../dist/client/index.js";
 import { Link as CompatLink } from "../../../../dist/compat/react-router.js";
-import type { MetaDescriptor } from "../../../../dist/core/index.js";
+import type { HeadersArgs, MetaDescriptor } from "../../../../dist/core/index.js";
+
+/** The deepest `headers` wins; it keeps the root's font preload from `parentHeaders`. */
+export function headers({ parentHeaders }: HeadersArgs): HeadersInit {
+	return [...parentHeaders, ["x-page", "about"]];
+}
 
 export function meta(): MetaDescriptor[] {
 	// Why a stylesheet after a canonical link: the router keys each head tag, and a click must not

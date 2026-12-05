@@ -35,6 +35,7 @@ import {
 } from "../core/routes.js";
 import type {
 	BuiltPage,
+	HeadersArgs,
 	Match,
 	MetaDescriptor,
 	NavPayload,
@@ -101,6 +102,148 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map keys each promise by the function that made it.
 	return module as Promise<Module>;
+}
+
+/**
+ * The server exports of a route, such as `loader`, `action`, and `headers`, or `undefined` for a
+ * route with none, such as a client route. Why one function: a `module` route (#121) keeps these
+ * exports in the server half of its module, and only this function must find that half.
+ */
+async function routeServerExports(route: RouteDef): Promise<ServerRouteModule | undefined> {
+	return typeof route.server === "function" ? serverModule(route.server) : undefined;
+}
+
+/** What a route's `headers` gives, from either form of the export. */
+function headersOf(module: ServerRouteModule, args: HeadersArgs): Headers | undefined {
+	const { headers } = module;
+	if (headers == null) {
+		return undefined;
+	}
+	// Why the object form: React Router takes a record of headers as well as a function.
+	return new Headers(typeof headers === "function" ? headers(args) : headers);
+}
+
+/** The `Set-Cookie` lines of `from` that `to` lacks, in order. Why the whole line: a cookie can come twice. */
+function newCookies(from: Headers, to: Headers): string[] {
+	const have = new Set(to.getSetCookie());
+	return from.getSetCookie().filter((cookie) => !have.has(cookie));
+}
+
+/** A route's headers, after the `Set-Cookie` lines of its parent's that it lacks. */
+function withParentCookies(own: Headers, parent: Headers): Headers {
+	const merged = new Headers();
+	for (const cookie of newCookies(parent, own)) {
+		merged.append("set-cookie", cookie);
+	}
+	for (const [name, value] of own) {
+		if (name !== "set-cookie") {
+			merged.set(name, value);
+		}
+	}
+	for (const cookie of own.getSetCookie()) {
+		merged.append("set-cookie", cookie);
+	}
+	return merged;
+}
+
+/**
+ * The headers of a page from its routes' `headers`, as in React Router: each route gets its
+ * parent's result, and the deepest route that exports `headers` wins. Each `Set-Cookie` of a parent
+ * stays, as React Router prepends it to the child's result.
+ */
+async function routeHeaders(
+	matches: readonly Match[],
+	recorded: { loader: Map<string, Headers>; action: Headers; error: Map<string, Headers> },
+	atBuild = false,
+): Promise<Headers> {
+	let parentHeaders = new Headers();
+	for (const match of matches) {
+		const module = await routeServerExports(match.route);
+		const own =
+			module == null
+				? undefined
+				: headersOf(module, {
+						loaderHeaders: new Headers(recorded.loader.get(match.route.id)),
+						parentHeaders: new Headers(parentHeaders),
+						actionHeaders: match === matches.at(-1) ? new Headers(recorded.action) : new Headers(),
+						errorHeaders: new Headers(recorded.error.get(match.route.id)),
+					});
+		// Why: the headers of a static page go to each visitor, as the CDN serves the file.
+		if (atBuild && own != null && own.getSetCookie().length > 0) {
+			throw new EbiError({
+				code: "EBI_PRERENDER_SET_COOKIE",
+				detail: `route \`${match.route.id}\``,
+			});
+		}
+		if (own != null) {
+			parentHeaders = withParentCookies(own, parentHeaders);
+		}
+	}
+	return parentHeaders;
+}
+
+/**
+ * The routes' `headers` of a static page at build time, by app-server's manifest key, or `{}` when
+ * it has none. Why the prerender scope: a hook can read `isPrerendering()` or `nonce()`.
+ */
+async function staticHeaders(
+	path: string,
+	matches: readonly Match[],
+	request: Request,
+): Promise<Record<string, Record<string, string>>> {
+	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const prerender = { dynamicReached: false, nonce: "", onDynamic: () => {} };
+	const own = await scope.run({ request, prerender }, async () =>
+		routeHeaders(matches, empty, true),
+	);
+	// Why not the content type: the host gives the file its own, by its name.
+	own.delete("content-type");
+	// Why without a trailing slash: app-server finds a page's headers by that key.
+	const key = path.replace(/\/+$/u, "") || "/";
+	return [...own.keys()].length === 0 ? {} : { [key]: Object.fromEntries(own) };
+}
+
+/**
+ * A document that ebi rendered, with its routes' `headers` over its own. Why only such a document:
+ * a redirect's headers are for its target, a navigation payload is not the page, and an action's
+ * own `Response` is the action's. Why each cookie stays: a loader's `Set-Cookie` must go out even
+ * when `headers` does not return it, and once only.
+ */
+async function withRouteHeaders(response: Response, store: Scope): Promise<Response> {
+	const recorded = store.routeHeaders;
+	if (recorded?.rendered !== true) {
+		return response;
+	}
+	let own: Headers;
+	try {
+		own = await scope.run(store, async () => routeHeaders(recorded.matches, recorded));
+	} catch (error) {
+		// Why: the render has started, and no one reads its stream now.
+		await response.body?.cancel().catch(() => undefined);
+		throw error;
+	}
+	if ([...own.keys()].length === 0) {
+		return response;
+	}
+	const headers = new Headers(response.headers);
+	for (const [name, value] of own) {
+		// Why not the content type: the render sets it.
+		if (name !== "set-cookie" && name !== "content-type") {
+			headers.set(name, value);
+		}
+	}
+	for (const cookie of newCookies(own, response.headers)) {
+		headers.append("set-cookie", cookie);
+	}
+	// Why after the route's headers: a document that sets a cookie is for one visitor.
+	if (headers.getSetCookie().length > 0) {
+		headers.set("cache-control", "private, no-store");
+	}
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
 }
 
 /**
@@ -436,6 +579,7 @@ async function renderSegment({
 			console.error(thrown);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
+		keepRouteError(thrown, route);
 		const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
 		return {
 			id: route.id,
@@ -455,6 +599,7 @@ async function renderSegment({
 		}
 		// Why here: the leaf's headers then go out after its layouts' headers.
 		keepErrorHeaders(thrown, route);
+		scope.getStore()?.routeHeaders?.error.set(route.id, new Headers(thrown.headers));
 		// Why a new `Response`: the error keeps only the status, not a `Location` for another body.
 		return failed(new Response(null, { status: thrown.status, statusText: thrown.statusText }));
 	}
@@ -475,6 +620,7 @@ async function renderSegment({
 	}
 	if (isData(loaderData)) {
 		addResponseInit(loaderData.init, `route \`${route.id}\``);
+		keepLoaderHeaders(route, loaderData.init.headers);
 		loaderData = loaderData.data;
 	}
 	if (loaderData instanceof Response) {
@@ -1034,8 +1180,7 @@ const FORM_BODY = /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-dat
  * threw. Each other thrown value goes to the caller, which renders it as the leaf's error.
  */
 async function runAction(request: Request, url: URL, leaf: Match): Promise<unknown> {
-	const module =
-		typeof leaf.route.server === "function" ? await serverModule(leaf.route.server) : undefined;
+	const module = await routeServerExports(leaf.route);
 	if (module?.action == null) {
 		throw new EbiError({ code: "EBI_ACTION_MISSING", detail: `route \`${leaf.route.id}\`` });
 	}
@@ -1335,6 +1480,43 @@ async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Pro
 	return actionAnswer(args);
 }
 
+/** Keeps the headers that a loader set with `data()`, for the route's `headers`. */
+function keepLoaderHeaders(route: RouteDef, headers: HeadersInit | undefined): void {
+	// Why a copy: the route's `headers` must not change what the response sends.
+	scope.getStore()?.routeHeaders?.loader.set(route.id, new Headers(headers));
+}
+
+/**
+ * Keeps the headers of a `Response` that a loader threw or returned: its `Set-Cookie` and
+ * `Retry-After` for the error page, as of an action's, and all of them for the route's `headers`.
+ * Why not over an action's: the action path keeps the headers of the `Response` it threw first.
+ */
+function keepRouteError(thrown: unknown, route: RouteDef): void {
+	if (!(thrown instanceof Response)) {
+		return;
+	}
+	const recorded = scope.getStore()?.routeHeaders?.error;
+	if (recorded != null && !recorded.has(route.id)) {
+		recorded.set(route.id, new Headers(thrown.headers));
+	}
+	keepErrorHeaders(thrown, route);
+}
+
+/** Notes that ebi rendered the request's document, so the routes' `headers` apply to it. */
+function markRendered(store: Scope | undefined): void {
+	if (store?.routeHeaders != null) {
+		store.routeHeaders.rendered = true;
+	}
+}
+
+/** Starts to collect the headers of each route of a document, for the routes' `headers`. */
+function collectRouteHeaders(matches: readonly Match[]): void {
+	const store = scope.getStore();
+	if (store != null) {
+		store.routeHeaders = { matches, loader: new Map(), action: new Headers(), error: new Map() };
+	}
+}
+
 /** A page's document, or its action's answer. */
 async function pageResponse({
 	request,
@@ -1349,6 +1531,7 @@ async function pageResponse({
 	matches: readonly Match[];
 	leaf: Match;
 }): Promise<Response> {
+	collectRouteHeaders(matches);
 	let actionData: unknown;
 	let actionError: { thrown: unknown } | undefined;
 	const actionInit: ResponseInit = { headers: new Headers() };
@@ -1366,6 +1549,10 @@ async function pageResponse({
 				store?.response == null
 					? await run()
 					: await scope.run({ ...store, response: actionInit }, run);
+			// Why: the leaf's `headers` gets the action's headers apart.
+			if (store?.routeHeaders != null) {
+				store.routeHeaders.action = actionInit.headers;
+			}
 		} catch (error) {
 			const failure = actionFailure(error);
 			if (failure instanceof Response) {
@@ -1471,6 +1658,7 @@ async function shellDocument({
 		// Why: React can reject the resume before it calls `onError`, and the body then ends after
 		// the shell.
 		resumed.catch(report);
+		markRendered(scope.getStore());
 		return new Response(html.stitch(shell, resumed, { nonce, tags }), {
 			headers: { ...htmlHeaders, "x-ebi": "ppr" },
 		});
@@ -1485,6 +1673,7 @@ async function shellDocument({
 		page,
 		queries: payload.queries == null ? null : queryData(payload.queries),
 	});
+	markRendered(scope.getStore());
 	return new Response(body, { headers: { ...htmlHeaders, "x-ebi": "ppr" } });
 }
 
@@ -1541,6 +1730,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		});
 		if (thrown == null) {
 			release();
+			markRendered(store);
 			return new Response(stream, {
 				status: failed == null ? 200 : statusOf(failed),
 				headers: htmlHeaders,
@@ -1578,10 +1768,10 @@ const NOT_FOUND_ID = "ebi:not-found";
 /** The document for a URL that matches no route: the outer layout, with a 404 in place of its page. */
 async function notFoundPayload({ url, request }: { url: URL; request: Request }): Promise<Payload> {
 	const outer = routes.find((candidate) => candidate.children != null && candidate.path == null);
-	const layoutSegment =
-		outer == null
-			? []
-			: [await renderSegment({ match: { route: outer, params: {}, key: outer.id }, url, request })];
+	const match = outer == null ? undefined : { route: outer, params: {}, key: outer.id };
+	// Why: the 404 page gets the outer layout's `headers`, such as its font preload.
+	collectRouteHeaders(match == null ? [] : [match]);
+	const layoutSegment = match == null ? [] : [await renderSegment({ match, url, request })];
 	const error: RouteErrorValue = { kind: "response", status: 404, statusText: "Not Found" };
 	return {
 		segments: [...layoutSegment, { id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error }],
@@ -1650,7 +1840,7 @@ async function handler(
 				return redirect ?? privateResponse(error);
 			}
 		});
-		const answer = withResponseInit(response, collected);
+		const answer = await withRouteHeaders(withResponseInit(response, collected), store);
 		return url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`) ? withPagePath(answer, url) : answer;
 	} catch (error) {
 		if (!import.meta.env.DEV) {
@@ -1952,8 +2142,11 @@ export async function build(): Promise<{
 	files: BuildFile[];
 	ppr: PprManifest;
 	prefetch: boolean;
+	/** The routes' `headers` of each static page, by its URL path, for the host to serve with it. */
+	headers: Record<string, Record<string, string>>;
 }> {
 	const files: BuildFile[] = [];
+	const headers: Record<string, Record<string, string>> = {};
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
 	// Why random: static output that holds one of these values took it from a build-time URL, and no
@@ -2052,6 +2245,7 @@ export async function build(): Promise<{
 			// UTF-8 is base64 there.
 			checkStatic(flight.bytes, leaf.route);
 			checkStatic(page.prelude, leaf.route);
+			Object.assign(headers, await staticHeaders(path, matches, request));
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
@@ -2081,7 +2275,12 @@ export async function build(): Promise<{
 			});
 		}
 	}
-	return { files, ppr, prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null) };
+	return {
+		files,
+		ppr,
+		prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null),
+		headers,
+	};
 }
 
 if (import.meta.hot) {

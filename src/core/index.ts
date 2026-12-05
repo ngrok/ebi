@@ -42,6 +42,7 @@ export type {
 	ActionArgs,
 	ClientRouteModule,
 	HandleError,
+	HeadersArgs,
 	LayoutRoute,
 	LoaderArgs,
 	PageRoute,

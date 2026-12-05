@@ -35,6 +35,9 @@ export default [
 		layout("twice", { server: () => import("./app/twice-layout.tsx") }, [
 			route("twice-page", "/twice", { server: () => import("./app/twice-page.tsx") }),
 		]),
+		layout("hdr", { server: () => import("./app/hdr.tsx") }, [
+			route("hdr-page", "/hdr", { server: () => import("./app/hdr-page.tsx") }),
+		]),
 		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
 			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),
 		]),

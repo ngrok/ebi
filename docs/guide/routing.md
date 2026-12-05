@@ -181,6 +181,35 @@ export function meta({ loaderData }) {
 - A stylesheet link, a link with no `href`, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A tag whose value is an object, such as a `URLSearchParams`, also gives the request a whole render. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
 - Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
+## Response headers
+
+A server route or layout exports `headers`, as in React Router. It returns the headers of the page's document, such as a font preload or a cache policy.
+
+```tsx
+// app/root.tsx
+export function headers() {
+	return { link: "</fonts/inter.woff2>; rel=preload; as=font; crossorigin" };
+}
+```
+
+```tsx
+// app/endpoint.tsx
+import type { HeadersArgs } from "@ngrok/ebi";
+
+export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
+	const headers = new Headers(parentHeaders);
+	headers.set("cache-control", loaderHeaders.get("cache-control") ?? "no-cache");
+	return headers;
+}
+```
+
+- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (a `Response` that this route's loader or the action threw). Each is empty when it does not apply.
+- The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
+- A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
+- `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
+- A static prerendered page gets its headers once, at build time, with empty `loaderHeaders`. On `@ngrok/app-server`, the build writes them to `.app-server.json`, and the server and the Vercel output serve the file with them. A `Set-Cookie` at build time stops the build with `EBI_PRERENDER_SET_COOKIE`, because each visitor gets the same file. A PPR page and a dynamic page run `headers` on each request.
+- A client route has no `headers`. Its document gets the headers of the nearest server route's `headers`, or set them in app-server middleware.
+
 ## Errors and not-found pages
 
 A route module can export an `ErrorBoundary`: a `"use client"` component that renders in place of the route when its loader or component throws, or when a child with no boundary of its own throws.
