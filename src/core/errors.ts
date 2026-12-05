@@ -89,8 +89,8 @@ export const errors = {
 	},
 	EBI_SUBMIT_UNSUPPORTED: {
 		cause:
-			"`useSubmit()` got an `encType` other than a form's, such as `application/json`, or a method other than GET and POST.",
-		fix: 'Submit form fields with `method: "post"`, and read them with `formData` in the action. Send a JSON body from a `fetch()` to a `resource()` route.',
+			"`useSubmit()` got a method other than GET and POST, an `encType` that is not a form's, JSON, or text, or a JSON or text body for a GET or for a URL that the router does not render, such as a resource route.",
+		fix: 'Use `method: "post"`. Send a JSON body to a page route, whose action reads `await request.json()`. Send one to a `resource()` route with `fetch()`.',
 	},
 	EBI_APP_SERVER_MODULE: {
 		cause: "The app-server adapter got a server module with no `fetch` handler.",

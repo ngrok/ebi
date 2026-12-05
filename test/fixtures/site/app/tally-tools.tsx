@@ -29,9 +29,16 @@ function upload(): FormData {
 function PostOnMount(): null {
 	const submit = useSubmit();
 	useEffect(() => {
-		if (location.search === "?post-on-mount" && sessionStorage.getItem("posted") == null) {
+		if (sessionStorage.getItem("posted") != null) {
+			return;
+		}
+		if (location.search === "?post-on-mount") {
 			sessionStorage.setItem("posted", "1");
 			void submit({}, { method: "post" });
+		}
+		if (location.search === "?json-on-mount") {
+			sessionStorage.setItem("posted", "1");
+			void submit({ add: 2 }, { method: "post", encType: "application/json" });
 		}
 	}, [submit]);
 	return null;
@@ -115,6 +122,15 @@ function LoadAndSubmit(): ReactNode {
 			</button>
 			<button
 				type="button"
+				id="tally-submit-contact"
+				onClick={() => {
+					void submit({ email: "not-an-email" }, { method: "post", action: "/contact" });
+				}}
+			>
+				Post to another page with useSubmit
+			</button>
+			<button
+				type="button"
 				id="tally-submit-file"
 				onClick={() => {
 					void submit(upload(), { method: "post" });
@@ -135,10 +151,23 @@ function LoadAndSubmit(): ReactNode {
 				type="button"
 				id="tally-submit-json"
 				onClick={() => {
-					submit({}, { method: "post", encType: "application/json" }).catch(report);
+					void submit({ add: 2 }, { method: "post", encType: "application/json" }).then(() => {
+						setNote("json");
+					});
 				}}
 			>
-				Send JSON with useSubmit
+				Add two with JSON
+			</button>
+			<button
+				type="button"
+				id="tally-submit-json-resource"
+				onClick={() => {
+					submit({}, { method: "post", action: "/tally-bump", encType: "application/json" }).catch(
+						report,
+					);
+				}}
+			>
+				Send JSON to a resource route
 			</button>
 			<p id="tally-note">{note}</p>
 			<PostOnMount />
