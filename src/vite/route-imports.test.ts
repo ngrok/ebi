@@ -207,6 +207,14 @@ describe("dropRouteImports", () => {
 			"in a function beside a class's static block `var`",
 			"export function f() { class D { static { var handleError = 1; } } return handleError; }",
 		],
+		[
+			"in a parameter decorator beside a parameter of that name",
+			"const dec = (x) => () => {};\nexport class A { m(@dec(handleError) a, handleError) {} }",
+		],
+		[
+			"in a class expression's decorator beside its name",
+			"const dec = (x) => (c) => c;\nexport const C = (@dec(handleError) class handleError {});",
+		],
 	])("still refuses a read of the hook %s", async (_, statement) => {
 		const code = `${head}export const handleError = () => {};\n${statement}\nexport default [];\n`;
 
