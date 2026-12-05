@@ -1260,6 +1260,19 @@ function isLoader(value: unknown): value is () => Promise<unknown> {
 	return typeof value === "function";
 }
 
+/**
+ * Asks for the module of each client route of a navigation. Why at the click and not only in
+ * `ClientRoute`: the render of a navigation starts in a later task, after the frame of the click,
+ * so the module's request would start about 10 ms late.
+ */
+function loadClients(matches: readonly Match[]): void {
+	for (const match of matches) {
+		if (typeof match.route.client === "function") {
+			void loadClient(match.route.id).catch(ignore);
+		}
+	}
+}
+
 function prefetchQueries(path: string, client: QueryClient): void {
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
 	for (const match of findMatches(path) ?? []) {
@@ -1874,6 +1887,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			pendingNavigation =
 				pop || quiet ? null : { href: target.href, options: { replace, preventScrollReset } };
 			prefetchQueries(path, client);
+			loadClients(matches);
 			let loaded = fresh ? undefined : viewWithNoWait({ path, matches, pop });
 			// The operation that this navigation's commit settles. Why read at the start: a submit that
 			// starts while the payload loads has a newer number, and it must stay pending (#98).

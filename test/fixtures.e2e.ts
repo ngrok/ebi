@@ -3124,6 +3124,45 @@ describe("app", () => {
 		expect(bodies.every((body) => /\.(?:slow|detail|list|get)\(/u.test(body))).toBe(true);
 	});
 
+	it("a click with no hover starts its data request and its module request in the click's own task", async () => {
+		const { page } = await openPage("app", "/endpoints");
+		// The router loads each `prefetch` chunk when the browser is idle after hydration.
+		await page.waitForFunction(() =>
+			performance
+				.getEntriesByType("resource")
+				.some((entry) => /routes-[\w-]+\.js/u.test(entry.name)),
+		);
+		await page.waitForLoadState("networkidle");
+		await page.evaluate((target) => {
+			document.querySelector<HTMLAnchorElement>(`a[href="${target}"]`)?.click();
+			// Why a busy main thread: a request that starts in a later task then starts after this time.
+			// A real click has such a wait: the browser draws its frame before the next task, about 10 ms.
+			let busyEnd = performance.now();
+			const until = busyEnd + 50;
+			while (busyEnd < until) {
+				busyEnd = performance.now();
+			}
+			Reflect.set(globalThis, "busyEnd", busyEnd);
+		}, "/endpoints/ep_0003");
+		await page.waitForSelector("#endpoint");
+		await page.waitForLoadState("networkidle");
+		const early = await page.evaluate(() => {
+			const busyEnd = Number(Reflect.get(globalThis, "busyEnd"));
+			const startedEarly = (name: RegExp): boolean =>
+				performance
+					.getEntriesByType("resource")
+					.some((entry) => name.test(entry.name) && entry.startTime < busyEnd);
+			return {
+				data: startedEarly(/\/api\/endpoints\/ep_0003$/u),
+				module: startedEarly(/\/assets\/endpoint-[\w-]+\.js$/u),
+			};
+		});
+
+		expect(early).toStrictEqual({ data: true, module: true });
+
+		await page.close();
+	});
+
 	it("a suspending client route with no Suspense boundary runs its query once", async () => {
 		const { page } = await openPage("app", "/live");
 		await page.waitForSelector("#live:text('live data')");

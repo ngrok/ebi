@@ -66,8 +66,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// Flight text and its queries from JSON text, 0.3 KB. A request then renders nothing to Flight
 		// (see `serverCpuVsBest`). Why 97.8: the tags that a request writes into a PPR shell add 0.1 KB.
 		// The router leaves a link that React does not move to the head in its segment, and gives React
-		// a number `content` as text, so the shell hydrates with no new render and no second tag.
-		jsGzipKB: 97.8,
+		// a number `content` as text, so the shell hydrates with no new render and no second tag. Why
+		// 97.9: a click with no hover starts its data request and its module request in its own task,
+		// 46 B (100,171 → 100,217 bytes). Before, each started after the frame of the click, about
+		// 10 ms later.
+		jsGzipKB: 97.9,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -108,8 +111,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, and 97.8: see desktop.
-		jsGzipKB: 97.8,
+		// 97.5, 97.7, 97.8, and 97.9: see desktop.
+		jsGzipKB: 97.9,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
