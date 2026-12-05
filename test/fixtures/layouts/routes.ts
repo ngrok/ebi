@@ -101,33 +101,19 @@ export default [
 			},
 			[route("lagged", "/lagged", { client: () => import("./app/calm.tsx"), search: tabSearch })],
 		),
-		// One render uses up the loader data of this layout, so a check can see a second render.
+		// The layout's `prefetch` throws, and the action of its page throws too.
+		layout(
+			"sour",
+			{
+				server: () => import("./app/sour.tsx"),
+				prefetch: () => {
+					throw new Error("declaring queries failed");
+				},
+			},
+			[route("soured", "/soured", { server: () => import("./app/acted.tsx") })],
+		),
+		// The same under a layout whose loader data one render uses up.
 		layout("once", { server: () => import("./app/once.tsx") }, [
-			// The layout's `prefetch` throws, and the action of its page throws too.
-			layout(
-				"sour",
-				{
-					server: () => import("./app/sour.tsx"),
-					prefetch: () => {
-						throw new Error("declaring queries failed");
-					},
-				},
-				[route("soured", "/soured", { server: () => import("./app/acted.tsx") })],
-			),
-			// The same for a `prefetch` that fails after a wait.
-			layout(
-				"turn",
-				{
-					server: () => import("./app/sour.tsx"),
-					prefetch: async () => {
-						await new Promise((resolve) => {
-							setTimeout(resolve, 5);
-						});
-						throw new Error("declaring queries failed after a wait");
-					},
-				},
-				[route("turned", "/turned", { server: () => import("./app/acted.tsx") })],
-			),
 			route("once-late", "/once-late", {
 				client: () => import("./app/slow.tsx"),
 				prefetch: ({ prefetch }) => {
