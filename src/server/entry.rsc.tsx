@@ -9,7 +9,8 @@ import type { PostponedState } from "react-dom/static";
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { CLIENT_RENDER_DIGEST, ClientRoute, HoleRedirect, RouteData } from "../client/router.js";
+import { HoleRedirect } from "../client/hole-redirect.js";
+import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
