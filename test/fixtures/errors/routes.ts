@@ -1,8 +1,20 @@
-import { layout, route } from "../../../dist/core/index.js";
+import { layout, resource, route } from "../../../dist/core/index.js";
+import type { HandleError } from "../../../dist/core/index.js";
 
 import { tabSearch } from "./app/search.ts";
+import { capture } from "./app/tracker/index.ts";
+
+export const handleError: HandleError = async (error, info) => {
+	capture(error, info);
+	// An async hook that rejects, as a tracker that is down does. The server must stay up.
+	if (new URL(info.request.url).searchParams.has("reject")) {
+		throw new Error("the tracker is down");
+	}
+};
 
 export default [
+	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
+	resource("boom", "/boom/:itemId", { server: () => import("./app/boom.ts") }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		layout("docs", { server: () => import("./app/docs.tsx") }, [
 			route("index", "/docs", { server: () => import("./app/index.tsx") }),
@@ -19,6 +31,9 @@ export default [
 		]),
 		layout("shaky", { server: () => import("./app/shaky.tsx") }, [
 			route("shaky-page", "/shaky", { server: () => import("./app/shaky-page.tsx") }),
+		]),
+		layout("twice", { server: () => import("./app/twice-layout.tsx") }, [
+			route("twice-page", "/twice", { server: () => import("./app/twice-page.tsx") }),
 		]),
 		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
 			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),

@@ -43,8 +43,11 @@ function root(flight: ReadableStream<Uint8Array>, nonce: string | undefined): Re
 	return <SsrRoot />;
 }
 
-/** Gives the client-render handoff its digest, and reports each other error. */
-function onError(error: unknown): string | undefined {
+/**
+ * Gives the client-render handoff its digest, and reports each other error to `report`, or to the
+ * log when it is `undefined`.
+ */
+function onError(error: unknown, report?: (error: unknown) => void): string | undefined {
 	const digest =
 		typeof error === "object" &&
 		error != null &&
@@ -62,8 +65,12 @@ function onError(error: unknown): string | undefined {
 	) {
 		return digest;
 	}
-	// oxlint-disable-next-line no-console -- the server has no other error sink yet; React swallows the error otherwise.
-	console.error(error);
+	if (report == null) {
+		// oxlint-disable-next-line no-console -- React swallows the error otherwise.
+		console.error(error);
+	} else {
+		report(error);
+	}
 	return undefined;
 }
 
@@ -96,6 +103,7 @@ function segmentDepth(componentStack: string | null | undefined): number | undef
 /**
  * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw, other
  * than the planned client-render handoff, with the depth of the segment that threw it.
+ * `onServerError` reports each such error that the Flight render did not report.
  */
 export async function renderHtml(
 	flight: ReadableStream<Uint8Array>,
@@ -103,10 +111,12 @@ export async function renderHtml(
 		allReady = false,
 		nonce,
 		onRenderError,
+		onServerError,
 	}: {
 		allReady?: boolean;
 		nonce?: string | undefined;
 		onRenderError?: (error: unknown, depth: number | undefined) => void;
+		onServerError?: (error: unknown) => void;
 	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
@@ -116,7 +126,7 @@ export async function renderHtml(
 		// A no-JS form POST and a crawler wait for the whole page, so no content sits in hidden segments.
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
 		onError(error, info) {
-			const digest = onError(error);
+			const digest = onError(error, onServerError);
 			if (digest !== CLIENT_RENDER_DIGEST) {
 				onRenderError?.(error, segmentDepth(info.componentStack));
 			}
@@ -270,10 +280,21 @@ export async function prerenderHtml({
 
 export async function resumeHtml(
 	flight: ReadableStream<Uint8Array>,
-	{ postponed, nonce }: { postponed: PostponedState; nonce?: string | undefined },
+	{
+		postponed,
+		nonce,
+		onServerError,
+	}: {
+		postponed: PostponedState;
+		nonce?: string | undefined;
+		onServerError?: (error: unknown) => void;
+	},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const resumed = await resume(root(forHtml, nonce), postponed, { nonce, onError });
+	const resumed = await resume(root(forHtml, nonce), postponed, {
+		nonce,
+		onError: (error) => onError(error, onServerError),
+	});
 	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 

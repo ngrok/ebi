@@ -2,7 +2,15 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
@@ -3661,6 +3669,114 @@ export default function Write({ params, loaderData }) {
 		expect(status).toBe(500);
 		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
 		expect(html).not.toContain("the docs database is down");
+	});
+
+	it("the routes file's handleError gets each server error, and the client build lacks it", async () => {
+		await load("/docs/broken?probe=handle");
+		await load("/shaky?probe=handle");
+		await load("/docs/missing?probe=handle");
+		// The same error object on two requests, and a hook that rejects on the second one.
+		await load("/boom/42?probe=handle");
+		await load("/boom/42?reject&probe=handle");
+		const handled: { message: string; url: string; routeId?: string; digest?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const probed = handled.filter((entry) => entry.url.endsWith("probe=handle"));
+		const boom: unknown = expect.objectContaining({
+			message: "the item store is down",
+			routeId: "boom",
+			params: { itemId: "42" },
+		});
+
+		expect(probed).toStrictEqual([
+			expect.objectContaining({
+				message: "the docs database is down",
+				routeId: "broken",
+				digest: expect.stringMatching(/^ebi-server-error:/u),
+				params: {},
+			}),
+			expect.objectContaining({
+				message: "the layout failed",
+				url: expect.stringContaining("/shaky?"),
+			}),
+			boom,
+			boom,
+		]);
+
+		const client = join(fixturesDirectory, "errors", "build", "client");
+		const files = readdirSync(client, { recursive: true, encoding: "utf8" });
+		const leaked = files.filter((file) => {
+			const path = join(client, file);
+			return statSync(path).isFile() && readFileSync(path, "utf8").includes("ebi-tracker-sdk");
+		});
+
+		expect(leaked).toStrictEqual([]);
+	});
+
+	it("handleError gives each request its own params when two requests throw one error", async () => {
+		await Promise.all([load("/boom/41?pair&probe=pair"), load("/boom/42?pair&probe=pair")]);
+		const handled: { url: string; params: { itemId?: string } }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const pairs = handled
+			.filter((entry) => entry.url.endsWith("probe=pair"))
+			.map(({ url, params }) => [new URL(url).pathname, params.itemId])
+			.toSorted(([first = ""], [second = ""]) => first.localeCompare(second));
+
+		expect(pairs).toStrictEqual([
+			["/boom/41", "41"],
+			["/boom/42", "42"],
+		]);
+	});
+
+	it("a prerendered client route whose search schema throws stops the build", async () => {
+		const root = join(fixturesDirectory, ".prerender-schema-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				"search: tabSearch,",
+				"search: tabSearch,\n\t\t\t\tprerender: true,",
+			),
+		);
+		const searchFile = join(root, "app", "search.ts");
+		writeFileSync(
+			searchFile,
+			readFileSync(searchFile, "utf8").replace(
+				"validate: (value) => {",
+				'validate: (value) => {\n\t\t\tif (value != null) {\n\t\t\t\tthrow new Error("the schema broke");\n\t\t\t}',
+			),
+		);
+		try {
+			await expect(buildFixture(".prerender-schema-fail")).rejects.toThrow(
+				"EBI_PRERENDER_ROUTE_ERROR",
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("handleError gets each segment that fails, once, with its own route", async () => {
+		const { status } = await load("/twice?probe=twice");
+		const handled: { message: string; url: string; routeId?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const probed = handled.filter((entry) => entry.url.endsWith("probe=twice"));
+
+		expect(status).toBe(500);
+		expect(
+			probed
+				.map(({ message, routeId }) => ({ message, routeId }))
+				.toSorted((a, b) => a.message.localeCompare(b.message)),
+		).toStrictEqual([
+			{ message: "the layout meta failed", routeId: "twice" },
+			{ message: "the page meta failed", routeId: "twice-page" },
+		]);
 	});
 
 	it("an action that throws sends its status with the boundary and hides its message", async () => {

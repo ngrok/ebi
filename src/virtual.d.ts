@@ -6,6 +6,8 @@ declare module "virtual:ebi/routes" {
 	export const segmentDirectory: string;
 	/** The `Origin` hosts besides the request's own that may run an action. */
 	export const allowedActionOrigins: readonly string[];
+	/** The routes file's `handleError` export. Only the rsc environment has it. */
+	export const handleError: import("./core/routes.js").HandleError | undefined;
 }
 
 declare module "virtual:ebi/ppr-manifest" {

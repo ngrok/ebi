@@ -599,6 +599,8 @@ export function ebi({
 							`import { errors, setErrorCatalog } from ${catalog};`,
 							"setErrorCatalog(errors);",
 							`assertDropped(app.default, ${JSON.stringify(side)});`,
+							// Why `Reflect.get`: a routes file with no `handleError` must not warn of a missing export.
+							'export const handleError = Reflect.get(app, "handleError");',
 							"export default app.default;",
 						].join("\n");
 					}

@@ -50,6 +50,73 @@ describe("dropRouteImports", () => {
 		expect(out.split("\n")[5]).toBe('throw new Error("later");');
 	});
 
+	it("drops `handleError` and each import that only it reads for the ssr and client builds", async () => {
+		const code = `${head}import { capture } from "tracker";\nimport { both } from "shared";\nimport "side-effect";\nexport const handleError = (error) => { capture(error); both(); };\nexport default [page("p", "/", { prefetch: () => both() })];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/handleError|tracker|capture/u);
+		expect(out).toContain('import { both } from "shared";');
+		expect(out).toContain('import "side-effect";');
+		expect(out.indexOf("export default")).toBe(code.indexOf("export default"));
+		await expect(drop(code, "client")).resolves.toBe(code);
+	});
+
+	it("drops a private helper that only `handleError` reads, with the imports that only it reads", async () => {
+		const code = `${head}import { capture } from "tracker";\nfunction report(e) { capture(e); }\nexport const handleError = report;\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/tracker|capture|report/u);
+		expect(out).toContain("export default [];");
+	});
+
+	it("keeps a value that only `handleError` reads when making it changes the route table", async () => {
+		const code = `${head}const routes = [];\nconst count = routes.push(page("p", "/"));\nexport function handleError() { console.log(count); }\nexport default routes;\n`;
+		const out = await drop(code, "server");
+
+		expect(out).toContain("const count = routes.push(");
+		expect(out).not.toContain("handleError");
+	});
+
+	it("drops a destructured helper that only `handleError` reads, with its import", async () => {
+		const code = `${head}import * as sdk from "tracker";\nconst { capture } = sdk;\nexport const handleError = capture;\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/tracker|capture|sdk/u);
+	});
+
+	it("keeps an import whose name `handleError` only reads as a property key", async () => {
+		const code = `${head}import name from "setup";\nexport function handleError(e) { return e.name; }\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).toContain('import name from "setup";');
+		expect(out).not.toContain("handleError");
+	});
+
+	it("keeps the statements around a dropped `handleError` apart in a file with no semicolons", async () => {
+		const code = `${head}const routes = []\nexport function handleError() {}\n(() => {})()\nexport default routes\n`;
+		const out = await drop(code, "server");
+
+		expect(out).toMatch(/const routes = \[\]\n; +\n\(\(\) => \{\}\)\(\)/u);
+		expect(out).toHaveLength(code.length);
+	});
+
+	it.each([
+		["a re-export", 'export { capture as handleError } from "tracker";'],
+		["an export list", "const handleError = () => {};\nexport { handleError };"],
+		["an assignment after the declaration", "export let handleError;\nhandleError = () => {};"],
+		["two declarators", "export const handleError = () => {}, other = 1;"],
+		["`export *`", 'export * from "./hooks.js";'],
+		["a quoted re-export", 'export { capture as "handleError" } from "tracker";'],
+		[
+			"a destructured binding",
+			'import * as sdk from "tracker";\nexport const { capture: handleError } = sdk;',
+		],
+	])("refuses `handleError` in %s, which the build cannot drop", async (_, statement) => {
+		const code = `${head}${statement}\nexport default [];\n`;
+
+		await expect(drop(code, "server")).rejects.toThrow("EBI_HANDLE_ERROR_FORM");
+	});
+
 	it("leaves a `server` or `client` with another value alone, and drops a lazy import anywhere", async () => {
 		const code = `${head}const labels = { server: "Server" };\nconst defaults = { client: () => import("./d.tsx") };\npage("x", "/", { ...defaults, client: () => import("./x.tsx") });\n`;
 		const out = await drop(code, "client");

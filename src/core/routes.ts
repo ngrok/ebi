@@ -18,6 +18,31 @@ export type QueryOptionsLike = {
 
 export type Params = Record<string, string>;
 
+/**
+ * The `handleError` export of the routes file. It gets each server error that ebi catches: a loader,
+ * an action, or a render that throws, on the server or in the HTML. It does not get a thrown
+ * `Response`, such as a redirect or `notFound()`. The client build does not hold it, nor an import
+ * that only it reads.
+ *
+ * @example
+ * // app/routes.ts
+ * export const handleError: HandleError = (error, { request, routeId }) => {
+ *   tracker.capture(error, { url: request.url, routeId });
+ * };
+ */
+export type HandleError = (
+	error: unknown,
+	info: {
+		request: Request;
+		/** The params of the route that threw, or of the page. */
+		params: Params;
+		/** The id of the route whose loader or action threw. `undefined` for a render error. */
+		routeId: string | undefined;
+		/** The id that the error's `digest` holds in the browser, as `useRouteError()` returns it. */
+		digest: string | undefined;
+	},
+) => void | Promise<void>;
+
 /** What a route's `prefetch` gets: the page's params and search params, and the function to declare a query. */
 export type PrefetchArgs<RouteParams = Params, Search = unknown> = {
 	params: RouteParams;

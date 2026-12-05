@@ -7,11 +7,12 @@ import type { PostponedState } from "react-dom/static";
 // Why a static import: the build writes the manifest before the server starts, so the server reads it
 // once, when it loads. In development, the module is empty.
 import pprManifest from "virtual:ebi/ppr-manifest";
-import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
+import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { ClientRoute, RouteData } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import {
+	decodeErrorDigest,
 	errorDigest,
 	isRedirect,
 	routeErrorOf,
@@ -35,6 +36,7 @@ import type {
 	Match,
 	MetaDescriptor,
 	NavPayload,
+	Params,
 	Payload,
 	QueryEntry,
 	ResourceModule,
@@ -49,6 +51,7 @@ import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { addResponseInit, isPrerendering, loaderParams, neverResolves, scope } from "./request.js";
+import type { Scope } from "./request.js";
 import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
@@ -241,6 +244,38 @@ function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
 	}
 }
 
+/** The segment of a client route: the browser renders it, after the server checks its search params. */
+function clientSegment(match: Match, url: URL): Segment {
+	const { route, params, key } = match;
+	const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+	// Why check here: the browser renders a client route, but the server must send the 400 for
+	// invalid search params before a PPR shell goes out with a 200.
+	try {
+		routeSearch(route, url.search);
+	} catch (error) {
+		const routeError = routeErrorOf(error, { dev: import.meta.env.DEV });
+		// Why: a schema that throws in a prerender fails the build, as a loader error does.
+		if (routeError.kind === "error" && isPrerendering()) {
+			if (error instanceof EbiError) {
+				throw error;
+			}
+			// oxlint-disable-next-line no-console -- the cause of the build error.
+			console.error(error);
+			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
+		}
+		// Why: a `search` schema that rejects the query is a 400, but one that throws is a server error.
+		return {
+			...segment,
+			element: null,
+			error:
+				routeError.kind === "error"
+					? { ...routeError, digest: logServerError(error, { routeId: route.id, params }) }
+					: routeError,
+		};
+	}
+	return segment;
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function renderSegment({
 	match,
@@ -261,19 +296,7 @@ async function renderSegment({
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
-		const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
-		// Why check here: the browser renders a client route, but the server must send the 400 for
-		// invalid search params before a PPR shell goes out with a 200.
-		try {
-			routeSearch(route, url.search);
-		} catch (error) {
-			return {
-				...segment,
-				element: null,
-				error: routeErrorOf(error, { dev: import.meta.env.DEV }),
-			};
-		}
-		return segment;
+		return clientSegment(match, url);
 	}
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
@@ -298,7 +321,10 @@ async function renderSegment({
 			key,
 			element: null,
 			boundary,
-			error: error.kind === "error" ? { ...error, digest: logServerError(thrown) } : error,
+			error:
+				error.kind === "error"
+					? { ...error, digest: logServerError(thrown, { routeId: route.id, params }) }
+					: error,
 		};
 	};
 	if (actionError != null) {
@@ -492,14 +518,27 @@ async function renderInOrder(
 	for (const { response } of runs) {
 		addResponseInit(response, "route data");
 	}
-	const segments: Segment[] = [];
-	for (const result of settled) {
-		if (result.status === "rejected") {
-			throw result.reason;
+	const failures = settled.flatMap((result, index) => {
+		const error: unknown = result.status === "rejected" ? result.reason : undefined;
+		return result.status === "rejected" ? [{ error, match: matches[index] }] : [];
+	});
+	const [first] = failures;
+	if (first != null) {
+		// Why each failure: the first one decides the response, but each other one is a server error
+		// too, such as a second module that fails to load. Each keeps its own route.
+		for (const { error, match } of failures) {
+			const route = match == null ? {} : { routeId: match.route.id, params: match.params };
+			if (error === first.error) {
+				if (match != null) {
+					markRoute(error, { routeId: match.route.id, params: match.params });
+				}
+			} else {
+				reportServerError(error, route, store);
+			}
 		}
-		segments.push(result.value);
+		throw first.error;
 	}
-	return segments;
+	return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 }
 
 // Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
@@ -513,30 +552,157 @@ const htmlHeaders = {
 	"cache-control": "private, no-store",
 };
 
+/** What a report needs from the request's scope. */
+type ReportScope = Pick<Scope, "request" | "onError" | "reported">;
+
 /**
- * Logs a server error with a new id, and returns the id. The id goes in the error's `digest`, which
- * `useRouteError()` returns, so a log line can be found from a report of the page.
+ * Whether an error is not a new server error: a thrown `Response`, the planned client-render
+ * handoff, or an error whose digest ebi wrote. Why: React gives the HTML render a new copy of each
+ * Flight error.
  */
-function logServerError(error: unknown): string {
-	const id = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
-	// oxlint-disable-next-line no-console -- the server has no other error sink yet.
-	console.error(`[ebi] ${id}`, error);
-	return id;
+function isRouteOutcome(error: unknown): boolean {
+	if (error instanceof Response) {
+		return true;
+	}
+	const digest = digestOf(error);
+	return (
+		digest != null &&
+		(digest === CLIENT_RENDER_DIGEST ||
+			digest.startsWith(SERVER_ERROR_DIGEST) ||
+			decodeErrorDigest(digest) != null)
+	);
+}
+
+/** The string `digest` of an error, or `undefined`. Why the catch: a getter can throw. */
+function digestOf(error: unknown): string | undefined {
+	try {
+		const digest: unknown =
+			typeof error === "object" && error != null && "digest" in error ? error.digest : undefined;
+		return typeof digest === "string" ? digest : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
- * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode, and logs
- * each other error. Why log here: an `onError` replaces React's own log, and in production the SSR
- * render sees only a generic copy of the error.
+ * Gives a server error that ebi caught to the routes file's `handleError`, or logs it when the file
+ * has none, and gives it to the host. Each error goes out once for each request. Why `store` as an
+ * argument: a stream can fail after the handler returns, outside the request's scope.
  */
-const flightOptions = {
-	onError(error: unknown): string {
-		return errorDigest(error) ?? logServerError(error);
-	},
-};
+function reportServerError(
+	error: unknown,
+	{ routeId, params, digest }: { routeId?: string | undefined; params?: Params; digest?: string },
+	store: ReportScope | undefined,
+): void {
+	if (isRouteOutcome(error)) {
+		return;
+	}
+	// Why for each request: an app can throw one module-level error on each request.
+	const seen = store == null ? undefined : (store.reported ??= new Map());
+	if (seen?.has(error) === true) {
+		return;
+	}
+	seen?.set(error, digest);
+	store?.onError?.(error);
+	if (handleError == null || store == null) {
+		// oxlint-disable-next-line no-console -- with no `handleError`, the log is the only sink.
+		console.error(...(digest == null ? [] : [`[ebi] ${digest}`]), error);
+		return;
+	}
+	const hookFailed = (hookError: unknown): void => {
+		// oxlint-disable-next-line no-console -- a broken hook must not hide the error it got.
+		console.error("[ebi] handleError threw", hookError, error);
+	};
+	try {
+		const info = {
+			request: store.request,
+			params: params ?? pageParams(store.request),
+			routeId,
+			digest,
+		};
+		const result: unknown = handleError(error, info);
+		// Why the catch: an async hook that rejects must not stop the server. Why not `instanceof`: a
+		// promise from another realm, such as a `vm` context, is not an instance of this `Promise`.
+		if (typeof result === "object" && result != null && "then" in result) {
+			// oxlint-disable-next-line promise/no-promise-in-callback -- not a callback: the rule reads the first parameter, `error`, as one.
+			Promise.resolve(result).catch(hookFailed);
+		}
+	} catch (hookError) {
+		hookFailed(hookError);
+	}
+}
+
+/** The params of the page that a request asks for, also for a navigation payload. */
+function pageParams(request: Request): Params {
+	const url = new URL(request.url);
+	const path = url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`)
+		? url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1) || "/"
+		: url.pathname;
+	// Why the catch: the error can come from the match itself, such as a param it cannot decode.
+	try {
+		return findMatches(path + url.search)?.at(-1)?.params ?? {};
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * Keeps the route of an error that goes to the handler, for its report there. Why in the request's
+ * scope: two requests can throw one error object, each from its own route.
+ */
+function markRoute(error: unknown, route: { routeId: string; params: Params }): void {
+	scope.getStore()?.failedRoutes?.set(error, route);
+}
+
+function routeOf(error: unknown, store: Scope): { routeId?: string; params?: Params } {
+	return store.failedRoutes?.get(error) ?? {};
+}
+
+/**
+ * Reports a server error with a new id, and returns the id. The id goes in the error's `digest`,
+ * which `useRouteError()` returns, so a log line can be found from a report of the page. An error
+ * that the request reported already keeps its id.
+ */
+function logServerError(
+	error: unknown,
+	info: { routeId?: string | undefined; params?: Params } = {},
+	store: ReportScope | undefined = scope.getStore(),
+): string {
+	const own = digestOf(error);
+	if (own?.startsWith(SERVER_ERROR_DIGEST) === true) {
+		return own;
+	}
+	const digest = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
+	// Why: an error that the HTML render reported has no digest yet, and gets this one.
+	if (store?.reported?.has(error) === true) {
+		const known = store.reported.get(error) ?? digest;
+		store.reported.set(error, known);
+		return known;
+	}
+	reportServerError(error, { ...info, digest }, store);
+	return digest;
+}
+
+/**
+ * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode, and reports
+ * each other error. Why report here: an `onError` replaces React's own log, and in production the
+ * SSR render sees only a generic copy of the error.
+ */
+function flightOptions(): { onError: (error: unknown) => string } {
+	const store = scope.getStore();
+	return { onError: (error) => errorDigest(error) ?? logServerError(error, {}, store) };
+}
+
+/** Reports an error that a component threw in the HTML render, which has no digest. */
+function htmlErrorReporter(): (error: unknown) => void {
+	const store = scope.getStore();
+	return (error) => {
+		reportServerError(error, {}, store);
+	};
+}
 
 function flightResponse(payload: NavPayload): Response {
-	return new Response(renderToReadableStream(payload, flightOptions), { headers: flightHeaders });
+	return new Response(renderToReadableStream(payload, flightOptions()), { headers: flightHeaders });
 }
 
 /**
@@ -846,6 +1012,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 		if (error instanceof Response) {
 			return error;
 		}
+		markRoute(error, { routeId: match.route.id, params: match.params });
 		throw error;
 	}
 	if (!(response instanceof Response)) {
@@ -970,16 +1137,18 @@ async function pageResponse({
 			return await renderDocument({ ...payload, shell: false });
 		}
 		if (shell != null) {
-			const flight = renderToReadableStream(payload, flightOptions);
+			const flight = renderToReadableStream(payload, flightOptions());
 			const html = await ssr();
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(
-				html.stitch(shell, html.resumeHtml(flight, { postponed, nonce }), { nonce }),
-				{
-					headers: { ...htmlHeaders, "x-ebi": "ppr" },
-				},
-			);
+			const report = htmlErrorReporter();
+			const resumed = html.resumeHtml(flight, { postponed, nonce, onServerError: report });
+			// Why: React can reject the resume before it calls `onError`, and the body then ends after
+			// the shell.
+			resumed.catch(report);
+			return new Response(html.stitch(shell, resumed, { nonce }), {
+				headers: { ...htmlHeaders, "x-ebi": "ppr" },
+			});
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -1012,10 +1181,28 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
+	// Why held until the outcome is known: an error before the first byte can end in a rethrow, and
+	// the host reports that one itself.
+	const report = htmlErrorReporter();
+	const held: unknown[] = [];
+	let decided = false;
+	const release = (except?: unknown): void => {
+		decided = true;
+		for (const error of held.filter((candidate) => candidate !== except)) {
+			report(error);
+		}
+	};
 	try {
-		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
+		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions()), {
 			allReady: waitsForAll(store?.request),
 			nonce: store?.nonce,
+			onServerError: (error) => {
+				if (decided) {
+					report(error);
+				} else {
+					held.push(error);
+				}
+			},
 			onRenderError: (error, depth) => {
 				if (thrown == null) {
 					thrown = error;
@@ -1024,6 +1211,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 			},
 		});
 		if (thrown == null) {
+			release();
 			return new Response(stream, {
 				status: failed == null ? 200 : statusOf(failed),
 				headers: htmlHeaders,
@@ -1035,6 +1223,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	}
 	if (failed != null) {
 		// The error page itself failed: nothing is left to render it.
+		release(thrown);
 		throw thrown;
 	}
 	// A component threw while it rendered. The server renderer has no error boundaries, so the page
@@ -1043,8 +1232,10 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	const depth = thrownAt ?? payload.segments.length - 1;
 	const segment = payload.segments[depth];
 	if (segment == null) {
+		release(thrown);
 		throw thrown;
 	}
+	release();
 	return renderDocument({
 		...payload,
 		segments: payload.segments.with(depth, { ...segment, element: null, error }),
@@ -1089,10 +1280,13 @@ async function notFoundDocument({
 	}
 }
 
-/** `context.nonce` is the CSP nonce of the document, from the host, such as app-server's request context. */
+/**
+ * `context.nonce` is the CSP nonce of the document, from the host, such as app-server's request
+ * context. `context.onError` gets each server error that ebi catches and does not throw.
+ */
 async function handler(
 	request: Request,
-	context: { nonce?: string | undefined } = {},
+	context: { nonce?: string | undefined; onError?: ((error: unknown) => void) | undefined } = {},
 ): Promise<Response> {
 	const url = new URL(request.url);
 	const { nonce } = context;
@@ -1100,12 +1294,21 @@ async function handler(
 	if (nonce != null && !/^[\w+/-]+={0,2}$/u.test(nonce)) {
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
+	const collected = { headers: new Headers() };
+	// Why the maps here: `renderInOrder` copies the scope for each segment, and each copy must share them.
+	const store: Scope = {
+		request,
+		nonce,
+		onError: context.onError,
+		response: collected,
+		reported: new Map(),
+		failedRoutes: new Map(),
+	};
 	try {
 		if (tableError != null) {
 			throw tableError;
 		}
-		const collected = { headers: new Headers() };
-		const response = await scope.run({ request, nonce, response: collected }, async () => {
+		const response = await scope.run(store, async () => {
 			try {
 				return await handle(request, url, nonce);
 			} catch (error) {
@@ -1122,10 +1325,14 @@ async function handler(
 		return url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`) ? withPagePath(answer, url) : answer;
 	} catch (error) {
 		if (!import.meta.env.DEV) {
+			// Why only to the hook: the host logs the error that it gets.
+			if (handleError != null) {
+				reportServerError(error, routeOf(error, store), { ...store, onError: undefined });
+			}
 			throw error;
 		}
-		// oxlint-disable-next-line no-console -- in development, the terminal shows the error with its stack.
-		console.error(error);
+		// Why the host gets it only here: in production the error goes to the host, which reports it.
+		reportServerError(error, routeOf(error, store), store);
 		return devErrorDocument(error, nonce);
 	}
 }

@@ -218,6 +218,27 @@ export async function loader({ params }) {
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.
 - A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200. A failure that is an `EbiError`, such as `EBI_SEARCH_INVALID` from the `search` schema of a server page with a loader, stops the build with its own code.
 
+### Report server errors
+
+The routes file can export `handleError`. It gets each server error that ebi catches: a loader, an action, a resource route, or a component that throws, also in a PPR hole after the first byte. It does not get a thrown `Response`, such as a redirect or `notFound()`. With no `handleError`, ebi logs each error.
+
+```ts
+// app/routes.ts
+import type { HandleError } from "@ngrok/ebi";
+import { captureException } from "./tracker.server";
+
+export const handleError: HandleError = (error, { request, routeId, digest }) => {
+	captureException(error, { url: request.url, routeId, digest });
+};
+```
+
+- `digest` is the id that `useRouteError()` returns in the browser as `error.digest`, so a user's report finds the server's.
+- Each error goes to `handleError` once for each request. The hook can be async. If it throws or rejects, ebi logs both errors, and the response does not change.
+- The ssr and client builds drop `handleError`, with each import and private function that only it reads, so a tracker's server SDK does not reach the browser. Declare it as `export function handleError` or `export const handleError = ...`. Another form, such as `export { handleError }`, a re-export, a destructured binding, or `export *` in the routes file, stops the build with `EBI_HANDLE_ERROR_FORM`.
+- On `@ngrok/app-server`, each error also goes to the request's `frameworkErrors`. app-server's `errors()` sink reports it with `source: "framework"` only when the response is a 5xx, and only when the error comes before the response starts. A navigation payload that carries an error, or a PPR hole that fails after the shell goes out, answers 200, so only `handleError` gets that error.
+- In production, an error that ebi does not catch, such as one in a resource route, goes to `handleError` and then to the host. app-server's sink reports it as a host error, not with `source: "framework"`. An app that reports from both places gets that error twice, so report host errors from one of them.
+- A prerender error does not go to `handleError`. It stops the build, and the build log shows it.
+
 ## Resource routes
 
 A resource route answers with a `Response` and renders nothing: a feed, a sitemap, a token endpoint, or an API proxy. `resource()` takes an id, a path, and a server module.
