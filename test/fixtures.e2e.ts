@@ -990,6 +990,29 @@ describe("site", () => {
 		});
 	});
 
+	it("an error page takes the headers of the route whose boundary renders it", async () => {
+		const sent = async (path: string): Promise<unknown[]> => {
+			const response = await fetch(`${base("errors")}${path}`);
+			const html = await response.text();
+			return [
+				response.status,
+				response.headers.get("x-view"),
+				response.headers.get("x-cause"),
+				html.includes('id="fallback-error"'),
+			];
+		};
+
+		expect({
+			loader: await sent("/fallback"),
+			render: await sent("/fallback-render"),
+		}).toStrictEqual({
+			// The layout's boundary renders, so its `headers` wins and sees the 503's headers.
+			loader: [503, "fallback", "down", true],
+			// A component that throws while it renders: the same boundary, with no error headers.
+			render: [500, "fallback", "none", true],
+		});
+	});
+
 	it("a prerendered page whose headers set a cookie stops the build", async () => {
 		const root = join(fixturesDirectory, ".prerender-cookie");
 		rmSync(root, { recursive: true, force: true });
