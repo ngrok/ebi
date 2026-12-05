@@ -14,7 +14,7 @@ import {
 import { createServer } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { chromium } from "playwright";
 import { createServer as createViteServer, resolveConfig } from "vite";
@@ -3626,6 +3626,25 @@ describe("layouts", () => {
 		// Why: the browser can run the app before the rest of the document arrives, and the app reads
 		// the two values when it starts.
 		expect(places).toStrictEqual(places.toSorted((a, b) => a - b));
+	});
+
+	it("a page on the build's layouts gets the request's nonce from `useNonce()`", async () => {
+		// Why the built handler: the host gives the nonce, and this fixture's server has no host.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/layouts/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (request: globalThis.Request, context: { nonce: string }) => Promise<Response>;
+			};
+		};
+		const response = await build.default.fetch(new globalThis.Request("http://app.example/plain"), {
+			nonce: "bm9uY2U",
+		});
+		const html = await response.text();
+
+		expect(html).toContain("self.__EBI_PAGE=");
+		expect(/<script[^>]*id="page-script"[^>]*>/u.exec(html)?.[0]).toContain('nonce="bm9uY2U"');
 	});
 
 	it("a `prefetch` that throws in the first request of a server does not stop the server", async () => {
