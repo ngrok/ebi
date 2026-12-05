@@ -697,7 +697,9 @@ async function routeSegment({
 }
 
 /** The server exports of a `dynamic` route that render beside its loader: its fallback and its boundary. */
-async function dynamicParts(route: RouteDef): Promise<{ fallback: unknown; boundary: unknown }> {
+async function dynamicParts(
+	route: RouteDef,
+): Promise<{ fallback: unknown; boundary: unknown; handle: unknown }> {
 	// Why: with no `dynamic` route in the table, the build drops this code and its client parts.
 	if (!EBI_DYNAMIC_ROUTES) {
 		throw new EbiError({ code: "EBI_DYNAMIC_SCAN", detail: `route \`${route.id}\`` });
@@ -707,7 +709,12 @@ async function dynamicParts(route: RouteDef): Promise<{ fallback: unknown; bound
 		throw new EbiError({ code: "EBI_DYNAMIC_CLIENT_ROUTE", detail: `route \`${route.id}\`` });
 	}
 	const module = await serverModule(route.server);
-	return { fallback: module.HydrateFallback, boundary: module.ErrorBoundary };
+	// Why the handle: a breadcrumb above the hole reads it from the shell on, before the loader ends.
+	return {
+		fallback: module.HydrateFallback,
+		boundary: module.ErrorBoundary,
+		handle: module.handle,
+	};
 }
 
 /**
@@ -721,7 +728,7 @@ async function renderSegment(args: Parameters<typeof routeSegment>[0]): Promise<
 	if (route.dynamic !== true) {
 		return routeSegment(args);
 	}
-	const { fallback, boundary } = await dynamicParts(route);
+	const { fallback, boundary, handle: routeHandle } = await dynamicParts(route);
 	const store = scope.getStore();
 	// Why not `isPrerendering()`: it marks the render as one for the build only, and ebi's own read
 	// must not stop a request from taking the build's segments.
@@ -730,18 +737,43 @@ async function renderSegment(args: Parameters<typeof routeSegment>[0]): Promise<
 		return {
 			id: route.id,
 			key,
+			handle: routeHandle,
 			dynamic: { fallback, pending: true },
 			element: null,
 		};
 	}
-	const response: { headers: Headers; status?: number } = { headers: new Headers() };
-	const segment =
-		store == null
-			? await routeSegment(args)
-			: await scope.run({ ...store, response }, async () => routeSegment(args));
-	if (response.status != null || [...response.headers.keys()].length > 0) {
+	// Why only for a loader: an action's status and headers go out with its response, as for any route.
+	if (args.actionError != null || args.request.method !== "GET") {
+		return { ...(await routeSegment(args)), dynamic: { fallback } };
+	}
+	const failed = (): Segment => {
 		const error = new EbiError({ code: "EBI_DYNAMIC_HEADERS", detail: `route \`${route.id}\`` });
-		return { ...failedSegment(args.match, error, boundary), dynamic: { fallback } };
+		return {
+			...failedSegment(args.match, error, boundary),
+			handle: routeHandle,
+			dynamic: { fallback },
+		};
+	};
+	// Why its own header maps too: the routes' `headers` must not send what the loader set.
+	const response: { headers: Headers; status?: number } = { headers: new Headers() };
+	let segment: Segment;
+	try {
+		if (store == null) {
+			segment = await routeSegment(args);
+		} else {
+			const own: Scope = { ...store, response };
+			delete own.routeHeaders;
+			segment = await scope.run(own, async () => routeSegment(args));
+		}
+	} catch (error) {
+		// Why here: a document and a navigation refuse the redirect's cookie the same way.
+		if (error instanceof Response && error.headers.getSetCookie().length > 0) {
+			return failed();
+		}
+		throw error;
+	}
+	if (response.status != null || [...response.headers.keys()].length > 0) {
+		return failed();
 	}
 	// Why in development only: there each `dynamic` route's tags fail before a PPR page loses them.
 	if (
@@ -1664,10 +1696,9 @@ async function pageResponse({
 	}
 
 	const shell = shellFor(request, url, leaf);
-	// Why not for a bot: it reads the HTML, so it gets each tag of the page in the shell's head
-	// (see `shellDocument`), as for any PPR page whose tags are not the build's.
+	// A page with `dynamic` routes: the shell goes out before any loader runs. Why not for a bot: it
+	// reads the HTML, so it gets the whole page with its real tags and status (below).
 	const holes = waitsForAll(request) ? undefined : builtHoles(shell, matches);
-	// A page with `dynamic` routes: the shell goes out before any loader runs.
 	if (shell?.built != null && holes != null) {
 		return holeDocument({
 			shell,
@@ -1693,7 +1724,7 @@ async function pageResponse({
 		if (failed != null) {
 			return await renderDocument(payload);
 		}
-		if (shell != null) {
+		if (stitchable(shell)) {
 			return await shellDocument({ shell, payload, nonce });
 		}
 		return await renderDocument(payload);
@@ -1712,18 +1743,28 @@ async function pageResponse({
  * Why a cookie fails: the shell's headers went out already.
  */
 async function redirectSegment(match: Match, redirect: Response | undefined): Promise<Segment> {
-	const { fallback, boundary } = await dynamicParts(match.route);
+	const { fallback, boundary, handle: routeHandle } = await dynamicParts(match.route);
 	const to = redirect?.headers.get("location");
+	// Why the scheme check: the `<noscript>` refresh would follow a `javascript:` URL.
+	const protocol = to == null ? undefined : new URL(to, "http://ebi.invalid/").protocol;
+	if (protocol != null && protocol !== "http:" && protocol !== "https:") {
+		const error = new EbiError({
+			code: "EBI_REDIRECT_SCHEME",
+			detail: `route \`${match.route.id}\`: ${protocol}`,
+		});
+		return { ...failedSegment(match, error, boundary), handle: routeHandle, dynamic: { fallback } };
+	}
 	if (redirect != null && redirect.headers.getSetCookie().length > 0) {
 		const error = new EbiError({
 			code: "EBI_DYNAMIC_HEADERS",
 			detail: `route \`${match.route.id}\``,
 		});
-		return { ...failedSegment(match, error, boundary), dynamic: { fallback } };
+		return { ...failedSegment(match, error, boundary), handle: routeHandle, dynamic: { fallback } };
 	}
 	return {
 		id: match.route.id,
 		key: `${match.key}#redirect`,
+		handle: routeHandle,
 		dynamic: {
 			fallback,
 			...(to != null && {
@@ -1737,7 +1778,7 @@ async function redirectSegment(match: Match, redirect: Response | undefined): Pr
 /**
  * The segments of a request's `dynamic` routes, one for each place in `holes`. Why each settles: a
  * failed route renders its boundary and the others hydrate. Why the outermost redirect wins over
- * each result under it: as on a document with no shell, the page is not shown.
+ * each result, also above it: as on a document with no shell, the page is not shown.
  */
 async function holeSegments({
 	holes,
@@ -1767,11 +1808,13 @@ async function holeSegments({
 		settled.map(async (result, at) => {
 			// oxlint-disable-next-line typescript/no-non-null-assertion -- `settled` has one result for each place.
 			const match = placed[at]!;
-			if (redirectAt !== -1 && at >= redirectAt) {
+			// Why the outermost hole carries the redirect: a static layout between it and the route that
+			// redirected can leave out its outlet, and the request renders nothing outside the holes.
+			if (redirectAt !== -1) {
 				const redirect = settled[redirectAt];
 				return redirectSegment(
 					match,
-					at === redirectAt && redirect?.status === "rejected" && isRedirect(redirect.reason)
+					at === 0 && redirect?.status === "rejected" && isRedirect(redirect.reason)
 						? redirect.reason
 						: undefined,
 				);
@@ -1779,18 +1822,20 @@ async function holeSegments({
 			if (result.status === "fulfilled") {
 				return result.value;
 			}
-			const { fallback, boundary } = await dynamicParts(match.route);
+			const { fallback, boundary, handle: routeHandle } = await dynamicParts(match.route);
 			return Object.assign(failedSegment(match, result.reason, boundary), {
+				handle: routeHandle,
 				dynamic: { fallback },
 			});
 		}),
 	);
 	// Why: a request resumes only the holes, so an error renders at or under the outermost one. With
-	// no route boundary from there down, ebi's `HoleError` renders in the failed hole's place.
+	// no route boundary from there down, ebi's `HoleError` renders in the hole's place, for an error
+	// of its loader and for one that its render throws.
 	const outer = holes[0] ?? 0;
 	for (const [at, segment] of segments.entries()) {
 		const index = holes[at] ?? 0;
-		if (segment.error != null && !(await hasBoundary(matches.slice(outer, index + 1)))) {
+		if (!(await hasBoundary(matches.slice(outer, index + 1)))) {
 			segment.dynamic = { ...segment.dynamic, errorPage: true };
 		}
 	}
@@ -1893,6 +1938,16 @@ function shellFor(request: Request, url: URL, leaf: Match): PprManifest[string] 
 		Object.hasOwn(pprManifest, leaf.route.id)
 		? pprManifest[leaf.route.id]
 		: undefined;
+}
+
+/**
+ * Whether a full render can resume the build's shell. Why not with `dynamic` routes: the shell holds
+ * their fallbacks, and the static segments it holds can differ from the request's.
+ */
+function stitchable(
+	shell: PprManifest[string] | undefined,
+): shell is NonNullable<PprManifest[string]> {
+	return shell != null && shell.built?.holes == null;
 }
 
 /** The document of a page with a PPR shell: the shell with its resumed holes, or a new render. */
@@ -2344,11 +2399,24 @@ function buildToken(): string {
 }
 
 /**
- * Whether the build writes a static HTML file for a page with no PPR shell. Why not with a `dynamic`
- * route: a route that no outlet renders still runs for each request, such as for its redirect.
+ * Whether each request renders a prerendered page, with no shell and no static file. Why for a shell
+ * of one URL: the manifest has one shell for each route, and this one holds the params of one URL;
+ * the route can get a shell of its own later. Why for a `dynamic` route with no shell: no outlet
+ * renders it, but it still runs for each request, such as for its redirect. Why `null` in the
+ * manifest then: `prerenderedPaths` does not list the page.
  */
-function writesHtml({ holes, isParam }: { holes: boolean; isParam: boolean }): boolean {
-	return !isParam && !holes;
+function rendersPerRequest({
+	postponed,
+	oneUrl,
+	flight,
+	isParam,
+}: {
+	postponed: unknown;
+	oneUrl: boolean;
+	flight: { holes: boolean };
+	isParam: boolean;
+}): boolean {
+	return postponed == null ? flight.holes && !isParam : oneUrl;
 }
 
 /** Whether a prerender left a hole: a `dynamic()` call or a `dynamic` route. */
@@ -2441,7 +2509,13 @@ function shellOf({
 					flight: built.flight,
 					data: layoutData(payload),
 					at: built.at + built.script.length,
-					...(holes.length > 0 && { holes, keys: payload.segments.map((segment) => segment.key) }),
+					// Why not after an error, such as a failed search check: the request would replace the
+					// error with the page.
+					...(holes.length > 0 &&
+						payload.segments.every((segment) => segment.error == null) && {
+							holes,
+							keys: payload.segments.map((segment) => segment.key),
+						}),
 				},
 			};
 }
@@ -2542,9 +2616,7 @@ export async function build(): Promise<{
 			console.warn(
 				`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
 			);
-		} else if (oneUrl && page.postponed != null) {
-			// Why no shell: the manifest has one shell for each route, and this one holds the params of one
-			// URL. Each request renders the page, unless the route gets a shell of its own below.
+		} else if (rendersPerRequest({ postponed: page.postponed, oneUrl, flight, isParam })) {
 			ppr[leaf.route.id] = null;
 		} else if (page.postponed != null) {
 			checkStatic(page.prelude, leaf.route);
@@ -2557,7 +2629,7 @@ export async function build(): Promise<{
 				built: page.built,
 				tags: page.tags,
 			});
-		} else if (writesHtml({ holes: flight.holes, isParam })) {
+		} else if (!isParam) {
 			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
 			// UTF-8 is base64 there.
 			checkStatic(flight.bytes, leaf.route);

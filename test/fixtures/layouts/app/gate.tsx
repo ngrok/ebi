@@ -15,6 +15,13 @@ export async function loader({ request, url }: { request: Request; url: URL }): 
 	if (url.searchParams.has("gone")) {
 		throw notFound();
 	}
+	// A redirect with a cookie, which the shell's headers cannot carry.
+	if (url.searchParams.has("cookie")) {
+		throw new Response(null, {
+			status: 302,
+			headers: { location: "/bare", "set-cookie": "theme=blue" },
+		});
+	}
 	const user = /(?:^|;\s*)user=(?<name>\w+)/u.exec(request.headers.get("cookie") ?? "")?.groups
 		?.name;
 	if (user == null) {

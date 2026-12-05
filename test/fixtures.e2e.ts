@@ -4897,6 +4897,20 @@ describe("layouts", () => {
 		expect(html).not.toContain('id="user"');
 	});
 
+	it("a dynamic loader's redirect with a cookie fails on a navigation too, with no cookie", async () => {
+		const response = await fetch(`${base("layouts")}/gated/_ebi?cookie&_ebi_key=gate`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+			redirect: "manual",
+		});
+		const body = await response.text();
+
+		// Why: the document refuses the cookie after the shell, so a click must not set it either.
+		expect(response.headers.getSetCookie()).toStrictEqual([]);
+		expect(body).toContain('"id":"gate"');
+		expect(body).toContain('"error":{"kind":"error"');
+		expect(body).not.toContain("/bare");
+	});
+
 	it("a bot gets a dynamic layout's whole page, with its status, in the HTML", async () => {
 		const bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
 		const signedIn = await fetch(`${base("layouts")}/gated`, {
@@ -4907,8 +4921,9 @@ describe("layouts", () => {
 			redirect: "manual",
 		});
 
-		// Why: a bot reads the HTML, so it waits for the request's tags and status, not the shell's.
-		expect(signedIn.headers.get("x-ebi")).toBe("ppr");
+		// Why a full render, not the shell: a bot reads the HTML, so it waits for the request's tags,
+		// content, and status, and the build's shell holds the fallback in the hole's place.
+		expect(signedIn.headers.get("x-ebi")).toBeNull();
 		await expect(signedIn.text()).resolves.toMatch(/<title>Gated<\/title>.*id="user">ana</su);
 		expect(gone.status).toBe(404);
 	});

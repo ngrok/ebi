@@ -88,6 +88,11 @@ const PREFETCH = /\bprefetch\b/u;
 /** The option that makes a route `dynamic`. The build checks the real route table too. */
 const DYNAMIC = /\bdynamic\s*:\s*true\b/u;
 /**
+ * A quoted string or a comment. Why: `dynamic: true` in a comment or a string must not ship the hole
+ * code (see `withDynamic`). A template literal stays: it can hold code.
+ */
+const COMMENT_OR_STRING = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu;
+/**
  * How long after a watcher event the plugin reads the files that turn Query on. Why 20 ms: the
  * watcher drops the events of a file for 5 ms after one, and a restart takes about a second.
  */
@@ -425,7 +430,7 @@ export function ebi({
 							path.resolve(userConfig.root ?? ".", routes),
 							path.resolve(userConfig.root ?? "."),
 						).values(),
-					].some((text) => DYNAMIC.test(text));
+					].some((text) => DYNAMIC.test(text.replaceAll(COMMENT_OR_STRING, " ")));
 				const flag = { EBI_DYNAMIC_ROUTES: JSON.stringify(withDynamic) };
 				// Why: the server build runs with no install, as on the Vercel function, and app-server copies
 				// only the external packages of the ssr build. So the rsc build bundles each package, unless

@@ -194,6 +194,11 @@ export const errors = {
 			"The loader of a `dynamic` route set a status or a header with `data()`, or redirected with a cookie. On a PPR page it runs after the shell went out with its status and headers, so a navigation refuses them too.",
 		fix: "Set the cookie or the status before the shell: in an app-server `beforeStatic` plugin, such as the one that checks the session. Or remove `dynamic: true` from the route.",
 	},
+	EBI_REDIRECT_SCHEME: {
+		cause:
+			"The loader of a `dynamic` route redirected to a URL whose scheme is not `http:` or `https:`, such as `javascript:`. After the PPR shell, the redirect goes in the page, where such a URL would run as script.",
+		fix: "Redirect to an `http:` or `https:` URL, or to a path.",
+	},
 	EBI_HANDLE_NOT_CLIENT: {
 		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
 		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',

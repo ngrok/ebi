@@ -6,8 +6,8 @@ import { use, useEffect } from "react";
 import type { ReactNode } from "react";
 
 import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
-import { isRouteErrorResponse, useRouteError } from "./route-error.js";
-import { ClientRoute, useNavigate } from "./router.js";
+import { isRouteErrorResponse, RouteErrorBoundary, useRouteError } from "./route-error.js";
+import { ClientRoute, loadDocument, useNavigate } from "./router.js";
 
 /** Never settles: the server render of the build's segment of a `dynamic` route waits at it. */
 const never = new Promise<never>(() => {
@@ -30,7 +30,17 @@ export function HoleSlot({
 		use(never);
 	}
 	const { redirect } = dynamic;
-	return redirect == null ? children : <HoleRedirect to={redirect.to} reload={redirect.reload} />;
+	if (redirect != null) {
+		return <HoleRedirect to={redirect.to} reload={redirect.reload} />;
+	}
+	// Why: with no route boundary in the hole, an error that the render throws stays in the hole too.
+	return dynamic.errorPage === true ? (
+		<RouteErrorBoundary fallback={HoleError} resetKey={dynamic}>
+			{children}
+		</RouteErrorBoundary>
+	) : (
+		children
+	);
 }
 
 /**
@@ -41,8 +51,9 @@ export function HoleSlot({
 function HoleRedirect({ to, reload }: { to: string; reload: boolean }): ReactNode {
 	const navigate = useNavigate();
 	useEffect(() => {
+		// Why `loadDocument`: it refuses a script URL, and it loads the page also for a new fragment only.
 		if (reload || new URL(to, location.href).origin !== location.origin) {
-			location.replace(to);
+			loadDocument(to, { replace: true });
 		} else {
 			navigate(to, { replace: true });
 		}
