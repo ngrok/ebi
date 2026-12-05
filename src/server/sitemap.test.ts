@@ -61,14 +61,63 @@ describe("sitemap", () => {
 		},
 	);
 
-	it.each(["yesterday", "2026-13-01", "12/05/2026", "2026-12-05T10:00"])(
-		"names EBI_SITEMAP_LASTMOD for %j",
+	it.each([
+		"yesterday",
+		"2026-13-01",
+		"12/05/2026",
+		"2026-12-05T10:00",
+		"2026-12-05T10:00Z",
+		"2026-12",
+		"2026-02-30",
+		"2025-02-29",
+		"2026-12-05T24:00:00Z",
+		"2026-12-05T10:00:00+15:00",
+	])("names EBI_SITEMAP_LASTMOD for %j", async (lastmod) => {
+		await expect(
+			body({ origin: "https://ngrok.com", entries: () => [{ path: "/a", lastmod }] }),
+		).rejects.toThrow(/EBI_SITEMAP_LASTMOD/u);
+	});
+
+	it.each(["2024-02-29", "2026-12-05T10:00:00Z", "2026-12-05T10:00:00.5+01:00"])(
+		"writes the valid lastmod %j as given",
 		async (lastmod) => {
 			await expect(
 				body({ origin: "https://ngrok.com", entries: () => [{ path: "/a", lastmod }] }),
-			).rejects.toThrow(/EBI_SITEMAP_LASTMOD/u);
+			).resolves.toContain(`<lastmod>${lastmod}</lastmod>`);
 		},
 	);
+
+	it("percent-encodes a path, keeps its escapes and query, and lists two spellings once", async () => {
+		const text = await body({
+			origin: "https://ngrok.com",
+			entries: () => [
+				{ path: "/café au lait?a=1&b=2" },
+				{ path: "/caf%C3%A9%20au%20lait?a=1&b=2" },
+			],
+		});
+
+		expect(text.match(/<url>/gu)).toHaveLength(1);
+		expect(text).toContain("<loc>https://ngrok.com/caf%C3%A9%20au%20lait?a=1&amp;b=2</loc>");
+	});
+
+	it.each(["/topic/part\u000B2", "/a\tb", "/a\nb"])(
+		"names EBI_SITEMAP_PATH for a control character in %j",
+		async (path) => {
+			await expect(
+				body({ origin: "https://ngrok.com", entries: () => [{ path }] }),
+			).rejects.toThrow(/EBI_SITEMAP_PATH/u);
+		},
+	);
+
+	it("excludes a path in any spelling of its URL", async () => {
+		const text = await body({
+			origin: "https://ngrok.com",
+			exclude: ["/café"],
+			entries: () => [{ path: "/caf%C3%A9" }, { path: "/a" }],
+		});
+
+		expect(text).not.toContain("caf");
+	});
 
 	it("names EBI_SITEMAP_LASTMOD for an invalid Date", async () => {
 		await expect(
