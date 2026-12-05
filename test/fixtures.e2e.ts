@@ -5374,6 +5374,27 @@ describe("layouts", () => {
 		expect(result).toBeUndefined();
 	});
 
+	it("a page that reads a query that fails after its budget, with no throw of its own, gets a 200", async () => {
+		const response = await fetch(`${base("layouts")}/plain-fails`, { headers: asBrowser });
+		const html = await response.text();
+		const { shown, thrown, result } = await loaded("/plain-fails", async (page) => {
+			await page.waitForFunction(
+				() => document.querySelector("#plain-fails")?.textContent === "error",
+			);
+			return page.evaluate(() => Reflect.get(globalThis, "brokenRuns") as unknown);
+		});
+
+		// Why no error boundary: the reader decides. `useQuery` does not throw, and `useSuspenseQuery`
+		// does (see the check above).
+		expect(response.status).toBe(200);
+		// Why `pending`: TanStack Query shows a failed query that it runs again on mount as pending.
+		expect(texts(html)["plain-fails"]).toBe("pending");
+		expect(shown["plain-fails"]).toBe("error");
+		// The browser runs the query again, one time.
+		expect(result).toBe(1);
+		expect(thrown).toStrictEqual([]);
+	});
+
 	it("a layout and its page that declare one query run it one time for a document", async () => {
 		/** The number of the query's run that a document shows. */
 		const run = async (): Promise<number> => {
@@ -5385,6 +5406,30 @@ describe("layouts", () => {
 
 		// Why: the browser's Query client sends one request for a key, and the server must too.
 		expect(second - first).toBe(1);
+	});
+
+	it("a request that ended before its queries start runs none of them, and reports no error", async () => {
+		// Why the built handler: the check gives the request a signal that aborted already.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/layouts/build/server/rsc/index.js")).href
+		)) as { default: { fetch: (request: globalThis.Request) => Promise<Response> } };
+		const response = await build.default.fetch(
+			new globalThis.Request("http://app.example/twin?left", {
+				headers: asBrowser,
+				signal: AbortSignal.abort(new Error("the client left")),
+			}),
+		);
+		const shown = texts(await response.text());
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's `handled` route sends this shape.
+		const handled = (await (
+			await build.default.fetch(new globalThis.Request("http://app.example/handled"))
+		).json()) as { message: string; url: string }[];
+
+		// Why no text: the layout that declares the query does not render, so no reader starts it.
+		expect(shown.where).toBeUndefined();
+		// Why: the end of a request is no error of the server.
+		expect(handled.filter((entry) => entry.url.endsWith("/twin?left"))).toStrictEqual([]);
 	});
 
 	it("a late query that ignores its signal ends with its request", async () => {
@@ -5537,22 +5582,57 @@ describe("layouts", () => {
 		expect(texts(html)["late-where"]).toBe("server:1");
 	});
 
-	it("a document for an action's error under a layout whose `prefetch` fails renders the layout's error boundary", async () => {
-		const response = await fetch(`${base("layouts")}/soured`, {
-			method: "POST",
-			// Why the origin: the server refuses a post from another origin.
-			headers: {
-				...asBrowser,
-				origin: base("layouts"),
-				"content-type": "application/x-www-form-urlencoded",
-			},
-			body: "",
-		});
-		const html = await response.text();
+	it.each([
+		{ name: "throws", path: "/soured" },
+		{ name: "fails after a wait", path: "/turned" },
+	])(
+		"a document for an action's error under a layout whose `prefetch` $name renders the layout's error boundary",
+		async ({ path }) => {
+			const response = await fetch(`${base("layouts")}${path}`, {
+				method: "POST",
+				// Why the origin: the server refuses a post from another origin.
+				headers: {
+					...asBrowser,
+					origin: base("layouts"),
+					"content-type": "application/x-www-form-urlencoded",
+				},
+				body: "",
+			});
+			const shown = texts(await response.text());
 
-		// Why not the page's `422`: the layout does not render, so its boundary replaces the page's.
+			// Why not the page's `422`: the layout does not render, so its boundary replaces the page's.
+			expect(response.status).toBe(500);
+			expect(shown["layout-error"]).toBe("error");
+			expect(shown["page-error"]).toBeUndefined();
+			// Why not `empty`: the server knows the error before the render, so it renders one time.
+			expect(shown.once).toBe("pear");
+		},
+	);
+
+	it("a page whose loader and `prefetch` both throw shows the loader's error, and reports the other one time", async () => {
+		const response = await fetch(`${base("layouts")}/gone`, { headers: asBrowser });
+		const shown = texts(await response.text());
+		const handled: { message: string; url: string }[] = await (
+			await fetch(`${base("layouts")}/handled`)
+		).json();
+
+		// Why not a 500: the first failure of a route decides the response, as for two loaders.
+		expect(response.status).toBe(404);
+		expect(shown).toMatchObject({ where: expect.any(String), "page-error": "404" });
+		// Why a report: the error of the `prefetch` is a server error too.
+		expect(
+			handled.filter((entry) => entry.url.endsWith("/gone")).map((entry) => entry.message),
+		).toStrictEqual(["declaring queries failed"]);
+	});
+
+	it("a document under a layout whose `prefetch` throws renders its server components one time", async () => {
+		const response = await fetch(`${base("layouts")}/soured`, { headers: asBrowser });
+		const shown = texts(await response.text());
+
 		expect(response.status).toBe(500);
-		expect(texts(html)["page-error"]).toBe("error");
+		// Why not `empty`: the error goes on the layout's segment before the render, as a loader's
+		// does. A second render finds the loader data of the outer layout used up.
+		expect(shown).toMatchObject({ "layout-error": "error", once: "pear" });
 	});
 
 	it("a browser whose Query client is offline hydrates a document that waited for a late query", async () => {

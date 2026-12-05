@@ -680,9 +680,11 @@ async function renderSegment({
 	return segment;
 }
 
-function ignoreRejection(): void {
-	// The reader of the promise gets its error.
-}
+/**
+ * What the `prefetch` of a route threw, by the route's queries. Why not on the object: Flight sends
+ * each of its properties to the browser.
+ */
+const thrownPrefetch = new WeakMap<RouteQueries, { thrown: unknown }>();
 
 /**
  * The declared queries of each matched route that declares some, layouts first, each with its
@@ -715,10 +717,14 @@ function serverQueries(
 			signal: request.signal,
 			running,
 		});
-		// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
-		// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
-		entries.catch(ignoreRejection);
-		return [{ id: route.id, entries }];
+		const own: RouteQueries = { id: route.id, entries };
+		// Why a handler here: the render reads the promise later, such as after the ssr module loads,
+		// and a rejection with no handler until then stops Node. Why keep the error: the document puts
+		// it on the route's segment before the render (see `withPrefetchError`).
+		entries.catch((error: unknown) => {
+			thrownPrefetch.set(own, { thrown: error });
+		});
+		return [own];
 	});
 	// `null` means no route declares queries, so the document has no hole to wait for.
 	return queries.length === 0 ? null : queries;
@@ -764,6 +770,60 @@ async function documentPayload({
 		url: url.pathname + url.search,
 		segmentDirectory,
 	};
+}
+
+/**
+ * The payload with `error` in place of the segment at `depth`. Why the queries of the routes above
+ * only: the segment and each route under it do not render. A route above keeps the data that its
+ * query gave, and the query does not run again.
+ */
+function withSegmentError(
+	payload: Payload,
+	{ depth, error }: { depth: number; error: RouteErrorValue },
+): Payload {
+	const segment = payload.segments[depth];
+	if (segment == null) {
+		return payload;
+	}
+	const above = new Set(payload.segments.slice(0, depth).map((item) => item.id));
+	return {
+		...payload,
+		segments: payload.segments.with(depth, { ...segment, element: null, error }),
+		queries: payload.queries?.filter((item) => above.has(item.id)) ?? null,
+	};
+}
+
+/**
+ * The payload with the error of a `prefetch` that threw on the segment of its route, as for a
+ * loader that threw. Why before the render: the server renderer has no error boundaries, so an
+ * error in the render costs a second render, and a document that has an error already has none.
+ * A `prefetch` that rejects after the render starts gets that second render.
+ */
+function withPrefetchError(payload: Payload): Payload {
+	// Why the first: its route is the outermost, and no route under it renders.
+	const own = payload.queries?.find((item) => thrownPrefetch.has(item));
+	const failure = own == null ? undefined : thrownPrefetch.get(own);
+	if (own == null || failure == null) {
+		return payload;
+	}
+	const depth = payload.segments.findIndex((segment) => segment.id === own.id);
+	const failedAt = payload.segments.findIndex((segment) => segment.error != null);
+	// Why not at or under a failed segment: that route does not render, and the first failure in
+	// route order decides the response, as for two loaders. Flight still reports the error.
+	if (failedAt !== -1 && failedAt <= depth) {
+		return payload;
+	}
+	const error = routeErrorOf(failure.thrown, { dev: import.meta.env.DEV });
+	const signal = scope.getStore()?.request.signal;
+	// Why no report: the end of the request ended the route's queries, and that is no server error.
+	const ended = signal?.aborted === true && failure.thrown === signal.reason;
+	return withSegmentError(payload, {
+		depth,
+		error:
+			error.kind === "error" && !ended
+				? { ...error, digest: logServerError(failure.thrown, { routeId: own.id }) }
+				: error,
+	});
 }
 
 /**
@@ -1724,9 +1784,16 @@ function waitsForAll(request: Request | undefined): boolean {
  * status too. A streamed boundary that throws after the first byte keeps the status, and the browser
  * renders the route's error boundary in its place, as for a PPR hole.
  */
-async function renderDocument(payload: Payload): Promise<Response> {
+async function renderDocument(initial: Payload): Promise<Response> {
 	const html = await ssr();
 	const store = scope.getStore();
+	const allReady = waitsForAll(store?.request);
+	if (allReady && initial.queries != null) {
+		// Why: the document waits for each query in any case, so the wait here costs no time, and an
+		// async `prefetch` that rejects then needs no second render.
+		await Promise.allSettled(initial.queries.map(async (item) => item.entries));
+	}
+	const payload = withPrefetchError(initial);
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
@@ -1743,7 +1810,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	};
 	try {
 		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions()), {
-			allReady: waitsForAll(store?.request),
+			allReady,
 			nonce: store?.nonce,
 			onServerError: (error) => {
 				if (decided) {
@@ -1771,11 +1838,8 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	} catch (error) {
 		thrown = error;
 	}
-	const failedAt = payload.segments.findIndex((segment) => segment.error != null);
-	if (failedAt !== -1 && (thrownAt == null || thrownAt >= failedAt)) {
-		// The error page itself failed: nothing is left to render it. Why not an error above the
-		// failed segment: a route there still renders, such as a layout whose `prefetch` failed above
-		// a page whose action threw. Its boundary renders in place of the deeper one.
+	if (failed != null) {
+		// The error page itself failed: nothing is left to render it.
 		release(thrown);
 		throw thrown;
 	}
@@ -1783,20 +1847,12 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	// renders again with the error on the segment that threw, and its nearest boundary in its place.
 	const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
 	const depth = thrownAt ?? payload.segments.length - 1;
-	const segment = payload.segments[depth];
-	if (segment == null) {
+	if (payload.segments[depth] == null) {
 		release(thrown);
 		throw thrown;
 	}
 	release();
-	// Why the queries of the routes above only: the segment and each route under it do not render.
-	// A route above keeps the data that its query gave, and the query does not run again.
-	const above = new Set(payload.segments.slice(0, depth).map((item) => item.id));
-	return renderDocument({
-		...payload,
-		segments: payload.segments.with(depth, { ...segment, element: null, error }),
-		queries: payload.queries?.filter((item) => above.has(item.id)) ?? null,
-	});
+	return renderDocument(withSegmentError(payload, { depth, error }));
 }
 
 /** The id of the segment that stands in for a page when no route matches the URL. */

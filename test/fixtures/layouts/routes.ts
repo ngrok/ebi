@@ -80,6 +80,14 @@ export default [
 			},
 			queryTimeoutMs: 1,
 		}),
+		// The same for a query that fails after its budget.
+		route("plain-fails", "/plain-fails", {
+			client: () => import("./app/plain-fails.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(brokenQuery);
+			},
+			queryTimeoutMs: 1,
+		}),
 		// The layout's query misses its budget, and the search params of its client page can be
 		// invalid. The router then waits for the page's module before its first commit on a new server.
 		layout(
@@ -93,19 +101,33 @@ export default [
 			},
 			[route("lagged", "/lagged", { client: () => import("./app/calm.tsx"), search: tabSearch })],
 		),
-		// The layout's `prefetch` throws, and the action of its page throws too.
-		layout(
-			"sour",
-			{
-				server: () => import("./app/sour.tsx"),
-				prefetch: () => {
-					throw new Error("declaring queries failed");
-				},
-			},
-			[route("soured", "/soured", { server: () => import("./app/acted.tsx") })],
-		),
-		// The same under a layout whose loader data one render uses up.
+		// One render uses up the loader data of this layout, so a check can see a second render.
 		layout("once", { server: () => import("./app/once.tsx") }, [
+			// The layout's `prefetch` throws, and the action of its page throws too.
+			layout(
+				"sour",
+				{
+					server: () => import("./app/sour.tsx"),
+					prefetch: () => {
+						throw new Error("declaring queries failed");
+					},
+				},
+				[route("soured", "/soured", { server: () => import("./app/acted.tsx") })],
+			),
+			// The same for a `prefetch` that fails after a wait.
+			layout(
+				"turn",
+				{
+					server: () => import("./app/sour.tsx"),
+					prefetch: async () => {
+						await new Promise((resolve) => {
+							setTimeout(resolve, 5);
+						});
+						throw new Error("declaring queries failed after a wait");
+					},
+				},
+				[route("turned", "/turned", { server: () => import("./app/acted.tsx") })],
+			),
 			route("once-late", "/once-late", {
 				client: () => import("./app/slow.tsx"),
 				prefetch: ({ prefetch }) => {
@@ -276,6 +298,13 @@ export default [
 					// The same for a server page.
 					route("spoiled", "/spoiled", {
 						server: () => import("./app/acted.tsx"),
+						prefetch: () => {
+							throw new Error("declaring queries failed");
+						},
+					}),
+					// The page's loader throws a 404, and its `prefetch` throws too.
+					route("gone", "/gone", {
+						server: () => import("./app/gone.tsx"),
 						prefetch: () => {
 							throw new Error("declaring queries failed");
 						},

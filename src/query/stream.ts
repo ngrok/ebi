@@ -212,6 +212,8 @@ export async function routeQueries({
 	/** The queries of the other routes of the document. */
 	running?: RunningQueries | undefined;
 }): Promise<QueryEntry[]> {
+	// Why: a request that ended has no reader, so its route declares and starts no query.
+	signal?.throwIfAborted();
 	const declared: QueryOptionsLike[] = [];
 	const pending = prefetch({
 		params,
@@ -227,6 +229,8 @@ export async function routeQueries({
 		// Why `signal`: a `prefetch` that waits must not hold a request that ended, nor start its
 		// queries for it.
 		await (signal == null ? pending : untilAborted(pending, signal));
+		// Why again: a `prefetch` that answers in the same turn as the abort wins the race.
+		signal?.throwIfAborted();
 	}
 	return Promise.all(
 		declared.map(async (options) => runWithBudget({ options, budgetMs, signal, running })),

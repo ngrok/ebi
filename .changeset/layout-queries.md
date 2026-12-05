@@ -13,5 +13,6 @@ The server now runs the `prefetch` of each route of a page for a document, layou
 - The server waits for an `async` `prefetch` before it reads the route's queries. Before, the document had no data for a query that the `prefetch` declared after an `await`, and a rejection stopped Node.
 - When a layout and its page declare a query with the same key, the server sends one request for it.
 - A late query fails when its request ends, and after 30 seconds. Before, a query function that ignored its signal held the response open.
+- The component that reads a late query that fails decides what shows. `useSuspenseQuery` throws the error, so the route's error boundary shows. `useQuery` does not throw: the document is a 200, the component renders as pending on the server, and the browser runs the query again.
 - A document for an action's error holds the data of the queries of its layouts. Before, it held none, and the browser sent their requests after hydration.
 - A prerendered page with no HTML before its first hole no longer gets a PPR shell: each request renders it, and the build prints a notice. Before, the shell was empty, so a request rendered the whole document from it. Its response no longer has `x-ebi: ppr`.

@@ -278,4 +278,44 @@ describe("routeQueries", () => {
 
 		vi.useRealTimers();
 	});
+
+	it("does not call the `prefetch` of a request that ended already", async () => {
+		const prefetch = vi.fn<() => void>();
+		const pending = routeQueries({
+			search: {},
+			params: {},
+			budgetMs: 1000,
+			signal: AbortSignal.abort(new Error("the client left")),
+			prefetch,
+		});
+
+		await expect(pending).rejects.toThrow("the client left");
+		expect(prefetch).not.toHaveBeenCalled();
+	});
+
+	it("starts no query when the request ends in the turn in which an async `prefetch` answers", async () => {
+		const request = new AbortController();
+		const queryFn = vi.fn<() => Promise<string>>(async () => "data");
+		const pending = routeQueries({
+			search: {},
+			params: {},
+			budgetMs: 1000,
+			signal: request.signal,
+			// Why no async function: its promise gets its value some steps later, and the abort then
+			// wins the race. This promise has its value already.
+			// oxlint-disable-next-line typescript/promise-function-async -- see above.
+			prefetch: ({ prefetch }) => {
+				prefetch({ queryKey: ["declared"], queryFn });
+				request.abort(new Error("the client left"));
+				return Promise.resolve();
+			},
+		});
+
+		await expect(pending).rejects.toThrow("the client left");
+
+		// Each step after the end of `prefetch` runs.
+		await Promise.resolve();
+
+		expect(queryFn).not.toHaveBeenCalled();
+	});
 });

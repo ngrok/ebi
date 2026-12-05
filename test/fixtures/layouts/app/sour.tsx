@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
 
-export { PageBoundary as ErrorBoundary } from "./boundary.tsx";
+export { LayoutBoundary as ErrorBoundary } from "./boundary.tsx";
 
 /** A layout with its own error boundary. The `prefetch` of its route fails for each request. */
 export default function Sour(): ReactNode {
