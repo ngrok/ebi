@@ -1,15 +1,45 @@
 import { Suspense, useState } from "react";
 import type { ReactNode } from "react";
 
-import { Outlet, useRouteError } from "../../../../dist/client/index.js";
+import { Outlet, useOutlet, useRevalidator, useRouteError } from "../../../../dist/client/index.js";
 import { Crumbs } from "../../app/app/crumbs.tsx";
 
 export const handle = { crumb: (): string => "Shell" };
 
-/** Gets the error of each page under the shell that has no boundary of its own. */
+/**
+ * Gets the error of each page under the shell that has no boundary of its own. Its counter shows
+ * that it hydrates, and its retry renders the page again at the same URL.
+ */
 export function ErrorBoundary(): ReactNode {
 	const error = useRouteError();
-	return <p id="shell-error">{error instanceof Error ? error.message : "unknown"}</p>;
+	const outlet = useOutlet();
+	const { revalidate } = useRevalidator();
+	const [count, setCount] = useState(0);
+	return (
+		<>
+			<p id="shell-error">{error instanceof Error ? error.message : "unknown"}</p>
+			<p id="shell-error-outlet">{outlet == null ? "no child route" : "a child route"}</p>
+			<button
+				type="button"
+				id="shell-error-counter"
+				onClick={() => {
+					setCount(count + 1);
+				}}
+			>
+				error {count}
+			</button>
+			<button
+				type="button"
+				id="shell-error-retry"
+				onClick={() => {
+					Reflect.set(globalThis, "brokenFixed", true);
+					void revalidate();
+				}}
+			>
+				Retry
+			</button>
+		</>
+	);
 }
 
 /** The app chrome, as a client layout with state. The page under it is the dynamic hole. */

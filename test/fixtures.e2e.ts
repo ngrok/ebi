@@ -4540,11 +4540,22 @@ describe("app with client layouts", () => {
 		const errors: string[] = [];
 		page.on("pageerror", (error) => errors.push(error.message));
 		await page.goto(`${base("app-client")}/broken`, { waitUntil: "networkidle" });
+		// Why the click: the server's HTML has the text with no hydration.
+		await page.click("#shell-error-counter");
 
 		await expect(page.textContent("#shell-error")).resolves.toBe("Unexpected Server Error");
+		await expect(page.textContent("#shell-error-counter")).resolves.toBe("error 1");
 		expect(errors).toStrictEqual([]);
 
 		await page.close();
+	});
+
+	it("the first request after a client layout's module fails to load on the server renders an outer layout's `ErrorBoundary`", async () => {
+		// Why no other check asks for this path: the module's load must still be pending in this request.
+		const response = await fetch(`${base("app-client")}/flaky/endpoints?region=xx`);
+
+		expect(response.status).toBe(400);
+		await expect(response.text()).resolves.toContain('<p id="shell-error">');
 	});
 
 	it("a client layout's `ErrorBoundary` renders the error of a page under it after a click", async () => {
@@ -4553,12 +4564,27 @@ describe("app with client layouts", () => {
 		await page.waitForSelector("#shell-error");
 
 		await expect(page.textContent("#shell-error")).resolves.toBe("the page failed");
+		// The fallback has no child route, as in a document.
+		await expect(page.textContent("#shell-error-outlet")).resolves.toBe("no child route");
 
 		await page.click("body");
 		await page.goBack();
 		await page.waitForSelector("#shell-counter");
 
 		await expect(page.locator("#shell-error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a revalidation at the same URL renders the page again in place of a client layout's `ErrorBoundary`", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		await page.click('a[href="/broken"]');
+		await page.waitForSelector("#shell-error");
+		await page.click("#shell-error-retry");
+		await page.waitForSelector("#fixed");
+
+		await expect(page.locator("#shell-error").count()).resolves.toBe(0);
+		expect(new URL(page.url()).pathname).toBe("/broken");
 
 		await page.close();
 	});
@@ -4911,6 +4937,15 @@ describe("layouts", () => {
 		expect(html.match(/<link rel="preload"[^>]*>/gu)).toStrictEqual([
 			'<link rel="preload" as="image" href="/closed.png"/>',
 		]);
+	});
+
+	it("a document loads no module of a client page under a server layout that renders no outlet", async () => {
+		const { page, requests } = await openPage("layouts", "/shut");
+
+		await expect(page.title()).resolves.toBe("Closed");
+		expect(requests.filter((path) => path.startsWith("/assets/plain-"))).toStrictEqual([]);
+
+		await page.close();
 	});
 
 	it("a request's tag that React refuses renders the document's error page", async () => {

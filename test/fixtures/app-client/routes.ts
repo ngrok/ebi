@@ -34,6 +34,13 @@ export default [
 			}),
 			// This page has no boundary of its own, so the shell's boundary gets its error.
 			route("broken", "/broken", { client: () => import("./app/broken.tsx") }),
+			// The server fails to load this layout's module, and the page under it refuses a region.
+			layout("flaky", { client: () => import("./app/flaky.tsx") }, [
+				route("flaky-endpoints", "/flaky/endpoints", {
+					client: () => import("../app/app/endpoints.tsx"),
+					search: regionSearch,
+				}),
+			]),
 		]),
 		// A second client layout, so a navigation enters a layout whose module the page lacks.
 		layout("team", { client: () => import("./app/team.tsx") }, [

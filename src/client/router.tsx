@@ -321,26 +321,49 @@ function useViewOf(router: RouterApi | null): View | undefined {
 /** The params of a layout: a layout has no path, so it has none. */
 const NO_PARAMS: Params = Object.freeze({});
 
+/**
+ * Asks for the module of each client route from `depth` down to the first server route. Why: a
+ * page's module else loads only after its layout's, one round trip for each level. Why not past a
+ * server route, and not from the router root: only the render of a server layout tells whether it
+ * has an outlet.
+ */
+function loadBelow(segments: readonly Segment[], depth: number): void {
+	const end = segments.findIndex(
+		(segment, index) => index >= depth && typeof routesById.get(segment.id)?.client !== "function",
+	);
+	for (const segment of segments.slice(depth, end === -1 ? undefined : end)) {
+		void loadClient(segment.id);
+	}
+}
+
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
 function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
-	const module = use(loadClient(id));
-	const resetKey = useView().url.href;
-	// Why: the root drops the head tags of a route that its boundary replaces. The outlet under the
-	// route's segment is one deeper.
-	const register = useContext(CatchContext);
-	const { depth } = useContext(OutletContext);
 	const { segments } = useView();
+	// The outlet under the route's segment is one deeper.
+	const outlet = useContext(OutletContext);
+	// Why before the wait for this route's own module: the modules then load together.
+	loadBelow(segments, outlet.depth);
+	const module = use(loadClient(id));
+	// Why: the root drops the head tags of a route that its boundary replaces.
+	const register = useContext(CatchContext);
 	const page = <module.default params={params} />;
-	return module.ErrorBoundary == null ? (
-		page
-	) : (
-		<RouteErrorBoundary
-			fallback={module.ErrorBoundary}
-			resetKey={resetKey}
-			mark={<CatchMark register={register} segments={segments} depth={depth - 1} />}
-		>
-			{page}
-		</RouteErrorBoundary>
+	if (module.ErrorBoundary == null) {
+		return page;
+	}
+	return (
+		// Why past the last segment: the boundary's fallback has no child route, as the fallback of a
+		// server route's boundary has none (see the segment component).
+		<OutletContext value={outletAt(segments.length)}>
+			<RouteErrorBoundary
+				fallback={module.ErrorBoundary}
+				// Why the segments: each commit, such as a navigation or a revalidation, makes a new
+				// list, so a retry at the same URL renders the route again.
+				resetKey={segments}
+				mark={<CatchMark register={register} segments={segments} depth={outlet.depth - 1} />}
+			>
+				<OutletContext value={outlet}>{page}</OutletContext>
+			</RouteErrorBoundary>
+		</OutletContext>
 	);
 }
 
@@ -1455,7 +1478,9 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
  * first navigation.
  */
 function elementOf(segment: Segment, leaf: View["leaf"]): ReactNode {
-	if (routesById.get(segment.id)?.client == null) {
+	// Why the payload's element first: a server of a newer build can render a route on the server
+	// that is a client route in this tab's table.
+	if (segment.element != null || routesById.get(segment.id)?.client == null) {
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
 		return segment.element as ReactNode;
 	}
@@ -1635,6 +1660,9 @@ function isPlainClick(event: MouseEvent): boolean {
 	);
 }
 
+/** The `ErrorBoundary` of each client route module that loads, by the promise of the load. */
+const moduleBoundaries = new WeakMap<Promise<ClientModule>, Promise<unknown>>();
+
 /**
  * A segment's `ErrorBoundary`. Why a client route loads its module: only the module knows its
  * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
@@ -1645,8 +1673,20 @@ function boundaryOf(segment: Segment): unknown {
 		return segment.boundary;
 	}
 	const loading = loadClient(segment.id);
-	// Why: a module that failed to load must not throw above every boundary. A parent boundary renders.
-	return Reflect.get(loading, "status") === "rejected" ? undefined : use(loading).ErrorBoundary;
+	let boundary = moduleBoundaries.get(loading);
+	if (boundary == null) {
+		// Why no boundary for a module that failed to load: it must not throw above every boundary.
+		// A parent boundary renders.
+		boundary = loading.then(
+			(module) => module.ErrorBoundary,
+			() => undefined,
+		);
+		moduleBoundaries.set(loading, boundary);
+	}
+	// Why `use` in each case, and not only for a module that loaded: React keeps the promises of a
+	// render by the order of the calls. A call that a later try skips gives the next call its
+	// promise, so a parent's lookup would throw the error of the module that failed.
+	return use(boundary);
 }
 
 /**
@@ -1892,13 +1932,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				seed(client, value);
 				return null;
 			}, ignore);
-		}
-		// Why here and not only in `ClientRoute`: each client route of the document then loads at
-		// once. A client layout's page would else load after the layout's own module.
-		for (const segment of initial.segments) {
-			if (typeof routesById.get(segment.id)?.client === "function") {
-				void loadClient(segment.id).catch(ignore);
-			}
 		}
 		if (isBrowser) {
 			segmentDirectory = initial.segmentDirectory;
