@@ -24,6 +24,10 @@ export default [
 			server: () => import("./app/hidden-ppr.tsx"),
 			prerender: true,
 		}),
+		route("ppr-visitor", "/ppr-visitor", {
+			server: () => import("./app/ppr-visitor.tsx"),
+			prerender: true,
+		}),
 		route("preview", "/preview", { server: () => import("./app/preview.tsx"), prerender: true }),
 		route("clash", "/clash", { server: () => import("./app/clash.tsx"), prerender: true }),
 		resource("clash-file", "/clash/index.html", {

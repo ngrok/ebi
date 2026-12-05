@@ -332,34 +332,49 @@ function isNoindex(value: unknown): boolean {
 }
 
 /**
- * The `X-Robots-Tag` of a page's routes when it is the same for each request: the deepest route with
- * a `headers` export, when that export is a record. Why not a function: a PPR page's `headers` runs
- * for each request, and can read the request, so the build cannot know its value.
+ * The `X-Robots-Tag` that a PPR page's routes' `headers` give for its bare URL, as for a fully static
+ * page, or `undefined` when it can be different for each request. Why run `headers` here: a PPR
+ * page's headers come at request time, so the manifest has none. Why `undefined` when `headers`
+ * reads the request or `isPrerendering()`: the build's answer is not the visitor's, and a failed read
+ * here must not fail the build, as the page reads the request at request time.
  */
-async function literalRobotsHeader(matches: readonly Match[]): Promise<string | undefined> {
-	for (const match of matches.toReversed()) {
-		const headers = (await routeServerExports(match.route))?.headers;
-		if (headers != null) {
-			return typeof headers === "function"
-				? undefined
-				: (new Headers(headers).get("x-robots-tag") ?? undefined);
+async function pprRobotsHeader(
+	matches: readonly Match[],
+	request: Request,
+): Promise<string | undefined> {
+	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const prerender: NonNullable<Scope["prerender"]> = {
+		dynamicReached: false,
+		nonce: "",
+		onDynamic: () => {},
+	};
+	let own: Headers;
+	try {
+		own = await scope.run({ request, prerender }, async () => routeHeaders(matches, empty));
+	} catch (error) {
+		if (prerender.failure != null) {
+			return undefined;
 		}
+		throw error;
 	}
-	return undefined;
+	return prerender.prerenderingRead === true ? undefined : (own.get("x-robots-tag") ?? undefined);
 }
 
 /**
  * Whether a prerendered page came out with `noindex`: a route error, whose page ebi marks
- * `noindex`, or the winning `robots` tag (the deepest segment's), or, for a PPR page, a record
- * `headers` export. A fully static page's headers are checked where the build reads them.
+ * `noindex`, or the winning `robots` tag (the deepest segment's), or, for a PPR page, the
+ * `X-Robots-Tag` of its `headers`. A fully static page's headers are checked where the build writes
+ * them to the manifest.
  */
 async function pageNoindex({
 	payload,
 	matches,
+	request,
 	partial,
 }: {
 	payload: Payload;
 	matches: readonly Match[];
+	request: Request;
 	partial: boolean;
 }): Promise<boolean> {
 	if (payload.segments.some((segment) => segment.error != null)) {
@@ -374,7 +389,7 @@ async function pageNoindex({
 				isNoindex(tag.content),
 		),
 	);
-	return tagged || (partial && isNoindex(await literalRobotsHeader(matches)));
+	return tagged || (partial && isNoindex(await pprRobotsHeader(matches, request)));
 }
 
 /**
@@ -2309,7 +2324,12 @@ export async function build(): Promise<{
 		});
 		if (
 			!isParam &&
-			(await pageNoindex({ payload: flight.value, matches, partial: page?.postponed != null }))
+			(await pageNoindex({
+				payload: flight.value,
+				matches,
+				request,
+				partial: page?.postponed != null,
+			}))
 		) {
 			noindex.add(path);
 		}
