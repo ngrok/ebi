@@ -19,6 +19,8 @@ export function meta({ url }: { url: URL }): MetaDescriptor[] {
 	return [
 		{ name: "plan", content: url.searchParams.get("plan") ?? "all" },
 		{ name: "rank", content: rank(url) },
+		// Why: an `itemProp` tag stays in the page, so the HTML of the shell holds the tag of the build.
+		...(url.searchParams.has("scope") ? [{ itemProp: "name", content: "Pricing" }] : []),
 	];
 }
 

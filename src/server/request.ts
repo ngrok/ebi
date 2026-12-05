@@ -19,6 +19,10 @@ export type Scope = {
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */
 	prerender?: {
 		dynamicReached: boolean;
+		/** A server component read `nonce()`, so its output holds the placeholder. */
+		nonceRead?: boolean;
+		/** The app read `isPrerendering()`, so its output can be for the build only. */
+		prerenderingRead?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
@@ -27,11 +31,13 @@ export type Scope = {
 
 export const scope = new AsyncLocalStorage<Scope>();
 
-const never = new Promise<never>(() => {});
-
 /**
  * Marks the rest of a server component as request-time. Await it before you read request data.
  * At build time it never resolves, so the nearest Suspense fallback goes into the static shell (PPR).
+ *
+ * Why a new promise for each call at build time: a component that waits for a promise stays in
+ * memory as long as the promise does. One promise for the module, which each call waits on, would
+ * keep each component of the build that called `dynamic()`, with what it holds, until the build ends.
  *
  * @example
  * async function Usage() { await dynamic(); return <Numbers data={await getUsage(request())} />; }
@@ -41,7 +47,9 @@ export async function dynamic(): Promise<void> {
 	if (s?.prerender) {
 		s.prerender.dynamicReached = true;
 		s.prerender.onDynamic();
-		return never;
+		return new Promise<never>(() => {
+			// Never settles: the build cuts off the render.
+		});
 	}
 	return undefined;
 }
@@ -118,7 +126,11 @@ export function loaderParams(params: Params, routeId: string): Params {
  */
 export function nonce(): string | undefined {
 	const s = scope.getStore();
-	return s?.prerender == null ? s?.nonce : s.prerender.nonce;
+	if (s?.prerender == null) {
+		return s?.nonce;
+	}
+	s.prerender.nonceRead = true;
+	return s.prerender.nonce;
 }
 
 /**
@@ -154,17 +166,17 @@ export function addResponseInit(
 	}
 }
 
+/**
+ * Whether the build renders the page now. Why the build records the read: a layout that reads it
+ * can render other output for a request, so no request takes that layout from the build.
+ */
 export function isPrerendering(): boolean {
-	return scope.getStore()?.prerender != null;
-}
-
-export async function neverResolves<T>(): Promise<T> {
-	const s = scope.getStore();
-	if (s?.prerender) {
-		s.prerender.dynamicReached = true;
-		s.prerender.onDynamic();
+	const prerender = scope.getStore()?.prerender;
+	if (prerender == null) {
+		return false;
 	}
-	return never;
+	prerender.prerenderingRead = true;
+	return true;
 }
 
 /** Throw it from a loader or action to redirect. */

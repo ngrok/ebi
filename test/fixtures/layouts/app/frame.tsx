@@ -1,0 +1,28 @@
+import { Suspense, useId } from "react";
+import type { ReactNode } from "react";
+
+import { Outlet } from "../../../../dist/client/index.js";
+
+/** `null` at build time. `?undef` and `?data` give a request another value than the build's. */
+export function loader({ url }: { url: URL }): string | null | undefined {
+	if (url.searchParams.has("undef")) {
+		return undefined;
+	}
+	return url.searchParams.has("data") ? "real" : null;
+}
+
+/**
+ * Why a second `useId`: a render of this layout alone gives it the id of the root. Why an iterator
+ * as the context: one render uses it up, so each request needs its own.
+ */
+export default function Frame(): ReactNode {
+	const id = useId();
+	return (
+		<>
+			<p id="inner-id">{id}</p>
+			<Suspense fallback={<p>Loading</p>}>
+				<Outlet context={["pear"].values()} />
+			</Suspense>
+		</>
+	);
+}

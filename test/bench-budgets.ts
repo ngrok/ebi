@@ -62,8 +62,12 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// its action changed, as in React Router. A revalidation is a quiet navigation, so the router's
 		// one navigation order decides which answer shows, and a POST to another page commits at its
 		// URL. A form submit sends after the writes on their way, so each action's reload lands and the
-		// newest answer shows.
-		jsGzipKB: 97.5,
+		// newest answer shows. Why 97.7: the browser reads a PPR document's layouts from the build's
+		// Flight text and its queries from JSON text, 0.3 KB. A request then renders nothing to Flight
+		// (see `serverCpuVsBest`). Why 97.8: the tags that a request writes into a PPR shell add 0.1 KB.
+		// The router leaves a link that React does not move to the head in its segment, and gives React
+		// a number `content` as text, so the shell hydrates with no new render and no second tag.
+		jsGzipKB: 97.8,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -103,9 +107,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
-		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4
-		// and 97.5: see desktop.
-		jsGzipKB: 97.5,
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
+		// 97.5, 97.7, and 97.8: see desktop.
+		jsGzipKB: 97.8,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
@@ -119,10 +123,11 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
  * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
  * loads them in turn, and takes each server's CPU over its requests in each process, with no rounding.
  * The check uses the lowest of the 3 ratios, because one process can measure 0.3 higher than another. Why a ratio: the time per
- * request changes with the runner's CPU. Why 1.6: ebi measured 1.04 ms against TanStack Start's
- * 0.76 ms (1.37×), because it renders each document twice: the Flight payload, then the HTML from it.
+ * request changes with the runner's CPU. Why 1.2: ebi measured 0.86 ms against TanStack Start's
+ * 0.80 ms. The 3 ratios were 1.05, 1.07, and 1.12, and the budget is the lowest plus 0.15. It was
+ * 1.6 while ebi rendered each document twice: the Flight payload, then the HTML from it.
  */
-export const serverCpuVsBest = 1.6;
+export const serverCpuVsBest = 1.2;
 
 /**
  * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of

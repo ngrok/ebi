@@ -75,6 +75,7 @@
     "typecheck": "tsc --noEmit",
     "bench": "node ./test/bench.ts",
     "bench:dev": "node ./test/bench-dev.ts",
+    "bench:load": "node ./test/bench-load.ts",
     "bench:micro": "node ./test/micro/run.ts"
   },
   "dependencies": {

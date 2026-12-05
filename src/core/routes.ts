@@ -744,6 +744,30 @@ export type Payload = NavPayload & {
 	 * would get a new hash on each build, with each chunk that imports it.
 	 */
 	segmentDirectory: string;
-	/** The document is a PPR shell, or the request that resumes one. */
-	shell?: boolean | undefined;
 };
+
+/**
+ * What a request sends in place of a document's Flight data when the document takes its layouts
+ * from the build: the page's route, the key of its segment, and the URL. Why no Flight: the request
+ * then renders nothing to Flight, and the server and the browser build the page's segment from
+ * these values.
+ *
+ * `sent` is present when the page declares queries. A later script of the document pushes one item:
+ * the JSON text of the queries, or 0 when JSON cannot hold them and the document's Flight data has
+ * them.
+ *
+ * `heads` is present when the request's document tags are not the build's: the `head` of each
+ * layout, outer layout first, with `null` for a layout that has none.
+ */
+export type BuiltPage = {
+	leaf: Payload["leaf"];
+	key: string;
+	url: string;
+	sent?: (string | 0)[] | undefined;
+	heads?: (readonly MetaDescriptor[] | null)[] | undefined;
+};
+
+/** The global with the Flight text of the build's document, which holds the layouts of a `BuiltPage`. */
+export const BUILT_DOCUMENT = "__EBI_BUILT";
+/** The global with the `BuiltPage` of a document. */
+export const BUILT_PAGE = "__EBI_PAGE";

@@ -34,7 +34,7 @@ function withoutTrailer(chunk: Uint8Array): Uint8Array {
  * Escapes `<!--` and `</script` in script text. Why not `<\/script`: `0</script/` is valid JS (a
  * regular expression), and that escape would change it.
  */
-function escapeScript(code: string): string {
+export function escapeScript(code: string): string {
 	return code
 		.replaceAll("<!--", String.raw`<\!--`)
 		.replaceAll(/<\/(?<tag>script)/giu, String.raw`</\$<tag>`);
@@ -97,15 +97,16 @@ const NO_BYTES = new Uint8Array(0);
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
- * Writes each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. Why no
- * stream decoder: one that fails drops the bytes that it holds. So this function holds the start
- * of a character that the next chunk completes, and each call of `decode` gets whole characters.
+ * Each Flight chunk as a script: as text when it is UTF-8, else as base64 bytes. Why no stream
+ * decoder: one that fails drops the bytes that it holds. So this function holds the start of a
+ * character that the next chunk completes, and each call of `decode` gets whole characters.
+ *
+ * @yields One script element for each chunk.
  */
-async function writeFlight(
+export async function* flightScripts(
 	flight: ReadableStream<Uint8Array>,
-	controller: TransformStreamDefaultController<Uint8Array>,
 	nonce: string | undefined,
-): Promise<void> {
+): AsyncGenerator<Uint8Array, void, undefined> {
 	let held = NO_BYTES;
 	for await (const chunk of flight) {
 		const bytes = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
@@ -119,11 +120,21 @@ async function writeFlight(
 			out = bytesScript(bytes, nonce);
 			held = NO_BYTES;
 		}
-		controller.enqueue(out);
+		yield out;
 	}
 	// A stream that ends inside a character: the bytes go out as they are.
 	if (held.length > 0) {
-		controller.enqueue(bytesScript(held, nonce));
+		yield bytesScript(held, nonce);
+	}
+}
+
+async function writeFlight(
+	flight: ReadableStream<Uint8Array>,
+	controller: TransformStreamDefaultController<Uint8Array>,
+	nonce: string | undefined,
+): Promise<void> {
+	for await (const item of flightScripts(flight, nonce)) {
+		controller.enqueue(item);
 	}
 }
 

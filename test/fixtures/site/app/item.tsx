@@ -11,8 +11,19 @@ type Params = { id?: string };
  * `?offer` gives a request other JSON-LD than the build's. Why a property that is not enumerable:
  * `JSON.stringify` does not show it, but the page renders it.
  */
-export function meta({ url }: { url: URL }): MetaDescriptor[] {
+export function meta({
+	url,
+	params,
+	location,
+}: {
+	url: URL;
+	params: Params;
+	location: { pathname: string };
+}): MetaDescriptor[] {
 	return [
+		// Why: each URL of the route gets its own tags in the one shell of the route.
+		{ title: `${params.id} of the items` },
+		{ tagName: "link", rel: "canonical", href: location.pathname },
 		Object.defineProperty({}, "script:ld+json", {
 			value: { offer: url.searchParams.get("offer") ?? "standard" },
 		}),

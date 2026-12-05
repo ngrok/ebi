@@ -3,7 +3,7 @@
 // Next.js baseline runs on `next start` instead.
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -140,6 +140,51 @@ export async function listen(name: string, port = 0): Promise<string> {
 	});
 	const address = server.address() as AddressInfo;
 	return `http://127.0.0.1:${address.port}`;
+}
+
+/** A process and each process under it. Why the children: `next start` serves from a worker process. */
+function processTree(pid: number): number[] {
+	const children = readdirSync(`/proc/${String(pid)}/task`).flatMap((task) =>
+		readFileSync(`/proc/${String(pid)}/task/${task}/children`, "utf8")
+			.split(" ")
+			.filter(Boolean)
+			.map(Number),
+	);
+	return [pid, ...children.flatMap((child) => processTree(child))];
+}
+
+/** The CPU time, in ms, of a process and its children, read from `/proc`. `NaN` where there is no `/proc`. */
+export function cpuMs(pid: number): number {
+	try {
+		let ms = 0;
+		for (const id of processTree(pid)) {
+			// Fields 14 and 15 of `stat`, after the command name in parentheses: user and system time in ticks of 10 ms.
+			const stat = readFileSync(`/proc/${String(id)}/stat`, "utf8");
+			const [utime = 0, stime = 0] = stat
+				.slice(stat.lastIndexOf(")") + 2)
+				.split(" ")
+				.slice(11, 13)
+				.map(Number);
+			ms += (utime + stime) * 10;
+		}
+		return ms;
+	} catch {
+		return Number.NaN;
+	}
+}
+
+/** The resident memory, in MB, of a process and its children, read from `/proc`. `NaN` where there is no `/proc`. */
+export function rssMB(pid: number): number {
+	try {
+		let kB = 0;
+		for (const id of processTree(pid)) {
+			const status = readFileSync(`/proc/${String(id)}/status`, "utf8");
+			kB += Number(/^VmRSS:\s+(?<kB>\d+) kB$/mu.exec(status)?.groups?.kB ?? 0);
+		}
+		return kB / 1024;
+	} catch {
+		return Number.NaN;
+	}
 }
 
 /** A fixture server: its URL, its process id, and a function that stops it. */

@@ -2,21 +2,27 @@
 import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
 import { Suspense, use } from "react";
 import type { ReactNode } from "react";
-import { renderToReadableStream, resume } from "react-dom/server.edge";
+import { renderToReadableStream, renderToStaticMarkup, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
 import {
+	builtPayload,
 	CLIENT_RENDER_DIGEST,
 	DOCUMENT_NONCE,
+	documentTags,
 	NonceContext,
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
+import { isDocumentTag } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
-import type { Payload } from "../core/routes.js";
-import { injectFlight } from "./inject-flight.js";
+import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
+import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
+import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
+import { queriesHole } from "./queries-hole.js";
+import { shellStream } from "./shell-stream.js";
 
 // Why: the router renders here too, and a server error message carries the cause and the fix.
 setErrorCatalog(errors);
@@ -29,11 +35,15 @@ function bootstrapScriptContent(): string {
 	return `self.${DOCUMENT_NONCE}=document.currentScript.nonce;import(${JSON.stringify(getClientEntryUrl())})`;
 }
 
-/** The router for a Flight stream. `nonce` is what `useNonce()` returns: a request's, or the build's placeholder. */
-function root(flight: ReadableStream<Uint8Array>, nonce: string | undefined): ReactNode {
-	let payload: Promise<Payload> | undefined;
+/**
+ * The router on a document's payload. Why `read` runs in the render: the Flight client gives the
+ * assets of each client module that it decodes to the render that is current, as preloads. `nonce`
+ * is what `useNonce()` returns: a request's, or the build's placeholder.
+ */
+function root(read: () => PromiseLike<Payload>, nonce: string | undefined): ReactNode {
+	let payload: PromiseLike<Payload> | undefined;
 	function SsrRoot(): ReactNode {
-		payload ??= createFromReadableStream<Payload>(flight);
+		payload ??= read();
 		return (
 			<NonceContext value={nonce}>
 				<Router initial={use(payload)} />
@@ -41,6 +51,11 @@ function root(flight: ReadableStream<Uint8Array>, nonce: string | undefined): Re
 		);
 	}
 	return <SsrRoot />;
+}
+
+/** The router on the payload of a Flight stream. */
+function flightRoot(flight: ReadableStream<Uint8Array>, nonce: string | undefined): ReactNode {
+	return root(async () => createFromReadableStream<Payload>(flight), nonce);
 }
 
 /**
@@ -74,8 +89,14 @@ function onError(error: unknown, report?: (error: unknown) => void): string | un
 	return undefined;
 }
 
-function bytesStream(bytes: Uint8Array<ArrayBuffer>): ReadableStream<Uint8Array> {
-	return new Blob([bytes]).stream();
+/** A stream of one chunk. Why not `Blob.stream()`: it reads the bytes in a later task. */
+function bytesStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(bytes);
+			controller.close();
+		},
+	});
 }
 
 /** Keeps a Flight stream open, so React DOM sees the holes as pending, not as errors. */
@@ -120,7 +141,7 @@ export async function renderHtml(
 	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const html = await renderToReadableStream(root(forHtml, nonce), {
+	const html = await renderToReadableStream(flightRoot(forHtml, nonce), {
 		bootstrapScriptContent: bootstrapScriptContent(),
 		nonce,
 		// A no-JS form POST and a crawler wait for the whole page, so no content sits in hidden segments.
@@ -228,34 +249,140 @@ function withoutPaintMark(prelude: string): string {
 		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
 }
 
+/** An inline script. Why `escapeScript`: the text can hold `</script`. */
+function inlineScript(code: string, nonce: string | undefined): string {
+	return `<script${nonce == null ? "" : ` nonce="${nonce}"`}>${escapeScript(code)}</script>`;
+}
+
+// Why `fatal`: Flight data can hold bytes that are not text, and a script cannot hold them as text.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 /**
- * Build time. A partial Flight prelude gives an HTML prelude plus `postponed`; a full one gives a
+ * The Flight text of a build's document, the script that gives it to the browser, and the place of
+ * that script in the prelude: before the script that starts the app. Why there: the browser can run
+ * the app as soon as it has that script, and the app reads the text then. A script after it can
+ * arrive in a later packet.
+ *
+ * `undefined` when the data holds bytes that are not text, and when the prelude has no script that
+ * starts the app, such as an empty prelude: a script before the doctype puts the document in quirks
+ * mode.
+ */
+function builtDocument(
+	prelude: string,
+	flight: Uint8Array,
+	placeholder: string,
+): { flight: string; script: string; at: number } | undefined {
+	const end = prelude.lastIndexOf(`${bootstrapScriptContent()}</script>`);
+	const at = end === -1 ? -1 : prelude.lastIndexOf("<script", end);
+	if (at === -1) {
+		return undefined;
+	}
+	try {
+		const text = utf8.decode(flight);
+		return {
+			flight: text,
+			script: inlineScript(`self.${BUILT_DOCUMENT}=${JSON.stringify(text)}`, placeholder),
+			at,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The HTML of the document tags of a page's segments, outer layout first. Why React's own render:
+ * the browser's React takes a tag in the head as its own only when the tag matches the element that
+ * the router renders, and React decides the name and the text of each attribute.
+ */
+export function tagsHtml(segments: readonly Pick<Segment, "id" | "head">[]): string {
+	return renderToStaticMarkup(documentTags(segments));
+}
+
+/**
+ * The tag that stands in for the document's tags in the prerender of a shell. React writes it where
+ * it writes a document's tags, so the build finds that place in the prelude. `mark` is random text.
+ */
+function tagsMark(mark: string): string {
+	return `<meta name="${mark}"/>`;
+}
+
+/**
+ * The segments of a shell's prerender: the mark in place of each document tag. Each other tag stays
+ * with its segment. Why: one shell serves each request, and each request has its own tags.
+ */
+function withTagsMark(segments: Segment[], mark: string): Segment[] {
+	return segments.map((segment, depth) => ({
+		...segment,
+		head: [
+			...(depth === 0 ? [{ name: mark }] : []),
+			...(segment.head ?? []).filter((descriptor) => !isDocumentTag(descriptor)),
+		],
+	}));
+}
+
+/**
+ * Build time. A page with a hole gives an HTML prelude plus `postponed`; a page with none gives a
  * static page. `null` when the page has holes but no shell that a CSP allows (see `trustFrameworkScripts`).
+ *
+ * Why the queries' hole is made here and not in the Flight data: a Flight render with no `dynamic()`
+ * then ends by itself, so the build knows that the data is whole.
  */
 export async function prerenderHtml({
 	flight,
 	partial,
+	queries,
+	reusable,
 	placeholder,
 }: {
 	flight: Uint8Array<ArrayBuffer>;
+	/** The Flight render reached `dynamic()`, so its data has open holes. */
 	partial: boolean;
+	/** The page declares queries. */
+	queries: boolean;
+	/** A request can take its layouts from this document (see `BuiltPage`). */
+	reusable: boolean;
 	/** What `nonce()` returned in the prerender. */
 	placeholder: string;
-}): Promise<{ prelude: string; postponed: PostponedState | null } | null> {
+}): Promise<{
+	prelude: string;
+	postponed: PostponedState | null;
+	/** The document for `resumeBuilt`, when `reusable` and the shell has HTML. */
+	built?: { flight: string; script: string; at: number } | undefined;
+	/**
+	 * Where the document's tags go in the prelude of a shell, and the HTML of the build's tags.
+	 * `prelude` holds no document tag. `undefined` when the prelude has no head: the request's render
+	 * then writes the whole document.
+	 */
+	tags?: { at: number; html: string } | undefined;
+} | null> {
 	const controller = new AbortController();
-	const pending = prerender(
-		root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight), placeholder),
-		{
-			...PRERENDER_OPTIONS,
-			signal: controller.signal,
-			onError(error) {
-				if (!controller.signal.aborted) {
-					onError(error);
-				}
-			},
+	/** The page can get a shell, which holds no document tag. */
+	const shell = partial || queries;
+	let segments: Segment[] = [];
+	const read = async (): Promise<Payload> => {
+		const stream = bytesStream(flight);
+		const payload = await createFromReadableStream<Payload>(partial ? holdOpen(stream) : stream);
+		if (!shell) {
+			return payload;
+		}
+		({ segments } = payload);
+		return {
+			...payload,
+			...(queries && { queries: queriesHole() }),
+			segments: withTagsMark(segments, placeholder),
+		};
+	};
+	const mark = tagsMark(placeholder);
+	const pending = prerender(root(read, placeholder), {
+		...PRERENDER_OPTIONS,
+		signal: controller.signal,
+		onError(error) {
+			if (!controller.signal.aborted) {
+				onError(error);
+			}
 		},
-	);
-	if (partial) {
+	});
+	if (partial || queries) {
 		setTimeout(() => {
 			controller.abort(new Error("ebi: html cutoff"));
 		}, HTML_CUTOFF_MS);
@@ -267,13 +394,29 @@ export async function prerenderHtml({
 			withoutPaintMark(await new Response(result.prelude).text()),
 			placeholder,
 		);
-		return prelude == null ? null : { prelude, postponed: result.postponed };
+		if (prelude == null) {
+			return null;
+		}
+		const at = prelude.indexOf(mark);
+		const shown = at === -1 ? prelude : prelude.slice(0, at) + prelude.slice(at + mark.length);
+		return {
+			prelude: shown,
+			postponed: result.postponed,
+			built: reusable ? builtDocument(shown, flight, placeholder) : undefined,
+			...(at !== -1 && { tags: { at, html: tagsHtml(segments) } }),
+		};
 	}
 	// A static page carries its own Flight data for hydration.
 	const withData = result.prelude.pipeThrough(injectFlight(bytesStream(flight)));
-	// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
+	const page = await new Response(withData).text();
 	return {
-		prelude: withNonce(await new Response(withData).text(), { placeholder, nonce: undefined }),
+		// Why drop the placeholder: app-server trusts the inline scripts of a static page by their hashes.
+		// Why the tags first: a page whose hole did not render is static, its prerender has the mark,
+		// and a tag can have the placeholder as its `nonce`.
+		prelude: withNonce(shell ? page.replace(mark, () => tagsHtml(segments)) : page, {
+			placeholder,
+			nonce: undefined,
+		}),
 		postponed: null,
 	};
 }
@@ -291,11 +434,125 @@ export async function resumeHtml(
 	},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const resumed = await resume(root(forHtml, nonce), postponed, {
+	const resumed = await resume(flightRoot(forHtml, nonce), postponed, {
 		nonce,
 		onError: (error) => onError(error, onServerError),
 	});
 	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));
+}
+
+const encoder = new TextEncoder();
+
+function ignore(): void {
+	// The render reads the promise, and gets its error then.
+}
+
+/** The queries of a `BuiltPage` for the two readers: their JSON text, or one Flight stream for each. */
+type SentQueries =
+	| { text: string }
+	| { forHtml: ReadableStream<Uint8Array>; forBrowser: ReadableStream<Uint8Array> };
+
+/**
+ * The scripts that give the queries of a `BuiltPage` to the browser.
+ *
+ * @yields The script that pushes to `sent`, then one script for each chunk of Flight data.
+ */
+async function* queryScripts(
+	sent: Promise<SentQueries>,
+	nonce: string | undefined,
+): AsyncGenerator<Uint8Array, void, undefined> {
+	const data = await sent;
+	if ("text" in data) {
+		yield encoder.encode(
+			inlineScript(`self.${BUILT_PAGE}.sent.push(${JSON.stringify(data.text)})`, nonce),
+		);
+		return;
+	}
+	// Why 0: the browser then reads the queries from the Flight data.
+	yield encoder.encode(inlineScript(`self.${BUILT_PAGE}.sent.push(0)`, nonce));
+	yield* flightScripts(data.forBrowser, nonce);
+}
+
+/**
+ * The document of a PPR shell whose layouts are the build's (see `BuiltPage`): the prelude and the
+ * page go out at once, and the queries and the resumed holes follow, each when it is ready. The
+ * request renders no Flight.
+ *
+ * `built` is the Flight text of the build's document, and the place of the page's script in the
+ * prelude: before the script that starts the app, which reads it. Why a decode of the text for each
+ * request: a decoded value can hold state, such as an iterator that one render uses up. `queries`
+ * settles to the JSON text of the page's queries, or to their Flight data when JSON cannot hold
+ * them. Why the render parses the text of the page and of the queries: it then reads the values
+ * that the browser reads.
+ */
+export function resumeBuilt({
+	shell,
+	postponed,
+	nonce,
+	tags,
+	onServerError,
+	built,
+	page,
+	queries,
+}: {
+	shell: ShellPrelude;
+	postponed: PostponedState;
+	nonce?: string | undefined;
+	/** The HTML of the request's document tags. */
+	tags?: string | undefined;
+	/** Reports each error of the HTML render. No Flight render reports it first. */
+	onServerError?: (error: unknown) => void;
+	built: { flight: string; at: number };
+	page: BuiltPage;
+	queries: Promise<string | ReadableStream<Uint8Array>> | null;
+}): ReadableStream<Uint8Array> {
+	const pageText = JSON.stringify(page);
+	const head = encoder.encode(
+		preludeOf(shell, {
+			nonce,
+			tags,
+			page: {
+				at: built.at,
+				script: inlineScript(`self.${BUILT_PAGE}=JSON.parse(${JSON.stringify(pageText)})`, nonce),
+			},
+		}),
+	);
+	const sent = queries?.then((data): SentQueries => {
+		if (typeof data === "string") {
+			return { text: data };
+		}
+		const [forHtml, forBrowser] = data.tee();
+		return { forHtml, forBrowser };
+	});
+	const read = async (): Promise<Payload> => {
+		// Why here, in the render: the Flight client gives each preload of the data that it decodes
+		// to the render that is current, and a callback runs in the context that made it.
+		const entries = sent?.then(async (data) =>
+			"text" in data
+				? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
+					(JSON.parse(data.text) as QueryEntry[])
+				: createFromReadableStream<QueryEntry[]>(data.forHtml),
+		);
+		// Why: the page reads the queries only after the layouts decode, and a rejection with no
+		// handler until then stops Node.
+		entries?.catch(ignore);
+		return builtPayload({
+			built: await createFromReadableStream<Payload>(bytesStream(encoder.encode(built.flight))),
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the text is of a `BuiltPage`.
+			page: JSON.parse(pageText) as BuiltPage,
+			queries: entries ?? null,
+		});
+	};
+	const html = resume(root(read, nonce), postponed, {
+		nonce,
+		onError: (error) => onError(error, onServerError),
+	});
+	// Why: React can reject the resume before it calls `onError`, and the body then ends after the
+	// shell.
+	html.catch((error: unknown) => onServerError?.(error));
+	// Why no wait for the render or for the queries: the prelude leaves before the layouts decode,
+	// and a boundary that needs no query leaves before the queries settle.
+	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
 }
 
 /** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */
@@ -306,16 +563,55 @@ function withNonce(
 	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
 }
 
+/** The prelude of a shell, and where its document tags go, if it has a head. */
+type ShellPrelude = {
+	prelude: string;
+	placeholder: string;
+	tags?: { at: number } | undefined;
+};
+
+/**
+ * The prelude of a shell for a request: with the request's nonce, with the HTML of the request's
+ * document tags in the head, and with the script of a `BuiltPage` before the script that starts the
+ * app. Why the nonce goes into each part of the prelude apart: the text of a tag, such as a title,
+ * and the text of the page must not get the nonce.
+ */
+function preludeOf(
+	{ prelude, placeholder, tags: place }: ShellPrelude,
+	{
+		nonce,
+		tags = "",
+		page,
+	}: {
+		nonce: string | undefined;
+		tags?: string | undefined;
+		page?: { at: number; script: string } | undefined;
+	},
+): string {
+	// The head comes before the script that starts the app, so the tags come first.
+	const inserts = [
+		...(place == null ? [] : [{ at: place.at, text: tags }]),
+		...(page == null ? [] : [{ at: page.at, text: page.script }]),
+	];
+	let out = "";
+	let from = 0;
+	for (const { at, text } of inserts) {
+		out += withNonce(prelude.slice(from, at), { placeholder, nonce }) + text;
+		from = at;
+	}
+	return out + withNonce(prelude.slice(from), { placeholder, nonce });
+}
+
 /** The prelude goes out at once; the resumed holes follow on the same response. */
 export function stitch(
-	{ prelude, placeholder }: { prelude: string; placeholder: string },
+	shell: ShellPrelude,
 	rest: Promise<ReadableStream<Uint8Array>>,
-	{ nonce }: { nonce?: string | undefined } = {},
+	{ nonce, tags }: { nonce?: string | undefined; tags?: string | undefined } = {},
 ): ReadableStream<Uint8Array> {
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
 	const writer = writable.getWriter();
 	void (async () => {
-		await writer.write(new TextEncoder().encode(withNonce(prelude, { placeholder, nonce })));
+		await writer.write(encoder.encode(preludeOf(shell, { nonce, tags })));
 		writer.releaseLock();
 		await (await rest).pipeTo(writable);
 	})().catch(async (error: unknown) => writable.abort(error));
