@@ -192,18 +192,19 @@ const RouterContext = createContext<RouterApi | null>(null);
 
 /** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
 const outletDepths: { depth: number }[] = [];
-function outletAt(depth: number): { depth: number } {
+function outletAt(depth: number, reader?: number): { depth: number; reader?: number } {
+	if (EBI_DYNAMIC_ROUTES && reader != null) {
+		return closedAt(depth, reader);
+	}
 	return (outletDepths[depth] ??= { depth });
 }
 const closedOutlets = new Map<string, { depth: number; reader: number }>();
 /**
- * An outlet with no child route, for a boundary at route depth `reader - 1`. Why `reader`: the data
- * hooks read it, not `depth`, to hide the data of a hole under the boundary (see `isHidden`).
+ * The outlet of a boundary: past the last segment, as a boundary has no child route. Why `reader`,
+ * the depth of the boundary's route plus one: the data hooks read it, not `depth`, to hide the data
+ * of a hole under the boundary (see `isHidden`).
  */
-function closedAt(depth: number, reader: number): { depth: number; reader?: number } {
-	if (!EBI_DYNAMIC_ROUTES) {
-		return outletAt(depth);
-	}
+function closedAt(depth: number, reader: number): { depth: number; reader: number } {
 	const key = `${String(depth)} ${String(reader)}`;
 	let outlet = closedOutlets.get(key);
 	if (outlet == null) {
@@ -1542,7 +1543,7 @@ const segmentComponents = {
 				return (
 					<OutletValueContext value={context}>
 						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
-						<OutletContext value={closedAt(segments.length, depth + 1)}>
+						<OutletContext value={outletAt(segments.length, depth + 1)}>
 							<RenderBoundary boundary={plan.boundary} error={plan.error} />
 						</OutletContext>
 					</OutletValueContext>
@@ -1599,7 +1600,7 @@ const segmentComponents = {
 		return (
 			<OutletValueContext value={context}>
 				{/* Why past the last segment: the boundary's fallback has no child route, as in React Router. */}
-				<OutletContext value={closedAt(segments.length, depth + 1)}>
+				<OutletContext value={outletAt(segments.length, depth + 1)}>
 					<RouteErrorBoundary
 						// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 						fallback={segment.boundary as ComponentType | undefined}
@@ -3137,31 +3138,42 @@ export type UIMatch = {
  */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useView();
+	const matches = segments.map((segment) => ({
+		id: segment.id,
+		pathname: url.pathname,
+		params: leaf.params,
+		data: segment.data,
+		loaderData: segment.data,
+		handle:
+			typeof routesById.get(segment.id)?.client === "function"
+				? use(loadClient(segment.id)).handle
+				: segment.handle,
+	}));
 	// Why `use`: with no `dynamic` route, the build drops the read.
-	const depth = EBI_DYNAMIC_ROUTES ? readerDepth(use(OutletContext)) : 0;
-	return segments.map((segment, index) => {
-		const data = EBI_DYNAMIC_ROUTES && isHidden(segment, index, depth) ? undefined : segment.data;
-		const match = {
-			id: segment.id,
-			pathname: url.pathname,
-			params: leaf.params,
-			data,
-			loaderData: data,
-			handle:
-				typeof routesById.get(segment.id)?.client === "function"
-					? use(loadClient(segment.id)).handle
-					: segment.handle,
-		};
-		if (import.meta.env.DEV && isHidden(segment, index, depth)) {
-			// Why not enumerable: a spread or a log of the match must not throw, only a read of the data.
-			const get = (): never => {
-				throw new EbiError({ code: "EBI_HOLE_DATA_ABOVE", detail: `route \`${segment.id}\`` });
-			};
-			Object.defineProperty(match, "data", { get, enumerable: false });
-			Object.defineProperty(match, "loaderData", { get, enumerable: false });
+	if (EBI_DYNAMIC_ROUTES) {
+		hideHoleData(matches, segments, readerDepth(use(OutletContext)));
+	}
+	return matches;
+}
+
+/** Removes the data of each hole under the reader from `matches` (see `isHidden`). */
+function hideHoleData(matches: UIMatch[], segments: readonly Segment[], depth: number): void {
+	for (const [index, match] of matches.entries()) {
+		// oxlint-disable-next-line typescript/no-non-null-assertion -- `matches` has one entry for each segment.
+		const segment = segments[index]!;
+		if (isHidden(segment, index, depth)) {
+			match.data = undefined;
+			match.loaderData = undefined;
+			if (import.meta.env.DEV) {
+				// Why not enumerable: a spread or a log of the match must not throw, only a read of the data.
+				const get = (): never => {
+					throw new EbiError({ code: "EBI_HOLE_DATA_ABOVE", detail: `route \`${segment.id}\`` });
+				};
+				Object.defineProperty(match, "data", { get, enumerable: false });
+				Object.defineProperty(match, "loaderData", { get, enumerable: false });
+			}
 		}
-		return match;
-	});
+	}
 }
 
 /** The loader data of a route in the current page, by route id, or `undefined`. */
