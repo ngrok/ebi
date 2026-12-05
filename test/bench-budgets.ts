@@ -68,16 +68,22 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// The router leaves a link that React does not move to the head in its segment, and gives React
 		// a number `content` as text, so the shell hydrates with no new render and no second tag. Why
 		// 97.9: `fetcher.load` and the form submit that `useSubmit` shares add 0.1 KB to `useFetcher` and
-		// the router, so a fetcher reads a resource route and code submits as a form does.
-		jsGzipKB: 97.9,
-		coldMs: 60,
+		// the router, so a fetcher reads a resource route and code submits as a form does. Why 98: a
+		// click with no hover starts its data request and its module request in its own task, 73 B
+		// (100,267 → 100,340 bytes). Before, each started after the frame of the click, about 10 ms
+		// later.
+		jsGzipKB: 98,
+		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
+		// `jsGzipKB`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
+		// of the click.
+		coldMs: 45,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
 		// hover and broke forms, styles, and hydration. A redo without that DOM lowers it again.
 		prefetchedMs: 30,
 		prefetchedRequests: 0,
 	},
-	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
+	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 180, prefetched 19.
 	mobile: {
 		ttfbMs: 200,
 		fcpMs: 300,
@@ -110,9 +116,12 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, and 97.9: see desktop.
-		jsGzipKB: 97.9,
-		coldMs: 250,
+		// 97.5, 97.7, 97.8, 97.9, and 98: see desktop.
+		jsGzipKB: 98,
+		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
+		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
+		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
+		coldMs: 215,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
 		prefetchedMs: 40,

@@ -713,11 +713,15 @@ export function splitPrefetch(code: string, options: Options): PrefetchSplit | u
 		const chunk = chunkCode(target, found, code);
 		chunks.push(chunk);
 		edits.push([target.property, `...${target.name}()`]);
-		const load = `() => import(${JSON.stringify(chunkId(chunk))})`;
+		const load = `() => import(${JSON.stringify(chunkId(chunk))}).then((chunk) => (loaded = chunk))`;
 		// Why `function` and `call`: the router calls `prefetch` as a method of the route. Why no global,
 		// such as `Object`: the routes file can declare a name that hides it. Why `__ebiLoad`: the router
-		// loads only the chunks of these stubs, and an app's function can have a `load`.
-		return `function ${target.name}() { const load = ${load}; const prefetch = function (args) { return load().then((chunk) => chunk.default?.call(this, args), () => {}); }; prefetch.__ebiLoad = load; return { prefetch }; }`;
+		// loads only the chunks of these stubs, and an app's function can have a `load`. Why the stub
+		// keeps the chunk: an `import()` of a loaded module settles only in a later task, after the
+		// frame of a click, so the data request of a click with no hover started about 10 ms late. An
+		// async function runs the loaded `prefetch` in the caller's task, and a `prefetch` that throws
+		// rejects, as it does after a load. A chunk that fails to load runs no `prefetch`.
+		return `function ${target.name}() { let loaded; const load = ${load}; const prefetch = async function (args) { let chunk = loaded; if (!chunk) { try { chunk = await load(); } catch { return; } } return chunk.default?.call(this, args); }; prefetch.__ebiLoad = load; return { prefetch }; }`;
 	});
 
 	const removed: Node[] = targets.map(({ property }) => property);
