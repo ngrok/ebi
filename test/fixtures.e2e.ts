@@ -1685,6 +1685,23 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a useSubmit POST that a blocker stops ends its promise when the visitor stays", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		await page.fill("#draft", "unsaved");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#draft-use-submit");
+			await page.waitForSelector("#blocked:text('/contact')");
+			await page.click("#reset");
+			await page.waitForSelector("#draft-note:text('submit ended')");
+		});
+
+		expect(during).toStrictEqual([]);
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/draft");
+
+		await page.close();
+	});
+
 	it("a fetcher's redirect after the visitor went to another page keeps that page and its draft", async () => {
 		const { page, requests } = await openPage("site", "/draft");
 		const post = await holdPost(page, "/contact");
@@ -2398,6 +2415,55 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher.load redirect during a navigation to another page keeps that page", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		// Why the gate: the next page's render suspends, so the fetcher's page stays on screen.
+		await page.evaluate((now) => {
+			const gate = Promise.withResolvers<undefined>();
+			Reflect.set(globalThis, "tallyGate", {
+				count: now,
+				promise: gate.promise,
+				open: gate.resolve,
+			});
+		}, count);
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/tally-bump" && url.search === "",
+			async (route) => {
+				if (route.request().method() !== "GET" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ status: 302, headers: { location: "/pricing" } });
+			},
+		);
+		await page.click("#tally-load");
+		await sent.promise;
+		await coldClick(page, "/tally?other");
+		await page.waitForResponse((response) => new URL(response.url()).pathname === "/tally/_ebi");
+		await settle(page);
+
+		held.resolve(undefined);
+		await page.waitForSelector("#tally-loaded:text('idle')");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "tallyGate") as { open: () => void }).open();
+		});
+		await page.waitForFunction(() => location.search === "?other");
+		await settle(page);
+
+		await expect(page.evaluate(() => location.pathname + location.search)).resolves.toBe(
+			"/tally?other",
+		);
+
+		await page.close();
+	});
+
 	it("fetcher.load of an error status renders the route's boundary", async () => {
 		const { page } = await openPage("site", "/tally");
 
@@ -2434,6 +2500,89 @@ describe("site", () => {
 		expect(during).toStrictEqual(["/tally"]);
 		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
 		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("useSubmit's promise waits while the new page's render suspends", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.evaluate((next) => {
+			const gate = Promise.withResolvers<undefined>();
+			Reflect.set(globalThis, "tallyGate", {
+				count: next,
+				promise: gate.promise,
+				open: gate.resolve,
+			});
+		}, count + 1);
+		const answered = page.waitForResponse(
+			(response) =>
+				new URL(response.url()).pathname === "/tally" && response.request().method() === "POST",
+		);
+		await page.click("#tally-submit");
+		await (await answered).finished();
+		await settle(page);
+
+		await expect(page.textContent("#tally-note")).resolves.toBe("");
+
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "tallyGate") as { open: () => void }).open();
+		});
+		await page.waitForSelector("#tally-note:text('submitted')");
+
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("useSubmit from a child's first effect posts through the router, not as a document", async () => {
+		const page = await browser.newPage();
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(request.resourceType());
+			}
+		});
+		await page.goto(`${base("site")}/tally?post-on-mount`, { waitUntil: "networkidle" });
+		await page.waitForFunction(() => sessionStorage.getItem("posted") === "1");
+		await settle(page);
+
+		expect(posts).toStrictEqual(["fetch"]);
+
+		await page.close();
+	});
+
+	it("useSubmit sends URL encoding by default: a file is its name, as a form sends it", async () => {
+		const { page } = await openPage("site", "/tally");
+		const sent = page.waitForRequest(
+			(request) => new URL(request.url()).pathname === "/tally" && request.method() === "POST",
+		);
+
+		await page.click("#tally-submit-file");
+		const request = await sent;
+
+		expect(request.headers()["content-type"]).toMatch(/^application\/x-www-form-urlencoded/u);
+		expect(Object.fromEntries(new URLSearchParams(request.postData() ?? ""))).toStrictEqual({
+			note: "first\nsecond",
+			file: "hello.txt",
+			submit: "save",
+		});
+
+		await page.close();
+	});
+
+	it("useSubmit to a resource route keeps the encoding, line breaks, and a field named submit", async () => {
+		const { page } = await openPage("site", "/tally");
+
+		await page.click("#tally-submit-file-native");
+		await page.waitForURL("**/echo/probe");
+		const { body } = JSON.parse((await page.textContent("body")) ?? "") as { body: string };
+
+		expect(Object.fromEntries(new URLSearchParams(body))).toStrictEqual({
+			note: "first\r\nsecond",
+			file: "hello.txt",
+			submit: "save",
+		});
 
 		await page.close();
 	});

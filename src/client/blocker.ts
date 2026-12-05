@@ -53,9 +53,9 @@ const blockers: BlockerEntry[] = [];
 /**
  * The navigation that a blocker stopped, and the page id of the entry it stopped it on. Why an object:
  * `proceed` and `reset` act only while it is this one, so a saved callback of an older attempt does
- * nothing.
+ * nothing. `drop` runs when the attempt ends with no `proceed`, so a submit's caller stops waiting.
  */
-let attempt: { owner: BlockerEntry; from: number } | null = null;
+let attempt: { owner: BlockerEntry; from: number; drop: (() => void) | undefined } | null = null;
 /**
  * The guard takes history back to the entry on screen. Each popstate until then, such as a second
  * back from the visitor, goes there again. Why by key: each traversal goes to that one entry, so
@@ -96,6 +96,7 @@ function ignore(): void {
 /** Ends the attempt, and the blocked state of the blocker that shows it. */
 function endAttempt(): void {
 	attempt?.owner.clear();
+	attempt?.drop?.();
 	attempt = null;
 }
 
@@ -106,7 +107,7 @@ function endAttempt(): void {
 function blockNavigation(
 	href: string,
 	action: "PUSH" | "REPLACE" | "POP",
-	proceed: () => void,
+	{ go, drop }: { go: () => void; drop?: () => void },
 ): boolean {
 	const blocker = blockers.at(-1);
 	const nextLocation = toLocation(new URL(href, location.href));
@@ -126,8 +127,8 @@ function blockNavigation(
 			restoring = true;
 			traverse(shown.key);
 		}
-		attempt = { owner: blocker, from: shown.entry };
-		blocker.block(nextLocation, proceed);
+		attempt = { owner: blocker, from: shown.entry, drop };
+		blocker.block(nextLocation, go);
 	}
 	return blocked;
 }
@@ -168,13 +169,15 @@ function blockPop(state: unknown): boolean {
 	if (entry == null || entry === shown.entry || key === permit) {
 		return false;
 	}
-	return blockNavigation(location.href, "POP", () => {
-		if (restoring) {
-			replay = key;
-		} else {
-			allowed = key;
-			traverse(key);
-		}
+	return blockNavigation(location.href, "POP", {
+		go: () => {
+			if (restoring) {
+				replay = key;
+			} else {
+				allowed = key;
+				traverse(key);
+			}
+		},
 	});
 }
 
@@ -195,8 +198,11 @@ function leaves(href: string): boolean {
 }
 
 const guard = {
-	push: (href: string, action: "PUSH" | "REPLACE", go: () => void): boolean =>
-		leaves(href) && blockNavigation(href, action, go),
+	push: (
+		href: string,
+		action: "PUSH" | "REPLACE",
+		run: { go: () => void; drop?: () => void },
+	): boolean => leaves(href) && blockNavigation(href, action, run),
 	pop: blockPop,
 	/**
 	 * Why the page id: each commit of another page, also a replace or a push of the same URL, has a new
@@ -254,6 +260,10 @@ export function useBlocker(shouldBlock: boolean | BlockerFunction = false): Bloc
 					state: "blocked",
 					location: next,
 					proceed: () => {
+						// Why: the navigation goes on, so the submit's caller waits for it.
+						if (mine != null) {
+							mine.drop = undefined;
+						}
 						if (end()) {
 							proceed();
 						}
@@ -275,6 +285,7 @@ export function useBlocker(shouldBlock: boolean | BlockerFunction = false): Bloc
 		return () => {
 			blockers.splice(blockers.indexOf(entry), 1);
 			if (attempt?.owner === entry) {
+				attempt.drop?.();
 				attempt = null;
 			}
 		};

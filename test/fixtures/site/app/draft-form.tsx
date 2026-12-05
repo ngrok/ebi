@@ -58,6 +58,7 @@ export function DraftForm(): ReactNode {
 	const navigate = useNavigate();
 	const fetcher = useFetcher();
 	const submit = useSubmit();
+	const [note, setNote] = useState("");
 	return (
 		<>
 			<input
@@ -102,11 +103,16 @@ export function DraftForm(): ReactNode {
 				type="button"
 				id="draft-use-submit"
 				onClick={() => {
-					void submit({ email: "a@example.com" }, { method: "post", action: "/contact" });
+					void submit({ email: "a@example.com" }, { method: "post", action: "/contact" }).then(
+						() => {
+							setNote("submit ended");
+						},
+					);
 				}}
 			>
 				Subscribe with useSubmit
 			</button>
+			<p id="draft-note">{note}</p>
 			<button
 				type="button"
 				id="draft-replace"
