@@ -68,3 +68,25 @@ export async function routeQueries({
 	});
 	return Promise.all(declared.map(async (options) => runWithBudget({ options, budgetMs })));
 }
+
+/**
+ * The entries with each late query waited for: its data, or not ok when it failed. Why: a document
+ * with no Suspense boundary above its queries has no boundary to hand to the browser, so it waits.
+ *
+ * @example
+ * await settleLate([{ key: ["slow"], ok: false, late: Promise.resolve("data") }]); // => [{ key: ["slow"], ok: true, data: "data", at }]
+ */
+export async function settleLate(entries: readonly QueryEntry[]): Promise<QueryEntry[]> {
+	return Promise.all(
+		entries.map(async (entry): Promise<QueryEntry> => {
+			if (entry.ok || entry.late == null) {
+				return entry;
+			}
+			const { key, late } = entry;
+			return late.then(
+				(data) => ({ key, ok: true, data, at: Date.now() }),
+				() => ({ key, ok: false }),
+			);
+		}),
+	);
+}

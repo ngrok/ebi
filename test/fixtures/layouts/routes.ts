@@ -1,6 +1,6 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
 import type { HandleError } from "../../../dist/core/index.js";
-import { hintQuery, plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
+import { hintQuery, plainQuery, shapeQuery, slowQuery, whereQuery } from "./app/queries.ts";
 import { capture } from "./app/tracker.ts";
 
 export const handleError: HandleError = capture;
@@ -9,12 +9,21 @@ export default [
 	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `frame`: the root has no Suspense boundary, so the page's queries suspend the whole
-		// document, and the shell of the build has an empty prelude.
+		// document. The build has no HTML before the hole, so the page gets no shell.
 		route("bare", "/bare", {
 			client: () => import("./app/bare.tsx"),
 			prefetch: ({ prefetch }) => {
 				prefetch(slowQuery);
 			},
+			prerender: true,
+		}),
+		// The same, with a query that misses its budget: the server has no boundary to hand to the browser.
+		route("bare-late", "/bare-late", {
+			client: () => import("./app/slow.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(slowQuery);
+			},
+			queryTimeoutMs: 1,
 			prerender: true,
 		}),
 		layout("frame", { server: () => import("./app/frame.tsx") }, [
@@ -87,6 +96,44 @@ export default [
 					prerender: true,
 				}),
 			]),
+			// A client layout declares the query, and its page is static. The data of the query must be
+			// that of each request, not that of the build.
+			layout(
+				"account",
+				{
+					client: () => import("./app/account.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(whereQuery);
+					},
+				},
+				[
+					route("profile", "/profile", {
+						server: () => import("./app/still.tsx"),
+						prerender: true,
+					}),
+				],
+			),
+			// The same for a server layout, whose client component reads the query.
+			layout(
+				"team",
+				{
+					server: () => import("./app/team.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(whereQuery);
+					},
+				},
+				[
+					route("roster", "/roster", { server: () => import("./app/still.tsx"), prerender: true }),
+					// The layout and the page each declare a query.
+					route("member", "/member", {
+						client: () => import("./app/member.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(plainQuery);
+						},
+						prerender: true,
+					}),
+				],
+			),
 		]),
 		// This layout renders no outlet, so the page's queries make no hole and the page is static.
 		layout("closed", { server: () => import("./app/closed.tsx") }, [

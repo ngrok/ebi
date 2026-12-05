@@ -32,3 +32,17 @@ export const slowQuery = {
 			}, 20);
 		}),
 };
+
+let runs = 0;
+
+/**
+ * Says where it ran, and which run of that place it was. Why: a check must tell the data of a
+ * request from the data of the build, and the server's data from the browser's.
+ */
+export const whereQuery = {
+	queryKey: ["where"],
+	queryFn: async (): Promise<string> => {
+		runs += 1;
+		return Promise.resolve(`${typeof document === "undefined" ? "server" : "browser"}:${runs}`);
+	},
+};

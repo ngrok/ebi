@@ -762,7 +762,10 @@ export type Payload = NavPayload & {
 	/** The page route and its params, so the client can rebuild its matches and seed queries. */
 	leaf: { id: string; params: Params };
 	url: string;
-	/** The page's streamed queries. In a PPR shell this never resolves, so it is a dynamic hole. */
+	/**
+	 * The streamed queries of each route of the page, layouts first. In a PPR shell this never
+	 * resolves, so the first route that declares queries is a dynamic hole.
+	 */
 	queries?: Promise<QueryEntry[]> | null;
 	/**
 	 * Where the browser fetches static segment files: the build's own directory. Why in the payload
@@ -778,7 +781,7 @@ export type Payload = NavPayload & {
  * then renders nothing to Flight, and the server and the browser build the page's segment from
  * these values.
  *
- * `sent` is present when the page declares queries. A later script of the document pushes one item:
+ * `sent` is present when a route of the page declares queries. A later script of the document pushes one item:
  * the JSON text of the queries, or 0 when JSON cannot hold them and the document's Flight data has
  * them.
  *

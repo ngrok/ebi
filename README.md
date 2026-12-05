@@ -54,7 +54,7 @@ export default [
 - `layout(id, options, children)`: a segment that wraps its children. A navigation between the children keeps it.
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
-- `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`. Pass `query: { client: "./app/query-client.ts" }` to use the app's own `QueryClient`.
+- `prefetch`: the queries that the page mounts first. A layout can declare its own, and the server runs those of each route of the page for a document. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`. Pass `query: { client: "./app/query-client.ts" }` to use the app's own `QueryClient`.
 - `intent: false`: hover, focus, and touch on a link to the page do not prefetch it, so its loader runs only on the click. Pages only.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 

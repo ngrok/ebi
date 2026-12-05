@@ -365,7 +365,7 @@ export async function prerenderHtml({
 	flight: Uint8Array<ArrayBuffer>;
 	/** The Flight render reached `dynamic()`, so its data has open holes. */
 	partial: boolean;
-	/** The page declares queries. */
+	/** A route of the page declares queries. */
 	queries: boolean;
 	/** A request can take its layouts from this document (see `BuiltPage`). */
 	reusable: boolean;
@@ -509,7 +509,7 @@ async function* queryScripts(
  * `built` is the Flight text of the build's document, and the place of the page's script in the
  * prelude: before the script that starts the app, which reads it. Why a decode of the text for each
  * request: a decoded value can hold state, such as an iterator that one render uses up. `queries`
- * settles to the JSON text of the page's queries, or to their Flight data when JSON cannot hold
+ * settles to the JSON text of the document's queries, or to their Flight data when JSON cannot hold
  * them. Why the render parses the text of the page and of the queries: it then reads the values
  * that the browser reads.
  */

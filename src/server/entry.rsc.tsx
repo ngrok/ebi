@@ -50,7 +50,7 @@ import type {
 import { routeSearch } from "../core/href.js";
 import { validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
-import { routeQueries } from "../query/stream.js";
+import { routeQueries, settleLate } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type {
 	prerenderHtml,
@@ -442,7 +442,7 @@ try {
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
 
-/** The server's default time budget for a page's streamed queries on a document load. */
+/** The server's default time budget for a route's streamed queries on a document load. */
 const QUERY_BUDGET_MS = 300;
 
 /**
@@ -675,28 +675,39 @@ function ignoreRejection(): void {
 	// The reader of the promise gets its error.
 }
 
-/** The page's declared queries, with the route's time budget. */
-// oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
-function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | null {
-	const { route } = leaf;
-	if (route.prefetch == null) {
-		return null;
-	}
-	let parsed: unknown;
-	try {
-		parsed = routeSearch(leaf.route, search);
-	} catch {
-		// Invalid search params: the page's segment already carries the 400, so no query runs.
-		return null;
-	}
-	const queries = routeQueries({
-		prefetch: (args) => {
-			route.prefetch?.(args);
-		},
-		params: leaf.params,
-		search: parsed,
-		budgetMs: leaf.route.queryTimeoutMs ?? QUERY_BUDGET_MS,
+/**
+ * The declared queries of each matched route, layouts first, each with its route's time budget.
+ * Why a layout's too: the browser runs the `prefetch` of each route of a path, and the document must
+ * hold the same data.
+ */
+// oxlint-disable-next-line typescript/promise-function-async -- `null` means no route declares queries, so the document has no hole to wait for.
+function serverQueries(matches: readonly Match[], search: string): Promise<QueryEntry[]> | null {
+	const runs = matches.flatMap(({ route, params }) => {
+		if (route.prefetch == null) {
+			return [];
+		}
+		let parsed: unknown;
+		try {
+			parsed = routeSearch(route, search);
+		} catch {
+			// Invalid search params: the page's segment already carries the 400, so its queries do not run.
+			return [];
+		}
+		return [
+			routeQueries({
+				prefetch: (args) => {
+					route.prefetch?.(args);
+				},
+				params,
+				search: parsed,
+				budgetMs: route.queryTimeoutMs ?? QUERY_BUDGET_MS,
+			}),
+		];
 	});
+	if (runs.length === 0) {
+		return null;
+	}
+	const queries = Promise.all(runs).then((lists) => lists.flat());
 	// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
 	// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
 	queries.catch(ignoreRejection);
@@ -736,7 +747,7 @@ async function documentPayload({
 		leaf: { id: leaf.route.id, params: leaf.params },
 		// Why none after an action's error: the page does not render, so its queries must not run. Why
 		// none in a prerender: the build has no data, and the ssr side puts the hole in their place.
-		queries: actionError == null && !prerendering ? serverQueries(leaf, url.search) : null,
+		queries: actionError == null && !prerendering ? serverQueries(matches, url.search) : null,
 		url: url.pathname + url.search,
 		segmentDirectory,
 	};
@@ -1743,6 +1754,12 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	} catch (error) {
 		thrown = error;
 	}
+	if (digestOf(thrown) === CLIENT_RENDER_DIGEST && payload.queries != null) {
+		// A query missed its budget, and no Suspense boundary is above the route that declares it, so
+		// the browser has no boundary to render. The document waits for the query. Why no report of the
+		// held errors: the new render throws each of them again.
+		return renderDocument({ ...payload, queries: payload.queries.then(settleLate) });
+	}
 	if (failed != null) {
 		// The error page itself failed: nothing is left to render it.
 		release(thrown);
@@ -2080,8 +2097,8 @@ function isReusable(
 }
 
 /**
- * The shell of a page with holes. `null`, with a notice, when a request cannot tell whether the tags
- * in its segments are the tags in the shell (see `metaText`).
+ * The shell of a page with holes. `null`, with a notice, when the shell has no HTML, and when a
+ * request cannot tell whether the tags in its segments are the tags in the shell (see `metaText`).
  */
 function shellOf({
 	path,
@@ -2102,6 +2119,15 @@ function shellOf({
 	/** Where the document tags go in `prelude`, and the HTML of the build's tags. */
 	tags: { at: number; html: string } | undefined;
 }): PprManifest[string] {
+	if (prelude === "") {
+		// Why no shell: with no HTML before its first hole, a resume renders the whole document, and
+		// an error at its root ends the response after a 200. A render gives the error its status.
+		// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+		console.warn(
+			`[ebi] ${path}: no Suspense boundary is above the first hole of the page, so each request renders the page (no PPR).`,
+		);
+		return null;
+	}
 	const keyed = placedKeyed(payload);
 	const placed = metaText(payload, "placed", keyed);
 	if (placed == null) {
@@ -2218,7 +2244,7 @@ export async function build(): Promise<{
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
 			partial: flight.partial,
-			queries: leaf.route.prefetch != null,
+			queries: matches.some((match) => match.route.prefetch != null),
 			reusable: isReusable(leaf, flight),
 			placeholder,
 		});

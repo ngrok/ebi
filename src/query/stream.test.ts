@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { routeQueries, runWithBudget } from "./stream.js";
+import { routeQueries, runWithBudget, settleLate } from "./stream.js";
 
 describe("runWithBudget", () => {
 	it("carries the data of a query that answers in time", async () => {
@@ -71,5 +71,24 @@ describe("routeQueries", () => {
 			["two", "7"],
 		]);
 		expect(started).toStrictEqual(["one", "two"]);
+	});
+});
+
+describe("settleLate", () => {
+	it("waits for each late query, and keeps the place of each entry", async () => {
+		const done = { key: ["done"], ok: true as const, data: 1, at: 5 };
+		const entries = await settleLate([
+			{ key: ["slow"], ok: false, late: Promise.resolve("late data") },
+			done,
+			{ key: ["bad"], ok: false, late: Promise.reject(new Error("boom")) },
+			{ key: ["none"], ok: false },
+		]);
+
+		expect(entries).toStrictEqual([
+			{ key: ["slow"], ok: true, data: "late data", at: expect.any(Number) },
+			done,
+			{ key: ["bad"], ok: false },
+			{ key: ["none"], ok: false },
+		]);
 	});
 });

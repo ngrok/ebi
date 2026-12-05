@@ -3,6 +3,7 @@
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
 import {
+	existsSync,
 	cpSync,
 	mkdirSync,
 	readdirSync,
@@ -5051,7 +5052,7 @@ describe("layouts", () => {
 		expect(html).toContain("<html");
 	});
 
-	it("a shell with an empty prelude renders its layouts for the request, after the doctype", async () => {
+	it("a page with no HTML before its first hole gets no shell, and each request renders it", async () => {
 		const response = await fetch(`${base("layouts")}/bare`);
 		const html = await response.text();
 
@@ -5060,12 +5061,90 @@ describe("layouts", () => {
 		const mode = await page.evaluate(() => document.compatMode);
 		await page.close();
 
-		expect(response.headers.get("x-ebi")).toBe("ppr");
-		// Why not the build's layouts: their script would go out before the doctype, which puts the
-		// document in quirks mode (`BackCompat`).
+		// Why no shell: a resume of it renders the whole document, and gives an error no status.
+		expect(response.headers.get("x-ebi")).toBeNull();
 		expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
-		expect(html).not.toContain("__EBI_BUILT");
+		expect(html).toContain('<strong id="ready">ready</strong>');
 		expect(mode).toBe("CSS1Compat");
+	});
+
+	it("a document with no Suspense boundary above a query that misses its budget waits for the query", async () => {
+		const response = await fetch(`${base("layouts")}/bare-late`);
+		const html = await response.text();
+		const { errors } = await hydrated("/bare-late");
+		const handled: { url: string }[] = await (await fetch(`${base("layouts")}/handled`)).json();
+
+		// Why not a 500: the server has no boundary to hand to the browser, so it renders with the data.
+		expect(response.status).toBe(200);
+		expect(html).toContain('<b id="slow">ready</b>');
+		expect(errors).toStrictEqual([]);
+		expect(handled.filter((entry) => entry.url.endsWith("/bare-late"))).toStrictEqual([]);
+	});
+
+	it.each([
+		{ name: "a client layout", path: "/profile" },
+		{ name: "a server layout with a client component", path: "/roster" },
+	])(
+		"a prerendered page under $name that declares a query gets the data of each request",
+		async ({ path }) => {
+			const first = await fetch(`${base("layouts")}${path}`);
+			const second = await fetch(`${base("layouts")}${path}`);
+			const where = [texts(await first.text()).where, texts(await second.text()).where];
+			const file = join(fixturesDirectory, "layouts", "build", "client", path, "index.html");
+
+			// Why a shell and no static page: the HTML of the layout holds the data of its query, and a
+			// static page would hold the data of the build.
+			expect(first.headers.get("x-ebi")).toBe("ppr");
+			expect(existsSync(file)).toBe(false);
+			expect(where[0]).toMatch(/^server:\d+$/u);
+			expect(where[1]).toMatch(/^server:\d+$/u);
+			expect(where[1]).not.toBe(where[0]);
+		},
+	);
+
+	it.each([
+		{ name: "a client layout", path: "/profile" },
+		{ name: "a server layout with a client component", path: "/roster" },
+	])("the browser keeps the server's data of a query that $name declares", async ({ path }) => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		await page.goto(`${base("layouts")}${path}`, { waitUntil: "networkidle" });
+		const shown = await page.evaluate(() => ({
+			where: document.querySelector("#where")?.textContent,
+			still: document.querySelector("#still")?.textContent,
+		}));
+		await page.close();
+
+		// Why not `browser:1`: the document holds the data, so the browser does not run the query again.
+		expect(shown.where).toMatch(/^server:\d+$/u);
+		expect(shown.still).toBe("still");
+		expect(errors).toStrictEqual([]);
+	});
+
+	it("a document holds the queries of each route of its page, layouts first", async () => {
+		const html = await (await fetch(`${base("layouts")}/member`)).text();
+		const sent = /sent\.push\((?<text>"[^<]*")\)<\/script>/u.exec(html)?.groups?.text ?? '"[]"';
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server wrote this JSON from its entries.
+		const entries = JSON.parse(JSON.parse(sent) as string) as { key: string[]; ok: boolean }[];
+
+		expect(entries.map((entry) => [entry.key, entry.ok])).toStrictEqual([
+			[["where"], true],
+			[["plain"], true],
+		]);
+		expect(texts(html)).toMatchObject({
+			where: expect.stringMatching(/^server:\d+$/u),
+			member: "round",
+		});
+		// The page takes its layouts from the build, so the request renders no Flight.
+		expect(html).not.toContain("__FLIGHT_DATA");
 	});
 
 	it.each([

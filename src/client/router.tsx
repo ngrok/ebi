@@ -1486,6 +1486,11 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
 	}
 }
 
+/** Whether the route of a segment declares queries. A segment with no route, such as the not-found page, declares none. */
+function declaresQueries(id: string): boolean {
+	return routesById.get(id)?.prefetch != null;
+}
+
 /**
  * What a segment renders: a server route's element from the payload, or a client route from its
  * module. Why not an element in the payload for a client route: Flight decodes a document's element
@@ -1519,7 +1524,7 @@ const segmentComponents = {
 		if (segment == null) {
 			return null;
 		}
-		// Why before the wait for the page's queries: a PPR shell then holds the preloads of its page.
+		// Why before the wait for the queries: a PPR shell then holds the preloads of its page.
 		usePreload(segment.id);
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
@@ -1535,8 +1540,10 @@ const segmentComponents = {
 			return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
 		}
 		const isLeaf = depth === segments.length - 1;
-		// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
-		if (isLeaf && queries != null) {
+		// The document's streamed queries, at each route that declares some. In a PPR shell this never
+		// resolves, so the nearest Suspense fallback is the shell. Why at the route that declares them:
+		// a layout that reads its query must not render with the data of the build.
+		if (queries != null && declaresQueries(segment.id)) {
 			const entries = use(queries);
 			// A query missed the server's budget. The server hands this boundary to the client, which renders it
 			// fresh and resumes the server's request. Hydrating it instead would race the late data.
@@ -1926,8 +1933,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// Why a reducer: React runs it when it renders, while `useState` can run an updater when it is
 	// dispatched. A navigation's updater must see a newer navigation that starts before React renders.
 	const [state, setState] = useReducer(applyState, undefined, (): State => {
-		// Why here: the payload arrives once, and the page's queries must hold their data before the
-		// page renders. A settled promise seeds at once; else this callback runs before React's own.
+		// Why here: the payload arrives once, and the queries must hold their data before the route
+		// that declares them renders. A settled promise seeds at once; else this callback runs before React's own.
 		const queries = initial.queries as ReadablePromise<readonly QueryEntry[]> | null | undefined;
 		if (queries?.status === "fulfilled" && queries.value != null) {
 			seed(client, queries.value);
