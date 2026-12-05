@@ -1,7 +1,8 @@
 // Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
 // a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
 // requests that each navigation makes. The desktop run also measures each server's throughput for
-// the `/endpoints` document. Run `pnpm run build` first.
+// the `/endpoints` document. Each page sends a Chrome user agent, and a Googlebot row measures the
+// bot path that crawlers get. Run `pnpm run build` first.
 //
 //   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
 //
@@ -56,21 +57,47 @@ type Sample = Vitals & {
 	chainColdMs: number;
 	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
 	hydratingMs: number;
+	/** The same document load for Googlebot, which takes the bot path. */
+	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs">;
 };
 
 /** How long the island of the hydrating row waits to hydrate after the click. */
 const HYDRATE_MS = 1000;
 
+/**
+ * The user agent of each page: Chrome of the browser's version, for the profile's device. Why not
+ * Playwright's default: it says `HeadlessChrome`, which `isbot` counts as a bot. A server then sends
+ * the bot path, such as ebi's whole render before the first byte, not the page that people get.
+ */
+function chromeUserAgent(browser: Browser): string {
+	const version = browser.version();
+	return values.slow
+		? `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Mobile Safari/537.36`
+		: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
+}
+
+/** Googlebot's user agent for the profile's device, for the bot row: crawlers take the bot path. */
+function googlebotUserAgent(browser: Browser): string {
+	const version = browser.version();
+	return values.slow
+		? `Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)`
+		: `Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Googlebot/2.1; +http://www.google.com/bot.html) Chrome/${version} Safari/537.36`;
+}
+
 async function openPage(
 	browser: Browser,
 	url: string,
-	before?: (page: Page) => Promise<void>,
+	{
+		before,
+		userAgent = chromeUserAgent(browser),
+	}: { before?: (page: Page) => Promise<void>; userAgent?: string } = {},
 ): Promise<{ page: Page; requests: string[]; scripts: Buffer[] }> {
-	const context = await browser.newContext(
-		values.slow
+	const context = await browser.newContext({
+		userAgent,
+		...(values.slow
 			? { viewport: { width: 412, height: 823 }, deviceScaleFactor: 1.75 }
-			: { viewport: { width: 1350, height: 900 } },
-	);
+			: { viewport: { width: 1350, height: 900 } }),
+	});
 	const page = await context.newPage();
 	await installVitals(page);
 	if (values.slow) {
@@ -160,6 +187,12 @@ async function measure(
 	await warm.page.waitForLoadState("networkidle");
 	const prefetchedRequests = warm.requests.length - start;
 	await warm.page.context().close();
+	// Why: a crawler gets the bot path, which can wait for each loader before the first byte.
+	const crawled = await openPage(browser, `${url}/endpoints`, {
+		userAgent: googlebotUserAgent(browser),
+	});
+	const { ttfbMs, fcpMs, lcpMs } = await readVitals(crawled.page);
+	await crawled.page.context().close();
 	// Why ebi only: the other variants have no `/deep` route. Why a chain: a dashboard route imports
 	// shared chunks that import more chunks, and a cold click must load them all at once.
 	let chainColdMs = Number.NaN;
@@ -177,16 +210,18 @@ async function measure(
 	// hold. A run where the island was not held is not counted.
 	let hydratingMs = Number.NaN;
 	if (variant.fixture === "app") {
-		const held = await openPage(browser, `${heldUrl}/held/one`, async (page) => {
-			await page.addInitScript(() => {
-				const release: Record<string, () => void> = {};
-				const gates = {
-					url: new Promise<void>((resolve) => {
-						release.url = resolve;
-					}),
-				};
-				Object.assign(globalThis, { ebiGates: gates, ebiRelease: release });
-			});
+		const held = await openPage(browser, `${heldUrl}/held/one`, {
+			before: async (page) => {
+				await page.addInitScript(() => {
+					const release: Record<string, () => void> = {};
+					const gates = {
+						url: new Promise<void>((resolve) => {
+							release.url = resolve;
+						}),
+					};
+					Object.assign(globalThis, { ebiGates: gates, ebiRelease: release });
+				});
+			},
 		});
 		// Why the response: the click must take a prefetch that is done, as in the prefetched row.
 		const prefetched = held.page.waitForResponse(
@@ -244,6 +279,7 @@ async function measure(
 		prefetchedRequests,
 		chainColdMs,
 		hydratingMs,
+		bot: { ttfbMs, fcpMs, lcpMs },
 	};
 }
 
@@ -465,7 +501,7 @@ try {
 type Row = Record<Metric, number> & { variant: string };
 const rows: Row[] = variants.map((variant) => {
 	const own = samples.filter((sample) => sample.variant === variant.name);
-	const pick = (key: Exclude<keyof Sample, "variant">): number =>
+	const pick = (key: Exclude<keyof Sample, "variant" | "bot">): number =>
 		median(own.map((sample) => sample[key]));
 	return {
 		variant: variant.name,
@@ -480,6 +516,18 @@ const rows: Row[] = variants.map((variant) => {
 		coldRequests: pick("coldRequests"),
 		prefetchedMs: Math.round(pick("prefetchedMs")),
 		prefetchedRequests: pick("prefetchedRequests"),
+	};
+});
+
+const botRows = variants.map((variant) => {
+	const own = samples.filter((sample) => sample.variant === variant.name);
+	const pick = (key: keyof Sample["bot"]): number =>
+		Math.round(median(own.map((sample) => sample.bot[key])));
+	return {
+		variant: variant.name,
+		ttfbMs: pick("ttfbMs"),
+		fcpMs: pick("fcpMs"),
+		lcpMs: pick("lcpMs"),
 	};
 });
 
@@ -552,6 +600,19 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
+		"The same document load for Googlebot, which takes the bot path. No budget.",
+		"",
+		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
+		tableRow(["---", "---:", "---:", "---:"]),
+		...botRows.map((row) =>
+			tableRow([
+				row.variant,
+				`${String(row.ttfbMs)} ms`,
+				`${String(row.fcpMs)} ms`,
+				`${String(row.lcpMs)} ms`,
+			]),
+		),
+		"",
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
@@ -590,6 +651,7 @@ if (values.json != null) {
 				profile,
 				rounds,
 				rows,
+				botRows,
 				servers,
 				cpu:
 					cpu == null
