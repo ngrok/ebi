@@ -2,7 +2,15 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 import { join } from "node:path";
@@ -373,6 +381,58 @@ describe("site", () => {
 		// The shell comes first, with the fallback, then the hole.
 		expect(hole).toBeGreaterThan(html.indexOf("<h1>Pricing</h1>"));
 		expect(html).toContain("Loading prices");
+	});
+
+	it.each([
+		{
+			tag: "another tag of a layout than the shell's",
+			path: "/pricing?preview",
+			pattern: /<meta name="robots"[^>]*>/gu,
+			tags: ['<meta name="robots" content="noindex"/>'],
+		},
+		{
+			tag: "another tag of the page than the shell's",
+			path: "/pricing?plan=pro",
+			pattern: /<meta name="plan"[^>]*>/gu,
+			tags: ['<meta name="plan" content="pro"/>'],
+		},
+		{
+			tag: "a tag whose value JSON does not hold",
+			path: "/pricing?big",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="2"/>'],
+		},
+		{
+			tag: "a tag whose value is an object that holds itself",
+			path: "/pricing?loop",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="[object Object]"/>'],
+		},
+		{
+			tag: "other JSON-LD than the shell's, in a property that `JSON.stringify` does not show",
+			path: "/items/7?offer=sale",
+			pattern: /<script type="application\/ld\+json">[^<]*/gu,
+			tags: ['<script type="application/ld+json">{"offer":"sale"}'],
+		},
+	])("a request with $tag gets a new render, not the shell", async ({ path, pattern, tags }) => {
+		const response = await fetch(`${base("site")}${path}`, { headers: { "x-region": "eu" } });
+		const html = await response.text();
+
+		expect(response.status).toBe(200);
+		expect(response.headers.get("x-ebi")).toBeNull();
+		// Why the HTML and each copy of the tag: a crawler reads the HTML, and the shell holds the
+		// build's tag.
+		expect(html.match(pattern)).toStrictEqual(tags);
+		// The page's hole renders for the request too.
+		expect(html).toMatch(/Prices for (?:<!-- -->)?eu|Item (?:<!-- -->)?7/u);
+	});
+
+	it("a request with the tags of the shell resumes the shell", async () => {
+		const response = await fetch(`${base("site")}/pricing?plan=all`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).toContain('<meta name="plan" content="all"/>');
 	});
 
 	it("a document with no PPR shell streams its shell before a slow boundary, and a bot gets the whole page", async () => {
@@ -2386,6 +2446,32 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a hover on a link to an intent: false route prefetches nothing; the click loads the page", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/quiet";
+			link.textContent = "Quiet";
+			document.body.prepend(link);
+		});
+
+		const hovered = await requestsDuring(requests, async () => {
+			await hover(page, "/quiet");
+		});
+		const clicked = await requestsDuring(requests, async () => {
+			await page.click('a[href="/quiet"]');
+			await page.waitForSelector("#quiet");
+		});
+
+		expect(hovered).toStrictEqual([]);
+		// Why the whole list: a failed payload falls back to a document load, which shows the same page.
+		expect(clicked).toHaveLength(1);
+		expect(clicked[0]).toMatch(PAYLOAD);
+		await expect(page.textContent("#quiet")).resolves.toBe("Quiet quiet");
+
+		await page.close();
+	});
+
 	it("a fetcher's successful action that a newer submit replaced still reloads the page", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
@@ -2420,6 +2506,29 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a hover on an intent: false link replaces the prefetch of another page", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/quiet";
+			link.textContent = "Quiet";
+			document.body.prepend(link);
+		});
+		await hover(page, "/contact");
+		await hover(page, "/quiet");
+		await page.context().addCookies([{ name: "subscribed", value: "1", url: base("site") }]);
+
+		const clicked = await requestsDuring(requests, async () => {
+			await coldClick(page, "/contact");
+			await page.waitForSelector("#subscribed");
+		});
+
+		expect(clicked.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+		await expect(page.textContent("#subscribed")).resolves.toBe("subscribed");
+
+		await page.close();
+	});
+
 	it("a revalidation of a client page whose layout id is its key keeps the page", async () => {
 		const { page } = await openPage("site", "/collision");
 		await page.fill("#collision-draft", "kept");
@@ -2430,6 +2539,28 @@ describe("site", () => {
 
 		await expect(page.locator(".collision-layout").count()).resolves.toBe(1);
 		await expect(page.inputValue("#collision-draft")).resolves.toBe("kept");
+
+		await page.close();
+	});
+
+	it("a link that loses its href during the intent dwell prefetches nothing and throws nothing", async () => {
+		const { page, requests } = await openPage("site", "/about");
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+
+		const during = await requestsDuring(requests, async () => {
+			await page.evaluate(async () => {
+				const link = document.querySelector<HTMLAnchorElement>('a[href="/contact"]');
+				link?.focus();
+				link?.removeAttribute("href");
+				await new Promise((resolve) => {
+					setTimeout(resolve, 100);
+				});
+			});
+		});
+
+		expect(during).toStrictEqual([]);
+		expect(errors).toStrictEqual([]);
 
 		await page.close();
 	});
@@ -3858,6 +3989,67 @@ describe("held", () => {
 		await page.close();
 	});
 
+	it("a prefetched click keeps the old page while the target suspends on an undeclared value", async () => {
+		// Why: the router cannot know that a component of the next page suspends on a value that the
+		// route did not declare, here the page's own `use()`. A commit in the click's task (`flushSync`,
+		// or a transition that React renders as it renders one of a `popstate` event) shows the
+		// layout's fallback in place of the old page.
+		const { page, requests, errors, open } = await openHeld("/held/one", ["idle-data"]);
+		// Why a server page: the hover loads its payload, so the click takes the page from the hover.
+		const hovered = await requestsDuring(requests, async () => {
+			await hover(page, "/held/idlewait");
+		});
+		// Why an observer: the fallback can show for one frame only. Why visibility: React hides the old
+		// page with a style and keeps its nodes, and a fallback can be in the DOM with no box.
+		await page.evaluate(() => {
+			const seen = { fallback: false, hidden: false };
+			new MutationObserver(() => {
+				seen.fallback ||= document.querySelector("#held-loading")?.checkVisibility() === true;
+				seen.hidden ||=
+					document.querySelector('#held-page[data-page="idlewait"]') == null &&
+					document.querySelector('#held-page[data-page="one"]')?.checkVisibility() !== true;
+			}).observe(document.body, { childList: true, subtree: true, attributes: true });
+			Object.assign(globalThis, { ebiFlash: seen });
+		});
+		let layout: string | null = null;
+		const clicked = await requestsDuring(requests, async () => {
+			await page.click('a[href="/held/idlewait"]');
+			// Why the mark: the page's own render must reach its held read.
+			await page.waitForFunction(() => Reflect.get(globalThis, "ebiRead:idle-data") === true);
+			// Why two frames: the browser draws what that render committed, if anything, while the page waits.
+			await page.evaluate(async () => {
+				await new Promise((resolve) => {
+					requestAnimationFrame(() => {
+						requestAnimationFrame(resolve);
+					});
+				});
+			});
+			layout = await page.textContent("#current");
+			await open("idle-data");
+			await page.waitForSelector("#idle-ready");
+		});
+		const seen = await page.evaluate(() => Reflect.get(globalThis, "ebiFlash") as unknown);
+
+		expect({
+			// Why no query: it names the segment that the request asks for.
+			hovered: hovered.filter((path) => PAYLOAD.test(path)).map((path) => path.split("?")[0]),
+			clicked,
+			layout,
+			seen,
+			after: await page.textContent("#current"),
+			errors,
+		}).toStrictEqual({
+			hovered: ["/held/idlewait/_ebi"],
+			clicked: [],
+			layout: "/held/one",
+			seen: { fallback: false, hidden: false },
+			after: "/held/idlewait",
+			errors: [],
+		});
+
+		await page.close();
+	});
+
 	it("a panel that waits on the old page's data shows the new page after a navigation", async () => {
 		// Page one's data for the panel never comes.
 		const { page, errors } = await openHeld("/held/one", ["panel-one"]);
@@ -3903,6 +4095,30 @@ describe("errors", () => {
 		);
 		try {
 			await expect(buildFixture(".prerender-fail")).rejects.toThrow("EBI_PRERENDER_ROUTE_ERROR");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("a prerendered page whose loader redirects stops the build with the route and target", async () => {
+		const root = join(fixturesDirectory, ".prerender-redirect");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				'import("./app/old.tsx") }',
+				'import("./app/old.tsx"), prerender: true }',
+			),
+		);
+		try {
+			await expect(buildFixture(".prerender-redirect")).rejects.toThrow(
+				/EBI_PRERENDER_ROUTE_ERROR[\s\S]*route `old` redirected to `\/docs` at build time/u,
+			);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -4365,6 +4581,114 @@ export default function Write({ params, loaderData }) {
 		expect(html).not.toContain("the docs database is down");
 	});
 
+	it("the routes file's handleError gets each server error, and the client build lacks it", async () => {
+		await load("/docs/broken?probe=handle");
+		await load("/shaky?probe=handle");
+		await load("/docs/missing?probe=handle");
+		// The same error object on two requests, and a hook that rejects on the second one.
+		await load("/boom/42?probe=handle");
+		await load("/boom/42?reject&probe=handle");
+		const handled: { message: string; url: string; routeId?: string; digest?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const probed = handled.filter((entry) => entry.url.endsWith("probe=handle"));
+		const boom: unknown = expect.objectContaining({
+			message: "the item store is down",
+			routeId: "boom",
+			params: { itemId: "42" },
+		});
+
+		expect(probed).toStrictEqual([
+			expect.objectContaining({
+				message: "the docs database is down",
+				routeId: "broken",
+				digest: expect.stringMatching(/^ebi-server-error:/u),
+				params: {},
+			}),
+			expect.objectContaining({
+				message: "the layout failed",
+				url: expect.stringContaining("/shaky?"),
+			}),
+			boom,
+			boom,
+		]);
+
+		const client = join(fixturesDirectory, "errors", "build", "client");
+		const files = readdirSync(client, { recursive: true, encoding: "utf8" });
+		const leaked = files.filter((file) => {
+			const path = join(client, file);
+			return statSync(path).isFile() && readFileSync(path, "utf8").includes("ebi-tracker-sdk");
+		});
+
+		expect(leaked).toStrictEqual([]);
+	});
+
+	it("handleError gives each request its own params when two requests throw one error", async () => {
+		await Promise.all([load("/boom/41?pair&probe=pair"), load("/boom/42?pair&probe=pair")]);
+		const handled: { url: string; params: { itemId?: string } }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const pairs = handled
+			.filter((entry) => entry.url.endsWith("probe=pair"))
+			.map(({ url, params }) => [new URL(url).pathname, params.itemId])
+			.toSorted(([first = ""], [second = ""]) => first.localeCompare(second));
+
+		expect(pairs).toStrictEqual([
+			["/boom/41", "41"],
+			["/boom/42", "42"],
+		]);
+	});
+
+	it("a prerendered client route whose search schema throws stops the build", async () => {
+		const root = join(fixturesDirectory, ".prerender-schema-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "errors"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const routesFile = join(root, "routes.ts");
+		writeFileSync(
+			routesFile,
+			readFileSync(routesFile, "utf8").replace(
+				"search: tabSearch,",
+				"search: tabSearch,\n\t\t\t\tprerender: true,",
+			),
+		);
+		const searchFile = join(root, "app", "search.ts");
+		writeFileSync(
+			searchFile,
+			readFileSync(searchFile, "utf8").replace(
+				"validate: (value) => {",
+				'validate: (value) => {\n\t\t\tif (value != null) {\n\t\t\t\tthrow new Error("the schema broke");\n\t\t\t}',
+			),
+		);
+		try {
+			await expect(buildFixture(".prerender-schema-fail")).rejects.toThrow(
+				"EBI_PRERENDER_ROUTE_ERROR",
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("handleError gets each segment that fails, once, with its own route", async () => {
+		const { status } = await load("/twice?probe=twice");
+		const handled: { message: string; url: string; routeId?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+		const probed = handled.filter((entry) => entry.url.endsWith("probe=twice"));
+
+		expect(status).toBe(500);
+		expect(
+			probed
+				.map(({ message, routeId }) => ({ message, routeId }))
+				.toSorted((a, b) => a.message.localeCompare(b.message)),
+		).toStrictEqual([
+			{ message: "the layout meta failed", routeId: "twice" },
+			{ message: "the page meta failed", routeId: "twice-page" },
+		]);
+	});
+
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
 		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
 			fetch(`${base("errors")}/docs/act`, {
@@ -4623,6 +4947,7 @@ describe("site on app-server", () => {
 	it("the CSP blocks only an untrusted script, on each kind of page and after a navigation", async () => {
 		const ran: Record<string, string> = {};
 		const themes: Record<string, string | undefined> = {};
+		const clientScripts: Record<string, string> = {};
 		for (const path of ["/", "/pricing", "/contact"]) {
 			const page = await browser.newPage();
 			const violations: string[] = [];
@@ -4644,6 +4969,9 @@ describe("site on app-server", () => {
 					`${String(Reflect.get(globalThis, "trustedRan"))} ${String(Reflect.get(globalThis, "rawRan"))}`,
 			);
 			themes[path] = await page.evaluate(() => document.documentElement.dataset.theme);
+			clientScripts[path] = await page.evaluate(() =>
+				String(Reflect.get(globalThis, "clientScriptRan")),
+			);
 			await hover(page, "/about");
 			await page.click('a[href="/about"]');
 			await page.waitForSelector("h1:text('About')");
@@ -4661,6 +4989,8 @@ describe("site on app-server", () => {
 		expect(ran["/pricing"]).toBe("true undefined");
 		// The root layout's theme script, as mantle's, ran on a static, a PPR, and a rendered page.
 		expect(themes).toStrictEqual({ "/": "light", "/pricing": "light", "/contact": "light" });
+		// A client component's script with `useNonce()` ran on each kind of page too.
+		expect(clientScripts).toStrictEqual({ "/": "true", "/pricing": "true", "/contact": "true" });
 	});
 
 	it("serves a static page from the client build, as brotli", async () => {

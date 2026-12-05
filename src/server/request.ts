@@ -4,10 +4,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { EbiError } from "../core/errors.js";
 import type { Params } from "../core/routes.js";
 
-type Scope = {
+export type Scope = {
 	request: Request;
 	/** The CSP nonce of the document, from the host. */
 	nonce?: string | undefined;
+	/** Gives the host each server error that ebi catches, such as app-server's `frameworkErrors`. */
+	onError?: ((error: unknown) => void) | undefined;
+	/** Each error that the request reported, with its digest, so each one goes out once. */
+	reported?: Map<unknown, string | undefined>;
+	/** The route of each error that goes to the handler, for its report there. */
+	failedRoutes?: Map<unknown, { routeId: string; params: Params }>;
 	/** The status and headers that loaders and actions set with `data()`, for the response. */
 	response?: { headers: Headers; status?: number };
 	/** Set while a build-time prerender runs. `nonce` stands in for each request's nonce. */

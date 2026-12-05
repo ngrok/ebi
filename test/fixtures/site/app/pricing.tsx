@@ -1,7 +1,26 @@
 import { Suspense } from "react";
 import type { ReactNode } from "react";
 
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { dynamic, nonce, request } from "../../../../dist/server/index.js";
+
+/** `?big` gives a value that JSON does not hold. `?loop` gives an object that holds itself. */
+function rank(url: URL): unknown {
+	if (url.searchParams.has("big")) {
+		return 2n;
+	}
+	const loop: { self?: unknown } = {};
+	loop.self = loop;
+	return url.searchParams.has("loop") ? loop : 1;
+}
+
+/** `?plan`, `?big`, and `?loop` give a request other tags than the build's. */
+export function meta({ url }: { url: URL }): MetaDescriptor[] {
+	return [
+		{ name: "plan", content: url.searchParams.get("plan") ?? "all" },
+		{ name: "rank", content: rank(url) },
+	];
+}
 
 /** The dynamic hole: it reads the request, so the build leaves its fallback in the static shell. */
 async function Region(): Promise<ReactNode> {

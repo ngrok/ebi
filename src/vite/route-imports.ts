@@ -281,25 +281,249 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
 	}
 }
 
+/** The name of each binding that a top-level statement declares, or `undefined` for another form. */
+function declaredNames(statement: Node): string[] | undefined {
+	const declaration =
+		statement.type === "ExportNamedDeclaration" && isNode(statement.declaration)
+			? statement.declaration
+			: statement;
+	if (declaration.type === "ImportDeclaration") {
+		const specifiers: unknown[] = Array.isArray(declaration.specifiers)
+			? declaration.specifiers
+			: [];
+		const names = specifiers.map((specifier) =>
+			isNode(specifier) && isNode(specifier.local) ? specifier.local.name : undefined,
+		);
+		return names.length > 0 && names.every((name) => typeof name === "string")
+			? names.filter((name) => typeof name === "string")
+			: undefined;
+	}
+	if (declaration.type === "FunctionDeclaration" || declaration.type === "ClassDeclaration") {
+		const id = declaration.id;
+		return isNode(id) && typeof id.name === "string" ? [id.name] : undefined;
+	}
+	if (declaration.type === "VariableDeclaration" && Array.isArray(declaration.declarations)) {
+		const names = declaration.declarations.map((declarator: unknown) =>
+			isNode(declarator) ? bindingNames(declarator.id) : undefined,
+		);
+		return names.every((list) => list != null) ? names.flat() : undefined;
+	}
+	return undefined;
+}
+
+/**
+ * The names that a binding pattern declares, such as `a` and `b` in `{ a, b: [b] }`, or
+ * `undefined` for a pattern with a default value, which runs code.
+ */
+function bindingNames(pattern: unknown): string[] | undefined {
+	if (!isNode(pattern)) {
+		return undefined;
+	}
+	if (pattern.type === "Identifier") {
+		return typeof pattern.name === "string" ? [pattern.name] : undefined;
+	}
+	let parts: unknown[] = [];
+	if (pattern.type === "ObjectPattern" && Array.isArray(pattern.properties)) {
+		parts = pattern.properties.map((property: unknown) =>
+			isNode(property) && property.type === "Property" ? property.value : property,
+		);
+	} else if (pattern.type === "ArrayPattern" && Array.isArray(pattern.elements)) {
+		parts = pattern.elements.filter((element: unknown) => element != null);
+	} else if (pattern.type === "RestElement") {
+		parts = [pattern.argument];
+	} else {
+		return undefined;
+	}
+	const names = parts.map((part) => bindingNames(part));
+	return names.every((list) => list != null) ? names.flat() : undefined;
+}
+
+/** The expressions that run no code when a variable gets them. */
+const QUIET_VALUES = new Set([
+	"ArrowFunctionExpression",
+	"FunctionExpression",
+	"Identifier",
+	"Literal",
+]);
+
+/**
+ * Whether the build can drop a statement with no change to what the rest of the file does. Why: a
+ * value that only the hook reads can still change the route table when it runs, such as
+ * `const count = routes.push(page)`.
+ */
+function isQuiet(statement: Node): boolean {
+	if (statement.type === "ImportDeclaration" || statement.type === "FunctionDeclaration") {
+		return true;
+	}
+	if (statement.type !== "VariableDeclaration" || !Array.isArray(statement.declarations)) {
+		return false;
+	}
+	return statement.declarations.every(
+		(declarator: unknown) =>
+			isNode(declarator) && isNode(declarator.init) && QUIET_VALUES.has(declarator.init.type),
+	);
+}
+
+/** The field of each node type that names a property or a label, not a binding. */
+const KEY_FIELDS: Record<string, string> = {
+	MemberExpression: "property",
+	JSXMemberExpression: "property",
+	Property: "key",
+	MethodDefinition: "key",
+	PropertyDefinition: "key",
+	TSPropertySignature: "key",
+	LabeledStatement: "label",
+	BreakStatement: "label",
+	ContinueStatement: "label",
+	JSXAttribute: "name",
+	ImportSpecifier: "imported",
+	ExportSpecifier: "exported",
+};
+
+/** Whether the node in `field` of `parent` names a property or a label, not a binding. */
+function isKey(parent: Node | undefined, field: string): boolean {
+	return parent != null && KEY_FIELDS[parent.type] === field && parent.computed !== true;
+}
+
+/**
+ * Each identifier in a tree that can read a binding, with its position. A property key, such as
+ * `name` in `error.name`, is not one. Why no scope analysis: a name that a local shadows counts as
+ * a read, so the transform keeps more, never less.
+ */
+function references(node: unknown, found: Node[], at?: { parent: Node; field: string }): Node[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			references(child, found, at);
+		}
+	} else if (isNode(node)) {
+		if (
+			(node.type === "Identifier" || node.type === "JSXIdentifier") &&
+			!isKey(at?.parent, at?.field ?? "")
+		) {
+			found.push(node);
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				references(child, found, { parent: node, field });
+			}
+		}
+	}
+	return found;
+}
+
+/**
+ * The server-only statements of the routes file: the `handleError` export, and each import or
+ * private declaration that only the dropped statements read. Why: an error tracker's server SDK
+ * must not reach the browser. A statement that another one also reads, or that nothing reads,
+ * stays. Throws `EBI_HANDLE_ERROR_FORM` for a form of `handleError` that the build cannot drop.
+ */
+function serverOnlyStatements(program: Node, filename: string): Node[] {
+	const statements = (Array.isArray(program.body) ? program.body : []).filter((node) =>
+		isNode(node),
+	);
+	const refuse = (): never => {
+		throw new EbiError({ code: "EBI_HANDLE_ERROR_FORM", detail: filename });
+	};
+	/** The name that an export specifier gives, also a quoted one: `export { x as "y" }`. */
+	const exportedAs = (node: unknown): unknown => {
+		if (!isNode(node)) {
+			return undefined;
+		}
+		return node.type === "Literal" ? node.value : node.name;
+	};
+	// Why `export *` too: the build cannot see whether the other module exports `handleError`.
+	const exportsHook = (statement: Node): boolean => {
+		if (statement.type === "ExportAllDeclaration") {
+			return statement.exported == null || exportedAs(statement.exported) === "handleError";
+		}
+		const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
+		return specifiers.some(
+			(specifier) => isNode(specifier) && exportedAs(specifier.exported) === "handleError",
+		);
+	};
+	const hook = statements.find(
+		(statement) =>
+			statement.type === "ExportNamedDeclaration" &&
+			declaredNames(statement)?.includes("handleError") === true,
+	);
+	if (statements.some((statement) => exportsHook(statement))) {
+		refuse();
+	}
+	if (hook == null) {
+		return [];
+	}
+	const inside = (node: Node, outer: Node): boolean =>
+		node.start >= outer.start && node.end <= outer.end;
+	const declaration = isNode(hook.declaration) ? hook.declaration : hook;
+	const declarators: unknown[] = Array.isArray(declaration.declarations)
+		? declaration.declarations
+		: [];
+	const declarator = declarators[0];
+	// One plain name with its value in the declaration. Why: a later assignment would stay in the
+	// bundle, and a pattern such as `{ capture: handleError }` can declare other names.
+	if (
+		declarators.length > 1 ||
+		(declaration.type === "VariableDeclaration" &&
+			(!isNode(declarator) ||
+				declarator.init == null ||
+				!isNode(declarator.id) ||
+				declarator.id.type !== "Identifier"))
+	) {
+		refuse();
+	}
+	const reads = references(program, []);
+	/** The reads of a name. Those inside the statement that declares it include its own name. */
+	const readsOf = (name: string): Node[] => reads.filter((node) => node.name === name);
+	if (readsOf("handleError").some((node) => !inside(node, hook))) {
+		refuse();
+	}
+	const dropped = [hook];
+	const candidates = statements.filter((statement) => isQuiet(statement));
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const candidate of candidates.filter((statement) => !dropped.includes(statement))) {
+			const names = declaredNames(candidate) ?? [];
+			const outside = names
+				.flatMap((name) => readsOf(name))
+				.filter((node) => !inside(node, candidate));
+			if (
+				outside.length > 0 &&
+				outside.every((node) => dropped.some((statement) => inside(node, statement)))
+			) {
+				dropped.push(candidate);
+				grew = true;
+			}
+		}
+	}
+	return dropped;
+}
+
+export const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
+
+/** Spaces in place of the code, with each line break kept, so all other positions stay the same. */
+function blank(original: string): string {
+	return Array.from({ length: original.length }, (_, index) =>
+		LINE_TERMINATORS.has(original[index] ?? "") ? original[index] : " ",
+	).join("");
+}
+
 /**
  * The code that replaces an import: `true`, padded with spaces to the import's length. It keeps each
  * line break and each UTF-16 code unit's column, so the positions of all other code stay the same
  * and the file needs no new source map. `true` goes in the first run of four units with no line
  * break; `() => import("")` always has one.
  */
-export const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
-
 function marker(original: string): string {
 	// Why indexes and not a `u` regex: a regex with `u` reads a surrogate pair as one character.
-	const blank = Array.from({ length: original.length }, (_, index) =>
-		LINE_TERMINATORS.has(original[index] ?? "") ? original[index] : " ",
-	).join("");
-	const at = blank.search(/ {4}/u);
-	return `${blank.slice(0, at)}true${blank.slice(at + 4)}`;
+	const spaces = blank(original);
+	const at = spaces.search(/ {4}/u);
+	return `${spaces.slice(0, at)}true${spaces.slice(at + 4)}`;
 }
 
 /**
- * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. Throws
+ * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. With
+ * `drop: "server"`, the `handleError` export and each import that only it reads become spaces too. Throws
  * `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` of another form in the options of a route
  * function: one that the file imports from a source that `isEbi` accepts. Each replacement keeps
  * the positions of all other code, so the file needs no new source map.
@@ -337,15 +561,28 @@ export function dropRouteImports(
 	const functions = routeFunctions(program, isEbi);
 	const ranges: Node[] = [];
 	visit(program, { code, filename, drop, functions }, ranges);
-	if (ranges.length === 0) {
+	// Why with the server imports: the ssr and client builds drop each server-only part of the file.
+	const statements = drop === "server" ? serverOnlyStatements(program, filename) : [];
+	if (ranges.length === 0 && statements.length === 0) {
 		return code;
 	}
 	const parts: string[] = [];
 	let at = 0;
-	for (const { start, end } of ranges.toSorted((first, second) => first.start - second.start)) {
-		// Why: an import inside a dropped import goes with it.
+	const all = [
+		...ranges.map((node) => ({ node, replace: marker })),
+		// Why the `;`: a file with no semicolons must not join the statements around the dropped one.
+		...statements.map((node) => ({
+			node,
+			replace: (original: string) => `;${blank(original.slice(1))}`,
+		})),
+	].toSorted((first, second) => first.node.start - second.node.start);
+	for (const {
+		node: { start, end },
+		replace,
+	} of all) {
+		// Why: an import inside a dropped statement or import goes with it.
 		if (start >= at) {
-			parts.push(code.slice(at, start), marker(code.slice(start, end)));
+			parts.push(code.slice(at, start), replace(code.slice(start, end)));
 			at = end;
 		}
 	}

@@ -55,6 +55,7 @@ export default [
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
 - `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`. Pass `query: { client: "./app/query-client.ts" }` to use the app's own `QueryClient`.
+- `intent: false`: hover, focus, and touch on a link to the page do not prefetch it, so its loader runs only on the click. Pages only.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
 Run `app-server start` in development and `vite build` for production. `app-server start` runs Vite inside the `@ngrok/app-server` pipeline, so development gets the same headers, CSP, and plugins as production. Plain `vite dev` stops with `EBI_DEV_NEEDS_APP_SERVER`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.
@@ -164,6 +165,7 @@ export default createServer({
 - **A rendered page** and **a PPR page:** each inline script that ebi or React writes, the Flight payload included, gets the request's nonce. A PPR shell goes out with each request's own nonce, not a nonce of the build. When React writes a reveal script into a shell, such as for an image in a `ViewTransition`, the build keeps no shell for the page, and each request renders it. A script in raw HTML, such as CMS content in `dangerouslySetInnerHTML`, gets no nonce, so the CSP blocks it.
 - **A static page:** app-server trusts its inline scripts by their hashes. The page has no nonce, because each visitor reads the same file.
 - **Your own inline script** in a server component, such as a theme script: give it `nonce()` from `@ngrok/ebi/server`. It is `undefined` with no CSP. In a PPR shell each request fills it in, and a static page drops it. `nonce()` matches the document only: after a client navigation, React does not run a script that it adds, and a `<style nonce={nonce()}>` has the nonce of another request, so the CSP blocks it. Put such a style in a stylesheet.
+- **Your own inline script** in a client component, such as the theme script of a client root layout: give it `useNonce()` from `@ngrok/ebi/client`. It returns what `nonce()` returns, so a PPR shell holds the placeholder that each request fills in. Not app-server's `cspNonce()`: it is `undefined` at build, so the shell loses the nonce and the CSP blocks the script. Give it only to a `nonce` prop, and do not branch on it: in a prerender it is the placeholder. As with `nonce()`, React does not run a script that it adds after a client navigation. React DOM before 19.3 logs a hydration warning for the nonce, because the browser hides the attribute.
 
 The adapter reads the nonce from app-server's request context. On another host, give it to the handler: `fetch(request, { nonce })`. A nonce that is not base64 throws `EBI_CSP_NONCE`.
 

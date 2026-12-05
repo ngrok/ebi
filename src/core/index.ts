@@ -39,8 +39,11 @@ export {
 	staticPaths,
 } from "./routes.js";
 export type {
+	ActionArgs,
 	ClientRouteModule,
+	HandleError,
 	LayoutRoute,
+	LoaderArgs,
 	PageRoute,
 	PrefetchArgs,
 	Match,
@@ -56,6 +59,7 @@ export type {
 	ResourceModule,
 	ResourceRoute,
 	RouteDef,
+	RouteProps,
 	Segment,
 	ServerRouteModule,
 } from "./routes.js";

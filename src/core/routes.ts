@@ -1,6 +1,7 @@
 // Route definitions and URL matching. This module runs in the rsc, ssr, and client environments and in
 // the CLI, so it imports nothing at run time.
-import type { PathParams, SearchRecord } from "./href.js";
+import type { DataWithResponseInit } from "./data.js";
+import type { PathParams, RoutePath, SearchOutput, SearchRecord } from "./href.js";
 import type { InferOutput, StandardSchemaV1 } from "./standard-schema.js";
 import type { RouteErrorValue } from "./route-error.js";
 //
@@ -17,6 +18,31 @@ export type QueryOptionsLike = {
 
 export type Params = Record<string, string>;
 
+/**
+ * The `handleError` export of the routes file. It gets each server error that ebi catches: a loader,
+ * an action, or a render that throws, on the server or in the HTML. It does not get a thrown
+ * `Response`, such as a redirect or `notFound()`. The client build does not hold it, nor an import
+ * that only it reads.
+ *
+ * @example
+ * // app/routes.ts
+ * export const handleError: HandleError = (error, { request, routeId }) => {
+ *   tracker.capture(error, { url: request.url, routeId });
+ * };
+ */
+export type HandleError = (
+	error: unknown,
+	info: {
+		request: Request;
+		/** The params of the route that threw, or of the page. */
+		params: Params;
+		/** The id of the route whose loader or action threw. `undefined` for a render error. */
+		routeId: string | undefined;
+		/** The id that the error's `digest` holds in the browser, as `useRouteError()` returns it. */
+		digest: string | undefined;
+	},
+) => void | Promise<void>;
+
 /** What a route's `prefetch` gets: the page's params and search params, and the function to declare a query. */
 export type PrefetchArgs<RouteParams = Params, Search = unknown> = {
 	params: RouteParams;
@@ -29,15 +55,21 @@ export type PrefetchFn = (args: PrefetchArgs) => void;
 
 export type ServerRouteModule = {
 	default: unknown;
-	/** Runs on the server before the component. At build time for a prerendered route. */
-	loader?: (args: { params: Params; search: unknown; request: Request; url: URL }) => unknown;
+	/**
+	 * Runs on the server before the component. At build time for a prerendered route. Why a method:
+	 * a loader typed with `LoaderArgs<Path>` names its own params, and a method's parameter is
+	 * bivariant, so the module still fits `route()`.
+	 */
+	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance above is the point.
+	loader?(args: { params: Params; search: unknown; request: Request; url: URL }): unknown;
 	/**
 	 * Handles a POST to the route, with or without client JavaScript. Return a `Response` to redirect.
 	 * `formData` is the parsed body of an `application/x-www-form-urlencoded` or `multipart/form-data`
 	 * post. For another body, such as JSON or a native `text/plain` form, it is empty: read the body
-	 * from `request`.
+	 * from `request`. A method for the same reason as `loader`.
 	 */
-	action?: (args: { params: Params; request: Request; url: URL; formData: FormData }) => unknown;
+	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance of `loader`.
+	action?(args: { params: Params; request: Request; url: URL; formData: FormData }): unknown;
 	meta?: (args: {
 		loaderData: unknown;
 		params: Params;
@@ -52,6 +84,73 @@ export type ServerRouteModule = {
 };
 
 export type MetaDescriptor = Record<string, unknown>;
+
+/** The params of a page's path pattern. With no path, such as for a layout, any params. */
+type ParamsAt<Path extends string> = [Path] extends [never] ? Params : PathParams<Path>;
+
+/**
+ * What a server route's `loader` gets, as React Router's `Route.LoaderArgs`. Name a page's path
+ * pattern to type `params` and `search` from the registered route table. With no path, as for a
+ * layout, `params` is any params and `search` is the raw search params.
+ *
+ * @example
+ * export async function loader({ params, search }: LoaderArgs<"/endpoints/:endpointId">) {}
+ */
+export type LoaderArgs<Path extends RoutePath = never> = {
+	params: ParamsAt<Path>;
+	/** The search params, validated by the page's `search` schema. */
+	search: [Path] extends [never] ? SearchRecord : SearchOutput<Path>;
+	request: Request;
+	url: URL;
+};
+
+/**
+ * What a server route's `action` gets, as React Router's `Route.ActionArgs`. Name a page's path
+ * pattern to type `params`.
+ *
+ * @example
+ * export async function action({ params, formData }: ActionArgs<"/endpoints/:endpointId">) {}
+ */
+export type ActionArgs<Path extends RoutePath = never> = {
+	params: ParamsAt<Path>;
+	request: Request;
+	url: URL;
+	/** The parsed body of a URL-encoded or multipart post. Empty for another body: read `request`. */
+	formData: FormData;
+};
+
+/**
+ * The value that a page gets from a loader or action: `data()` unwrapped, a `Response` left out.
+ * Why React Router's shape too: a module that imports `data` from `react-router` gets ebi's `data()`
+ * through the alias, but TypeScript reads React Router's type.
+ */
+type RouteValue<Fn> = Fn extends (...args: never[]) => infer Result
+	? Awaited<Result> extends infer Value
+		? Exclude<
+				Value extends DataWithResponseInit<infer Inner>
+					? Inner
+					: Value extends { type: "DataWithResponseInit"; data: infer Inner }
+						? Inner
+						: Value,
+				Response
+			>
+		: never
+	: undefined;
+
+/**
+ * The props of a server route's component, as React Router's `Route.ComponentProps`. The types of
+ * `loaderData` and `actionData` come from the module's `loader` and `action`. Name a page's path
+ * pattern to type `params`.
+ *
+ * @example
+ * export default function Endpoint({ loaderData }: RouteProps<typeof import("./endpoint")>) {}
+ */
+export type RouteProps<Module, Path extends RoutePath = never> = {
+	params: ParamsAt<Path>;
+	loaderData: Module extends { loader: infer Loader } ? RouteValue<Loader> : undefined;
+	/** `undefined` until the route's action answers. */
+	actionData: (Module extends { action: infer Action } ? RouteValue<Action> : never) | undefined;
+};
 
 /** The arguments of a resource route's `loader` and `action`. */
 export type ResourceArgs<RouteParams = Params> = {
@@ -94,6 +193,11 @@ export type RouteDef = {
 	prerender?: boolean;
 	/** The server's time budget for streamed queries on a document load. After it, the client resumes them. */
 	queryTimeoutMs?: number;
+	/**
+	 * `false`: hover, focus, and touch do not prefetch the page's payload or run its `prefetch`, so
+	 * its loader runs only on the click. A client route still loads its module. Pages only.
+	 */
+	intent?: false;
 	children?: readonly RouteDef[];
 };
 
@@ -103,13 +207,16 @@ type SearchOf<Schema> = Schema extends StandardSchemaV1 ? InferOutput<Schema> : 
 type CommonOptions = Pick<RouteDef, "server" | "client" | "prerender" | "queryTimeoutMs">;
 
 /** The options of `route()`, typed by the page's path and search schema. */
-export type RouteOptions<Path extends string, Schema> = CommonOptions & {
-	search?: Schema;
-	prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
-};
+export type RouteOptions<Path extends string, Schema> = CommonOptions &
+	Pick<RouteDef, "intent"> & {
+		search?: Schema;
+		prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
+	};
 
 /** The options of `layout()`. A layout has no params and no search schema of its own. */
 export type LayoutOptions = CommonOptions & {
+	/** Pages only. Why `never`: a spread object must not set it on a layout either. */
+	intent?: never;
 	prefetch?: (args: PrefetchArgs<Record<string, never>, SearchRecord>) => void;
 };
 
@@ -177,7 +284,12 @@ export type ResourceRoute<Id extends string, Path extends string> = RouteDef & {
 export function resource<const Id extends string, const Path extends string>(
 	id: Id,
 	path: Path,
-	options: { server: () => Promise<ResourceModule<PathParams<Path>>>; prerender?: boolean },
+	options: {
+		server: () => Promise<ResourceModule<PathParams<Path>>>;
+		prerender?: boolean;
+		/** Pages only. */
+		intent?: never;
+	},
 ): ResourceRoute<Id, Path> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the module type keeps the typed params; `RouteDef` widens them at run time only.
 	return { id, path, kind: "resource", ...options } as unknown as ResourceRoute<Id, Path>;

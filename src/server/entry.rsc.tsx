@@ -7,11 +7,12 @@ import type { PostponedState } from "react-dom/static";
 // Why a static import: the build writes the manifest before the server starts, so the server reads it
 // once, when it loads. In development, the module is empty.
 import pprManifest from "virtual:ebi/ppr-manifest";
-import routes, { allowedActionOrigins, segmentDirectory } from "virtual:ebi/routes";
+import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { ClientRoute, RouteData } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import {
+	decodeErrorDigest,
 	errorDigest,
 	isRedirect,
 	routeErrorOf,
@@ -35,6 +36,7 @@ import type {
 	Match,
 	MetaDescriptor,
 	NavPayload,
+	Params,
 	Payload,
 	QueryEntry,
 	ResourceModule,
@@ -49,6 +51,7 @@ import { routeQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type { prerenderHtml, renderHtml, resumeHtml, stitch } from "./entry.ssr.js";
 import { addResponseInit, isPrerendering, loaderParams, neverResolves, scope } from "./request.js";
+import type { Scope } from "./request.js";
 import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
@@ -89,13 +92,73 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
 }
 
 /**
- * `placeholder` stands in for the nonce in `prelude`: each request puts its own nonce there. `null`
- * for a page with holes and no shell: each request renders it.
+ * `placeholder` stands in for the nonce in `prelude`: each request puts its own nonce there. `meta`
+ * is the `metaText` of the render that made `prelude`. `null` for a page with holes and no shell:
+ * each request renders it.
  */
 export type PprManifest = Record<
 	string,
-	{ prelude: string; postponed: string; placeholder: string } | null
+	{ prelude: string; postponed: string; placeholder: string; meta: string } | null
 >;
+
+/**
+ * The text of each JSON-LD script of a rendered segment. Why apart from the segment: Flight sends
+ * each field of a segment, and a segment holds its JSON-LD only as an element. The map keeps an
+ * entry only as long as its segment.
+ */
+const segmentJsonLd = new WeakMap<Segment, readonly string[]>();
+
+/**
+ * The value of a tag's attribute as its type and its text. `null` for no value: React leaves the
+ * attribute out. `false` when the value is not a primitive. Why the type: `JSON.stringify` cannot
+ * write a `bigint` or `NaN`.
+ */
+function valueText(value: unknown): readonly [string, string] | null | false {
+	if (value == null) {
+		return null;
+	}
+	if (
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean" ||
+		typeof value === "bigint"
+	) {
+		return [typeof value, String(value)];
+	}
+	return false;
+}
+
+/**
+ * The tags of each segment of a document as text, which a request compares with the build's. Why:
+ * a PPR shell holds the tags of the build in its HTML.
+ *
+ * Why from `head` and the scripts' text, not from what `meta` returned: they are what the document
+ * renders, and the app can change its own objects after it returns them. `undefined` when a tag has
+ * a value that is not a primitive, such as an object: the app can change it before the render.
+ */
+function metaText(payload: Payload): string | undefined {
+	const tags: unknown[] = [];
+	for (const segment of payload.segments) {
+		for (const descriptor of segment.head ?? []) {
+			for (const [name, value] of Object.entries(descriptor)) {
+				const text = valueText(value);
+				if (text === false) {
+					return undefined;
+				}
+				// Why no name for no value: each attribute is then three strings, so no two lists of tags
+				// give the same text.
+				if (text != null) {
+					tags.push(name, ...text);
+				}
+			}
+			// The end of a tag.
+			tags.push(0);
+		}
+		// The end of a segment's tags, then its scripts.
+		tags.push(1, segmentJsonLd.get(segment) ?? 0);
+	}
+	return JSON.stringify(tags);
+}
 
 /**
  * The error of a bad route table, in development. Why not thrown there: the handler renders it as a
@@ -119,21 +182,36 @@ const findMatches = compileRoutes(routes);
 const QUERY_BUDGET_MS = 300;
 
 /**
- * A JSON-LD descriptor as a script in the page. Why here: the router renders each other `meta` tag
- * into the head, and React puts no `<script>` in the head.
+ * The JSON-LD descriptors of a `meta` list as the text of their scripts, each with its place in the
+ * list. Why text, made here: the segment renders later, and the app can change its objects by then.
  */
-function jsonLdElement(descriptor: MetaDescriptor, index: number): ReactElement | null {
-	if (!("script:ld+json" in descriptor)) {
-		return null;
-	}
+function jsonLdTexts(
+	meta: readonly MetaDescriptor[] | undefined,
+): readonly { index: number; text: string }[] {
+	return (meta ?? []).flatMap((descriptor, index) =>
+		"script:ld+json" in descriptor
+			? [
+					{
+						index,
+						// `JSON.stringify` output holds no markup that could close the tag except `</`.
+						text: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
+					},
+				]
+			: [],
+	);
+}
+
+/**
+ * A JSON-LD script in the page. Why here: the router renders each other `meta` tag into the head,
+ * and React puts no `<script>` in the head.
+ */
+function jsonLdElement({ index, text }: { index: number; text: string }): ReactElement {
 	return (
 		<script
 			key={index}
 			type="application/ld+json"
-			// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON; `JSON.stringify` output holds no markup that could close the tag except `</`, which we escape.
-			dangerouslySetInnerHTML={{
-				__html: JSON.stringify(descriptor["script:ld+json"]).replaceAll("</", String.raw`<\/`),
-			}}
+			// oxlint-disable-next-line react/no-danger -- JSON-LD must be raw JSON, and `jsonLdTexts` escapes `</`.
+			dangerouslySetInnerHTML={{ __html: text }}
 		/>
 	);
 }
@@ -166,6 +244,38 @@ function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
 	}
 }
 
+/** The segment of a client route: the browser renders it, after the server checks its search params. */
+function clientSegment(match: Match, url: URL): Segment {
+	const { route, params, key } = match;
+	const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+	// Why check here: the browser renders a client route, but the server must send the 400 for
+	// invalid search params before a PPR shell goes out with a 200.
+	try {
+		routeSearch(route, url.search);
+	} catch (error) {
+		const routeError = routeErrorOf(error, { dev: import.meta.env.DEV });
+		// Why: a schema that throws in a prerender fails the build, as a loader error does.
+		if (routeError.kind === "error" && isPrerendering()) {
+			if (error instanceof EbiError) {
+				throw error;
+			}
+			// oxlint-disable-next-line no-console -- the cause of the build error.
+			console.error(error);
+			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
+		}
+		// Why: a `search` schema that rejects the query is a 400, but one that throws is a server error.
+		return {
+			...segment,
+			element: null,
+			error:
+				routeError.kind === "error"
+					? { ...routeError, digest: logServerError(error, { routeId: route.id, params }) }
+					: routeError,
+		};
+	}
+	return segment;
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function renderSegment({
 	match,
@@ -186,19 +296,7 @@ async function renderSegment({
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
-		const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
-		// Why check here: the browser renders a client route, but the server must send the 400 for
-		// invalid search params before a PPR shell goes out with a 200.
-		try {
-			routeSearch(route, url.search);
-		} catch (error) {
-			return {
-				...segment,
-				element: null,
-				error: routeErrorOf(error, { dev: import.meta.env.DEV }),
-			};
-		}
-		return segment;
+		return clientSegment(match, url);
 	}
 	if (typeof route.server !== "function") {
 		throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${route.id}\`` });
@@ -223,7 +321,10 @@ async function renderSegment({
 			key,
 			element: null,
 			boundary,
-			error: error.kind === "error" ? { ...error, digest: logServerError(thrown) } : error,
+			error:
+				error.kind === "error"
+					? { ...error, digest: logServerError(thrown, { routeId: route.id, params }) }
+					: error,
 		};
 	};
 	if (actionError != null) {
@@ -247,7 +348,7 @@ async function renderSegment({
 	} catch (error) {
 		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
 		if (isRedirect(error)) {
-			throw error;
+			throw buildRedirect(error, route);
 		}
 		return failed(error);
 	}
@@ -260,7 +361,7 @@ async function renderSegment({
 			return failed(loaderData);
 		}
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
-		throw loaderData;
+		throw buildRedirect(loaderData, route);
 	}
 	const meta = module.meta?.({
 		loaderData,
@@ -273,7 +374,8 @@ async function renderSegment({
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
 	const Component = module.default as ServerComponent;
-	return {
+	const jsonLd = jsonLdTexts(meta);
+	const segment: Segment = {
 		id: route.id,
 		key,
 		boundary,
@@ -285,11 +387,18 @@ async function renderSegment({
 			.map((descriptor) => Object.fromEntries(Object.entries(descriptor))),
 		element: (
 			<RouteData id={route.id} loaderData={loaderData} actionData={actionData}>
-				{meta?.map((descriptor, index) => jsonLdElement(descriptor, index))}
+				{jsonLd.map((script) => jsonLdElement(script))}
 				<Component params={params} loaderData={loaderData} actionData={actionData} />
 			</RouteData>
 		),
 	};
+	if (jsonLd.length > 0) {
+		segmentJsonLd.set(
+			segment,
+			jsonLd.map((script) => script.text),
+		);
+	}
+	return segment;
 }
 
 /** The page's declared queries, with the route's time budget. In a prerender they are a dynamic hole. */
@@ -365,6 +474,29 @@ async function documentPayload({
 }
 
 /**
+ * A loader's redirect, or the build error for it in a prerender. Why: the build has no handler to send
+ * the redirect, and a `Response` that reaches Vite prints as `[object Response]`, with no route.
+ */
+function buildRedirect(redirect: Response, route: RouteDef): unknown {
+	if (!isPrerendering()) {
+		return redirect;
+	}
+	return new EbiError({
+		code: "EBI_PRERENDER_ROUTE_ERROR",
+		detail: `route \`${route.id}\` redirected to \`${redirectTarget(redirect)}\` at build time`,
+	});
+}
+
+/**
+ * The path of a redirect's `Location`, for a build log. Why no query or hash: a signed URL keeps its
+ * credentials there, and a build log goes to CI.
+ */
+function redirectTarget(redirect: Response): string {
+	const location = redirect.headers.get("location") ?? "";
+	return location.split(/[?#]/u, 1)[0] ?? "";
+}
+
+/**
  * Renders the segments at once, then adds the headers of their `data()` in route order, as
  * `addResponseInit` promises: a page's loader overrides its layout's, and its cookies go out last.
  * Why wait for each: a leaf's fast redirect must not drop the cookie of a slower layout. The first
@@ -386,14 +518,27 @@ async function renderInOrder(
 	for (const { response } of runs) {
 		addResponseInit(response, "route data");
 	}
-	const segments: Segment[] = [];
-	for (const result of settled) {
-		if (result.status === "rejected") {
-			throw result.reason;
+	const failures = settled.flatMap((result, index) => {
+		const error: unknown = result.status === "rejected" ? result.reason : undefined;
+		return result.status === "rejected" ? [{ error, match: matches[index] }] : [];
+	});
+	const [first] = failures;
+	if (first != null) {
+		// Why each failure: the first one decides the response, but each other one is a server error
+		// too, such as a second module that fails to load. Each keeps its own route.
+		for (const { error, match } of failures) {
+			const route = match == null ? {} : { routeId: match.route.id, params: match.params };
+			if (error === first.error) {
+				if (match != null) {
+					markRoute(error, { routeId: match.route.id, params: match.params });
+				}
+			} else {
+				reportServerError(error, route, store);
+			}
 		}
-		segments.push(result.value);
+		throw first.error;
 	}
-	return segments;
+	return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 }
 
 // Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
@@ -407,30 +552,157 @@ const htmlHeaders = {
 	"cache-control": "private, no-store",
 };
 
+/** What a report needs from the request's scope. */
+type ReportScope = Pick<Scope, "request" | "onError" | "reported">;
+
 /**
- * Logs a server error with a new id, and returns the id. The id goes in the error's `digest`, which
- * `useRouteError()` returns, so a log line can be found from a report of the page.
+ * Whether an error is not a new server error: a thrown `Response`, the planned client-render
+ * handoff, or an error whose digest ebi wrote. Why: React gives the HTML render a new copy of each
+ * Flight error.
  */
-function logServerError(error: unknown): string {
-	const id = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
-	// oxlint-disable-next-line no-console -- the server has no other error sink yet.
-	console.error(`[ebi] ${id}`, error);
-	return id;
+function isRouteOutcome(error: unknown): boolean {
+	if (error instanceof Response) {
+		return true;
+	}
+	const digest = digestOf(error);
+	return (
+		digest != null &&
+		(digest === CLIENT_RENDER_DIGEST ||
+			digest.startsWith(SERVER_ERROR_DIGEST) ||
+			decodeErrorDigest(digest) != null)
+	);
+}
+
+/** The string `digest` of an error, or `undefined`. Why the catch: a getter can throw. */
+function digestOf(error: unknown): string | undefined {
+	try {
+		const digest: unknown =
+			typeof error === "object" && error != null && "digest" in error ? error.digest : undefined;
+		return typeof digest === "string" ? digest : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
- * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode, and logs
- * each other error. Why log here: an `onError` replaces React's own log, and in production the SSR
- * render sees only a generic copy of the error.
+ * Gives a server error that ebi caught to the routes file's `handleError`, or logs it when the file
+ * has none, and gives it to the host. Each error goes out once for each request. Why `store` as an
+ * argument: a stream can fail after the handler returns, outside the request's scope.
  */
-const flightOptions = {
-	onError(error: unknown): string {
-		return errorDigest(error) ?? logServerError(error);
-	},
-};
+function reportServerError(
+	error: unknown,
+	{ routeId, params, digest }: { routeId?: string | undefined; params?: Params; digest?: string },
+	store: ReportScope | undefined,
+): void {
+	if (isRouteOutcome(error)) {
+		return;
+	}
+	// Why for each request: an app can throw one module-level error on each request.
+	const seen = store == null ? undefined : (store.reported ??= new Map());
+	if (seen?.has(error) === true) {
+		return;
+	}
+	seen?.set(error, digest);
+	store?.onError?.(error);
+	if (handleError == null || store == null) {
+		// oxlint-disable-next-line no-console -- with no `handleError`, the log is the only sink.
+		console.error(...(digest == null ? [] : [`[ebi] ${digest}`]), error);
+		return;
+	}
+	const hookFailed = (hookError: unknown): void => {
+		// oxlint-disable-next-line no-console -- a broken hook must not hide the error it got.
+		console.error("[ebi] handleError threw", hookError, error);
+	};
+	try {
+		const info = {
+			request: store.request,
+			params: params ?? pageParams(store.request),
+			routeId,
+			digest,
+		};
+		const result: unknown = handleError(error, info);
+		// Why the catch: an async hook that rejects must not stop the server. Why not `instanceof`: a
+		// promise from another realm, such as a `vm` context, is not an instance of this `Promise`.
+		if (typeof result === "object" && result != null && "then" in result) {
+			// oxlint-disable-next-line promise/no-promise-in-callback -- not a callback: the rule reads the first parameter, `error`, as one.
+			Promise.resolve(result).catch(hookFailed);
+		}
+	} catch (hookError) {
+		hookFailed(hookError);
+	}
+}
+
+/** The params of the page that a request asks for, also for a navigation payload. */
+function pageParams(request: Request): Params {
+	const url = new URL(request.url);
+	const path = url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`)
+		? url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1) || "/"
+		: url.pathname;
+	// Why the catch: the error can come from the match itself, such as a param it cannot decode.
+	try {
+		return findMatches(path + url.search)?.at(-1)?.params ?? {};
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * Keeps the route of an error that goes to the handler, for its report there. Why in the request's
+ * scope: two requests can throw one error object, each from its own route.
+ */
+function markRoute(error: unknown, route: { routeId: string; params: Params }): void {
+	scope.getStore()?.failedRoutes?.set(error, route);
+}
+
+function routeOf(error: unknown, store: Scope): { routeId?: string; params?: Params } {
+	return store.failedRoutes?.get(error) ?? {};
+}
+
+/**
+ * Reports a server error with a new id, and returns the id. The id goes in the error's `digest`,
+ * which `useRouteError()` returns, so a log line can be found from a report of the page. An error
+ * that the request reported already keeps its id.
+ */
+function logServerError(
+	error: unknown,
+	info: { routeId?: string | undefined; params?: Params } = {},
+	store: ReportScope | undefined = scope.getStore(),
+): string {
+	const own = digestOf(error);
+	if (own?.startsWith(SERVER_ERROR_DIGEST) === true) {
+		return own;
+	}
+	const digest = SERVER_ERROR_DIGEST + crypto.randomUUID().slice(0, 8);
+	// Why: an error that the HTML render reported has no digest yet, and gets this one.
+	if (store?.reported?.has(error) === true) {
+		const known = store.reported.get(error) ?? digest;
+		store.reported.set(error, known);
+		return known;
+	}
+	reportServerError(error, { ...info, digest }, store);
+	return digest;
+}
+
+/**
+ * Gives a thrown `Response`, such as `notFound()`, a digest that the browser can decode, and reports
+ * each other error. Why report here: an `onError` replaces React's own log, and in production the
+ * SSR render sees only a generic copy of the error.
+ */
+function flightOptions(): { onError: (error: unknown) => string } {
+	const store = scope.getStore();
+	return { onError: (error) => errorDigest(error) ?? logServerError(error, {}, store) };
+}
+
+/** Reports an error that a component threw in the HTML render, which has no digest. */
+function htmlErrorReporter(): (error: unknown) => void {
+	const store = scope.getStore();
+	return (error) => {
+		reportServerError(error, {}, store);
+	};
+}
 
 function flightResponse(payload: NavPayload): Response {
-	return new Response(renderToReadableStream(payload, flightOptions), { headers: flightHeaders });
+	return new Response(renderToReadableStream(payload, flightOptions()), { headers: flightHeaders });
 }
 
 /**
@@ -740,6 +1012,7 @@ async function resourceResponse(request: Request, url: URL, match: Match): Promi
 		if (error instanceof Response) {
 			return error;
 		}
+		markRoute(error, { routeId: match.route.id, params: match.params });
 		throw error;
 	}
 	if (!(response instanceof Response)) {
@@ -907,6 +1180,22 @@ async function actionAnswer({
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
 
+/** The answer to a client submit: the redirect, the action's own `Response`, or the segments. */
+async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Promise<Response> {
+	const { leaf, actionData, actionInit } = args;
+	const redirect = redirectPayload(actionData);
+	if (redirect != null) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return redirect;
+	}
+	// A `Response` is not Flight data; the client handles its status as it does middleware's.
+	if (actionData instanceof Response) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return privateResponse(actionData);
+	}
+	return actionAnswer(args);
+}
+
 /** A page's document, or its action's answer. */
 async function pageResponse({
 	request,
@@ -947,17 +1236,15 @@ async function pageResponse({
 		}
 		// A submit from the client router: answer with the segments, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
-			const redirect = redirectPayload(actionData);
-			if (redirect != null) {
-				addResponseInit(actionInit, `route \`${leaf.route.id}\``);
-				return redirect;
-			}
-			// A `Response` is not Flight data; the client handles its status as it does middleware's.
-			if (actionData instanceof Response) {
-				addResponseInit(actionInit, `route \`${leaf.route.id}\``);
-				return privateResponse(actionData);
-			}
-			return actionAnswer({ request, url, matches, leaf, actionData, actionError, actionInit });
+			return clientActionAnswer({
+				request,
+				url,
+				matches,
+				leaf,
+				actionData,
+				actionError,
+				actionInit,
+			});
 		}
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		if (actionData instanceof Response) {
@@ -988,17 +1275,24 @@ async function pageResponse({
 		if (failed != null) {
 			return await renderDocument({ ...payload, shell: false });
 		}
+		// Why: the HTML of the shell holds the tags of the build, and a crawler reads the HTML, not the
+		// tags that the browser sets after hydration. An example is a `robots` tag for one URL.
+		if (shell != null && metaText(payload) !== shell.meta) {
+			return await renderDocument({ ...payload, shell: false });
+		}
 		if (shell != null) {
-			const flight = renderToReadableStream(payload, flightOptions);
+			const flight = renderToReadableStream(payload, flightOptions());
 			const html = await ssr();
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
 			const postponed = JSON.parse(shell.postponed) as PostponedState;
-			return new Response(
-				html.stitch(shell, html.resumeHtml(flight, { postponed, nonce }), { nonce }),
-				{
-					headers: { ...htmlHeaders, "x-ebi": "ppr" },
-				},
-			);
+			const report = htmlErrorReporter();
+			const resumed = html.resumeHtml(flight, { postponed, nonce, onServerError: report });
+			// Why: React can reject the resume before it calls `onError`, and the body then ends after
+			// the shell.
+			resumed.catch(report);
+			return new Response(html.stitch(shell, resumed, { nonce }), {
+				headers: { ...htmlHeaders, "x-ebi": "ppr" },
+			});
 		}
 		return await renderDocument(payload);
 	} catch (error) {
@@ -1031,10 +1325,28 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
+	// Why held until the outcome is known: an error before the first byte can end in a rethrow, and
+	// the host reports that one itself.
+	const report = htmlErrorReporter();
+	const held: unknown[] = [];
+	let decided = false;
+	const release = (except?: unknown): void => {
+		decided = true;
+		for (const error of held.filter((candidate) => candidate !== except)) {
+			report(error);
+		}
+	};
 	try {
-		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions), {
+		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions()), {
 			allReady: waitsForAll(store?.request),
 			nonce: store?.nonce,
+			onServerError: (error) => {
+				if (decided) {
+					report(error);
+				} else {
+					held.push(error);
+				}
+			},
 			onRenderError: (error, depth) => {
 				if (thrown == null) {
 					thrown = error;
@@ -1043,6 +1355,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 			},
 		});
 		if (thrown == null) {
+			release();
 			return new Response(stream, {
 				status: failed == null ? 200 : statusOf(failed),
 				headers: htmlHeaders,
@@ -1054,6 +1367,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	}
 	if (failed != null) {
 		// The error page itself failed: nothing is left to render it.
+		release(thrown);
 		throw thrown;
 	}
 	// A component threw while it rendered. The server renderer has no error boundaries, so the page
@@ -1062,8 +1376,10 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	const depth = thrownAt ?? payload.segments.length - 1;
 	const segment = payload.segments[depth];
 	if (segment == null) {
+		release(thrown);
 		throw thrown;
 	}
+	release();
 	return renderDocument({
 		...payload,
 		segments: payload.segments.with(depth, { ...segment, element: null, error }),
@@ -1108,10 +1424,13 @@ async function notFoundDocument({
 	}
 }
 
-/** `context.nonce` is the CSP nonce of the document, from the host, such as app-server's request context. */
+/**
+ * `context.nonce` is the CSP nonce of the document, from the host, such as app-server's request
+ * context. `context.onError` gets each server error that ebi catches and does not throw.
+ */
 async function handler(
 	request: Request,
-	context: { nonce?: string | undefined } = {},
+	context: { nonce?: string | undefined; onError?: ((error: unknown) => void) | undefined } = {},
 ): Promise<Response> {
 	const url = new URL(request.url);
 	const { nonce } = context;
@@ -1119,12 +1438,21 @@ async function handler(
 	if (nonce != null && !/^[\w+/-]+={0,2}$/u.test(nonce)) {
 		throw new EbiError({ code: "EBI_CSP_NONCE" });
 	}
+	const collected = { headers: new Headers() };
+	// Why the maps here: `renderInOrder` copies the scope for each segment, and each copy must share them.
+	const store: Scope = {
+		request,
+		nonce,
+		onError: context.onError,
+		response: collected,
+		reported: new Map(),
+		failedRoutes: new Map(),
+	};
 	try {
 		if (tableError != null) {
 			throw tableError;
 		}
-		const collected = { headers: new Headers() };
-		const response = await scope.run({ request, nonce, response: collected }, async () => {
+		const response = await scope.run(store, async () => {
 			try {
 				return await handle(request, url, nonce);
 			} catch (error) {
@@ -1141,10 +1469,14 @@ async function handler(
 		return url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`) ? withPagePath(answer, url) : answer;
 	} catch (error) {
 		if (!import.meta.env.DEV) {
+			// Why only to the hook: the host logs the error that it gets.
+			if (handleError != null) {
+				reportServerError(error, routeOf(error, store), { ...store, onError: undefined });
+			}
 			throw error;
 		}
-		// oxlint-disable-next-line no-console -- in development, the terminal shows the error with its stack.
-		console.error(error);
+		// Why the host gets it only here: in production the error goes to the host, which reports it.
+		reportServerError(error, routeOf(error, store), store);
 		return devErrorDocument(error, nonce);
 	}
 }
@@ -1172,16 +1504,19 @@ export default server;
 /** How long a prerender keeps running after its last `dynamic()` before it cuts off the holes. */
 const FLIGHT_CUTOFF_MS = 250;
 
-/** Runs a Flight prerender. A render that reaches `dynamic()` is cut off once the rest settles: a partial prelude. */
-async function prerenderPayload({
+/**
+ * Runs a Flight prerender. A render that reaches `dynamic()` is cut off once the rest settles: a
+ * partial prelude. `value` is what `render` returned.
+ */
+async function prerenderPayload<Value>({
 	render,
 	request,
 	nonce,
 }: {
-	render: () => Promise<unknown>;
+	render: () => Promise<Value>;
 	request: Request;
 	nonce: string;
-}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean }> {
+}): Promise<{ bytes: Uint8Array<ArrayBuffer>; partial: boolean; value: Value }> {
 	const controller = new AbortController();
 	let quiet: ReturnType<typeof setTimeout> | undefined;
 	const prerender = {
@@ -1197,10 +1532,11 @@ async function prerenderPayload({
 	};
 	// Why: an `EbiError` in a prerender, such as `EBI_REQUEST_AT_BUILD`, fails the build.
 	let failure: EbiError | undefined;
-	let result: Awaited<ReturnType<typeof prerenderFlight>>;
+	let result: { value: Value; flight: Awaited<ReturnType<typeof prerenderFlight>> };
 	try {
-		result = await scope.run({ request, prerender }, async () =>
-			prerenderFlight(await render(), {
+		result = await scope.run({ request, prerender }, async () => {
+			const value = await render();
+			const flight = await prerenderFlight(value, {
 				signal: controller.signal,
 				onError: (error: unknown) => {
 					if (error instanceof EbiError) {
@@ -1210,8 +1546,9 @@ async function prerenderPayload({
 						console.error(error);
 					}
 				},
-			}),
-		);
+			});
+			return { value, flight };
+		});
 	} catch (error) {
 		// Why the recorded error first: the app can catch the error of `request()` or of a param read,
 		// and then fail in another way, such as a redirect.
@@ -1227,8 +1564,8 @@ async function prerenderPayload({
 	if (failure != null) {
 		throw failure;
 	}
-	const bytes = new Uint8Array(await new Response(result.prelude).arrayBuffer());
-	return { bytes, partial: prerender.dynamicReached };
+	const bytes = new Uint8Array(await new Response(result.flight.prelude).arrayBuffer());
+	return { bytes, partial: prerender.dynamicReached, value: result.value };
 }
 
 /** One file the build writes into the client output, with a line for the build log. */
@@ -1251,6 +1588,14 @@ async function resourceFile({
 		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {} } },
 		async () => resourceResponse(request, url, leaf),
 	);
+	// Why a boolean: the type guard of `isRedirect` would narrow `response` to `never` below.
+	const redirected: boolean = isRedirect(response);
+	if (redirected) {
+		throw new EbiError({
+			code: "EBI_PRERENDER_ROUTE_ERROR",
+			detail: `resource \`${leaf.route.id}\` redirected to \`${redirectTarget(response)}\` at build time`,
+		});
+	}
 	if (response.status !== 200) {
 		throw new EbiError({
 			code: "EBI_PRERENDER_ROUTE_ERROR",
@@ -1318,6 +1663,34 @@ function isOneUrl(leaf: Match, sampleOf: RouteDef | undefined): boolean {
 function buildToken(): string {
 	const [random = 0n] = crypto.getRandomValues(new BigUint64Array(1));
 	return String(100_000_000_000_000n + (random % 900_000_000_000_000n));
+}
+
+/**
+ * The shell of a page with holes. `null`, with a notice, when a request cannot tell whether its tags
+ * are the tags in the shell (see `metaText`).
+ */
+function shellOf({
+	path,
+	prelude,
+	postponed,
+	placeholder,
+	payload,
+}: {
+	path: string;
+	prelude: string;
+	postponed: PostponedState;
+	placeholder: string;
+	payload: Payload;
+}): PprManifest[string] {
+	const meta = metaText(payload);
+	if (meta == null) {
+		// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+		console.warn(
+			`[ebi] ${path}: a \`meta\` tag has a value that is not a string, a number, or a boolean, so each request renders the page (no PPR).`,
+		);
+		return null;
+	}
+	return { prelude, postponed: JSON.stringify(postponed), placeholder, meta };
 }
 
 /**
@@ -1415,11 +1788,13 @@ export async function build(): Promise<{
 			ppr[leaf.route.id] = null;
 		} else if (page.postponed != null) {
 			checkStatic(page.prelude, leaf.route);
-			ppr[leaf.route.id] = {
+			ppr[leaf.route.id] = shellOf({
+				path,
 				prelude: page.prelude,
-				postponed: JSON.stringify(page.postponed),
+				postponed: page.postponed,
 				placeholder,
-			};
+				payload: flight.value,
+			});
 		} else if (!isParam) {
 			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
 			// UTF-8 is base64 there.
