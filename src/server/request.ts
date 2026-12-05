@@ -2,7 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { EbiError } from "../core/errors.js";
-import type { Params } from "../core/routes.js";
+import type { Match, Params } from "../core/routes.js";
 
 export type Scope = {
 	request: Request;
@@ -12,6 +12,18 @@ export type Scope = {
 	onError?: ((error: unknown) => void) | undefined;
 	/** Each error that the request reported, with its digest, so each one goes out once. */
 	reported?: Map<unknown, string | undefined>;
+	/**
+	 * The headers that each route's loader set, and the action's, by route id, for the routes'
+	 * `headers`. `undefined` for a request that renders no document.
+	 */
+	routeHeaders?: {
+		matches: readonly Match[];
+		loader: Map<string, Headers>;
+		action: Headers;
+		error: Map<string, Headers>;
+		/** Set when ebi rendered the document, so the routes' `headers` apply to it. */
+		rendered?: boolean;
+	};
 	/** The route of each error that goes to the handler, for its report there. */
 	failedRoutes?: Map<unknown, { routeId: string; params: Params }>;
 	/** The status and headers that loaders and actions set with `data()`, for the response. */
