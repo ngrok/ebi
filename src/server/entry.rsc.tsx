@@ -704,10 +704,13 @@ function serverQueries(matches: readonly Match[], search: string): Promise<Query
 			}),
 		];
 	});
-	if (runs.length === 0) {
+	const [first] = runs;
+	if (first == null) {
 		return null;
 	}
-	const queries = Promise.all(runs).then((lists) => lists.flat());
+	// Why not `Promise.all` for one route: most pages have one route that declares queries, and its
+	// own promise then needs no other.
+	const queries = runs.length === 1 ? first : Promise.all(runs).then((lists) => lists.flat());
 	// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
 	// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
 	queries.catch(ignoreRejection);
