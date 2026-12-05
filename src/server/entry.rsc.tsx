@@ -9,7 +9,7 @@ import type { PostponedState } from "react-dom/static";
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { CLIENT_RENDER_DIGEST, RouteData } from "../client/router.js";
+import { RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
@@ -44,13 +44,15 @@ import type {
 	QueryEntry,
 	ResourceModule,
 	RouteDef,
+	RouteQueries,
 	Segment,
 	ServerRouteModule,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
-import { validateRoutes } from "../core/manifest.js";
+import { rootPrefetchWarnings, validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
-import { routeQueries, settleLate } from "../query/stream.js";
+import { routeQueries } from "../query/stream.js";
+import type { RunningQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type {
 	prerenderHtml,
@@ -419,7 +421,7 @@ function builtPage({
 		leaf: payload.leaf,
 		key: page.key,
 		url: payload.url,
-		...(payload.queries != null && { sent: [] }),
+		...(payload.queries != null && { sent: [], queried: payload.queries.map((item) => item.id) }),
 		...(heads != null && { heads }),
 	};
 }
@@ -437,6 +439,13 @@ try {
 		throw error;
 	}
 	tableError = error;
+}
+
+if (import.meta.env.DEV) {
+	for (const warning of rootPrefetchWarnings(routes)) {
+		// oxlint-disable-next-line no-console -- a dev warning; Vite shows the console output.
+		console.warn(warning);
+	}
 }
 
 /** The compiled route table. Each request matches with it and parses no pattern. */
@@ -676,45 +685,43 @@ function ignoreRejection(): void {
 }
 
 /**
- * The declared queries of each matched route, layouts first, each with its route's time budget.
- * Why a layout's too: the browser runs the `prefetch` of each route of a path, and the document must
- * hold the same data.
+ * The declared queries of each matched route that declares some, layouts first, each with its
+ * route's time budget. Why a layout's too: the browser runs the `prefetch` of each route of a path,
+ * and the document must hold the same data. Why a promise for each route: a route waits for its own
+ * queries only, and the error of a `prefetch` that threw goes to that route's boundary.
  */
-// oxlint-disable-next-line typescript/promise-function-async -- `null` means no route declares queries, so the document has no hole to wait for.
-function serverQueries(matches: readonly Match[], search: string): Promise<QueryEntry[]> | null {
-	const runs = matches.flatMap(({ route, params }) => {
-		if (route.prefetch == null) {
-			return [];
-		}
+function serverQueries(
+	matches: readonly Match[],
+	{ url, request }: { url: URL; request: Request },
+): RouteQueries[] | null {
+	const declaring = matches.filter(({ route }) => route.prefetch != null);
+	// Why only for two routes or more: one route's queries then need no text of their keys.
+	const running: RunningQueries | undefined = declaring.length > 1 ? new Map() : undefined;
+	const queries = declaring.flatMap(({ route, params }): RouteQueries[] => {
 		let parsed: unknown;
 		try {
-			parsed = routeSearch(route, search);
+			parsed = routeSearch(route, url.search);
 		} catch {
 			// Invalid search params: the page's segment already carries the 400, so its queries do not run.
 			return [];
 		}
-		return [
-			routeQueries({
-				prefetch: (args) => {
-					route.prefetch?.(args);
-				},
-				params,
-				search: parsed,
-				budgetMs: route.queryTimeoutMs ?? QUERY_BUDGET_MS,
-			}),
-		];
+		const entries = routeQueries({
+			// Why no async function: it adds a promise for each route that returns nothing.
+			prefetch: (args): void | Promise<void> => route.prefetch?.(args),
+			params,
+			search: parsed,
+			budgetMs: route.queryTimeoutMs ?? QUERY_BUDGET_MS,
+			// Why: a late query that ignores its own signal must not hold a response that has no reader.
+			signal: request.signal,
+			running,
+		});
+		// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
+		// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
+		entries.catch(ignoreRejection);
+		return [{ id: route.id, entries }];
 	});
-	const [first] = runs;
-	if (first == null) {
-		return null;
-	}
-	// Why not `Promise.all` for one route: most pages have one route that declares queries, and its
-	// own promise then needs no other.
-	const queries = runs.length === 1 ? first : Promise.all(runs).then((lists) => lists.flat());
-	// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
-	// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
-	queries.catch(ignoreRejection);
-	return queries;
+	// `null` means no route declares queries, so the document has no hole to wait for.
+	return queries.length === 0 ? null : queries;
 }
 
 async function documentPayload({
@@ -748,9 +755,12 @@ async function documentPayload({
 			}),
 		),
 		leaf: { id: leaf.route.id, params: leaf.params },
-		// Why none after an action's error: the page does not render, so its queries must not run. Why
-		// none in a prerender: the build has no data, and the ssr side puts the hole in their place.
-		queries: actionError == null && !prerendering ? serverQueries(matches, url.search) : null,
+		// Why not the page's after an action's error: the page does not render, so its queries must
+		// not run. Its layouts can render. Why none in a prerender: the build has no data, and the ssr
+		// side puts the hole in their place.
+		queries: prerendering
+			? null
+			: serverQueries(actionError == null ? matches : matches.slice(0, -1), { url, request }),
 		url: url.pathname + url.search,
 		segmentDirectory,
 	};
@@ -839,9 +849,8 @@ const htmlHeaders = {
 type ReportScope = Pick<Scope, "request" | "onError" | "reported">;
 
 /**
- * Whether an error is not a new server error: a thrown `Response`, the planned client-render
- * handoff, or an error whose digest ebi wrote. Why: React gives the HTML render a new copy of each
- * Flight error.
+ * Whether an error is not a new server error: a thrown `Response`, or an error whose digest ebi
+ * wrote. Why: React gives the HTML render a new copy of each Flight error.
  */
 function isRouteOutcome(error: unknown): boolean {
 	if (error instanceof Response) {
@@ -849,10 +858,7 @@ function isRouteOutcome(error: unknown): boolean {
 	}
 	const digest = digestOf(error);
 	return (
-		digest != null &&
-		(digest === CLIENT_RENDER_DIGEST ||
-			digest.startsWith(SERVER_ERROR_DIGEST) ||
-			decodeErrorDigest(digest) != null)
+		digest != null && (digest.startsWith(SERVER_ERROR_DIGEST) || decodeErrorDigest(digest) != null)
 	);
 }
 
@@ -990,17 +996,25 @@ function htmlErrorReporter(): (error: unknown) => void {
  * missed its budget, and the error of a `prefetch` that threw.
  */
 async function queryData(
-	queries: Promise<QueryEntry[]>,
+	queries: readonly RouteQueries[],
 ): Promise<string | ReadableStream<Uint8Array>> {
+	const lists: QueryEntry[][] = [];
 	try {
-		const entries = await queries;
-		if (entries.every((entry) => entry.ok) && isJson(entries)) {
-			return JSON.stringify(entries);
+		// Why in order: each promise runs already and has a rejection handler (see `serverQueries`).
+		for (const item of queries) {
+			// oxlint-disable-next-line no-await-in-loop -- see above.
+			lists.push(await item.entries);
+		}
+		if (lists.every((entries) => entries.every((entry) => entry.ok)) && isJson(lists)) {
+			return JSON.stringify(lists);
 		}
 	} catch {
-		// Flight sends the error to the page's boundary.
+		// Flight sends the error to the boundary of the route.
 	}
-	return renderToReadableStream(queries, flightOptions());
+	return renderToReadableStream(
+		Array.from(queries, async (item) => item.entries),
+		flightOptions(),
+	);
 }
 
 function flightResponse(payload: NavPayload): Response {
@@ -1757,12 +1771,6 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	} catch (error) {
 		thrown = error;
 	}
-	if (digestOf(thrown) === CLIENT_RENDER_DIGEST && payload.queries != null) {
-		// A query missed its budget, and no Suspense boundary is above the route that declares it, so
-		// the browser has no boundary to render. The document waits for the query. Why no report of the
-		// held errors: the new render throws each of them again.
-		return renderDocument({ ...payload, queries: payload.queries.then(settleLate) });
-	}
 	if (failed != null) {
 		// The error page itself failed: nothing is left to render it.
 		release(thrown);
@@ -1778,10 +1786,13 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		throw thrown;
 	}
 	release();
+	// Why the queries of the routes above only: the segment and each route under it do not render.
+	// A route above keeps the data that its query gave, and the query does not run again.
+	const above = new Set(payload.segments.slice(0, depth).map((item) => item.id));
 	return renderDocument({
 		...payload,
 		segments: payload.segments.with(depth, { ...segment, element: null, error }),
-		queries: null,
+		queries: payload.queries?.filter((item) => above.has(item.id)) ?? null,
 	});
 }
 
@@ -2247,7 +2258,7 @@ export async function build(): Promise<{
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
 			partial: flight.partial,
-			queries: matches.some((match) => match.route.prefetch != null),
+			queries: matches.flatMap(({ route }) => (route.prefetch == null ? [] : [route.id])),
 			reusable: isReusable(leaf, flight),
 			placeholder,
 		});

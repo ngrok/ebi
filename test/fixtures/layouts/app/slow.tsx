@@ -1,10 +1,10 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
-import { slowQuery } from "./queries.ts";
+import { tardyQuery } from "./queries.ts";
 
-/** A page that reads a query with no Suspense boundary above it. */
+/** A page that reads a query with no Suspense boundary of its own. */
 export default function Slow(): ReactNode {
-	const { data } = useSuspenseQuery(slowQuery);
+	const { data } = useSuspenseQuery(tardyQuery);
 	return <b id="slow">{data}</b>;
 }

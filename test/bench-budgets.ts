@@ -74,8 +74,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// later. Why 98.1: a layout can be a client route, 76 B (100,379 → 100,455 bytes). The router
 		// renders a client route's element itself, so a client layout keeps its state. It loads the
 		// modules under a client layout together, and a client route's boundary has a server route's
-		// rules.
-		jsGzipKB: 98.1,
+		// rules. Why 98.2: each route waits for its own queries, 35 B (100,480 → 100,515 bytes). So a
+		// layout's `prefetch` fills the document, and a late query renders on the server.
+		jsGzipKB: 98.2,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
 		// `jsGzipKB`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
@@ -119,8 +120,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, 97.9, 98, and 98.1: see desktop.
-		jsGzipKB: 98.1,
+		// 97.5, 97.7, 97.8, 97.9, 98, 98.1, and 98.2: see desktop.
+		jsGzipKB: 98.2,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.

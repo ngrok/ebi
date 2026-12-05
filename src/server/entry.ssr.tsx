@@ -10,7 +10,6 @@ import preloads from "virtual:ebi/preloads";
 
 import {
 	builtPayload,
-	CLIENT_RENDER_DIGEST,
 	DOCUMENT_NONCE,
 	documentTags,
 	NonceContext,
@@ -18,11 +17,12 @@ import {
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
+import type { SentLists } from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { isDocumentTag } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
+import type { BuiltPage, Payload, Segment } from "../core/routes.js";
 import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
 import { queriesHole } from "./queries-hole.js";
 import { shellStream } from "./shell-stream.js";
@@ -117,8 +117,8 @@ function flightRoot(flight: ReadableStream<Uint8Array>, nonce: string | undefine
 }
 
 /**
- * Gives the client-render handoff its digest, and reports each other error to `report`, or to the
- * log when it is `undefined`.
+ * Gives an error that ebi wrote its digest, and reports each other error to `report`, or to the log
+ * when it is `undefined`.
  */
 function onError(error: unknown, report?: (error: unknown) => void): string | undefined {
 	const digest =
@@ -128,13 +128,11 @@ function onError(error: unknown, report?: (error: unknown) => void): string | un
 		typeof error.digest === "string"
 			? error.digest
 			: undefined;
-	// The handoff, and a route error response such as `notFound()`: the browser reads the digest. A
-	// server error that the Flight render logged keeps its id.
+	// A route error response such as `notFound()`: the browser reads the digest. A server error that
+	// the Flight render logged keeps its id.
 	if (
 		digest != null &&
-		(digest === CLIENT_RENDER_DIGEST ||
-			digest.startsWith(SERVER_ERROR_DIGEST) ||
-			decodeErrorDigest(digest) != null)
+		(digest.startsWith(SERVER_ERROR_DIGEST) || decodeErrorDigest(digest) != null)
 	) {
 		return digest;
 	}
@@ -180,8 +178,8 @@ function segmentDepth(componentStack: string | null | undefined): number | undef
 }
 
 /**
- * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw, other
- * than the planned client-render handoff, with the depth of the segment that threw it.
+ * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw,
+ * with the depth of the segment that threw it.
  * `onServerError` reports each such error that the Flight render did not report.
  */
 export async function renderHtml(
@@ -206,9 +204,7 @@ export async function renderHtml(
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
 		onError(error, info) {
 			const digest = onError(error, onServerError);
-			if (digest !== CLIENT_RENDER_DIGEST) {
-				onRenderError?.(error, segmentDepth(info.componentStack));
-			}
+			onRenderError?.(error, segmentDepth(info.componentStack));
 			return digest;
 		},
 	});
@@ -395,8 +391,8 @@ export async function prerenderHtml({
 	flight: Uint8Array<ArrayBuffer>;
 	/** The Flight render reached `dynamic()`, so its data has open holes. */
 	partial: boolean;
-	/** A route of the page declares queries. */
-	queries: boolean;
+	/** The id of each route of the page that declares queries. */
+	queries: readonly string[];
 	/** A request can take its layouts from this document (see `BuiltPage`). */
 	reusable: boolean;
 	/** What `nonce()` returned in the prerender. */
@@ -415,7 +411,7 @@ export async function prerenderHtml({
 } | null> {
 	const controller = new AbortController();
 	/** The page can get a shell, which holds no document tag. */
-	const shell = partial || queries;
+	const shell = partial || queries.length > 0;
 	let segments: Segment[] = [];
 	const read = async (): Promise<Payload> => {
 		const stream = bytesStream(flight);
@@ -426,7 +422,7 @@ export async function prerenderHtml({
 		({ segments } = payload);
 		return {
 			...payload,
-			...(queries && { queries: queriesHole() }),
+			...(queries.length > 0 && { queries: queries.map((id) => ({ id, entries: queriesHole() })) }),
 			segments: withTagsMark(segments, placeholder),
 		};
 	};
@@ -440,7 +436,7 @@ export async function prerenderHtml({
 			}
 		},
 	});
-	if (partial || queries) {
+	if (shell) {
 		setTimeout(() => {
 			controller.abort(new Error("ebi: html cutoff"));
 		}, HTML_CUTOFF_MS);
@@ -500,10 +496,6 @@ export async function resumeHtml(
 }
 
 const encoder = new TextEncoder();
-
-function ignore(): void {
-	// The render reads the promise, and gets its error then.
-}
 
 /** The queries of a `BuiltPage` for the two readers: their JSON text, or one Flight stream for each. */
 type SentQueries =
@@ -585,20 +577,17 @@ export function resumeBuilt({
 	const read = async (): Promise<Payload> => {
 		// Why here, in the render: the Flight client gives each preload of the data that it decodes
 		// to the render that is current, and a callback runs in the context that made it.
-		const entries = sent?.then(async (data) =>
+		const lists = sent?.then(async (data) =>
 			"text" in data
 				? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
-					(JSON.parse(data.text) as QueryEntry[])
-				: createFromReadableStream<QueryEntry[]>(data.forHtml),
+					(JSON.parse(data.text) as SentLists)
+				: createFromReadableStream<SentLists>(data.forHtml),
 		);
-		// Why: the page reads the queries only after the layouts decode, and a rejection with no
-		// handler until then stops Node.
-		entries?.catch(ignore);
 		return builtPayload({
 			built: await createFromReadableStream<Payload>(bytesStream(encoder.encode(built.flight))),
 			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the text is of a `BuiltPage`.
 			page: JSON.parse(pageText) as BuiltPage,
-			queries: entries ?? null,
+			lists: lists ?? null,
 		});
 	};
 	const html = resume(root(read, nonce), postponed, {

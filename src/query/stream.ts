@@ -1,8 +1,109 @@
 import type { Params, PrefetchFn, QueryEntry, QueryOptionsLike } from "../core/routes.js";
 
+/** How long a query can run after it misses its budget. Its signal aborts then, and the query fails. */
+const QUERY_DEADLINE_MS = 30_000;
+
+/**
+ * One run of a query function. `controller` is there when the function read its `signal`, or when
+ * the query is late. `armed` says that the end of a late query is set (see `arm`).
+ */
+type Run = { full: Promise<unknown>; controller: AbortController | undefined; armed: boolean };
+
+function controllerOf(run: Run): AbortController {
+	run.controller ??= new AbortController();
+	return run.controller;
+}
+
+/**
+ * Starts a query function. Why a getter for `signal`: a function that reads no signal then costs
+ * no controller, as with the Query client in the browser.
+ */
+function start({
+	key,
+	queryFn,
+}: {
+	key: readonly unknown[];
+	queryFn: NonNullable<QueryOptionsLike["queryFn"]>;
+}): Run {
+	const run: Run = {
+		controller: undefined,
+		armed: false,
+		full: Promise.resolve().then(() =>
+			queryFn({
+				queryKey: key,
+				get signal() {
+					return controllerOf(run).signal;
+				},
+			}),
+		),
+	};
+	return run;
+}
+
+/**
+ * The queries that run for one document, by the text of their key. Why: a layout and its page can
+ * declare the same query, and the server must send one request for it, as the browser does.
+ */
+export type RunningQueries = Map<string, Run>;
+
+/** The text of a query key, as TanStack Query's default `hashKey` gives it: object keys in order. */
+function keyText(key: readonly unknown[]): string {
+	// Why the check: most keys hold no object, and a replacer makes `JSON.stringify` slow.
+	if (key.every((part) => typeof part !== "object" || part == null)) {
+		return JSON.stringify(key);
+	}
+	return JSON.stringify(key, (_name, value: unknown) =>
+		typeof value === "object" && value != null && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => (a < b ? -1 : 1)))
+			: value,
+	);
+}
+
+function ignore(): void {
+	// The reader of the promise gets its error.
+}
+
+/**
+ * Sets the end of a late query: its signal aborts at the deadline, and when `signal` aborts.
+ * Why only for a late query: a query that answers in its budget then costs no timer and no
+ * listener. Why a timer and a listener that end when the query settles: `AbortSignal.any` with
+ * `AbortSignal.timeout` keeps its timer for the 30 s, and the timer keeps the request in memory.
+ */
+function arm(run: Run, signal: AbortSignal | undefined): AbortSignal {
+	const controller = controllerOf(run);
+	const { full } = run;
+	if (run.armed) {
+		return controller.signal;
+	}
+	run.armed = true;
+	const abort = (): void => {
+		controller.abort(signal?.reason);
+	};
+	if (signal?.aborted === true) {
+		abort();
+		return controller.signal;
+	}
+	const timer = setTimeout(() => {
+		controller.abort(new DOMException("The query passed its deadline.", "TimeoutError"));
+	}, QUERY_DEADLINE_MS);
+	// Why: a query that never answers must not keep a server that stops.
+	timer.unref();
+	signal?.addEventListener("abort", abort, { once: true });
+	const release = (): void => {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", abort);
+	};
+	void full.then(release, release);
+	return controller.signal;
+}
+
 /**
  * Runs one query on the server with a time budget. In time, the entry carries the data. Late, it
  * carries the running promise, so the browser resumes the server's request and does not start another.
+ * The late promise rejects when `signal` aborts, such as when the request ends, and 30 s after
+ * the budget.
+ * A query whose key is in `running` does not start again: the entry gets the result of that run,
+ * with its own budget.
  *
  * @example
  * await runWithBudget({ options: endpointQueries.list(), budgetMs: 300 }); // => { key: ["endpoints"], ok: true, data, at }
@@ -10,19 +111,25 @@ import type { Params, PrefetchFn, QueryEntry, QueryOptionsLike } from "../core/r
 export async function runWithBudget({
 	options,
 	budgetMs,
+	signal,
+	running,
 }: {
 	options: QueryOptionsLike;
 	budgetMs: number;
+	signal?: AbortSignal | undefined;
+	running?: RunningQueries | undefined;
 }): Promise<QueryEntry> {
 	const { queryKey: key, queryFn } = options;
 	if (queryFn == null) {
 		return { key, ok: false };
 	}
-	const full = Promise.resolve().then(() =>
-		queryFn({ queryKey: key, signal: AbortSignal.timeout(30_000) }),
-	);
-	// Why: a late query that fails must not reject with no handler on the server.
-	full.catch(() => undefined);
+	const text = running == null ? "" : keyText(key);
+	let run = running?.get(text);
+	if (run == null) {
+		run = start({ key, queryFn });
+		running?.set(text, run);
+	}
+	const { full } = run;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const timedOut = new Promise<"timeout">((resolve) => {
 		timer = setTimeout(resolve, budgetMs, "timeout");
@@ -38,7 +145,34 @@ export async function runWithBudget({
 	if (typeof first === "object") {
 		return { key, ok: true, data: first.data, at: Date.now() };
 	}
-	return first === "timeout" ? { key, ok: false, late: full } : { key, ok: false };
+	if (first === "error") {
+		return { key, ok: false };
+	}
+	const late = untilAborted(full, arm(run, signal));
+	// Why: a late query that fails must not reject with no handler on the server.
+	late.catch(ignore);
+	return { key, ok: false, late };
+}
+
+/**
+ * `running`, or the rejection of `signal` when that comes first. Why: a query function can ignore
+ * its signal, and a document that waits for the late query must end.
+ */
+async function untilAborted(running: Promise<unknown>, signal: AbortSignal): Promise<unknown> {
+	const { promise: aborted, reject } = Promise.withResolvers<never>();
+	const abort = (): void => {
+		reject(signal.reason);
+	};
+	if (signal.aborted) {
+		abort();
+	}
+	signal.addEventListener("abort", abort, { once: true });
+	try {
+		return await Promise.race([running, aborted]);
+	} finally {
+		// Why: the listener keeps this promise in memory until the deadline.
+		signal.removeEventListener("abort", abort);
+	}
 }
 
 /**
@@ -52,41 +186,33 @@ export async function routeQueries({
 	params,
 	search,
 	budgetMs,
+	signal,
+	running,
 }: {
 	prefetch: PrefetchFn;
 	params: Params;
 	search: unknown;
 	budgetMs: number;
+	/** Ends each late query, such as the signal of the request. */
+	signal?: AbortSignal | undefined;
+	/** The queries of the other routes of the document. */
+	running?: RunningQueries | undefined;
 }): Promise<QueryEntry[]> {
 	const declared: QueryOptionsLike[] = [];
-	prefetch({
+	const pending = prefetch({
 		params,
 		search,
 		prefetch: (options) => {
 			declared.push(options);
 		},
 	});
-	return Promise.all(declared.map(async (options) => runWithBudget({ options, budgetMs })));
-}
-
-/**
- * The entries with each late query waited for: its data, or not ok when it failed. Why: a document
- * with no Suspense boundary above its queries has no boundary to hand to the browser, so it waits.
- *
- * @example
- * await settleLate([{ key: ["slow"], ok: false, late: Promise.resolve("data") }]); // => [{ key: ["slow"], ok: true, data: "data", at }]
- */
-export async function settleLate(entries: readonly QueryEntry[]): Promise<QueryEntry[]> {
+	// Why the wait: an async `prefetch` declares a query after its first `await`, and its rejection
+	// must reach the route's boundary. Why the check: most `prefetch` functions return nothing, and
+	// their queries then start with no wait.
+	if (pending != null) {
+		await pending;
+	}
 	return Promise.all(
-		entries.map(async (entry): Promise<QueryEntry> => {
-			if (entry.ok || entry.late == null) {
-				return entry;
-			}
-			const { key, late } = entry;
-			return late.then(
-				(data) => ({ key, ok: true, data, at: Date.now() }),
-				() => ({ key, ok: false }),
-			);
-		}),
+		declared.map(async (options) => runWithBudget({ options, budgetMs, signal, running })),
 	);
 }

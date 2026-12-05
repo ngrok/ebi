@@ -46,3 +46,61 @@ export const whereQuery = {
 		return Promise.resolve(`${typeof document === "undefined" ? "server" : "browser"}:${runs}`);
 	},
 };
+
+/**
+ * Where a query ran, and which run of `name` in the process it was, so a check can tell a second
+ * request from the server's own. Why a global: the server has one copy of this module for
+ * `prefetch` and another for the components.
+ */
+function nextRun(name: string): string {
+	const runs = Number(Reflect.get(globalThis, name) ?? 0) + 1;
+	Reflect.set(globalThis, name, runs);
+	return `${typeof document === "undefined" ? "server" : "browser"}:${runs}`;
+}
+
+/** Slower than the budget of each root layout that declares it. */
+export const lateQuery = {
+	queryKey: ["late"],
+	queryFn: async (): Promise<string> =>
+		new Promise((resolve) => {
+			setTimeout(() => {
+				resolve(nextRun("lateRuns"));
+			}, 150);
+		}),
+};
+
+/** Slower than the budget of each page that declares it. */
+export const tardyQuery = {
+	queryKey: ["tardy"],
+	queryFn: async (): Promise<string> =>
+		new Promise((resolve) => {
+			setTimeout(() => {
+				resolve(nextRun("tardyRuns"));
+			}, 20);
+		}),
+};
+
+/** Fails after the budget of the page that declares it. */
+export const brokenQuery = {
+	queryKey: ["broken"],
+	retry: false,
+	queryFn: async (): Promise<string> =>
+		new Promise((_resolve, reject) => {
+			setTimeout(() => {
+				reject(new Error(`broken ${nextRun("brokenRuns")}`));
+			}, 20);
+		}),
+};
+
+/** Never answers, and ignores its signal. */
+export const stuckQuery = {
+	queryKey: ["stuck"],
+	queryFn: async (): Promise<string> => Promise.withResolvers<string>().promise,
+};
+
+/**
+ * A `prefetch` that a route table imports and that has no value, such as one that a flag turns
+ * off. Why: the browser's route table has a function in its place.
+ */
+// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the route table types `prefetch` as a function.
+export const noPrefetch = undefined as unknown as () => void;
