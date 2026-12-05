@@ -1,6 +1,6 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
 import type { HandleError } from "../../../dist/core/index.js";
-import { hintQuery, plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
+import { hintQuery, lazyQuery, plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
 import { capture } from "./app/tracker.ts";
 
 export const handleError: HandleError = capture;
@@ -114,6 +114,18 @@ export default [
 			layout("wash", { server: () => import("./app/wash.tsx") }, [
 				route("tone", "/tone", { client: () => import("./app/tone.tsx") }),
 			]),
+		]),
+		// The page has a stylesheet, and the server waits for its query. The browser loads the page's
+		// module with its client layout's, so before the server sends the page's styles.
+		layout("vat", { client: () => import("./app/vat.tsx") }, [
+			route("dyed", "/dyed", {
+				client: () => import("./app/dyed.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(lazyQuery);
+				},
+				queryTimeoutMs: 2000,
+				prerender: true,
+			}),
 		]),
 		// The layout renders its outlet in a hole, so the page's styles arrive after the head.
 		layout("veil", { server: () => import("./app/veil.tsx") }, [

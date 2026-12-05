@@ -46,8 +46,14 @@ export function assetUrls({
 		  ) => BuiltUrl)
 		| undefined;
 }): { url: (file: string) => string; code: (preloads: Preloads) => string } {
-	/** The code of each URL that only the running server knows. A mark stands for it in the list. */
-	const runtimes: string[] = [];
+	/**
+	 * The code of each URL that only the running server knows, by the mark that stands for it in a
+	 * list. Why a NUL in the mark: no URL has one, so no URL of the app is a mark.
+	 */
+	const runtimes = new Map<string, string>();
+	/** The code of a list of URLs. Why not a replacement in the JSON: the code of the app and a route id can hold any text. */
+	const list = (urls: readonly string[]): string =>
+		`[${urls.map((url) => (runtimes.has(url) ? `(${runtimes.get(url) ?? ""})` : JSON.stringify(url))).join(",")}]`;
 	return {
 		url(file) {
 			const built = renderBuiltUrl?.(file, {
@@ -56,21 +62,25 @@ export function assetUrls({
 				ssr: true,
 				hostId: "",
 			});
+			// Why `base` for an empty result: plugin-rsc does the same for each other asset of a document.
 			if (typeof built === "string") {
-				return built;
+				return built === "" ? base + file : built;
 			}
-			if (built?.runtime == null) {
+			if (built?.runtime == null || built.runtime === "") {
 				return base + file;
 			}
-			runtimes.push(built.runtime);
-			return `__ebi_runtime_url_${runtimes.length - 1}__`;
+			const mark = `\0ebi-runtime-url:${runtimes.size}`;
+			runtimes.set(mark, built.runtime);
+			return mark;
 		},
 		code(preloads) {
-			let json = JSON.stringify(preloads);
-			for (const [index, runtime] of runtimes.entries()) {
-				json = json.replaceAll(`"__ebi_runtime_url_${index}__"`, `(${runtime})`);
-			}
-			return `export default ${json}\n`;
+			// Why a computed key: `{"__proto__": value}` sets the prototype of the object, and gives it no
+			// key, so a route with that id would have no files.
+			const routes = Object.entries(preloads.routes).map(
+				([id, files]) =>
+					`[${JSON.stringify(id)}]:{"js":${list(files.js)},"css":${list(files.css)}}`,
+			);
+			return `export default {"entry":${list(preloads.entry)},"routes":{${routes.join(",")}}}\n`;
 		},
 	};
 }

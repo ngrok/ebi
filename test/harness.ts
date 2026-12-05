@@ -89,14 +89,24 @@ async function send(response: Response, out: ServerResponse): Promise<void> {
 	out.end();
 }
 
-type FetchHandler = (request: Request) => Promise<Response>;
+type FetchHandler = (request: Request, context?: { nonce: string }) => Promise<Response>;
+
+/**
+ * The response with a policy that allows a stylesheet only with the nonce. Why: a host with a strict
+ * policy gives each request a nonce, and a test asks for one with the `x-test-nonce` header.
+ */
+function withStylePolicy(response: Response, nonce: string): Response {
+	const headers = new Headers(response.headers);
+	headers.set("content-security-policy", `style-src 'nonce-${nonce}'`);
+	return new Response(response.body, { status: response.status, headers });
+}
 
 /** The request handler of a server build: a default export with `fetch` (ebi, TanStack Start), else a React Router build. */
 async function handlerOf(file: string): Promise<FetchHandler> {
 	const build: { default?: { fetch: FetchHandler } } = await import(pathToFileURL(file).href);
 	if (build.default != null) {
 		const ebiEntry = build.default;
-		return async (request) => ebiEntry.fetch(request);
+		return async (request, context) => ebiEntry.fetch(request, context);
 	}
 	const { createRequestHandler } = await import("react-router");
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a React Router server build module is its `ServerBuild`.
@@ -128,8 +138,11 @@ export async function listen(name: string, port = 0): Promise<string> {
 			out.end(readFileSync(file));
 			return;
 		}
-		fetchHandler(toRequest(message, origin))
-			.then(async (response) => send(response, out))
+		const nonce = message.headers["x-test-nonce"];
+		fetchHandler(toRequest(message, origin), typeof nonce === "string" ? { nonce } : undefined)
+			.then(async (response) =>
+				send(typeof nonce === "string" ? withStylePolicy(response, nonce) : response, out),
+			)
 			.catch((error: unknown) => {
 				out.writeHead(500);
 				out.end(String(error));
