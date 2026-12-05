@@ -169,10 +169,15 @@ export const errors = {
 			'A server route or layout exports a `HydrateFallback` that is not from a `"use client"` module.',
 		fix: "Move the `HydrateFallback` into a module that starts with `\"use client\"` and export it again from the route module. A `dynamic` route's PPR shell renders it in the browser's tree.",
 	},
+	EBI_DYNAMIC_CLIENT_ROUTE: {
+		cause:
+			"A client route or layout has `dynamic: true`. A client route has no loader for a request to wait for, and the browser renders it.",
+		fix: "Remove `dynamic: true`, or give the route a server module with the loader that reads the request.",
+	},
 	EBI_DYNAMIC_HEADERS: {
 		cause:
-			"The loader of a `dynamic` route set a status or a header, such as a cookie, with `data()`. On a PPR page it runs after the shell went out with its status and headers.",
-		fix: "Set the cookie or the status before the shell: in an app-server `beforeStatic` plugin, such as the one that checks the session. Or do not prerender the page.",
+			"The loader of a `dynamic` route set a status or a header with `data()`, or redirected with a cookie. On a PPR page it runs after the shell went out with its status and headers, so a navigation refuses them too.",
+		fix: "Set the cookie or the status before the shell: in an app-server `beforeStatic` plugin, such as the one that checks the session. Or remove `dynamic: true` from the route.",
 	},
 	EBI_HANDLE_NOT_CLIENT: {
 		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',

@@ -45,19 +45,6 @@ export type Scope = {
 
 export const scope = new AsyncLocalStorage<Scope>();
 
-/** The hole of a `dynamic` route in a prerender: as `dynamic()`, but the build knows that a request renders it. */
-export async function routeHole(): Promise<never> {
-	const s = scope.getStore();
-	if (s?.prerender == null) {
-		throw new Error("routeHole() outside a prerender");
-	}
-	s.prerender.holeReached = true;
-	s.prerender.onDynamic();
-	return new Promise<never>(() => {
-		// Never settles: the build cuts off the render.
-	});
-}
-
 /**
  * Marks the rest of a server component as request-time. Await it before you read request data.
  * At build time it never resolves, so the nearest Suspense fallback goes into the static shell (PPR).

@@ -390,18 +390,16 @@ export function builtPayload({
 
 // ---------- route data ----------
 
-/**
- * A segment's element. A `dynamic` segment renders in a Suspense boundary of the router. Why the
- * router's: the build and each request render it at the same place, so a request resumes the hole
- * that the build left.
- */
-function SegmentElement({ segment }: { segment: Segment }): ReactNode {
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
-	const element = segment.element as ReactNode;
-	if (segment.dynamic == null) {
-		return element;
+/** Never settles: the server render of a `dynamic` route's segment waits at it in a prerender. */
+const pendingHole = new Promise<never>(() => {
+	// The build cuts off the HTML render.
+});
+
+/** Waits forever at the build's segment of a `dynamic` route (see `pendingHole`). */
+function useBuiltHole(segment: Segment): void {
+	if (segment.dynamic?.pending === true) {
+		use(pendingHole);
 	}
-	return <Suspense fallback={fallbackOf(segment.dynamic.fallback)}>{element}</Suspense>;
 }
 
 /** The fallback of a `dynamic` segment: its route's `HydrateFallback`, or none. */
@@ -413,14 +411,18 @@ function fallbackOf(fallback: unknown): ReactNode {
 
 /**
  * The segment of a `dynamic` route whose loader redirected after the PPR shell went out. With JS, the
- * router follows the redirect. With no JS, the `<meta>` in `<noscript>` does: the parser reads it
- * only when scripts are off.
+ * router follows the redirect, with a document load for `reload` or another origin. With no JS, the
+ * `<meta>` in `<noscript>` does: the parser reads it only when scripts are off.
  */
-export function HoleRedirect({ to }: { to: string }): ReactNode {
+export function HoleRedirect({ to, reload }: { to: string; reload: boolean }): ReactNode {
 	const navigate = useNavigate();
 	useEffect(() => {
-		navigate(to, { replace: true });
-	}, [navigate, to]);
+		if (reload || new URL(to, location.href).origin !== location.origin) {
+			location.replace(to);
+		} else {
+			navigate(to, { replace: true });
+		}
+	}, [navigate, to, reload]);
 	return (
 		<noscript>
 			<meta httpEquiv="refresh" content={`0;url=${to}`} />
@@ -1519,6 +1521,10 @@ const segmentComponents = {
 		if (segment == null) {
 			return null;
 		}
+		// The build's segment of a `dynamic` route: the render waits here, so the Suspense boundary of
+		// `SegmentSlot` goes into the PPR shell with its fallback. Why first, before any output: a
+		// request then renders this whole segment anew, with its error, its boundary, or its page.
+		useBuiltHole(segment);
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
 				return (
@@ -1568,7 +1574,10 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
-				<SegmentElement segment={segment} />
+				{
+					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+					segment.element as ReactNode
+				}
 			</OutletContext>
 		);
 		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
@@ -1602,6 +1611,21 @@ const SegmentAt = segmentComponents.EbiSegment;
  * that threw. A frame can read `at EbiSegment (` or `at Object.EbiSegment (`.
  */
 export const SEGMENT_FRAME = `${SegmentAt.name} (`;
+
+/**
+ * The segment at `depth`. A `dynamic` segment renders in a Suspense boundary with its fallback. Why
+ * the boundary above the segment, before an error, a route boundary, or the page's queries: a
+ * request resumes the hole that the build left only where each element above it is the build's.
+ */
+function SegmentSlot({ depth, context }: { depth: number; context: unknown }): ReactNode {
+	const dynamic = useViewOf(useContext(RouterContext))?.segments[depth]?.dynamic;
+	const segment = <SegmentAt depth={depth} context={context} />;
+	return dynamic == null ? (
+		segment
+	) : (
+		<Suspense fallback={fallbackOf(dynamic.fallback)}>{segment}</Suspense>
+	);
+}
 
 /**
  * Renders the child route. `context` goes to that route's `useOutletContext()`, as in React Router.
@@ -1642,7 +1666,7 @@ export function useOutlet(context?: unknown): ReactElement | null {
 	const child = useViewOf(useContext(RouterContext))?.segments[depth] != null;
 	// Why the memo: React Router returns the same element while the route and context stay.
 	return useMemo(
-		() => (child ? <SegmentAt depth={depth} context={context} /> : null),
+		() => (child ? <SegmentSlot depth={depth} context={context} /> : null),
 		[child, depth, context],
 	);
 }
@@ -2841,7 +2865,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				<CatchContext value={onCatch}>
 					<OutletContext value={outletAt(0)}>
 						{documentHead}
-						<SegmentAt depth={0} context={null} />
+						<SegmentSlot depth={0} context={null} />
 					</OutletContext>
 				</CatchContext>
 			</QueryClientProvider>

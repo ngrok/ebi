@@ -4881,7 +4881,8 @@ describe("layouts", () => {
 
 		// The 200 went out with the shell, as for any PPR hole that fails.
 		expect(response.status).toBe(200);
-		expect(html).toContain("404");
+		// The gate's boundary renders in the hole, in the HTML and not only in the Flight data.
+		expect(html).toMatch(/<p id="gate-error">404<\/p>/u);
 		expect(html).not.toContain('id="user"');
 	});
 });

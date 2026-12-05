@@ -54,7 +54,7 @@ export default [
 - `layout(id, options, children)`: a segment that wraps its children. A navigation between the children keeps it.
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
-- `dynamic`: on a `route()` or a `layout()`, render the segment for each request, as a hole of the PPR shell. The build runs no loader and no `meta` of it, and the shell holds its `HydrateFallback` (a `"use client"` export). A request sends the shell before any loader runs, then streams in only the `dynamic` segments. The other segments of the page are the build's.
+- `dynamic`: on a `route()` or a `layout()`, render the segment for each request, as a hole of the PPR shell. The build runs no loader and no `meta` of it, and the shell holds its `HydrateFallback` (a `"use client"` export). A request sends the shell before any loader runs, then streams in only the `dynamic` segments. The other segments of the page are the build's. The route needs a server module; the pages under it can be client routes.
 - `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`. Pass `query: { client: "./app/query-client.ts" }` to use the app's own `QueryClient`.
 - `intent: false`: hover, focus, and touch on a link to the page do not prefetch it, so its loader runs only on the click. Pages only.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.

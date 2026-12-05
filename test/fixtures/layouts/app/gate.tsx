@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { Outlet } from "../../../../dist/client/index.js";
 import { notFound, redirect } from "../../../../dist/server/index.js";
 
-export { HydrateFallback } from "./gate-fallback.tsx";
+export { ErrorBoundary, HydrateFallback } from "./gate-fallback.tsx";
 
 /**
  * A session gate, as the dashboard's authn layout. It is `dynamic`: the build runs no loader here,

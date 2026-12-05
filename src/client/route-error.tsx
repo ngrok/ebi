@@ -86,14 +86,21 @@ export function errorPlan(
 	if (error == null) {
 		return undefined;
 	}
+	// Why: a request resumes a `dynamic` segment's Suspense boundary, and each element above it is the
+	// build's. So an error in or under that segment renders in its place, with the nearest boundary.
+	const hole = segments.findLastIndex(
+		(segment, depth) => depth <= index && segment.dynamic != null,
+	);
 	for (let depth = index; depth >= 0; depth--) {
 		const segment = segments[depth];
 		const boundary = segment == null ? undefined : boundaryOf(segment);
 		if (boundary != null) {
-			return { error, depth, boundary };
+			return { error, depth: hole === -1 || depth >= hole ? depth : hole, boundary };
 		}
 	}
-	return { error, depth: -1, boundary: undefined };
+	return hole === -1
+		? { error, depth: -1, boundary: undefined }
+		: { error, depth: hole, boundary: DefaultErrorContent };
 }
 
 /** A route's `ErrorBoundary` with the error it renders for. */
@@ -170,12 +177,6 @@ export function DefaultErrorPage(): ReactNode {
 	const title = isRouteErrorResponse(error)
 		? `${error.status} ${error.statusText}`
 		: "Unexpected Application Error";
-	// Why `overlayMessage`: a browser `EbiError` has no cause or fix in its message. Only development
-	// loads the catalog; the production build drops this branch and the catalog with it.
-	const detail =
-		error instanceof Error && import.meta.env.DEV
-			? `${overlayMessage(error.message)}\n\n${error.stack ?? ""}`
-			: null;
 	return (
 		<html lang="en">
 			<head>
@@ -184,10 +185,29 @@ export function DefaultErrorPage(): ReactNode {
 				<title>{title}</title>
 			</head>
 			<body style={{ fontFamily: "system-ui, sans-serif", margin: "4rem auto", maxWidth: "48rem" }}>
-				<h1>{title}</h1>
-				{detail == null ? null : <pre style={{ whiteSpace: "pre-wrap" }}>{detail}</pre>}
+				<DefaultErrorContent />
 			</body>
 		</html>
+	);
+}
+
+/** The body of ebi's error page, for an error in a `dynamic` segment with no route boundary above it. */
+function DefaultErrorContent(): ReactNode {
+	const error = useRouteError();
+	const title = isRouteErrorResponse(error)
+		? `${error.status} ${error.statusText}`
+		: "Unexpected Application Error";
+	// Why `overlayMessage`: a browser `EbiError` has no cause or fix in its message. Only development
+	// loads the catalog; the production build drops this branch and the catalog with it.
+	const detail =
+		error instanceof Error && import.meta.env.DEV
+			? `${overlayMessage(error.message)}\n\n${error.stack ?? ""}`
+			: null;
+	return (
+		<>
+			<h1>{title}</h1>
+			{detail == null ? null : <pre style={{ whiteSpace: "pre-wrap" }}>{detail}</pre>}
+		</>
 	);
 }
 
