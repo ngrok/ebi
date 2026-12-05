@@ -1,0 +1,43 @@
+import { layout, resource, route } from "../../../dist/core/index.js";
+import { endpointQueries } from "../app/app/queries.ts";
+import { regionSearch } from "../app/app/search.ts";
+
+export default [
+	// The fixture's API. The browser fetches it; the server calls the same data module directly.
+	resource("api-endpoints", "/api/endpoints", { server: () => import("../app/app/api.ts") }),
+	resource("api-endpoint", "/api/endpoints/:endpointId", {
+		server: () => import("../app/app/api.ts"),
+	}),
+	layout("root", { client: () => import("./app/root.tsx") }, [
+		layout("shell", { client: () => import("./app/shell.tsx") }, [
+			route("endpoints", "/endpoints", {
+				client: () => import("../app/app/endpoints.tsx"),
+				search: regionSearch,
+				prefetch: ({ prefetch }) => {
+					prefetch(endpointQueries.list());
+				},
+				prerender: true,
+			}),
+			route("endpoint", "/endpoints/:endpointId", {
+				client: () => import("../app/app/endpoint.tsx"),
+				prefetch: ({ params, prefetch }) => {
+					prefetch(endpointQueries.detail(params.endpointId ?? ""));
+				},
+				prerender: true,
+			}),
+			// The endpoints page with no PPR shell, so each request renders the whole document.
+			route("endpoints-live", "/live/endpoints", {
+				client: () => import("../app/app/endpoints.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(endpointQueries.list());
+				},
+			}),
+			// This page has no boundary of its own, so the shell's boundary gets its error.
+			route("broken", "/broken", { client: () => import("./app/broken.tsx") }),
+		]),
+		// A second client layout, so a navigation enters a layout whose module the page lacks.
+		layout("team", { client: () => import("./app/team.tsx") }, [
+			route("members", "/team/members", { client: () => import("./app/members.tsx") }),
+		]),
+	]),
+];

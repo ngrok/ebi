@@ -300,6 +300,18 @@ describe("app-server start", () => {
 		await page.close();
 	});
 
+	it("an edit to a client layout keeps its state and the state of the page under it", async () => {
+		const { page } = await openPage("/panel/board");
+		edit("app/panel.tsx", "panel v1", "panel v2");
+		await page.waitForSelector("#panel-text:text('panel v2')");
+
+		await expect(kept(page)).resolves.toBe(true);
+		await expect(text(page, "#panel-counter")).resolves.toBe("panel 1");
+		await expect(text(page, "#board-counter")).resolves.toBe("count 1");
+
+		await page.close();
+	});
+
 	it("an edit to the routes file adds a route with no reload", async () => {
 		const { page, api } = await openPage("/board");
 		await page.waitForSelector("#hits:text('hits')");

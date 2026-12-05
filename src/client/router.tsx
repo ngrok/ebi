@@ -318,8 +318,11 @@ function useViewOf(router: RouterApi | null): View | undefined {
 	);
 }
 
+/** The params of a layout: a layout has no path, so it has none. */
+const NO_PARAMS: Params = Object.freeze({});
+
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
-export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
+function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
 	const module = use(loadClient(id));
 	const resetKey = useView().url.href;
 	// Why: the root drops the head tags of a route that its boundary replaces. The outlet under the
@@ -365,10 +368,7 @@ export function builtPayload({
 	}
 	return {
 		...built,
-		segments: [
-			...layouts,
-			{ id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> },
-		],
+		segments: [...layouts, { id: leaf.id, key, element: null }],
 		leaf,
 		url,
 		queries,
@@ -966,13 +966,12 @@ async function fetchDynamic(
 	return payload.segments;
 }
 
-/** A client route's segment: the browser renders it from its module, with no payload. */
+/**
+ * A client route's segment: the browser renders it from its module, with no payload. It has no
+ * element: the segment component renders `ClientRoute` for it.
+ */
 function clientSegment(match: Match): Segment {
-	return {
-		id: match.route.id,
-		key: match.key,
-		element: <ClientRoute id={match.route.id} params={match.params} />,
-	};
+	return { id: match.route.id, key: match.key, element: null };
 }
 
 /**
@@ -1450,6 +1449,20 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
 }
 
 /**
+ * What a segment renders: a server route's element from the payload, or a client route from its
+ * module. Why not an element in the payload for a client route: Flight decodes a document's element
+ * to another component type than the router's own, so a client layout would lose its state at the
+ * first navigation.
+ */
+function elementOf(segment: Segment, leaf: View["leaf"]): ReactNode {
+	if (routesById.get(segment.id)?.client == null) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+		return segment.element as ReactNode;
+	}
+	return <ClientRoute id={segment.id} params={segment.id === leaf.id ? leaf.params : NO_PARAMS} />;
+}
+
+/**
  * The segment component. Why an object key: a minifier renames a function but keeps a property name,
  * and the function takes its name from the key. The server finds the name in a component stack.
  */
@@ -1515,10 +1528,7 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
-				{
-					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
-					segment.element as ReactNode
-				}
+				{elementOf(segment, view.leaf)}
 			</OutletContext>
 		);
 		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
@@ -1628,9 +1638,10 @@ function isPlainClick(event: MouseEvent): boolean {
 /**
  * A segment's `ErrorBoundary`. Why a client route loads its module: only the module knows its
  * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
+ * Why also a segment with no error: a client layout's boundary renders the error of a page under it.
  */
 function boundaryOf(segment: Segment): unknown {
-	if (segment.error == null || routesById.get(segment.id)?.client == null) {
+	if (routesById.get(segment.id)?.client == null) {
 		return segment.boundary;
 	}
 	const loading = loadClient(segment.id);
@@ -1881,6 +1892,13 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				seed(client, value);
 				return null;
 			}, ignore);
+		}
+		// Why here and not only in `ClientRoute`: each client route of the document then loads at
+		// once. A client layout's page would else load after the layout's own module.
+		for (const segment of initial.segments) {
+			if (typeof routesById.get(segment.id)?.client === "function") {
+				void loadClient(segment.id).catch(ignore);
+			}
 		}
 		if (isBrowser) {
 			segmentDirectory = initial.segmentDirectory;

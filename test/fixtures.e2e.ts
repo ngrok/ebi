@@ -45,17 +45,21 @@ beforeAll(async () => {
 	await buildFixture("held");
 	await buildFixture("mdx");
 	await buildFixture("layouts");
-	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx, layouts] = await Promise.all([
-		serveFixture("site"),
-		serveFixture("app"),
-		serveFixture("site-app-server"),
-		serveFixture("errors"),
-		serveFixture("site-vercel"),
-		serveFixture("mantle"),
-		serveFixture("held"),
-		serveFixture("mdx"),
-		serveFixture("layouts"),
-	]);
+	await buildFixture("app-client");
+	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx, layouts, appClient] =
+		await Promise.all([
+			serveFixture("site"),
+			serveFixture("app"),
+			serveFixture("site-app-server"),
+			serveFixture("errors"),
+			serveFixture("site-vercel"),
+			serveFixture("mantle"),
+			serveFixture("held"),
+			serveFixture("mdx"),
+			serveFixture("layouts"),
+			serveFixture("app-client"),
+		]);
+	servers["app-client"] = appClient;
 	servers.layouts = layouts;
 	servers.held = held;
 	servers.site = site;
@@ -100,7 +104,8 @@ type Fixture =
 	| "mantle"
 	| "held"
 	| "mdx"
-	| "layouts";
+	| "layouts"
+	| "app-client";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -4448,6 +4453,139 @@ describe("app", () => {
 	});
 });
 
+describe("app with client layouts", () => {
+	it("a document renders each client layout on the server, with its `handle`, and hydrates with no error", async () => {
+		const html = await (await fetch(`${base("app-client")}/live/endpoints`)).text();
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+		await page.click("#shell-counter");
+
+		expect(html).toContain('<p id="crumbs">Console / Shell</p>');
+		expect(html.match(/<li>/gu)).toHaveLength(20);
+		expect(/<head>.*<title>Console<\/title>.*<\/head>/su.test(html)).toBe(true);
+
+		await expect(page.textContent("#shell-counter")).resolves.toBe("shell 1");
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("the modules of a document's client routes load together, not each after its layout's", async () => {
+		const page = await browser.newPage();
+		const early: string[] = [];
+		let held = true;
+		page.on("request", (request) => {
+			if (held) {
+				early.push(new URL(request.url()).pathname);
+			}
+		});
+		// The root layout's module answers late. The modules of the routes under it must not wait for it.
+		await page.route("**/assets/root-*.js", async (route) => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+			held = false;
+			await route.continue();
+		});
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+
+		expect(early.some((path) => /\/assets\/shell-/u.test(path))).toBe(true);
+		expect(early.some((path) => /\/assets\/endpoints-/u.test(path))).toBe(true);
+		await expect(page.locator("li").count()).resolves.toBe(20);
+
+		await page.close();
+	});
+
+	it("a navigation under a client layout keeps the layout's state and asks for no payload", async () => {
+		const { page, requests } = await openPage("app-client", "/endpoints");
+		await page.click("#shell-counter");
+		const before = requests.length;
+		await coldClick(page, "/endpoints/ep_0003");
+		await page.waitForSelector("#endpoint");
+		await page.waitForLoadState("networkidle");
+
+		await expect(page.textContent("#shell-counter")).resolves.toBe("shell 1");
+		expect(requests.slice(before).filter((path) => PAYLOAD.test(path))).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a navigation into another client layout renders it, with its `handle`", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		await page.click('a[href="/team/members"]');
+		await page.waitForSelector("#members");
+
+		await expect(page.textContent("#crumbs")).resolves.toBe("Console / Team");
+		await expect(page.locator("#shell-counter").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a client layout's `ErrorBoundary` renders the error of a page under it in a document", async () => {
+		const failed = await fetch(`${base("app-client")}/broken`);
+		const refused = await fetch(`${base("app-client")}/endpoints?region=xx`);
+
+		expect(failed.status).toBe(500);
+		await expect(failed.text()).resolves.toContain(
+			'<p id="shell-error">Unexpected Server Error</p>',
+		);
+		expect(refused.status).toBe(400);
+		await expect(refused.text()).resolves.toContain('<p id="shell-error">');
+	});
+
+	it("a document with the `ErrorBoundary` of a client layout hydrates with no error", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("app-client")}/broken`, { waitUntil: "networkidle" });
+
+		await expect(page.textContent("#shell-error")).resolves.toBe("Unexpected Server Error");
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a client layout's `ErrorBoundary` renders the error of a page under it after a click", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		await page.click('a[href="/broken"]');
+		await page.waitForSelector("#shell-error");
+
+		await expect(page.textContent("#shell-error")).resolves.toBe("the page failed");
+
+		await page.click("body");
+		await page.goBack();
+		await page.waitForSelector("#shell-counter");
+
+		await expect(page.locator("#shell-error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a navigation into a client layout whose module fails to load shows the error page, and the next one loads it", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		let fail = true;
+		await page.route("**/assets/team-*.js", async (route) => {
+			await (fail ? route.fulfill({ status: 503 }) : route.continue());
+		});
+		await page.click('a[href="/team/members"]');
+		await page.waitForSelector("text=Unexpected Application Error");
+
+		expect(new URL(page.url()).pathname).toBe("/team/members");
+
+		fail = false;
+		await page.goBack();
+		await page.waitForSelector("#shell-counter");
+		await page.click('a[href="/team/members"]');
+		await page.waitForSelector("#members");
+
+		await expect(page.textContent("#crumbs")).resolves.toBe("Console / Team");
+
+		await page.close();
+	});
+});
+
 describe("layouts", () => {
 	/** The text of each `<p>` and `<b>` of the fixture, by its id. */
 	function texts(html: string): Record<string, string> {
@@ -4503,8 +4641,8 @@ describe("layouts", () => {
 				shape: "round",
 				items: "pear",
 				"loader-data": "null",
-				// Why: the server renders from the JSON text that the browser parses, so each gets a new object.
-				params: "open",
+				// Why: the page gets the params of the router's view, which are frozen, as in the browser.
+				params: "frozen",
 			})),
 		);
 	});
