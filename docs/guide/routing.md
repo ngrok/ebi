@@ -305,6 +305,43 @@ export async function action({ request, params }) {
 - A request to a resource's `action` that has an `Origin` header must come from the app's origin or a host in `allowedActionOrigins`, or it gets a 403 with `EBI_ACTION_ORIGIN`, as a page action does. A request with no `Origin`, such as a webhook from a server, reaches the action, which checks its own auth. See [Cross-site requests](./actions-and-forms.md#cross-site-requests).
 - With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file. A resource with a param or a splat has no file: the server answers each request.
 
+### Sitemaps
+
+`sitemap()` from `@ngrok/ebi/server` is a resource loader that writes `sitemap.xml` from the route table. With `prerender: true` on its route, the build writes the file, and serving it calls no function. It adds no bytes to the browser.
+
+```ts
+// app/sitemap.ts
+import { href } from "@ngrok/ebi";
+import { sitemap } from "@ngrok/ebi/server";
+
+export const loader = sitemap({
+	origin: "https://ngrok.com",
+	exclude: ["/legal/draft"],
+	entries: async () =>
+		(await posts()).map((post) => ({
+			path: href("/blog/:slug", { slug: post.slug }),
+			lastmod: post.date,
+		})),
+});
+```
+
+- The list starts with each page that has `prerender: true` and no params. A prerender has no session, so each of these pages is public. A page behind a sign-in is never in the default list.
+- `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both, such as a prerendered page with `noindex`: the sitemap does not read the pages' robots tags.
+- `lastmod` is a `Date` or a W3C date, such as `2026-12-05` or `2026-12-05T10:00:00Z`.
+- The sitemap escapes each URL, lists a repeated path once, and sends `application/xml`.
+- The build stops with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` (`EBI_SITEMAP_PATH`), a `lastmod` that is not a date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`).
+
+A site with more than 50,000 URLs, or with a sitemap for each app, lists its sitemaps with `sitemapIndex()`:
+
+```ts
+export const loader = sitemapIndex({
+	origin: "https://ngrok.com",
+	sitemaps: ["/blog/sitemap.xml", "/docs/sitemap.xml"],
+});
+```
+
+A `robots.txt` needs no helper: it is a resource loader that returns `new Response("User-agent: *\nSitemap: https://ngrok.com/sitemap.xml\n")`.
+
 ## Prerendering
 
 `prerender: true` renders the page at build time.
