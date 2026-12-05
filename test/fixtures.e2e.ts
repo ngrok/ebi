@@ -4,6 +4,7 @@
 // `EBI_CHROME` can name a Chrome binary.
 import {
 	cpSync,
+	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -333,6 +334,13 @@ describe("site", () => {
 				"",
 			].join("\n"),
 		);
+	});
+
+	it("a build with no sitemap never calls a PPR page's headers", () => {
+		// Why `app`: it has a PPR page with `headers` and no `sitemap()`.
+		const mark = join(fixturesDirectory, "app/build/server/rsc/assets/ppr-headers-at-build");
+
+		expect(existsSync(mark)).toBe(false);
 	});
 
 	it("a page's file wins over a prerendered resource at the same file", async () => {

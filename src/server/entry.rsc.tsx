@@ -61,6 +61,7 @@ import type {
 	tagsHtml,
 } from "./entry.ssr.js";
 import { isJson } from "./json.js";
+import { READS_NOINDEX } from "./sitemap.js";
 import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import type { Scope } from "./request.js";
 import { isData } from "../core/data.js";
@@ -591,6 +592,30 @@ function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
 	if (module.handle != null && !isClientReference(module.handle)) {
 		throw new EbiError({ code: "EBI_HANDLE_NOT_CLIENT", detail: `route \`${route.id}\`` });
 	}
+}
+
+/**
+ * Checks each server module, and tells whether a prerendered `sitemap()` reads the build's `noindex`
+ * pages. Why each module: a route that is not prerendered must fail the build too, not its first
+ * request. Why the answer: an app with no such sitemap must not pay for the `noindex` check, which
+ * calls each PPR page's `headers`.
+ */
+async function checkServerModules(): Promise<boolean> {
+	let readsNoindex = false;
+	for (const route of walkRoutes(routes)) {
+		if (typeof route.server === "function") {
+			const module = await route.server();
+			checkServerModule(route, module);
+			// oxlint-disable-next-line typescript/unbound-method -- the check reads a mark, and calls nothing.
+			const { loader } = module;
+			readsNoindex ||=
+				route.kind === "resource" &&
+				route.prerender === true &&
+				typeof loader === "function" &&
+				READS_NOINDEX in loader;
+		}
+	}
+	return readsNoindex;
 }
 
 /** The segment of a client route: the browser renders it, after the server checks its search params. */
@@ -2280,12 +2305,7 @@ export async function build(): Promise<{
 			throw new EbiError({ code: "EBI_PRERENDER_ORIGIN", detail });
 		}
 	};
-	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
-	for (const route of walkRoutes(routes)) {
-		if (typeof route.server === "function") {
-			checkServerModule(route, await route.server());
-		}
-	}
+	const readsNoindex = await checkServerModules();
 	const html = await ssr();
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	// `sampleOf` is the route that a path with the marker stands for.
@@ -2322,6 +2342,7 @@ export async function build(): Promise<{
 			placeholder,
 		});
 		if (
+			readsNoindex &&
 			!isParam &&
 			(await pageNoindex({
 				payload: flight.value,
@@ -2360,7 +2381,7 @@ export async function build(): Promise<{
 			checkStatic(page.prelude, leaf.route);
 			const own = await staticHeaders(path, matches, request);
 			Object.assign(headers, own);
-			if (Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))) {
+			if (readsNoindex && Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))) {
 				noindex.add(path);
 			}
 			files.push({

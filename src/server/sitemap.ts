@@ -35,6 +35,12 @@ const LIMIT = 50_000;
  */
 const LASTMOD =
 	/^(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})(?:T(?<hour>\d{2}):(?<minute>\d{2}):(?<second>\d{2})(?:\.\d+)?(?:Z|[+-](?<zoneHour>\d{2}):(?<zoneMinute>\d{2})))?$/u;
+/**
+ * Marks a loader of `sitemap()`. Why: the build looks for `noindex` pages, which can call a PPR
+ * page's `headers`, only when a prerendered sitemap reads them. Why `Symbol.for`: the build and the
+ * app can load this module twice.
+ */
+export const READS_NOINDEX = Symbol.for("ebi.sitemap.readsNoindex");
 const XML_ESCAPES: Record<string, string> = {
 	"&": "&amp;",
 	"<": "&lt;",
@@ -165,7 +171,7 @@ export function defaultPaths(table: readonly RouteDef[]): string[] {
  * });
  */
 export function sitemap(options: SitemapOptions): () => Promise<Response> {
-	return async () => {
+	const loader = async (): Promise<Response> => {
 		// Why here, not at the top of the module: `@ngrok/ebi/server` must import in plain Node, such as
 		// in a test that uses `redirect`, and only the ebi Vite plugin serves this module.
 		const { default: routes } = await import("virtual:ebi/routes");
@@ -191,6 +197,7 @@ export function sitemap(options: SitemapOptions): () => Promise<Response> {
 		}
 		return xmlFile("urlset", "url", urls);
 	};
+	return Object.assign(loader, { [READS_NOINDEX]: true });
 }
 
 /**
