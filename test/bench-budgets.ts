@@ -72,7 +72,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// click with no hover starts its data request and its module request in its own task, 73 B
 		// (100,267 → 100,340 bytes). Before, each started after the frame of the click, about 10 ms
 		// later. Why 98.1: the browser reads an answer with no segment, such as a redirect, as JSON
-		// text, 54 B (100,379 → 100,433 bytes). The Flight client can leave a page with no server
+		// text, 58 B (100,379 → 100,437 bytes). The Flight client can leave a page with no server
 		// component only after each such answer has another format (#121).
 		jsGzipKB: 98.1,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see

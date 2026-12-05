@@ -120,6 +120,11 @@ function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
 	return status < 400 ? undefined : { kind: "response", status, statusText: "" };
 }
 
+/** Whether an action's answer changed data: it asks for a reload, or it redirects. */
+function changedData(payload: NavPayload): boolean {
+	return payload.revalidate === true || payload.redirect != null;
+}
+
 /** The payload of a navigation or action request. */
 async function fetchPayload(
 	url: string | URL,
@@ -684,6 +689,10 @@ let committedNavigation = 0;
  * navigation `id`, or a newer one, commits or ends. A form submit's caller waits here too, as `submit`.
  */
 const revalidations: { id: number; resolve: () => void; submit?: true }[] = [];
+/** The fetcher reloads on their way. Why: `useRevalidator()` stays `loading` until they end. */
+let reloadingFetchers = 0;
+/** A mutation's navigation: its commit, or a newer one's, loads the loaded fetchers again. */
+let fetchersOwedAt: number | undefined;
 /**
  * The reloads that wait for a fresh read that starts after them, such as a mutation's. The next
  * navigation or submit takes them, and reads fresh.
@@ -784,7 +793,10 @@ function settleNavigation(id: number): void {
 /** Sets `useRevalidator()`'s state from the reloads that wait. */
 function syncRevalidation(): void {
 	const waiting =
-		revalidations.some((waiter) => waiter.submit == null) || owed.length > 0 || carrier != null;
+		revalidations.some((waiter) => waiter.submit == null) ||
+		owed.length > 0 ||
+		carrier != null ||
+		reloadingFetchers > 0;
 	setStore(revalidation, waiting ? "loading" : "idle");
 }
 
@@ -1779,7 +1791,32 @@ let submitForm: ((action: URL, body: SubmitBody) => Promise<void>) | undefined;
  */
 const { promise: submitReady, resolve: readySubmit } = Promise.withResolvers<undefined>();
 /** A form submit's fields, in the encoding that the form asks for. */
-type SubmitBody = FormData | URLSearchParams;
+type SubmitBody = FormData | URLSearchParams | Blob;
+/**
+ * The fetchers that loaded data with `load`: each loads it again after an action or a
+ * `revalidate()`, as React Router's fetchers do.
+ */
+const loadedFetchers = new Set<() => Promise<void>>();
+
+/**
+ * Loads the data of each loaded fetcher again. Why after the page commits: only the fetchers of the
+ * page on screen load, and the commit must not replace their answers, such as an error.
+ */
+async function reloadLoaded(): Promise<void> {
+	if (loadedFetchers.size === 0) {
+		return;
+	}
+	reloadingFetchers += 1;
+	syncRevalidation();
+	try {
+		await Promise.all([...loadedFetchers].map(async (again) => again()));
+	} finally {
+		reloadingFetchers -= 1;
+		syncRevalidation();
+	}
+}
+/** `reloadLoaded`, once a `useFetcher` renders. Why: an app with no fetcher ships none of it. */
+let reloadFetchers: (() => Promise<void>) | undefined;
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
 let following = false;
 
@@ -1909,6 +1946,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		}
 		commitCarried(state.nav ?? 0);
 		settleNavigation(state.nav ?? 0);
+		// Why a layout effect: a fetcher that the commit removed has left `loadedFetchers` by now.
+		if (fetchersOwedAt != null && (state.nav ?? 0) >= fetchersOwedAt) {
+			fetchersOwedAt = undefined;
+			void reloadFetchers?.();
+		}
 	}, [state, navigation]);
 
 	const navigate = useCallback(
@@ -2131,6 +2173,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			syncRevalidation();
 			await promise;
+			await reloadFetchers?.();
 		},
 		[reload],
 	);
@@ -2352,10 +2395,15 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// data again.
 			if (old()) {
 				idle();
-				if (payload.revalidate === true || payload.redirect != null) {
+				if (changedData(payload)) {
 					void revalidate({ required: true }).catch(reportError);
 				}
 				return;
+			}
+			// Why: the action can change what a loaded fetcher shows, as in React Router. The commit of
+			// this page, or of the redirect's, loads them.
+			if (changedData(payload)) {
+				fetchersOwedAt = sentAt;
 			}
 			if (payload.redirect != null) {
 				forgetPages();
@@ -2995,6 +3043,7 @@ export type Fetcher<T> = {
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
+	reloadFetchers ??= reloadLoaded;
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
 	/**
@@ -3021,6 +3070,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 	const latest = useRef(0);
 	/** The load on its way. A newer call aborts it, and so does an unmount. */
 	const loading = useRef<AbortController | undefined>(undefined);
+	/** The URL of the last load, while no submit replaced it. An action loads it again. */
+	const loaded = useRef<string | undefined>(undefined);
 	useEffect(
 		() => () => {
 			loading.current?.abort();
@@ -3035,6 +3086,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		if (target.origin !== location.origin || !isResource(path)) {
 			throw new EbiError({ code: "EBI_FETCHER_LOAD_TARGET", detail: path });
 		}
+		loaded.current = target.href;
 		loading.current?.abort();
 		const abort = new AbortController();
 		loading.current = abort;
@@ -3081,6 +3133,19 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState(next);
 		}
 	}, []);
+	// Why a layout effect: a commit that removes this fetcher removes it from the set before the
+	// router's own layout effect reloads the set.
+	useLayoutEffect(() => {
+		const again = async (): Promise<void> => {
+			if (loaded.current != null) {
+				await load(loaded.current).catch(reportError);
+			}
+		};
+		loadedFetchers.add(again);
+		return () => {
+			loadedFetchers.delete(again);
+		};
+	}, [load]);
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
 			// Why the page as the base: a relative action belongs to the page that this component shows.
@@ -3096,6 +3161,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			// Why not the error: a new submit starts over, so its answer decides what shows.
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			loading.current?.abort();
+			loaded.current = undefined;
 			latest.current += 1;
 			const sent = latest.current;
 			const from = page.pathname + page.search;
@@ -3118,7 +3184,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					// Why before the check: a newer submit owns the fetcher's data, but this action changed
 					// the page all the same. Its redirect no longer counts, so the page loads in place.
 					if (!owns) {
-						if (payload.revalidate === true || payload.redirect != null) {
+						if (changedData(payload)) {
 							await owe();
 						}
 						return null;
@@ -3144,6 +3210,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 							loadDocument(payload.redirect);
 						} else {
 							const to = payload.redirect;
+							// Why: the redirect's page loads the fetchers that it keeps.
+							fetchersOwedAt = latestNavigation + 1;
 							// Why fresh: the layouts on screen are from before the action.
 							unguarded(() => {
 								navigate(to, { fresh: true });
@@ -3270,8 +3338,20 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 	};
 }
 
-/** What `useSubmit()` sends: form fields, or no body. */
-export type SubmitTarget = FormData | URLSearchParams | Record<string, string> | null;
+/** A value that `JSON.stringify` writes as it is. */
+export type JsonValue =
+	| string
+	| number
+	| boolean
+	| null
+	| JsonValue[]
+	| { [key: string]: JsonValue };
+
+/**
+ * What `useSubmit()` sends: form fields, no body, or, with `encType: "application/json"`, any JSON
+ * value. With `encType: "text/plain"`, a string.
+ */
+export type SubmitTarget = FormData | URLSearchParams | JsonValue;
 
 /** How `useSubmit()` sends, as React Router's options. A GET navigates; a POST runs the action. */
 export type SubmitOptions = {
@@ -3281,6 +3361,55 @@ export type SubmitOptions = {
 	replace?: boolean;
 	preventScrollReset?: boolean;
 };
+
+const FORM_TYPES = new Set(["application/x-www-form-urlencoded", "multipart/form-data"]);
+const RAW_TYPES = new Set(["application/json", "text/plain"]);
+
+/**
+ * Whether `useSubmit()` can send this. Why: a JSON or text body has no form, so only the router
+ * sends it, and a GET has no body.
+ */
+function sendable({
+	method,
+	encType,
+	routed,
+}: {
+	method: string;
+	encType: string;
+	routed: boolean;
+}): boolean {
+	if (method === "get") {
+		return FORM_TYPES.has(encType);
+	}
+	return method === "post" && (FORM_TYPES.has(encType) || (RAW_TYPES.has(encType) && routed));
+}
+
+/** The text of a form field: a JSON value that is not a string is written as JSON. */
+function fieldText(value: JsonValue): string {
+	return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+/** The body of a `useSubmit()` call: a JSON or text `Blob`, or form fields. */
+function submitBody(target: SubmitTarget, encType: string): FormData | Blob {
+	if (RAW_TYPES.has(encType)) {
+		const text =
+			encType === "text/plain" && typeof target === "string" ? target : JSON.stringify(target);
+		return new Blob([text], { type: encType });
+	}
+	const body = new FormData();
+	if (target instanceof FormData || target instanceof URLSearchParams) {
+		for (const [name, value] of target) {
+			body.append(name, value);
+		}
+		return body;
+	}
+	if (target != null && typeof target === "object" && !Array.isArray(target)) {
+		for (const [name, value] of Object.entries(target)) {
+			body.append(name, fieldText(value));
+		}
+	}
+	return body;
+}
 
 /**
  * Posts the fields with a form of the document, for a URL that the router does not render. Why the
@@ -3326,42 +3455,39 @@ export function useSubmit(): (target: SubmitTarget, options?: SubmitOptions) => 
 		async (target: SubmitTarget, options: SubmitOptions = {}): Promise<void> => {
 			const method = (options.method ?? "get").toLowerCase();
 			const encType = options.encType ?? "application/x-www-form-urlencoded";
-			if (
-				(method !== "get" && method !== "post") ||
-				!["application/x-www-form-urlencoded", "multipart/form-data"].includes(encType)
-			) {
-				throw new EbiError({ code: "EBI_SUBMIT_UNSUPPORTED", detail: `${method} ${encType}` });
-			}
 			const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
 			const action = new URL(options.action ?? page.href, page);
-			const body = new FormData();
-			const fields =
-				target instanceof FormData || target instanceof URLSearchParams
-					? [...target]
-					: Object.entries(target ?? {});
-			for (const [name, value] of fields) {
-				body.append(name, value);
+			const routed =
+				action.origin === location.origin && !isResource(action.pathname + action.search);
+			if (!sendable({ method, encType, routed })) {
+				throw new EbiError({ code: "EBI_SUBMIT_UNSUPPORTED", detail: `${method} ${encType}` });
 			}
-			// Why the file's name: a URL encoding sends that, as a form does.
-			const encoded = new URLSearchParams(
-				[...body].map(([name, value]) => [name, typeof value === "string" ? value : value.name]),
-			);
-			if (method === "get") {
-				action.search = encoded.toString();
-				navigate(action.pathname + action.search + action.hash, {
-					replace: options.replace === true,
-					preventScrollReset: options.preventScrollReset,
-				});
-				return;
-			}
-			if (action.origin !== location.origin || isResource(action.pathname + action.search)) {
-				nativeSubmit(action, body, encType);
-				return;
+			const body = submitBody(target, encType);
+			// The action reads a JSON or text body with `request.json()` or `request.text()`, as in React Router.
+			let sent: SubmitBody = body;
+			if (!(body instanceof Blob)) {
+				// Why the file's name: a URL encoding sends that, as a form does.
+				const encoded = new URLSearchParams(
+					[...body].map(([name, value]) => [name, typeof value === "string" ? value : value.name]),
+				);
+				if (method === "get") {
+					action.search = encoded.toString();
+					navigate(action.pathname + action.search + action.hash, {
+						replace: options.replace === true,
+						preventScrollReset: options.preventScrollReset,
+					});
+					return;
+				}
+				if (!routed) {
+					nativeSubmit(action, body, encType);
+					return;
+				}
+				sent = encType === "multipart/form-data" ? body : encoded;
 			}
 			if (submitForm == null) {
 				await submitReady;
 			}
-			await submitForm?.(action, encType === "multipart/form-data" ? body : encoded);
+			await submitForm?.(action, sent);
 		},
 		[navigate],
 	);

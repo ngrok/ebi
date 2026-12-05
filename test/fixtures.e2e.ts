@@ -2654,6 +2654,23 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a JSON useSubmit from a child's first effect sends its POST through the router", async () => {
+		const page = await browser.newPage();
+		const posts: string[] = [];
+		page.on("request", (request) => {
+			if (request.method() === "POST") {
+				posts.push(`${request.resourceType()} ${request.headers()["content-type"]}`);
+			}
+		});
+		await page.goto(`${base("site")}/tally?json-on-mount`, { waitUntil: "networkidle" });
+		await page.waitForFunction(() => sessionStorage.getItem("posted") === "1");
+		await settle(page);
+
+		expect(posts).toStrictEqual(["fetch application/json"]);
+
+		await page.close();
+	});
+
 	it("useSubmit sends URL encoding by default: a file is its name, as a form sends it", async () => {
 		const { page } = await openPage("site", "/tally");
 		const sent = page.waitForRequest(
@@ -2712,15 +2729,153 @@ describe("site", () => {
 		await page.close();
 	});
 
-	it("useSubmit with a JSON body names EBI_SUBMIT_UNSUPPORTED and sends nothing", async () => {
+	it("useSubmit with a JSON body reaches the action, and the page and its layouts load again", async () => {
 		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
 
 		const during = await requestsDuring(requests, async () => {
 			await page.click("#tally-submit-json");
+			await page.waitForSelector("#tally-note:text('json')");
+		});
+
+		expect(during).toStrictEqual(["/tally"]);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 2}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 2}`);
+		await expect(page.textContent("#tally-action")).resolves.toBe(`{"added":${count + 2}}`);
+
+		await page.close();
+	});
+
+	it("useSubmit with a JSON body to a resource route names EBI_SUBMIT_UNSUPPORTED and sends nothing", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-submit-json-resource");
 			await page.waitForSelector("#tally-note:text('EBI_SUBMIT_UNSUPPORTED')");
 		});
 
 		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a loaded fetcher loads again after a form's action", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+
+		await page.click("#tally-add");
+
+		await expect
+			.poll(async () => page.textContent("#tally-loaded"), { timeout: 5000 })
+			.toBe(`idle ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a loaded fetcher loads again after revalidate()", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-revalidate");
+
+		await expect
+			.poll(async () => page.textContent("#tally-loaded"), { timeout: 5000 })
+			.toBe(`idle ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a loaded fetcher loads again after a fetcher's action redirects", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+
+		await page.click("#tally-fetch-done");
+		await page.waitForFunction(() => location.hash === "#done");
+
+		await expect
+			.poll(async () => page.textContent("#tally-loaded"), { timeout: 5000 })
+			.toBe(`idle ${count + 1}`);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a POST to another page does not load the fetchers of the page that it leaves", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-submit-contact");
+			await page.waitForFunction(() => location.pathname === "/contact");
+			await settle(page);
+		});
+
+		// Why not the assets: the next page's chunk can load.
+		expect(during.filter((path) => !path.startsWith("/assets/"))).toStrictEqual(["/contact"]);
+
+		await page.close();
+	});
+
+	it("a fetcher's error from a revalidation stays after the page commits", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		await page.route(
+			(url) => url.pathname === "/tally-bump",
+			async (route) => route.fulfill({ status: 404, body: "gone" }),
+		);
+		const hold = await holdPayload(page, "/tally");
+
+		await page.click("#tally-revalidate");
+		await hold.sent;
+		await settle(page);
+		hold.release();
+		await page.waitForSelector("text=404");
+		await settle(page);
+
+		await expect(page.locator("text=404").count()).resolves.toBe(1);
+		await expect(page.locator("#tally-loaded").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("revalidate() stays loading until a loaded fetcher's reload ends", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+		const held = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname === "/tally-bump",
+			async (route) => {
+				const response = await route.fetch();
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+
+		await page.click("#tally-revalidate");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-revalidator")).resolves.toBe("loading");
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`loading ${count}`);
+
+		held.resolve(undefined);
+		await page.waitForSelector(`#tally-loaded:text("idle ${count + 1}")`);
+
+		await expect(page.textContent("#tally-revalidator")).resolves.toBe("idle");
 
 		await page.close();
 	});
