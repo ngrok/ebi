@@ -203,7 +203,8 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 }
 ```
 
-- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (a `Response` that this route's loader or the action threw). Each is empty when it does not apply.
+- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (the headers of a `Response` that a loader or the action threw, for the route whose `ErrorBoundary` renders it). Each is empty when it does not apply.
+- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply.
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
