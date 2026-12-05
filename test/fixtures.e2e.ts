@@ -149,6 +149,36 @@ async function coldClick(page: Page, href: string): Promise<void> {
 	}, href);
 }
 
+/** The files of the app fixture's `prefetch` chunks, from the route table of its build. */
+function prefetchChunkFiles(): string[] {
+	const assets = join(fixturesDirectory, "app", "build", "client", "assets");
+	const read = (file: string): string => readFileSync(join(assets, file), "utf8");
+	const table = readdirSync(assets).find(
+		(file) => file.endsWith(".js") && read(file).includes("/endpoints/:endpointId"),
+	);
+	// The stubs import the chunks, in the table or in the preload list that Vite writes beside it.
+	return [...new Set(read(table ?? "none.js").match(/routes-[\w-]+\.js/gu))];
+}
+
+/**
+ * Waits until each `prefetch` stub of the app fixture has its chunk, so a click calls `prefetch`
+ * with no `import()`. The router loads the chunks when the browser is idle after hydration. Why not
+ * `networkidle`: `openPage` saw it, maybe before that load started.
+ */
+async function prefetchChunksLoaded(page: Page): Promise<void> {
+	const files = prefetchChunkFiles();
+	// A chunk has an entry only after its stub asked for it.
+	await page.waitForFunction((names) => {
+		const loaded = performance.getEntriesByType("resource").map((entry) => entry.name);
+		return names.every((name) => loaded.some((url) => url.endsWith(`/${name}`)));
+	}, files);
+	// Why an `import()` of each: the stub's own started first, so it has its chunk when these end.
+	// Why a string: Vitest changes an `import()` in this file, and the browser must run it as is.
+	await page.evaluate(
+		`Promise.all(${JSON.stringify(files.map((file) => `/assets/${file}`))}.map((file) => import(file))).then(() => null)`,
+	);
+}
+
 /** The requests that `action` makes. */
 async function requestsDuring(requests: string[], action: () => Promise<void>): Promise<string[]> {
 	const start = requests.length;
@@ -3780,6 +3810,103 @@ describe("app", () => {
 		// Six routes have `prefetch`. The three that prefetch `slow()` have the same code, so they share a chunk.
 		expect(chunks.size).toBe(4);
 		expect(bodies.every((body) => /\.(?:slow|detail|list|get)\(/u.test(body))).toBe(true);
+	});
+
+	it("a click with no hover starts its data request and its module request in the click's own task", async () => {
+		const { page } = await openPage("app", "/endpoints");
+		await prefetchChunksLoaded(page);
+		await page.evaluate((target) => {
+			const clickAt = performance.now();
+			document.querySelector<HTMLAnchorElement>(`a[href="${target}"]`)?.click();
+			// Why a busy main thread: a request that starts in a later task then starts after this time.
+			// A real click has such a wait: the browser draws its frame before the next task, about 10 ms.
+			let busyEnd = performance.now();
+			const until = busyEnd + 50;
+			while (busyEnd < until) {
+				busyEnd = performance.now();
+			}
+			Reflect.set(globalThis, "clickTask", [clickAt, busyEnd]);
+		}, "/endpoints/ep_0003");
+		await page.waitForSelector("#endpoint");
+		await page.waitForLoadState("networkidle");
+		const early = await page.evaluate(() => {
+			const [clickAt, busyEnd] = Reflect.get(globalThis, "clickTask") as [number, number];
+			// Why `clickAt`: a request from before the click, such as a hover's, is not the click's.
+			const startedEarly = (name: RegExp): boolean =>
+				performance
+					.getEntriesByType("resource")
+					.some(
+						(entry) =>
+							name.test(entry.name) && entry.startTime >= clickAt && entry.startTime < busyEnd,
+					);
+			return {
+				data: startedEarly(/\/api\/endpoints\/ep_0003$/u),
+				module: startedEarly(/\/assets\/endpoint-[\w-]+\.js$/u),
+			};
+		});
+
+		expect(early).toStrictEqual({ data: true, module: true });
+
+		await page.close();
+	});
+
+	it("a prefetch that starts a navigation in its own call leaves the URL and the page at that navigation", async () => {
+		const { page } = await openPage("app", "/endpoints");
+		await prefetchChunksLoaded(page);
+		// The detail page's query function starts a navigation before its request, as a redirect in an
+		// API client does.
+		await page.evaluate(() => {
+			const send = globalThis.fetch;
+			globalThis.fetch = async (input, init) => {
+				const url = input instanceof globalThis.Request ? input.url : String(input);
+				if (url.endsWith("/api/endpoints/ep_0003")) {
+					document.querySelector<HTMLAnchorElement>('a[href="/endpoints?region=eu"]')?.click();
+				}
+				return send(input, init);
+			};
+		});
+
+		await coldClick(page, "/endpoints/ep_0003");
+		await page.waitForFunction(() => document.querySelectorAll("li").length === 7);
+		await page.waitForTimeout(100);
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/endpoints?region=eu", "Endpoints"]);
+
+		await page.close();
+	});
+
+	it("a client route's module that failed to load for an abandoned click loads again at the next click", async () => {
+		const { page } = await openPage("app", "/endpoints");
+		await page.route("**/assets/endpoint-*.js", async (route) => {
+			await route.fulfill({ status: 503 });
+		});
+		const failed = page.waitForResponse((response) => response.status() === 503);
+		// Why one task: the second click ends the first before React renders its page.
+		await page.evaluate(() => {
+			document.querySelector<HTMLAnchorElement>('a[href="/endpoints/ep_0003"]')?.click();
+			document.querySelector<HTMLAnchorElement>('a[href="/usage"]')?.click();
+		});
+		await failed;
+		await page.waitForSelector("#usage");
+		await page.unroute("**/assets/endpoint-*.js");
+		// Why a new link: the usage page has none to an endpoint, and the router handles any same-origin link.
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/endpoints/ep_0003";
+			document.body.append(link);
+		});
+
+		await coldClick(page, "/endpoints/ep_0003");
+		const shown = await page.waitForSelector("#endpoint, :text('Unexpected Application Error')");
+
+		await expect(shown.getAttribute("id")).resolves.toBe("endpoint");
+
+		await page.close();
 	});
 
 	it("a suspending client route with no Suspense boundary runs its query once", async () => {
