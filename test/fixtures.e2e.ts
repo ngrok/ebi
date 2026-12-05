@@ -322,6 +322,8 @@ describe("site", () => {
 				"<url><loc>https://example.com/about</loc></url>",
 				"<url><loc>https://example.com/pricing</loc></url>",
 				"<url><loc>https://example.com/gallery</loc></url>",
+				"<url><loc>https://example.com/preview</loc></url>",
+				"<url><loc>https://example.com/clash</loc></url>",
 				"<url><loc>https://example.com/thanks</loc></url>",
 				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
 				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
@@ -329,6 +331,12 @@ describe("site", () => {
 				"",
 			].join("\n"),
 		);
+	});
+
+	it("a page's file wins over a prerendered resource at the same file", async () => {
+		const response = await fetch(`${base("site")}/clash`);
+
+		await expect(response.text()).resolves.toContain("<h1>Clash page</h1>");
 	});
 
 	it("a resource answers GET and HEAD from its loader, as is", async () => {

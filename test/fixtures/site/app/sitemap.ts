@@ -11,5 +11,7 @@ export const loader = sitemap({
 		{ path: "/about" },
 		// Why: an entry for a prerendered page with `noindex` stays out too.
 		{ path: "/hidden" },
+		{ path: "/hidden/" },
+		{ path: "/hidden#part" },
 	],
 });

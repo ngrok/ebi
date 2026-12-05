@@ -84,6 +84,17 @@ function realDate(groups: Record<string, string | undefined>): boolean {
 	);
 }
 
+/**
+ * The document that a URL names, to compare with `exclude`: with no fragment, and no trailing `/`,
+ * which the host redirects away.
+ */
+function documentOf(url: string): string {
+	const document = new URL(url);
+	document.hash = "";
+	document.pathname = document.pathname.replace(/(?<=.)\/+$/u, "");
+	return document.href;
+}
+
 /** The `lastmod` text, checked. A `Date` gives its ISO form. */
 function lastmodOf(path: string, lastmod: Date | string): string {
 	// Why the check first: `toISOString()` throws a bare `RangeError` for an invalid `Date`.
@@ -156,19 +167,19 @@ export function sitemap(options: SitemapOptions): () => Promise<Response> {
 		// Why the build's record: a page that came out with `noindex` must not be in the sitemap.
 		const excluded = new Set(
 			[...(options.exclude ?? []), ...(scope.getStore()?.prerender?.noindex ?? [])].map((path) =>
-				urlOf(origin, path),
+				documentOf(urlOf(origin, path)),
 			),
 		);
 		const urls = new Map<string, string | undefined>();
 		for (const path of defaultPaths(routes)) {
 			const url = urlOf(origin, path);
-			if (!excluded.has(url)) {
+			if (!excluded.has(documentOf(url))) {
 				urls.set(url, undefined);
 			}
 		}
 		for (const { path, lastmod } of (await options.entries?.()) ?? []) {
 			const url = urlOf(origin, path);
-			if (!excluded.has(url)) {
+			if (!excluded.has(documentOf(url))) {
 				urls.set(url, lastmod == null ? undefined : lastmodOf(path, lastmod));
 			}
 		}

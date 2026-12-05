@@ -20,6 +20,16 @@ export default [
 			server: () => import("./app/hidden-header.tsx"),
 			prerender: true,
 		}),
+		route("hidden-ppr", "/hidden-ppr", {
+			server: () => import("./app/hidden-ppr.tsx"),
+			prerender: true,
+		}),
+		route("preview", "/preview", { server: () => import("./app/preview.tsx"), prerender: true }),
+		route("clash", "/clash", { server: () => import("./app/clash.tsx"), prerender: true }),
+		resource("clash-file", "/clash/index.html", {
+			server: () => import("./app/clash-file.ts"),
+			prerender: true,
+		}),
 		resource("sitemap", "/sitemap.xml", {
 			server: () => import("./app/sitemap.ts"),
 			prerender: true,

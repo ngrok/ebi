@@ -306,15 +306,67 @@ function valueText(value: unknown): readonly [string, string] | null | false {
 	return false;
 }
 
-/** Whether a `robots` value, from a tag or an `X-Robots-Tag` header, asks search engines not to index. */
+/** The robots rules that take a value after a colon. Any other word before a colon names a crawler. */
+const ROBOTS_WITH_VALUE = new Set([
+	"max-snippet",
+	"max-image-preview",
+	"max-video-preview",
+	"unavailable_after",
+]);
+
+/**
+ * Whether a `robots` value asks every search engine not to index: a whole rule `noindex` or `none`,
+ * such as in `index, NoIndex`. Why whole rules: `max-image-preview:none` keeps the page in the index.
+ * Why not a header for one crawler, such as `otherbot: noindex`: the sitemap is for each crawler,
+ * as the tag of one crawler, such as `googlebot`, does not count either.
+ */
 function isNoindex(value: unknown): boolean {
-	return typeof value === "string" && /(?:^|[\s,:])(?:noindex|none)(?:$|[\s,])/iu.test(value);
+	if (typeof value !== "string") {
+		return false;
+	}
+	const crawler = /^\s*(?<name>[\w-]+)\s*:/u.exec(value)?.groups?.name?.toLowerCase();
+	if (crawler != null && !ROBOTS_WITH_VALUE.has(crawler)) {
+		return false;
+	}
+	return value.split(",").some((rule) => /^(?:noindex|none)$/iu.test(rule.trim()));
 }
 
-/** Whether the page's winning `robots` tag (the deepest segment's) says `noindex`. */
-function headNoindex(payload: Payload): boolean {
+/**
+ * The `X-Robots-Tag` of a page's routes when it is the same for each request: the deepest route with
+ * a `headers` export, when that export is a record. Why not a function: a PPR page's `headers` runs
+ * for each request, and can read the request, so the build cannot know its value.
+ */
+async function literalRobotsHeader(matches: readonly Match[]): Promise<string | undefined> {
+	for (const match of matches.toReversed()) {
+		const headers = (await routeServerExports(match.route))?.headers;
+		if (headers != null) {
+			return typeof headers === "function"
+				? undefined
+				: (new Headers(headers).get("x-robots-tag") ?? undefined);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Whether a prerendered page came out with `noindex`: a route error, whose page ebi marks
+ * `noindex`, or the winning `robots` tag (the deepest segment's), or, for a PPR page, a record
+ * `headers` export. A fully static page's headers are checked where the build reads them.
+ */
+async function pageNoindex({
+	payload,
+	matches,
+	partial,
+}: {
+	payload: Payload;
+	matches: readonly Match[];
+	partial: boolean;
+}): Promise<boolean> {
+	if (payload.segments.some((segment) => segment.error != null)) {
+		return true;
+	}
 	const lists = payload.segments.map((segment) => segment.head);
-	return payload.segments.some((_, depth) =>
+	const tagged = payload.segments.some((_, depth) =>
 		segmentHead(lists, depth).some(
 			(tag) =>
 				typeof tag.name === "string" &&
@@ -322,6 +374,7 @@ function headNoindex(payload: Payload): boolean {
 				isNoindex(tag.content),
 		),
 	);
+	return tagged || (partial && isNoindex(await literalRobotsHeader(matches)));
 }
 
 /**
@@ -1980,24 +2033,29 @@ async function prerenderPayload<Value>({
 /** One file the build writes into the client output, with a line for the build log. */
 export type BuildFile = { path: string; data: Uint8Array | string; log: string };
 
-/** The GET body of a prerendered resource, at its own path. A status other than 200 fails the build. */
-/** The file of each prerendered resource route with no params, and its route. */
+/**
+ * The file of each prerendered resource route with no params. `check` runs on each file before the
+ * next loader, so the first bad file stops the build with its own error.
+ */
 async function resourceFiles(
 	origin: string,
 	noindex: ReadonlySet<string>,
-): Promise<(BuildFile & { route: RouteDef })[]> {
-	const out: (BuildFile & { route: RouteDef })[] = [];
+	check: (data: Uint8Array | string, route: RouteDef) => void,
+): Promise<BuildFile[]> {
+	const out: BuildFile[] = [];
 	for (const path of staticPaths(routes)) {
 		const leaf = findMatches(path)?.at(-1);
 		if (leaf?.route.kind === "resource") {
 			const url = new URL(path, origin);
 			const file = await resourceFile({ path, url, request: new Request(url), leaf, noindex });
-			out.push({ ...file, route: leaf.route });
+			check(file.data, leaf.route);
+			out.push(file);
 		}
 	}
 	return out;
 }
 
+/** The GET body of a prerendered resource, at its own path. A status other than 200 fails the build. */
 async function resourceFile({
 	path,
 	url,
@@ -2242,9 +2300,6 @@ export async function build(): Promise<{
 			request,
 			nonce: placeholder,
 		});
-		if (!isParam && headNoindex(flight.value)) {
-			noindex.add(path);
-		}
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
 			partial: flight.partial,
@@ -2252,6 +2307,12 @@ export async function build(): Promise<{
 			reusable: isReusable(leaf, flight),
 			placeholder,
 		});
+		if (
+			!isParam &&
+			(await pageNoindex({ payload: flight.value, matches, partial: page?.postponed != null }))
+		) {
+			noindex.add(path);
+		}
 		if (page == null) {
 			ppr[leaf.route.id] = null;
 			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
@@ -2312,13 +2373,12 @@ export async function build(): Promise<{
 			});
 		}
 	}
-	// Why after the pages: `sitemap()` leaves out each page that came out with `noindex`.
-	for (const { route, ...file } of await resourceFiles(origin, noindex)) {
-		checkStatic(file.data, route);
-		files.push(file);
-	}
+	// Why the loaders after the pages: `sitemap()` leaves out each page that came out with `noindex`.
+	// Why their files first: the host writes the list in order, so a page's file wins over a
+	// resource at the same file, such as `/clash/index.html`, as before.
+	const resources = await resourceFiles(origin, noindex, checkStatic);
 	return {
-		files,
+		files: [...resources, ...files],
 		ppr,
 		prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null),
 		headers,

@@ -161,7 +161,7 @@ describe("sitemap", () => {
 });
 
 describe("sitemap in a prerender", () => {
-	it("leaves out each entry that the build recorded as noindex, and keeps the rest", async () => {
+	it("leaves out each spelling of a page that the build recorded as noindex, and keeps the rest", async () => {
 		const prerender = {
 			dynamicReached: false,
 			nonce: "",
@@ -171,12 +171,15 @@ describe("sitemap in a prerender", () => {
 		const response = await scope.run(
 			{ request: new Request("http://build.local/"), prerender },
 			async () =>
-				sitemap({ origin: "https://ngrok.com", entries: () => [{ path: "/a" }, { path: "/b" }] })(),
+				sitemap({
+					origin: "https://ngrok.com",
+					entries: () => [{ path: "/a" }, { path: "/b" }, { path: "/b/" }, { path: "/b#part" }],
+				})(),
 		);
 		const text = await response.text();
 
 		expect(text).toContain("<loc>https://ngrok.com/a</loc>");
-		expect(text).not.toContain("<loc>https://ngrok.com/b</loc>");
+		expect(text).not.toContain("https://ngrok.com/b");
 	});
 });
 
