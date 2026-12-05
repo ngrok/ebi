@@ -318,6 +318,10 @@ type Throughput = {
 	cpuMsPerRequest: number;
 };
 
+/** The user agent of the throughput run: desktop Chrome, as a browser sends. */
+const SERVER_USER_AGENT =
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
 /** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
 async function hammer(url: string, ms: number): Promise<number[]> {
 	const end = performance.now() + ms;
@@ -327,7 +331,10 @@ async function hammer(url: string, ms: number): Promise<number[]> {
 			while (performance.now() < end) {
 				const start = performance.now();
 				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
-				const response = await fetch(`${url}/endpoints`);
+				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
+				const response = await fetch(`${url}/endpoints`, {
+					headers: { "user-agent": SERVER_USER_AGENT },
+				});
 				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
 				await response.arrayBuffer();
 				if (response.status !== 200) {
