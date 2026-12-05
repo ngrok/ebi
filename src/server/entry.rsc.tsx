@@ -1009,13 +1009,14 @@ function withResponseInit(
 	const headers = new Headers(response.headers);
 	headers.delete("set-cookie");
 	for (const [name, value] of init.headers) {
-		// Why not the content type: the render sets it, and the client reads a Flight redirect by it.
+		// Why not the content type: the render sets it, and the client reads a payload by it.
 		if (
 			name !== "set-cookie" &&
 			name !== "content-type" &&
 			!(keepsOwn && response.headers.has(name))
 		) {
-			headers.set(name, value);
+			// Why `Vary` adds: a payload varies on `Accept`, and a loader's `Vary` must not end that.
+			headers[name === "vary" ? "append" : "set"](name, value);
 		}
 	}
 	// Why this order: the layouts' cookies first, so a leaf redirect that clears one wins.

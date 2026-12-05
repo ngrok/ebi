@@ -4,8 +4,14 @@ import { isJson } from "./json.js";
 
 // Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
 // keeps its own cache in memory. A prerendered segment is a file under the assets directory instead.
+// Why `vary`: the request's `accept` picks the format. A loader can replace the cache policy, and a
+// cache must then not give the JSON text to a client that reads only Flight.
 function payloadHeaders(type: string): Record<string, string> {
-	return { "content-type": `${type};charset=utf-8`, "cache-control": "private, no-store" };
+	return {
+		"content-type": `${type};charset=utf-8`,
+		"cache-control": "private, no-store",
+		vary: "Accept",
+	};
 }
 
 /**

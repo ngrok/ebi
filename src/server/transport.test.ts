@@ -53,6 +53,7 @@ describe("payloadResponse", () => {
 
 		expect(response.headers.get("content-type")).toBe("application/vnd.ebi+json;charset=utf-8");
 		expect(response.headers.get("cache-control")).toBe("private, no-store");
+		expect(response.headers.get("vary")).toBe("Accept");
 		await expect(response.json()).resolves.toStrictEqual(body);
 		expect(calls).toStrictEqual([]);
 	});
@@ -85,6 +86,8 @@ describe("payloadResponse", () => {
 		const response = payloadResponse(payload, { request: requestWith(accept), flight });
 
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
+		// A cache must not give this answer to a request that gets JSON text.
+		expect(response.headers.get("vary")).toBe("Accept");
 		expect(calls).toStrictEqual([payload]);
 	});
 });

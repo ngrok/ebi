@@ -4152,6 +4152,28 @@ describe("app", () => {
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 	});
 
+	it("a payload varies on Accept, also when a layout sets its own cache policy and Vary", async () => {
+		const headers = async (path: string, accept: string): Promise<(string | null)[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "shared=1", accept },
+			});
+			await response.body?.cancel();
+			return ["content-type", "cache-control", "vary"].map((name) => response.headers.get(name));
+		};
+
+		// The layout lets a shared cache keep the redirect, so the cache must keep one for each format.
+		// The page sets a cookie, so its segments are private.
+		expect({
+			json: await headers("/usage/_ebi?leave=plain", "application/vnd.ebi+json, text/x-component"),
+			flight: await headers("/usage/_ebi?leave=plain", "*/*"),
+			segments: await headers("/usage/_ebi", "application/vnd.ebi+json, text/x-component"),
+		}).toStrictEqual({
+			json: ["application/vnd.ebi+json;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			flight: ["text/x-component;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			segments: ["text/x-component;charset=utf-8", "private, no-store", "Accept, Cookie"],
+		});
+	});
+
 	it("a prerendered route's loader that sets headers stops the build", async () => {
 		const root = join(fixturesDirectory, ".headers-fail");
 		rmSync(root, { recursive: true, force: true });
