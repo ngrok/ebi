@@ -85,6 +85,8 @@ const COMPILER_RUNTIME =
 	/(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'][^"'\n]*react[\\/_-]compiler-runtime(?:\.[cm]?js)?(?:\?[^"'\n]*)?["']/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
+/** The option that makes a route `dynamic`. The build checks the real route table too. */
+const DYNAMIC = /\bdynamic\s*:\s*true\b/u;
 /**
  * How long after a watcher event the plugin reads the files that turn Query on. Why 20 ms: the
  * watcher drops the events of a file for 5 ms after one, and a restart takes about a second.
@@ -397,6 +399,8 @@ export function ebi({
 		return [...found.values()].some((text) => PREFETCH.test(text)) && hasReactQuery(appRoot);
 	}
 	let withQuery = true;
+	/** Whether the build keeps the router's hole code (see `DYNAMIC`). */
+	let withDynamic = true;
 	/** The code of each `prefetch` chunk of the client's routes file, by the hash in its id. */
 	const prefetchChunks = new Map<string, string>();
 	/** The hashes of the chunks of each version of the routes file, by its id. */
@@ -412,6 +416,17 @@ export function ebi({
 				// client rejects. A build is for production, so the server builds say so.
 				const define =
 					command === "build" ? { "process.env.NODE_ENV": JSON.stringify("production") } : {};
+				// Why a scan of the route table's files: an app with no `dynamic` route must not ship the
+				// router's hole code. In development each app gets it, so an edit needs no restart.
+				withDynamic =
+					command !== "build" ||
+					[
+						...routesSources(
+							path.resolve(userConfig.root ?? ".", routes),
+							path.resolve(userConfig.root ?? "."),
+						).values(),
+					].some((text) => DYNAMIC.test(text));
+				const flag = { EBI_DYNAMIC_ROUTES: JSON.stringify(withDynamic) };
 				// Why: the server build runs with no install, as on the Vercel function, and app-server copies
 				// only the external packages of the ssr build. So the rsc build bundles each package, unless
 				// the app sets `noExternal`. A package in the rsc `external` list, such as one that reads a
@@ -422,6 +437,7 @@ export function ebi({
 				const rscExternal = Array.isArray(rscResolve?.external) ? rscResolve.external : [];
 				return {
 					resolve: { alias: { "react-router": packageFile("compat/react-router") } },
+					define: flag,
 					environments: {
 						client: {
 							build: { outDir: `${outDir}/client` },
@@ -786,7 +802,7 @@ export function ebi({
 					const root = path.resolve(builder.config.root, outDir);
 					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
-					const { files, ppr, prefetch, headers } = await prerenderInWorker(
+					const { files, ppr, prefetch, dynamic, headers } = await prerenderInWorker(
 						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href,
 					);
 					// Why: the text scan can miss a `prefetch`, such as one from a file that an alias names. A
@@ -796,6 +812,11 @@ export function ebi({
 							code: "EBI_QUERY_OFF",
 							detail: "a route declares `prefetch`, and Query is off",
 						});
+					}
+					// Why: the scan can miss a `dynamic` route, such as one from a generated table. The
+					// client build then has no hole code, so the build stops.
+					if (dynamic && !withDynamic) {
+						throw new EbiError({ code: "EBI_DYNAMIC_SCAN" });
 					}
 					for (const file of files) {
 						const out = path.join(root, "client", file.path);

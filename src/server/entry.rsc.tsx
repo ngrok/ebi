@@ -9,7 +9,6 @@ import type { PostponedState } from "react-dom/static";
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { HoleRedirect } from "../client/hole-redirect.js";
 import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
@@ -699,6 +698,10 @@ async function routeSegment({
 
 /** The server exports of a `dynamic` route that render beside its loader: its fallback and its boundary. */
 async function dynamicParts(route: RouteDef): Promise<{ fallback: unknown; boundary: unknown }> {
+	// Why: with no `dynamic` route in the table, the build drops this code and its client parts.
+	if (!EBI_DYNAMIC_ROUTES) {
+		throw new EbiError({ code: "EBI_DYNAMIC_SCAN", detail: `route \`${route.id}\`` });
+	}
 	if (route.client != null || typeof route.server !== "function") {
 		// Why: a client route has no loader to wait for, and the browser renders it.
 		throw new EbiError({ code: "EBI_DYNAMIC_CLIENT_ROUTE", detail: `route \`${route.id}\`` });
@@ -724,7 +727,12 @@ async function renderSegment(args: Parameters<typeof routeSegment>[0]): Promise<
 	// must not stop a request from taking the build's segments.
 	if (store?.prerender != null) {
 		store.prerender.holeReached = true;
-		return { id: route.id, key, dynamic: { fallback, pending: true }, element: null };
+		return {
+			id: route.id,
+			key,
+			dynamic: { fallback, pending: true },
+			element: null,
+		};
 	}
 	const response: { headers: Headers; status?: number } = { headers: new Headers() };
 	const segment =
@@ -734,6 +742,13 @@ async function renderSegment(args: Parameters<typeof routeSegment>[0]): Promise<
 	if (response.status != null || [...response.headers.keys()].length > 0) {
 		const error = new EbiError({ code: "EBI_DYNAMIC_HEADERS", detail: `route \`${route.id}\`` });
 		return { ...failedSegment(args.match, error, boundary), dynamic: { fallback } };
+	}
+	// Why in development only: there each `dynamic` route's tags fail before a PPR page loses them.
+	if (
+		import.meta.env.DEV &&
+		segment.head?.some((descriptor) => isDocumentTag(descriptor)) === true
+	) {
+		throw new EbiError({ code: "EBI_DYNAMIC_DOCUMENT_TAGS", detail: `route \`${route.id}\`` });
 	}
 	return { ...segment, dynamic: { fallback } };
 }
@@ -1649,7 +1664,9 @@ async function pageResponse({
 	}
 
 	const shell = shellFor(request, url, leaf);
-	const holes = builtHoles(shell, matches);
+	// Why not for a bot: it reads the HTML, so it gets each tag of the page in the shell's head
+	// (see `shellDocument`), as for any PPR page whose tags are not the build's.
+	const holes = waitsForAll(request) ? undefined : builtHoles(shell, matches);
 	// A page with `dynamic` routes: the shell goes out before any loader runs.
 	if (shell?.built != null && holes != null) {
 		return holeDocument({
@@ -1707,11 +1724,13 @@ async function redirectSegment(match: Match, redirect: Response | undefined): Pr
 	return {
 		id: match.route.id,
 		key: `${match.key}#redirect`,
-		dynamic: { fallback },
-		element:
-			to == null ? null : (
-				<HoleRedirect to={to} reload={redirect?.headers.has(RELOAD_DOCUMENT_HEADER) === true} />
-			),
+		dynamic: {
+			fallback,
+			...(to != null && {
+				redirect: { to, reload: redirect?.headers.has(RELOAD_DOCUMENT_HEADER) === true },
+			}),
+		},
+		element: null,
 	};
 }
 
@@ -1744,7 +1763,7 @@ async function holeSegments({
 	const redirectAt = settled.findIndex(
 		(result) => result.status === "rejected" && isRedirect(result.reason),
 	);
-	return Promise.all(
+	const segments = await Promise.all(
 		settled.map(async (result, at) => {
 			// oxlint-disable-next-line typescript/no-non-null-assertion -- `settled` has one result for each place.
 			const match = placed[at]!;
@@ -1766,6 +1785,26 @@ async function holeSegments({
 			});
 		}),
 	);
+	// Why: a request resumes only the holes, so an error renders at or under the outermost one. With
+	// no route boundary from there down, ebi's `HoleError` renders in the failed hole's place.
+	const outer = holes[0] ?? 0;
+	for (const [at, segment] of segments.entries()) {
+		const index = holes[at] ?? 0;
+		if (segment.error != null && !(await hasBoundary(matches.slice(outer, index + 1)))) {
+			segment.dynamic = { ...segment.dynamic, errorPage: true };
+		}
+	}
+	return segments;
+}
+
+/** Whether a route among `matches` has an `ErrorBoundary` in its server module. */
+async function hasBoundary(matches: readonly Match[]): Promise<boolean> {
+	const modules = await Promise.all(
+		matches.map(async ({ route }) =>
+			typeof route.server === "function" ? serverModule(route.server) : undefined,
+		),
+	);
+	return modules.some((module) => module?.ErrorBoundary != null);
 }
 
 /**
@@ -2418,6 +2457,8 @@ export async function build(): Promise<{
 	files: BuildFile[];
 	ppr: PprManifest;
 	prefetch: boolean;
+	/** A route of the table is `dynamic`. */
+	dynamic: boolean;
 	/** The routes' `headers` of each static page, by its URL path, for the host to serve with it. */
 	headers: Record<string, Record<string, string>>;
 }> {
@@ -2559,6 +2600,7 @@ export async function build(): Promise<{
 		files,
 		ppr,
 		prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null),
+		dynamic: [...walkRoutes(routes)].some((route) => route.dynamic === true),
 		headers,
 	};
 }

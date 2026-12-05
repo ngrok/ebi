@@ -753,11 +753,20 @@ export type Segment = {
 	/** The route's `meta` tags but JSON-LD. The router renders the page's tags into the head. */
 	head?: readonly MetaDescriptor[] | undefined;
 	/**
-	 * The route is `dynamic`: the router renders the segment in a Suspense boundary with `fallback`, a
-	 * client reference to its `HydrateFallback`. `pending` marks the build's segment, which has no
-	 * element: the server render waits there, so the PPR shell shows the fallback.
+	 * The route is `dynamic`. The router renders the segment in a Suspense boundary with `fallback`,
+	 * a client reference to its `HydrateFallback`. `pending` marks the build's segment, which waits
+	 * there, so the PPR shell shows the fallback. `redirect` is a redirect of its loader after the
+	 * shell went out. `errorPage` renders ebi's error in the hole when no route boundary is in it. Its
+	 * loader data is only for the routes in it (see `useRouteLoaderData`).
 	 */
-	dynamic?: { fallback?: unknown; pending?: true } | undefined;
+	dynamic?:
+		| {
+				fallback?: unknown;
+				pending?: true;
+				redirect?: { to: string; reload: boolean };
+				errorPage?: true;
+		  }
+		| undefined;
 };
 
 export type QueryEntry =

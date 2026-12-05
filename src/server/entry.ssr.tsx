@@ -20,6 +20,7 @@ import { isDocumentTag } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
 import type { BuiltPage, HoleData, Payload, QueryEntry, Segment } from "../core/routes.js";
+import { holePayload } from "../client/hole.js";
 import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
 import { queriesHole } from "./queries-hole.js";
 import { shellStream } from "./shell-stream.js";
@@ -537,7 +538,7 @@ export function resumeBuilt({
 		if (holesForHtml != null) {
 			// Why the render waits for the segments: the router nests them, and the shell is out already.
 			const data = await createFromReadableStream<HoleData>(holesForHtml);
-			return builtPayload({
+			return holePayload({
 				built,
 				page: parsed,
 				queries: data.queries,

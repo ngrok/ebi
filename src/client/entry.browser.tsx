@@ -12,7 +12,7 @@ import type {
 	QueryEntry,
 	Segment,
 } from "../core/routes.js";
-import { builtPayload, CLIENT_RENDER_DIGEST, Router, setDecoder } from "./router.js";
+import { builtPayload, CLIENT_RENDER_DIGEST, loadHole, Router, setDecoder } from "./router.js";
 
 setDecoder({
 	fetchPayload: async (response) => createFromFetch<NavPayload>(response),
@@ -54,9 +54,13 @@ async function builtDocument(page: BuiltPage): Promise<Payload> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server writes this text with the page.
 	const text = Reflect.get(globalThis, BUILT_DOCUMENT) as string;
 	const built = await createFromReadableStream<Payload>(new Blob([text]).stream());
-	if (page.holes != null) {
-		const data = await createFromReadableStream<HoleData>(stream);
-		return builtPayload({ built, page, queries: data.queries, holes: await data.segments });
+	// Why a dynamic import: only a page with a `dynamic` route loads the hole code.
+	if (EBI_DYNAMIC_ROUTES && page.holes != null) {
+		const [{ holePayload }, data] = await Promise.all([
+			loadHole(),
+			createFromReadableStream<HoleData>(stream),
+		]);
+		return holePayload({ built, page, queries: data.queries, holes: await data.segments });
 	}
 	return builtPayload({
 		built,
