@@ -4635,6 +4635,75 @@ describe("app with client layouts", () => {
 		await page.close();
 	});
 
+	it("a document asks for the stylesheet of a client page before the page's query answers", async () => {
+		const response = await fetch(`${base("layouts")}/dyed`);
+		const reader = response.body?.getReader();
+		const first = new TextDecoder().decode((await reader?.read())?.value);
+		await reader?.cancel();
+
+		// Why: the page renders its stylesheet after its query, and the browser can load it during the wait.
+		expect(first).not.toContain('id="dyed"');
+		expect(
+			(first.match(/<link[^>]*>/gu) ?? []).filter(
+				(link) =>
+					link.includes('rel="preload"') && /href="\/assets\/dyed-[\w-]{8}\.css"/u.test(link),
+			),
+		).toHaveLength(1);
+	});
+
+	/** The tags of a document that give a nonce to Vite's loader. */
+	async function loaderNonceTags(path: string, headers: Record<string, string>): Promise<string[]> {
+		const html = await (await fetch(`${base("layouts")}${path}`, { headers })).text();
+		return html.match(/<meta property="csp-nonce"[^>]*>/gu) ?? [];
+	}
+
+	// A PPR shell, a static page, and a page that each request renders.
+	it.for(["/dyed", "/shut", "/tone"])(
+		"the document of %s has no tag for Vite's loader with no nonce",
+		async (path) => {
+			const tags = await loaderNonceTags(path, {});
+
+			// Why: the tag then says nothing, and a static page never has a nonce.
+			expect(tags).toStrictEqual([]);
+		},
+	);
+
+	it.for(["/dyed", "/tone"])(
+		"the document of %s gives Vite's loader the request's nonce",
+		async (path) => {
+			const tags = await loaderNonceTags(path, { "x-test-nonce": "bm9uY2U" });
+
+			expect(tags).toStrictEqual(['<meta property="csp-nonce" nonce="bm9uY2U"/>']);
+		},
+	);
+
+	it("a client page that waits for its query gets its styles under a policy with a nonce in `style-src`", async () => {
+		const context = await browser.newContext({ extraHTTPHeaders: { "x-test-nonce": "bm9uY2U" } });
+		const page = await context.newPage();
+		const thrown: string[] = [];
+		page.on("pageerror", (error) => {
+			thrown.push(String(error));
+		});
+		await page.goto(`${base("layouts")}/dyed`, { waitUntil: "networkidle" });
+		// Why no wait for the element: a page whose import fails has none, and the check must fail then.
+		const color = await page.evaluate(
+			"(() => { const node = document.querySelector('#dyed'); return node == null ? null : getComputedStyle(node).color; })()",
+		);
+		const sheets = await page
+			.locator('link[rel="stylesheet"][href*="/assets/dyed-"]')
+			.evaluateAll((links) =>
+				links.map((link) => (link instanceof HTMLLinkElement ? link.nonce : "")),
+			);
+		await context.close();
+
+		// Why: Vite's loader adds the page's stylesheet when the browser imports the page's module, before
+		// the server sends the page. With no nonce, the policy blocks it, and the import fails.
+		expect(thrown).toStrictEqual([]);
+		expect(color).toBe("rgb(7, 8, 9)");
+		expect(sheets.length).toBeGreaterThan(0);
+		expect(sheets.filter((nonce) => nonce !== "bm9uY2U")).toStrictEqual([]);
+	});
+
 	it("a document of a server page preloads no `prefetch` chunk", async () => {
 		const { modules } = await headFiles("layouts", "/tagged");
 

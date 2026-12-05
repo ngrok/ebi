@@ -104,3 +104,14 @@ export const stuckQuery = {
  */
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the route table types `prefetch` as a function.
 export const noPrefetch = undefined as unknown as () => void;
+
+/** Slower than the start of the app in the browser, and inside the budget of the `dyed` route. */
+export const lazyQuery = {
+	queryKey: ["lazy"],
+	queryFn: async (): Promise<string> =>
+		new Promise((resolve) => {
+			setTimeout(() => {
+				resolve("dyed");
+			}, 300);
+		}),
+};

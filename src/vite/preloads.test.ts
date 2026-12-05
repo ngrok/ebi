@@ -112,6 +112,14 @@ describe("assetUrls", () => {
 		expect(cdn.url("assets/a.css")).toBe("/assets/a.css");
 	});
 
+	it("gives `base` with the file name for an empty result of `renderBuiltUrl`, as plugin-rsc does", () => {
+		const empty = assetUrls({ base: "/console/", renderBuiltUrl: () => "" });
+		const noCode = assetUrls({ base: "/console/", renderBuiltUrl: () => ({ runtime: "" }) });
+
+		expect(empty.url("assets/a.js")).toBe("/console/assets/a.js");
+		expect(noCode.url("assets/a.js")).toBe("/console/assets/a.js");
+	});
+
 	it("writes a URL that only the running server knows as code", () => {
 		const urls = assetUrls({
 			base: "/",
@@ -120,5 +128,37 @@ describe("assetUrls", () => {
 		const code = urls.code({ entry: [urls.url("assets/a.js")], routes: {} });
 
 		expect(code).toBe('export default {"entry":[(globalThis.cdn + "assets/a.js")],"routes":{}}\n');
+	});
+
+	it("keeps the code of a runtime URL as the app wrote it, and the id of each route", async () => {
+		const urls = assetUrls({
+			base: "/",
+			// Why `$&`: a text replacement reads it as the text that it replaces.
+			renderBuiltUrl: (file) => ({ runtime: `${JSON.stringify(file)}.replace("assets", "$&-v1")` }),
+		});
+		const files = { js: [urls.url("assets/a.js")], css: [] };
+		const code = urls.code({
+			entry: [],
+			// Why these ids: a route id can be any text, such as the name of a member of
+			// `Object.prototype`, or text that looks like code of the list.
+			routes: Object.fromEntries([
+				["__proto__", files],
+				['"]:0,[(globalThis.cdn)', files],
+			]),
+		});
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the module that `code` writes has this shape.
+		const loaded = (await import(`data:text/javascript,${encodeURIComponent(code)}`)) as {
+			default: { routes: Record<string, { js: string[] }> };
+		};
+
+		expect(Object.keys(loaded.default.routes)).toStrictEqual([
+			"__proto__",
+			'"]:0,[(globalThis.cdn)',
+		]);
+		expect(Object.hasOwn(loaded.default.routes, "__proto__")).toBe(true);
+		expect(Object.values(loaded.default.routes).map((route) => route.js)).toStrictEqual([
+			["assets-v1/a.js"],
+			["assets-v1/a.js"],
+		]);
 	});
 });

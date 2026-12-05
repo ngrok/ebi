@@ -106,6 +106,11 @@ function root(read: () => PromiseLike<Payload>, nonce: string | undefined): Reac
 		preloadScripts(preloads.entry, nonce);
 		return (
 			<NonceContext value={nonce}>
+				{/* Why: Vite's loader of a dynamic import adds a route's stylesheet when no stylesheet of
+				    that URL is on the page yet, such as for a route that waits for its queries. It gives the
+				    stylesheet the nonce of this tag. With no nonce, a policy with a nonce in `style-src`
+				    blocks the stylesheet, and the import of the route fails. React puts the tag in the head. */}
+				{nonce == null ? null : <meta property="csp-nonce" nonce={nonce} />}
 				<PreloadContext value={useRouteFiles}>
 					<Router initial={use(payload)} client={client} />
 				</PreloadContext>
@@ -606,12 +611,20 @@ export function resumeBuilt({
 	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
 }
 
-/** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */
+/**
+ * Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the
+ * attribute, and the tag that gives the nonce to Vite's loader (see `SsrRoot`), which then says nothing.
+ */
 function withNonce(
 	prelude: string,
 	{ placeholder, nonce }: { placeholder: string; nonce: string | undefined },
 ): string {
-	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
+	if (nonce == null) {
+		return prelude
+			.replace(`<meta property="csp-nonce" nonce="${placeholder}"/>`, "")
+			.replaceAll(` nonce="${placeholder}"`, "");
+	}
+	return prelude.replaceAll(` nonce="${placeholder}"`, ` nonce="${nonce}"`);
 }
 
 /** The prelude of a shell, and where its document tags go, if it has a head. */
