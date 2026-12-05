@@ -2970,23 +2970,7 @@ describe("site", () => {
 		await page.close();
 	});
 
-	it("a payload answer that changes a cookie carries only a flag, and is never cached", async () => {
-		const url = `${base("site")}/view-version/_ebi`;
-		const first = await fetch(url, { headers: { accept: "text/x-component" } });
-		const value = /view-version=(?<value>\d+)/u.exec(first.headers.get("set-cookie") ?? "")?.groups
-			?.value;
-		const same = await fetch(url, {
-			headers: { accept: "text/x-component", cookie: `view-version=${value ?? ""}` },
-		});
-
-		expect(first.headers.get("x-ebi-cookie")).toBe("1");
-		expect(first.headers.get("cache-control")).toBe("private, no-store");
-		expect(same.headers.get("x-ebi-cookie")).toBeNull();
-
-		await Promise.all([first.body?.cancel(), same.body?.cancel()]);
-	});
-
-	it("a fetcher reads the cookie that the page's reload set after a mutation", async () => {
+	it("a fetcher reloaded beside a mutation's read sees a cookie that the page's loader sets on its next load", async () => {
 		const { page } = await openPage("site", "/view-version");
 		await page.click("#vv-load");
 		await page.waitForFunction(() =>
@@ -2997,6 +2981,12 @@ describe("site", () => {
 		await page.click("#vv-act");
 		await page.waitForSelector(`#vv-page:text("Page ${before + 1}")`);
 		await settle(page);
+
+		// Why the old value: as in React Router, the fetcher's GET goes out beside the page's read,
+		// before the browser has the cookie that the read sets.
+		await expect(page.textContent("#vv-loaded")).resolves.toBe(`idle ${before}`);
+
+		await page.click("#vv-load");
 
 		await expect
 			.poll(async () => page.textContent("#vv-loaded"), { timeout: 3000 })

@@ -129,8 +129,6 @@ let fetcherReloads:
 	| {
 			reload: (committed: number) => Promise<void>;
 			start: (id: number, path?: string) => void;
-			/** Sees a payload answer before the router reads it. */
-			read: (response: Response) => void;
 			drop: () => void;
 	  }
 	| undefined;
@@ -140,7 +138,6 @@ async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPa
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
 	// must not keep such a redirect for the next request.
 	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
-	fetcherReloads?.read(response);
 	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
 	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
 	// 205, and 304: they have no body, whatever their type says.
@@ -3157,13 +3154,6 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		reload: reloadLoaded,
 		start: startFetcherReloads,
 		drop: dropEarlyLoads,
-		read: (response) => {
-			// Why: a page read that changed a cookie can change a fetcher's answer, so the fetcher GETs
-			// that started before it load again at the commit.
-			if (response.headers.has("x-ebi-cookie")) {
-				dropEarlyLoads();
-			}
-		},
 	};
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
