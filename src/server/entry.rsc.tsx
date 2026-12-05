@@ -1061,24 +1061,50 @@ function documentCookiePath(pathname: string): string | null {
 	return path.includes(";") || path.length > 1024 ? null : path;
 }
 
+/** Whether a `Set-Cookie` line gives a cookie another value than the request sent. */
+function changesCookies(cookies: readonly string[], sent: string): boolean {
+	const values = new Map(
+		sent.split(";").map((pair) => {
+			const at = pair.indexOf("=");
+			return [pair.slice(0, at).trim(), pair.slice(at + 1).trim()] as const;
+		}),
+	);
+	return cookies.some((cookie) => {
+		const pair = cookie.split(";")[0] ?? "";
+		const at = pair.indexOf("=");
+		const expires = /;\s*(?:max-age=0|expires=)/iu.test(cookie);
+		return expires || values.get(pair.slice(0, at).trim()) !== pair.slice(at + 1).trim();
+	});
+}
+
 /**
  * Gives each cookie of a payload answer that takes the default path the path that the page's
- * document would give it. Why: the browser takes a cookie's default path from the URL that it asked,
- * and the payload URL is one segment below the page. So `/settings/theme/_ebi` would scope it to
- * `/settings/theme`, and the document `/settings/theme` scopes it to `/settings`. Why last: the
- * browser uses a cookie's last `Path`.
+ * document would give it, and marks an answer that changes a cookie with `X-Ebi-Cookie`. Why the path:
+ * the browser takes a cookie's default path from the URL that it asked, and the payload URL is one
+ * segment below the page. So `/settings/theme/_ebi` would scope it to `/settings/theme`, and the
+ * document `/settings/theme` scopes it to `/settings`. Why last: the browser uses a cookie's last
+ * `Path`. Why the mark: the router cannot read `Set-Cookie`, and a fetcher GET that started before
+ * the new value must load again. Why only a change: a layout that sets the same cookie on each read
+ * would otherwise cost each mutation a round trip.
  */
-function withPagePath(response: Response, url: URL): Response {
+function withPagePath(response: Response, request: Request): Response {
 	const cookies = response.headers.getSetCookie();
-	const path = documentCookiePath(url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1));
-	if (path == null || !cookies.some((cookie) => takesDefaultPath(cookie))) {
+	if (cookies.length === 0) {
 		return response;
 	}
+	const url = new URL(request.url);
+	const path = documentCookiePath(url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1));
 	// Why a copy: the headers of `Response.redirect()` are immutable.
 	const headers = new Headers(response.headers);
+	if (changesCookies(cookies, request.headers.get("cookie") ?? "")) {
+		headers.set("x-ebi-cookie", "1");
+	}
 	headers.delete("set-cookie");
 	for (const cookie of cookies) {
-		headers.append("set-cookie", takesDefaultPath(cookie) ? `${cookie}; Path=${path}` : cookie);
+		headers.append(
+			"set-cookie",
+			path != null && takesDefaultPath(cookie) ? `${cookie}; Path=${path}` : cookie,
+		);
 	}
 	return new Response(response.body, {
 		status: response.status,
@@ -1841,7 +1867,7 @@ async function handler(
 			}
 		});
 		const answer = await withRouteHeaders(withResponseInit(response, collected), store);
-		return url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`) ? withPagePath(answer, url) : answer;
+		return url.pathname.endsWith(`/${PAYLOAD_SEGMENT}`) ? withPagePath(answer, request) : answer;
 	} catch (error) {
 		if (!import.meta.env.DEV) {
 			// Why only to the hook: the host logs the error that it gets.

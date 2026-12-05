@@ -2885,6 +2885,76 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a canceled read's early fetcher GETs do not show at a later commit", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch-done");
+		await hold.sent;
+		// Why a fragment: it cancels the redirect's read, which then never commits.
+		await page.click("#tally-fragment");
+		hold.release();
+		await settle(page);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+		await page.evaluate(() => {
+			const again = document.createElement("a");
+			again.id = "tally-again";
+			again.href = "/tally";
+			again.textContent = "Again";
+			document.body.append(again);
+		});
+
+		await page.click("#tally-again");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a newer fetcher.load during a mutation's read is not rolled back by its early GET", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch");
+		await hold.sent;
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count + 2}")`);
+		hold.release();
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a fetcher reads the cookie that the page's reload set after a mutation", async () => {
+		const { page } = await openPage("site", "/view-version");
+		await page.click("#vv-load");
+		await page.waitForFunction(() =>
+			/^idle \d+$/u.test(document.querySelector("#vv-loaded")?.textContent ?? ""),
+		);
+		const before = Number((await page.textContent("#vv-loaded"))?.split(" ")[1]);
+
+		await page.click("#vv-act");
+		await page.waitForSelector(`#vv-page:text("Page ${before + 1}")`);
+		await settle(page);
+
+		await expect
+			.poll(async () => page.textContent("#vv-loaded"), { timeout: 3000 })
+			.toBe(`idle ${before + 1}`);
+
+		await page.close();
+	});
+
 	it("a fetcher's action with a bare 2xx reloads the page", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
