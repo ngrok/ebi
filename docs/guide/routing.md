@@ -35,7 +35,9 @@ Each route has `server` or `client`, never both.
 | Forms                     | An `action`, with or without JavaScript    | Your own mutation code                     |
 | Use it for                | Content, marketing pages, forms            | Dashboards and other interactive pages     |
 
-A layout is always a server route. A client component inside a server route is a module with `"use client"` at the top, as in any RSC app.
+A layout is a server route or a client route, as a page is. A client layout renders on the server for the document and in the browser after that, and it keeps its state while a navigation stays under it. An app whose layouts and pages are all client routes has no server component.
+
+A client component inside a server route is a module with `"use client"` at the top, as in any RSC app. A client route needs no directive.
 
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
@@ -157,7 +159,7 @@ const { region } = useSearch<"/endpoints">();
 
 ## Head tags
 
-A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`.
+A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`. A client route or layout has no `meta`: render a `<title>` or a `<meta>` in its component, and React moves it into the head. No deeper route replaces such a tag, so render the title in one route of a page.
 
 ```tsx
 // app/endpoint.tsx
@@ -179,7 +181,7 @@ export function meta({ loaderData }) {
 - A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
 - A PPR shell holds no title, `<meta>`, or link of `meta` but a stylesheet link. Each request writes its own into the `<head>` of the shell, so a prerendered page can set a `robots` tag for one search param, and a prerendered route with params can put a param or the pathname in a tag, such as a canonical link.
 - A stylesheet link, a link with no `href`, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A tag whose value is an object, such as a `URLSearchParams`, also gives the request a whole render. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
-- Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
+- Do not put a `<title>` in a server root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Response headers
 
