@@ -52,10 +52,16 @@ function siteOrigin(origin: string): string {
  * URL parser: it percent-encodes a space or a non-ASCII letter, as the protocol asks, and keeps an
  * escape that is already there, so two spellings of one URL give one key. Why no control
  * character: the parser drops a tab or a line break with no error, and XML 1.0 has no other one.
+ * Why no `\` before the query: the parser reads it as `/`, so `/\host\x` goes to another host.
  */
 function urlOf(origin: string, path: string): string {
-	// oxlint-disable-next-line no-control-regex -- the check is for control characters.
-	if (!path.startsWith("/") || path.startsWith("//") || /[\u0000-\u001F\u007F]/u.test(path)) {
+	if (
+		!path.startsWith("/") ||
+		path.startsWith("//") ||
+		// oxlint-disable-next-line no-control-regex -- the check is for control characters.
+		/[\u0000-\u001F\u007F]/u.test(path) ||
+		/^[^?#]*\\/u.test(path)
+	) {
 		throw new EbiError({ code: "EBI_SITEMAP_PATH", detail: JSON.stringify(path) });
 	}
 	return new URL(path, origin).href;
