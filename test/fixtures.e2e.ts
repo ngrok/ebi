@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { chromium } from "playwright";
-import { createServer as createViteServer, resolveConfig } from "vite";
+import { createBuilder, createLogger, createServer as createViteServer, resolveConfig } from "vite";
 import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -299,6 +299,48 @@ describe("site", () => {
 
 		expect(response.headers.get("x-static")).toBe("1");
 		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
+	});
+
+	it("the build names each route whose prerendered loader read a .env value, and not a real one", async () => {
+		const root = join(fixturesDirectory, ".prerender-env");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "site"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		writeFileSync(
+			join(root, ".env.production"),
+			"EBI_FIXTURE_SITE_NAME=Fixture Site\nEBI_FIXTURE_REAL=from the file\n",
+		);
+		const thanks = join(root, "app", "thanks.tsx");
+		writeFileSync(
+			thanks,
+			readFileSync(thanks, "utf8").replace(
+				"siteName: process.env.EBI_FIXTURE_SITE_NAME",
+				"siteName: process.env.EBI_FIXTURE_SITE_NAME ?? process.env.EBI_FIXTURE_REAL",
+			),
+		);
+		const warnings: string[] = [];
+		const logger = createLogger("warn");
+		logger.warn = (message) => {
+			warnings.push(message);
+		};
+		// A value that the real environment sets is the deployment's, not the build machine's file.
+		process.env.EBI_FIXTURE_REAL = "from the environment";
+		try {
+			await (await createBuilder({ root, customLogger: logger })).buildApp();
+		} finally {
+			delete process.env.EBI_FIXTURE_REAL;
+			rmSync(root, { recursive: true, force: true });
+		}
+		const notices = warnings.filter((message) => message.startsWith("[ebi] route"));
+
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toMatch(
+			/^\[ebi\] route `thanks`: its loader read `EBI_FIXTURE_SITE_NAME` from a \.env file/u,
+		);
+		expect(notices[0]).toContain("import.meta.env");
+		expect(notices[0]).not.toContain("EBI_FIXTURE_REAL");
 	});
 
 	it("a prerendered resource is a file in the client build", async () => {
