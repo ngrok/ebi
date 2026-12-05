@@ -35,3 +35,7 @@ export function OwnBoundary(): ReactNode {
 export function ShakyBoundary(): ReactNode {
 	return <p id="shaky-error">{describe(useRouteError())}</p>;
 }
+
+export function FallbackBoundary(): ReactNode {
+	return <p id="fallback-error">{describe(useRouteError())}</p>;
+}
