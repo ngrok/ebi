@@ -15,6 +15,12 @@ declare module "virtual:ebi/ppr-manifest" {
 	export default manifest;
 }
 
+/** The client build's files that a document preloads. Empty in development. */
+declare module "virtual:ebi/preloads" {
+	const preloads: import("./core/routes.js").Preloads;
+	export default preloads;
+}
+
 /** TanStack Query when it is on, or `src/query/off.tsx` when it is off. See the `query` option of `ebi()`. */
 declare module "virtual:ebi/query" {
 	export {

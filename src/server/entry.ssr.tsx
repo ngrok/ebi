@@ -2,9 +2,11 @@
 import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
 import { Suspense, use } from "react";
 import type { ReactNode } from "react";
+import { preload, preloadModule } from "react-dom";
 import { renderToReadableStream, renderToStaticMarkup, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
+import preloads from "virtual:ebi/preloads";
 
 import {
 	builtPayload,
@@ -12,6 +14,7 @@ import {
 	DOCUMENT_NONCE,
 	documentTags,
 	NonceContext,
+	PreloadContext,
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
@@ -36,6 +39,58 @@ function bootstrapScriptContent(): string {
 }
 
 /**
+ * Asks the browser for scripts of the client build with the document's HTML. Why: the browser else
+ * finds each script only when the script before it runs, one round trip for each step. Why in the
+ * render: React writes each one into the head, so a PPR shell holds those of its path.
+ */
+function preloadScripts(hrefs: readonly string[], nonce: string | undefined): void {
+	for (const href of hrefs) {
+		// Why `crossOrigin`: the browser loads a module in that mode, and it reuses only a preload of
+		// the same mode.
+		preloadModule(href, { as: "script", crossOrigin: "", nonce });
+	}
+}
+
+/**
+ * The precedence that plugin-rsc gives the stylesheets of a server component. Why the same one for
+ * a client route: React keeps the stylesheets of one precedence together, in the order of the
+ * render. With a precedence of its own, a client page's styles would come before those of a server
+ * layout above it, and after a navigation they come after.
+ */
+const STYLE_PRECEDENCE = "vite-rsc/importer-resources";
+
+/**
+ * Asks the browser for the module and the `prefetch` chunk of a client route that renders, and
+ * returns the route's stylesheets. The segment calls it in its render, and renders the stylesheets
+ * with its route. Why the styles: a client route's module loads them only when it runs, after the
+ * first paint. Why elements and not React's `preinit`: React gives an element its nonce, and it holds a
+ * boundary that shows the route until the route's styles load. Why not a function of each render:
+ * React keeps the last value of a context, so that function would keep its request in memory.
+ */
+function useRouteFiles(routeId: string): ReactNode {
+	const nonce = use(NonceContext);
+	// Why `Object.hasOwn`: a route id can be the name of an `Object.prototype` member, such as
+	// `constructor`, and a read of that name from the list gives the member.
+	const files = Object.hasOwn(preloads.routes, routeId) ? preloads.routes[routeId] : undefined;
+	preloadScripts(files?.js ?? [], nonce);
+	return files?.css.map((href) => {
+		// Why: a route that waits, such as for its queries, renders its stylesheets only after the
+		// wait, and the browser can load them during it.
+		preload(href, { as: "style", crossOrigin: "", nonce });
+		return (
+			<link
+				key={href}
+				rel="stylesheet"
+				href={href}
+				precedence={STYLE_PRECEDENCE}
+				crossOrigin=""
+				nonce={nonce}
+			/>
+		);
+	});
+}
+
+/**
  * The router on a document's payload. Why `read` runs in the render: the Flight client gives the
  * assets of each client module that it decodes to the render that is current, as preloads. `nonce`
  * is what `useNonce()` returns: a request's, or the build's placeholder.
@@ -44,9 +99,17 @@ function root(read: () => PromiseLike<Payload>, nonce: string | undefined): Reac
 	let payload: PromiseLike<Payload> | undefined;
 	function SsrRoot(): ReactNode {
 		payload ??= read();
+		preloadScripts(preloads.entry, nonce);
 		return (
 			<NonceContext value={nonce}>
-				<Router initial={use(payload)} />
+				{/* Why: Vite's loader of a dynamic import adds a route's stylesheet when no stylesheet of
+				    that URL is on the page yet, such as for a route that waits for its queries. It gives the
+				    stylesheet the nonce of this tag. With no nonce, a policy with a nonce in `style-src`
+				    blocks the stylesheet, and the import of the route fails. React puts the tag in the head. */}
+				{nonce == null ? null : <meta property="csp-nonce" nonce={nonce} />}
+				<PreloadContext value={useRouteFiles}>
+					<Router initial={use(payload)} />
+				</PreloadContext>
 			</NonceContext>
 		);
 	}
@@ -555,12 +618,20 @@ export function resumeBuilt({
 	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
 }
 
-/** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */
+/**
+ * Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the
+ * attribute, and the tag that gives the nonce to Vite's loader (see `SsrRoot`), which then says nothing.
+ */
 function withNonce(
 	prelude: string,
 	{ placeholder, nonce }: { placeholder: string; nonce: string | undefined },
 ): string {
-	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
+	if (nonce == null) {
+		return prelude
+			.replace(`<meta property="csp-nonce" nonce="${placeholder}"/>`, "")
+			.replaceAll(` nonce="${placeholder}"`, "");
+	}
+	return prelude.replaceAll(` nonce="${placeholder}"`, ` nonce="${nonce}"`);
 }
 
 /** The prelude of a shell, and where its document tags go, if it has a head. */

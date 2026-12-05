@@ -32,3 +32,14 @@ export const slowQuery = {
 			}, 20);
 		}),
 };
+
+/** Slower than the start of the app in the browser, and inside the budget of the `dyed` route. */
+export const lazyQuery = {
+	queryKey: ["lazy"],
+	queryFn: async (): Promise<string> =>
+		new Promise((resolve) => {
+			setTimeout(() => {
+				resolve("dyed");
+			}, 300);
+		}),
+};
