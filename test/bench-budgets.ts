@@ -68,17 +68,20 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// The router leaves a link that React does not move to the head in its segment, and gives React
 		// a number `content` as text, so the shell hydrates with no new render and no second tag. Why
 		// 97.9: a click with no hover starts its data request and its module request in its own task,
-		// 46 B (100,171 → 100,217 bytes). Before, each started after the frame of the click, about
+		// 76 B (100,171 → 100,247 bytes). Before, each started after the frame of the click, about
 		// 10 ms later.
 		jsGzipKB: 97.9,
-		coldMs: 60,
+		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
+		// `jsGzipKB`), and CI measured 36. It was 50 to 52 while each request started after the frame
+		// of the click.
+		coldMs: 45,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
 		// hover and broke forms, styles, and hydration. A redo without that DOM lowers it again.
 		prefetchedMs: 30,
 		prefetchedRequests: 0,
 	},
-	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 183, prefetched 19.
+	// CI medians: TTFB 151, FCP 196, LCP 196, TBT 7, INP 16, cold 180, prefetched 19.
 	mobile: {
 		ttfbMs: 200,
 		fcpMs: 300,
@@ -113,7 +116,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
 		// 97.5, 97.7, 97.8, and 97.9: see desktop.
 		jsGzipKB: 97.9,
-		coldMs: 250,
+		// Why 200, not 250: CI measured 180 with the click's requests in its own task (see desktop).
+		// It was 182 to 206 before, and the runs of this profile differ by about 20 ms.
+		coldMs: 200,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
 		prefetchedMs: 40,
