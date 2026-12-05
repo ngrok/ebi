@@ -199,8 +199,8 @@ export const errors = {
 	},
 	EBI_SITEMAP_PATH: {
 		cause:
-			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`.",
-		fix: 'Give a path of the site with no control character, such as `href("/blog/:slug", { params: { slug } })`. The sitemap adds the origin and percent-encodes the path.',
+			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`, or has a control character or a `\\` before its query.",
+		fix: 'Give a path of the site with no control character and `/` between its parts, such as `href("/blog/:slug", { params: { slug } })`. The sitemap adds the origin and percent-encodes the path.',
 	},
 	EBI_SITEMAP_LASTMOD: {
 		cause:

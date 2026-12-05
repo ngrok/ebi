@@ -52,7 +52,7 @@ describe("sitemap", () => {
 		).resolves.toContain("<loc>https://ngrok.com/a</loc>");
 	});
 
-	it.each(["blog", "//evil.example/x", ""])(
+	it.each(["blog", "//evil.example/x", "", String.raw`/\catalog\march.xml`, String.raw`/a\b`])(
 		"names EBI_SITEMAP_PATH for the path %j",
 		async (path) => {
 			await expect(
