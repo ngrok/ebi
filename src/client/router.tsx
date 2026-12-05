@@ -152,10 +152,15 @@ type ReadablePromise<T> = Promise<T> & {
 	value?: T;
 	reason?: unknown;
 };
-const clientModules = new Map<string, ReadablePromise<ClientModule>>();
+/**
+ * The load of a client route's module. `settled` is the same load with `null` for a module that
+ * failed to load, for a reader that must not throw.
+ */
+type ModuleLoad = ReadablePromise<ClientModule> & { settled: Promise<ClientModule | null> };
+const clientModules = new Map<string, ModuleLoad>();
 
 // oxlint-disable-next-line typescript/promise-function-async -- `use()` needs the same promise on each call, and an async function would wrap it in a new one.
-function loadClient(id: string): Promise<ClientModule> {
+function loadClient(id: string): Promise<ClientModule> & Pick<ModuleLoad, "settled"> {
 	const cached = clientModules.get(id);
 	if (cached != null) {
 		return cached;
@@ -165,8 +170,8 @@ function loadClient(id: string): Promise<ClientModule> {
 		throw new EbiError({ code: "EBI_CLIENT_MODULE_MISSING", detail: `route \`${id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the default export is the page component.
-	const loaded: ReadablePromise<ClientModule> = importModule() as Promise<ClientModule>;
-	void loaded.then(
+	const loaded = importModule() as ModuleLoad;
+	loaded.settled = loaded.then(
 		(module) => {
 			loaded.status = "fulfilled";
 			loaded.value = module;
@@ -328,11 +333,10 @@ const NO_PARAMS: Params = Object.freeze({});
  * has an outlet.
  */
 function loadBelow(segments: readonly Segment[], depth: number): void {
-	const end = segments.findIndex(
-		(segment, index) => index >= depth && typeof routesById.get(segment.id)?.client !== "function",
-	);
-	for (const segment of segments.slice(depth, end === -1 ? undefined : end)) {
+	const segment = segments[depth];
+	if (segment != null && typeof routesById.get(segment.id)?.client === "function") {
 		void loadClient(segment.id);
+		loadBelow(segments, depth + 1);
 	}
 }
 
@@ -1660,9 +1664,6 @@ function isPlainClick(event: MouseEvent): boolean {
 	);
 }
 
-/** The `ErrorBoundary` of each client route module that loads, by the promise of the load. */
-const moduleBoundaries = new WeakMap<Promise<ClientModule>, Promise<unknown>>();
-
 /**
  * A segment's `ErrorBoundary`. Why a client route loads its module: only the module knows its
  * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
@@ -1672,21 +1673,11 @@ function boundaryOf(segment: Segment): unknown {
 	if (routesById.get(segment.id)?.client == null) {
 		return segment.boundary;
 	}
-	const loading = loadClient(segment.id);
-	let boundary = moduleBoundaries.get(loading);
-	if (boundary == null) {
-		// Why no boundary for a module that failed to load: it must not throw above every boundary.
-		// A parent boundary renders.
-		boundary = loading.then(
-			(module) => module.ErrorBoundary,
-			() => undefined,
-		);
-		moduleBoundaries.set(loading, boundary);
-	}
-	// Why `use` in each case, and not only for a module that loaded: React keeps the promises of a
-	// render by the order of the calls. A call that a later try skips gives the next call its
-	// promise, so a parent's lookup would throw the error of the module that failed.
-	return use(boundary);
+	// Why `settled`: a module that failed to load must not throw above every boundary, so a parent
+	// boundary renders. Why `use` for that module too: React keeps the promises of a render by the
+	// order of the calls. A call that a later try skips gives the next call its promise, so a
+	// parent's lookup would throw the error of the module that failed.
+	return use(loadClient(segment.id).settled)?.ErrorBoundary;
 }
 
 /**
