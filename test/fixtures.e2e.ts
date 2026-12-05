@@ -3071,6 +3071,67 @@ describe("held", () => {
 		await page.close();
 	});
 
+	it("a prefetched click keeps the old page while the target suspends on an undeclared value", async () => {
+		// Why: the router cannot know that a component of the next page suspends on a value that the
+		// route did not declare, here the page's own `use()`. A commit in the click's task (`flushSync`,
+		// or a transition that React renders as it renders one of a `popstate` event) shows the
+		// layout's fallback in place of the old page.
+		const { page, requests, errors, open } = await openHeld("/held/one", ["idle-data"]);
+		// Why a server page: the hover loads its payload, so the click takes the page from the hover.
+		const hovered = await requestsDuring(requests, async () => {
+			await hover(page, "/held/idlewait");
+		});
+		// Why an observer: the fallback can show for one frame only. Why visibility: React hides the old
+		// page with a style and keeps its nodes, and a fallback can be in the DOM with no box.
+		await page.evaluate(() => {
+			const seen = { fallback: false, hidden: false };
+			new MutationObserver(() => {
+				seen.fallback ||= document.querySelector("#held-loading")?.checkVisibility() === true;
+				seen.hidden ||=
+					document.querySelector('#held-page[data-page="idlewait"]') == null &&
+					document.querySelector('#held-page[data-page="one"]')?.checkVisibility() !== true;
+			}).observe(document.body, { childList: true, subtree: true, attributes: true });
+			Object.assign(globalThis, { ebiFlash: seen });
+		});
+		let layout: string | null = null;
+		const clicked = await requestsDuring(requests, async () => {
+			await page.click('a[href="/held/idlewait"]');
+			// Why the mark: the page's own render must reach its held read.
+			await page.waitForFunction(() => Reflect.get(globalThis, "ebiRead:idle-data") === true);
+			// Why two frames: the browser draws what that render committed, if anything, while the page waits.
+			await page.evaluate(async () => {
+				await new Promise((resolve) => {
+					requestAnimationFrame(() => {
+						requestAnimationFrame(resolve);
+					});
+				});
+			});
+			layout = await page.textContent("#current");
+			await open("idle-data");
+			await page.waitForSelector("#idle-ready");
+		});
+		const seen = await page.evaluate(() => Reflect.get(globalThis, "ebiFlash") as unknown);
+
+		expect({
+			// Why no query: it names the segment that the request asks for.
+			hovered: hovered.filter((path) => PAYLOAD.test(path)).map((path) => path.split("?")[0]),
+			clicked,
+			layout,
+			seen,
+			after: await page.textContent("#current"),
+			errors,
+		}).toStrictEqual({
+			hovered: ["/held/idlewait/_ebi"],
+			clicked: [],
+			layout: "/held/one",
+			seen: { fallback: false, hidden: false },
+			after: "/held/idlewait",
+			errors: [],
+		});
+
+		await page.close();
+	});
+
 	it("a panel that waits on the old page's data shows the new page after a navigation", async () => {
 		// Page one's data for the panel never comes.
 		const { page, errors } = await openHeld("/held/one", ["panel-one"]);
