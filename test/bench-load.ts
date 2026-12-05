@@ -32,6 +32,14 @@ const variants = [
 /** The fixed load, and the loads that the saturation search tries. */
 const FIXED = 50;
 const SATURATION = [100, 200, 400, 800];
+/**
+ * How much longer the latency run at the best saturation load is than the search. Why: Node accepts
+ * one connection for each turn of the event loop, and oha opens each connection at the start. At
+ * saturation a turn takes about 65 ms, so at concurrency 400 the last connections start about 10 s
+ * late. In a 10 s run, those first requests made 1 to 2% of the requests and set the p99 of each
+ * server (about 2 s). In a 40 s run they are under 1%, and the p99 shows the server's own latency.
+ */
+const LATENCY_FACTOR = 4;
 
 type Load = {
 	concurrency: number;
@@ -143,6 +151,8 @@ for (const variant of variants) {
 				best = next;
 			}
 		}
+		// oxlint-disable-next-line no-await-in-loop -- one load at a time.
+		best = await load(server, best.concurrency, seconds * LATENCY_FACTOR * 1000);
 		rows.push({ variant: variant.name, idleRssMB, fixed, saturation, best });
 	} finally {
 		server.close();
@@ -185,7 +195,7 @@ process.stdout.write(
 			]),
 		),
 		"",
-		`At saturation, the best of concurrency ${SATURATION.join(", ")}, beside 1,000 ÷ its CPU ms per request. The CPU time counts each thread of the server, such as GC and libuv threads, so a server can pass that rate on one process.`,
+		`At saturation: the concurrency of the most requests/s of ${SATURATION.join(", ")}, then a run of ${String(seconds * LATENCY_FACTOR)} s there, so that the late start of connections stays under 1% of the requests. Beside it,  1,000 ÷ its CPU ms per request. The CPU time counts each thread of the server, such as GC and libuv threads, so a server can pass that rate on one process.`,
 		"",
 		tableRow([
 			"Variant",

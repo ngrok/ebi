@@ -667,9 +667,9 @@ let latestNavigation = 0;
 let committedNavigation = 0;
 /**
  * The `revalidate()` calls that wait for the navigation or submit on its way: each ends when
- * navigation `id`, or a newer one, commits or ends.
+ * navigation `id`, or a newer one, commits or ends. A form submit's caller waits here too, as `submit`.
  */
-const revalidations: { id: number; resolve: () => void }[] = [];
+const revalidations: { id: number; resolve: () => void; submit?: true }[] = [];
 /**
  * The reloads that wait for a fresh read that starts after them, such as a mutation's. The next
  * navigation or submit takes them, and reads fresh.
@@ -769,7 +769,8 @@ function settleNavigation(id: number): void {
 
 /** Sets `useRevalidator()`'s state from the reloads that wait. */
 function syncRevalidation(): void {
-	const waiting = revalidations.length > 0 || owed.length > 0 || carrier != null;
+	const waiting =
+		revalidations.some((waiter) => waiter.submit == null) || owed.length > 0 || carrier != null;
 	setStore(revalidation, waiting ? "loading" : "idle");
 }
 
@@ -1707,7 +1708,11 @@ type NavigationGuard = {
 	 * Returns true when a blocker stops a link, `navigate()`, or a submit. `go` runs the navigation
 	 * later.
 	 */
-	push: (href: string, action: "PUSH" | "REPLACE", go: () => void) => boolean;
+	push: (
+		href: string,
+		action: "PUSH" | "REPLACE",
+		run: { go: () => void; drop?: () => void },
+	) => boolean;
 	/** Returns true when the guard handles this popstate: one that a blocker stops, or one that it causes. */
 	pop: (state: unknown) => boolean;
 	/** Another page committed, so a prompt for an older navigation ends. */
@@ -1723,6 +1728,16 @@ let guard: NavigationGuard | null = null;
 let shownAt: Shown = { entry: 0, index: 0, key: "", href: "" };
 /** The state on screen. A canceled navigation sets it again, so a render that waits cannot commit. */
 let shownState: State | undefined;
+
+/**
+ * Whether the visitor left the page at `path`: another page is on screen, or a navigation or a form
+ * submit that is not a quiet reload is on its way. Why: a fetcher's redirect must not leave the page
+ * that the visitor chose after its submit, or skip that page's blocker.
+ */
+function leftPage(path: string): boolean {
+	const moving = latestNavigation !== committedNavigation && quietRead !== latestNavigation;
+	return moving || (shownState?.url ?? location.pathname + location.search) !== path;
+}
 
 /**
  * The page that a submit to `path` commits, when it is not the page on screen, and whether the
@@ -1742,6 +1757,18 @@ function submitTarget(
 }
 /** Ends the pending navigation and keeps the page on screen. The router sets it. */
 let cancelPending: (() => void) | undefined;
+/**
+ * Sends a client form submit, as a `<form method="post">` does: a blocker can stop it, and it ends
+ * when its page commits or the submit fails. The router sets it.
+ */
+let submitForm: ((action: URL, body: SubmitBody) => Promise<void>) | undefined;
+/**
+ * Ends when the router first sets `submitForm`. Why: a child's effect runs before the router's, and
+ * its submit must still go through the router.
+ */
+const { promise: submitReady, resolve: readySubmit } = Promise.withResolvers<undefined>();
+/** A form submit's fields, in the encoding that the form asks for. */
+type SubmitBody = FormData | URLSearchParams;
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
 let following = false;
 
@@ -2023,7 +2050,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			};
 			if (
 				following ||
-				guard?.push(to, options.replace === true ? "REPLACE" : "PUSH", go) !== true
+				guard?.push(to, options.replace === true ? "REPLACE" : "PUSH", { go }) !== true
 			) {
 				go();
 			}
@@ -2205,7 +2232,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				);
 			});
 		}
-		async function submit(action: URL, body: FormData): Promise<void> {
+		/** Sends the submit. Returns the navigation whose commit or end ends it. */
+		async function submit(action: URL, body: SubmitBody): Promise<number> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
 			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
 			const op = pendingOps;
@@ -2232,10 +2260,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			} finally {
 				done();
 			}
+			return sentAt;
 		}
 		async function send(
 			action: URL,
-			body: FormData,
+			body: SubmitBody,
 			{ op, sentAt, traversing }: { op: number; sentAt: number; traversing: boolean },
 		): Promise<void> {
 			// A POST to another page is a navigation to it, as in React Router: the answer holds each of
@@ -2371,21 +2400,43 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			event.preventDefault();
 			// Why the form data now: the form can change while a blocker waits for the visitor.
-			const body = new FormData(form, submitter);
-			const start = (): void => {
-				submit(action, body).catch((error: unknown) => {
+			void requestSubmit(action, new FormData(form, submitter));
+		};
+		async function requestSubmit(action: URL, body: SubmitBody): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<undefined>();
+			const end = (): void => {
+				resolve(undefined);
+			};
+			const run = async (): Promise<void> => {
+				try {
+					const id = await submit(action, body);
+					// Why wait: the caller reads the page that the submit commits. Why not for a document
+					// load: this page can stay, such as for a 204, and then nothing commits.
+					if (!leaving && id > committedNavigation) {
+						revalidations.push({ id, resolve: end, submit: true });
+						return;
+					}
+				} catch (error) {
 					setNavigation(IDLE);
 					reportError(error);
-				});
+				}
+				end();
+			};
+			const start = (): void => {
+				void run();
 			};
 			// Why: a submit is a navigation, so a blocker stops it before its POST. Why no fragment: a POST
 			// to the page on screen is not a move within the page. To that page, it replaces, as in React Router.
 			const path = action.pathname + action.search;
 			const kind = path === location.pathname + location.search ? "REPLACE" : "PUSH";
-			if (guard?.push(path, kind, start) !== true) {
+			// Why `end` for a stop: the visitor can stay, and then the submit never starts.
+			if (guard?.push(path, kind, { go: start, drop: end }) !== true) {
 				start();
 			}
-		};
+			await promise;
+		}
+		submitForm = requestSubmit;
+		readySubmit(undefined);
 		// Why: the back/forward cache can restore the page as it was during a navigation or a submit.
 		const onPageShow = (event: PageTransitionEvent): void => {
 			if (event.persisted) {
@@ -2505,6 +2556,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			globalThis.removeEventListener("wheel", dropScroll);
 			globalThis.removeEventListener("touchmove", dropScroll);
 			globalThis.removeEventListener("keydown", dropScrollOnKey);
+			submitForm = undefined;
 			pendingScroll = null;
 			settleScroll();
 		};
@@ -2918,6 +2970,11 @@ export type Fetcher<T> = {
 		body: FormData | Record<string, string>,
 		options?: { action?: string; method?: string },
 	) => void;
+	/**
+	 * Loads a resource route's data with a GET, with no navigation, into `data`: JSON when the
+	 * response is JSON, else its text. It aborts the load before it. The function keeps one identity.
+	 */
+	load: (href: string) => Promise<void>;
 	Form: (props: ComponentProps<"form">) => ReactNode;
 };
 
@@ -2949,8 +3006,70 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		shownUrl.current = url;
 	}, [url]);
 	const [state, setState] = useState<FetcherState>({ state: "idle" });
-	// Why: a newer submit owns the fetcher, so the answer of an older one changes nothing.
+	// Why: a newer submit or load owns the fetcher, so the answer of an older one changes nothing.
 	const latest = useRef(0);
+	/** The load on its way. A newer call aborts it, and so does an unmount. */
+	const loading = useRef<AbortController | undefined>(undefined);
+	useEffect(
+		() => () => {
+			loading.current?.abort();
+		},
+		[],
+	);
+	const load = useCallback(async (href: string): Promise<void> => {
+		const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
+		const from = page.pathname + page.search;
+		const target = new URL(href, page);
+		const path = target.pathname + target.search;
+		if (target.origin !== location.origin || !isResource(path)) {
+			throw new EbiError({ code: "EBI_FETCHER_LOAD_TARGET", detail: path });
+		}
+		loading.current?.abort();
+		const abort = new AbortController();
+		loading.current = abort;
+		latest.current += 1;
+		const sent = latest.current;
+		setState((current) => ({ state: "loading", data: current.data }));
+		let next: FetcherState;
+		try {
+			const response = await fetch(target, { signal: abort.signal, redirect: "manual" });
+			// A redirect, such as to a login page after the session ended: the document follows it. Why the
+			// checks: a newer call owns the fetcher, and a page that the visitor went to stays.
+			if (response.type === "opaqueredirect") {
+				const owns = !abort.signal.aborted && sent === latest.current;
+				if (owns && !leftPage(from)) {
+					loadDocument(target.href);
+				} else if (owns) {
+					setState((current) => ({ state: "idle", data: current.data }));
+				}
+				return;
+			}
+			const type = response.headers.get("content-type") ?? "";
+			const body: unknown = await (/[/+]json\b/u.test(type) ? response.json() : response.text());
+			next = response.ok
+				? { state: "idle", data: body }
+				: {
+						state: "idle",
+						error: {
+							value: toRouteError({
+								kind: "response",
+								status: response.status,
+								statusText: response.statusText,
+								data: body,
+							}),
+						},
+					};
+		} catch (error) {
+			if (abort.signal.aborted) {
+				return;
+			}
+			next = { state: "idle" };
+			reportError(error);
+		}
+		if (sent === latest.current) {
+			setState(next);
+		}
+	}, []);
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
 			// Why the page as the base: a relative action belongs to the page that this component shows.
@@ -2965,8 +3084,10 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			const formAction = action.pathname + action.search;
 			// Why not the error: a new submit starts over, so its answer decides what shows.
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
+			loading.current?.abort();
 			latest.current += 1;
 			const sent = latest.current;
+			const from = page.pathname + page.search;
 			// Why a write until its reload is asked for: a form submit sends after it, so the submit's
 			// answer carries that reload and shows last.
 			const done = startWrite();
@@ -2994,6 +3115,16 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					const failed = payload.segments.find((segment) => segment.error != null)?.error;
 					if (failed != null) {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
+						return null;
+					}
+					// Why: the visitor went to another page during the POST, so its redirect does not
+					// leave that page or its blocker's draft. The action ran, so the page loads again.
+					if (payload.redirect != null && leftPage(from)) {
+						setState({ state: "loading", formAction, data: payload.actionData });
+						await owe();
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction, data: payload.actionData });
+						}
 						return null;
 					}
 					if (payload.redirect != null) {
@@ -3048,7 +3179,17 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						}
 						return;
 					}
-					if (!owns) {
+					// Why the status: a redirect (0) can follow a write, as a bare 303 does; a 401 ran nothing.
+					const ran = error.status === 0;
+					// The visitor went to another page during the POST, or a newer submit owns the fetcher:
+					// the document stays, and a redirect's write loads the page again.
+					if (!owns || (loadsDocument(error) && leftPage(from))) {
+						if (ran) {
+							await owe();
+						}
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction });
+						}
 						return;
 					}
 					setState({ state: "idle", formAction });
@@ -3113,8 +3254,106 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from the action, which the Flight payload cannot carry.
 		data: state.data as T | undefined,
 		submit,
+		load,
 		Form,
 	};
+}
+
+/** What `useSubmit()` sends: form fields, or no body. */
+export type SubmitTarget = FormData | URLSearchParams | Record<string, string> | null;
+
+/** How `useSubmit()` sends, as React Router's options. A GET navigates; a POST runs the action. */
+export type SubmitOptions = {
+	method?: string;
+	action?: string;
+	encType?: string;
+	replace?: boolean;
+	preventScrollReset?: boolean;
+};
+
+/**
+ * Posts the fields with a form of the document, for a URL that the router does not render. Why the
+ * `formdata` event and no inputs: an input drops line breaks, and a field named `submit` hides the
+ * form's method. The browser encodes the entries as `encType` says, so a file is its name in a URL
+ * encoding.
+ */
+function nativeSubmit(action: URL, body: FormData, encType: string): void {
+	const form = document.createElement("form");
+	form.method = "post";
+	form.action = action.href;
+	form.enctype = encType;
+	form.hidden = true;
+	form.addEventListener("formdata", ({ formData }) => {
+		for (const [name, value] of body) {
+			formData.append(name, value);
+		}
+	});
+	document.body.append(form);
+	leaving = true;
+	form.submit();
+	form.remove();
+}
+
+/**
+ * Submits form fields from code, as React Router's `useSubmit` does. A POST is the router's form
+ * submit: a blocker can stop it, its action runs, and its page commits. A GET navigates to the action
+ * with the fields as the search. The promise ends when the POST's submit ends.
+ *
+ * @example
+ * const submit = useSubmit();
+ * await submit({ intent: "verify", code }, { method: "post" });
+ */
+export function useSubmit(): (target: SubmitTarget, options?: SubmitOptions) => Promise<void> {
+	const { navigate } = useRouter();
+	const { url } = useView();
+	// Why a ref: the function keeps one identity, and it submits to the page that this component shows.
+	const shownUrl = useRef(url);
+	useInsertionEffect(() => {
+		shownUrl.current = url;
+	}, [url]);
+	return useCallback(
+		async (target: SubmitTarget, options: SubmitOptions = {}): Promise<void> => {
+			const method = (options.method ?? "get").toLowerCase();
+			const encType = options.encType ?? "application/x-www-form-urlencoded";
+			if (
+				(method !== "get" && method !== "post") ||
+				!["application/x-www-form-urlencoded", "multipart/form-data"].includes(encType)
+			) {
+				throw new EbiError({ code: "EBI_SUBMIT_UNSUPPORTED", detail: `${method} ${encType}` });
+			}
+			const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
+			const action = new URL(options.action ?? page.href, page);
+			const body = new FormData();
+			const fields =
+				target instanceof FormData || target instanceof URLSearchParams
+					? [...target]
+					: Object.entries(target ?? {});
+			for (const [name, value] of fields) {
+				body.append(name, value);
+			}
+			// Why the file's name: a URL encoding sends that, as a form does.
+			const encoded = new URLSearchParams(
+				[...body].map(([name, value]) => [name, typeof value === "string" ? value : value.name]),
+			);
+			if (method === "get") {
+				action.search = encoded.toString();
+				navigate(action.pathname + action.search + action.hash, {
+					replace: options.replace === true,
+					preventScrollReset: options.preventScrollReset,
+				});
+				return;
+			}
+			if (action.origin !== location.origin || isResource(action.pathname + action.search)) {
+				nativeSubmit(action, body, encType);
+				return;
+			}
+			if (submitForm == null) {
+				await submitReady;
+			}
+			await submitForm?.(action, encType === "multipart/form-data" ? body : encoded);
+		},
+		[navigate],
+	);
 }
 
 export type Revalidator = {
