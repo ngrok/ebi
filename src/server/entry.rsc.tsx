@@ -1,4 +1,6 @@
 // The rsc environment entry: documents, segment payloads, actions, and the build-time prerender.
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import { isbot } from "isbot";
@@ -103,6 +105,9 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map keys each promise by the function that made it.
 	return module as Promise<Module>;
 }
+
+/** The route whose loader runs now, while the build prerenders. */
+const prerenderLoader = new AsyncLocalStorage<string>();
 
 /**
  * The server exports of a route, such as `loader`, `action`, and `headers`, or `undefined` for a
@@ -605,12 +610,17 @@ async function renderSegment({
 	}
 	let loaderData: unknown;
 	try {
-		loaderData = await module.loader?.({
-			params: sample ? loaderParams(params, route.id) : params,
-			search: routeSearch(route, url.search),
-			request,
-			url,
-		});
+		const load = async (): Promise<unknown> =>
+			module.loader?.({
+				params: sample ? loaderParams(params, route.id) : params,
+				search: routeSearch(route, url.search),
+				request,
+				url,
+			});
+		// Why only in a prerender: the build notes which `.env` values each loader reads.
+		loaderData = await (scope.getStore()?.prerender == null
+			? load()
+			: prerenderLoader.run(route.id, load));
 	} catch (error) {
 		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
 		if (isRedirect(error)) {
@@ -2138,7 +2148,39 @@ function shellOf({
  * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
  */
 /** `prefetch` is whether a route declares one, so the plugin can check that Query is on. */
-export async function build(): Promise<{
+/**
+ * The build's prerender. `dotenvKeys` are the names that came from the app's `.env` files: the
+ * result lists those that each route's loader read, since the page keeps the build's value.
+ */
+export async function build({ dotenvKeys = [] }: { dotenvKeys?: readonly string[] } = {}): Promise<
+	Awaited<ReturnType<typeof prerenderPages>> & { envReads: Record<string, string[]> }
+> {
+	const watched = new Set(dotenvKeys);
+	const reads = new Map<string, Set<string>>();
+	const env = process.env;
+	// Why a proxy for the build only: a loader reads `process.env` directly, and a request at run time
+	// must not pay for it.
+	process.env = new Proxy(env, {
+		get: (target, key) => {
+			const routeId = prerenderLoader.getStore();
+			if (typeof key === "string" && routeId != null && watched.has(key)) {
+				reads.set(routeId, (reads.get(routeId) ?? new Set()).add(key));
+			}
+			const value: unknown = Reflect.get(target, key);
+			return value;
+		},
+		set: (target, key, value) => Reflect.set(target, key, value),
+	});
+	try {
+		const result = await prerenderPages();
+		const envReads = Object.fromEntries([...reads].map(([id, keys]) => [id, [...keys].toSorted()]));
+		return { ...result, envReads };
+	} finally {
+		process.env = env;
+	}
+}
+
+async function prerenderPages(): Promise<{
 	files: BuildFile[];
 	ppr: PprManifest;
 	prefetch: boolean;
