@@ -3,6 +3,8 @@ import type { ReactNode } from "react";
 
 import { Outlet, useOutlet, useRevalidator, useRouteError } from "../../../../dist/client/index.js";
 import { Crumbs } from "../../app/app/crumbs.tsx";
+// Why: a client layout's styles must reach the document with its HTML, before its module runs.
+import "./shell.css";
 
 export const handle = { crumb: (): string => "Shell" };
 

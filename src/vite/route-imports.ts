@@ -85,18 +85,22 @@ export function staticString(node: unknown): string | undefined {
 
 /** Whether a node is `() => import("./file")`: no params, and an import of a file the source names. */
 function isLazyImport(node: unknown): boolean {
+	return lazyImportSource(node) != null;
+}
+
+/** The module that `() => import("./file")` names, or `undefined` for another form. */
+function lazyImportSource(node: unknown): string | undefined {
 	const arrow = unwrap(node);
 	if (!isNode(arrow) || arrow.type !== "ArrowFunctionExpression") {
-		return false;
+		return undefined;
 	}
 	const body = unwrap(arrow.body);
-	return (
-		Array.isArray(arrow.params) &&
+	return Array.isArray(arrow.params) &&
 		arrow.params.length === 0 &&
 		isNode(body) &&
-		body.type === "ImportExpression" &&
-		staticString(unwrap(body.source)) != null
-	);
+		body.type === "ImportExpression"
+		? staticString(unwrap(body.source))
+		: undefined;
 }
 
 /** The key of a property, or `null` for a computed key that the source does not spell out. */
@@ -588,4 +592,79 @@ export function dropRouteImports(
 	}
 	parts.push(code.slice(at));
 	return parts.join("");
+}
+
+/** Calls `found` with each call expression under a node. */
+function eachCall(node: unknown, found: (call: Node) => void): void {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			eachCall(child, found);
+		}
+		return;
+	}
+	if (!isNode(node)) {
+		return;
+	}
+	if (node.type === "CallExpression") {
+		found(node);
+	}
+	for (const [field, child] of Object.entries(node)) {
+		if (field !== "type" && typeof child === "object") {
+			eachCall(child, found);
+		}
+	}
+}
+
+/**
+ * The module that each client route of the routes file imports, by route id. Only a route call
+ * that spells out its id and has one options object has an entry: the build reads the file and
+ * does not run it. Why that is enough: the server uses the entries only to preload a document's
+ * modules, and a route with no entry loads its module as the router asks for it.
+ *
+ * @example
+ * clientRouteModules('import { route } from "@ngrok/ebi";\nexport default [route("a", "/a", { client: () => import("./a.tsx") })];', { filename: "routes.ts", isEbi: (source) => source === "@ngrok/ebi" });
+ * // => Map { "a" => "./a.tsx" }
+ */
+export function clientRouteModules(
+	code: string,
+	{
+		filename,
+		isEbi,
+		moduleType,
+	}: {
+		filename: string;
+		isEbi: (source: string) => boolean;
+		/** The module type that the bundler gives, such as `ts` for a virtual module. */
+		moduleType?: string | undefined;
+	},
+): Map<string, string> {
+	const file = filename.replace(/\?.*$/su, "");
+	const lang = LANGS[moduleType ?? path.extname(file).slice(1)] ?? "jsx";
+	const { program } = parseSync(filename, code, { lang });
+	const modules = new Map<string, string>();
+	if (!isNode(program)) {
+		return modules;
+	}
+	const functions = routeFunctions(program, isEbi);
+	eachCall(program, (call) => {
+		const index = optionsIndex(call.callee, functions);
+		const all: unknown[] = Array.isArray(call.arguments) ? call.arguments : [];
+		const id = staticString(unwrap(all[0]));
+		const options = index == null ? [] : optionObjects(all[index]);
+		const [only] = options;
+		if (id == null || only == null || options.length !== 1) {
+			return;
+		}
+		const properties: unknown[] = Array.isArray(only.properties) ? only.properties : [];
+		for (const property of properties) {
+			const source =
+				isNode(property) && property.type === "Property" && keyName(property) === "client"
+					? lazyImportSource(property.value)
+					: undefined;
+			if (source != null) {
+				modules.set(id, source);
+			}
+		}
+	});
+	return modules;
 }

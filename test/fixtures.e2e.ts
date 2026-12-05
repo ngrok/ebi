@@ -4498,6 +4498,100 @@ describe("app with client layouts", () => {
 		await page.close();
 	});
 
+	/** The file name of each script that a document's head preloads, and of each stylesheet in it. */
+	async function headFiles(
+		fixture: Fixture,
+		path: string,
+	): Promise<{ modules: string[]; styles: string[] }> {
+		const html = await (await fetch(`${base(fixture)}${path}`)).text();
+		const head = html.slice(0, html.indexOf("</head>"));
+		const files = (rel: string): string[] =>
+			(head.match(/<link[^>]*>/gu) ?? [])
+				.filter((link) => link.includes(`rel="${rel}"`))
+				.map((link) => /href="\/assets\/(?<name>[^"]*)"/u.exec(link)?.groups?.name ?? link)
+				// The name with no hash, such as `shell` for `shell-1a2b3c4d.js`.
+				.map((name) => name.replace(/-[\w-]{8}\.(?:js|css)$/u, ""));
+		return { modules: files("modulepreload"), styles: files("stylesheet") };
+	}
+
+	it.for(["/live/endpoints", "/endpoints"])(
+		"the head of %s preloads the entry with its imports, and the module, the styles, and the `prefetch` chunk of each client route",
+		async (path) => {
+			const { modules, styles } = await headFiles("app-client", path);
+
+			expect(modules.slice(0, 3)).toStrictEqual(["index", "router", "query"]);
+			// The root layout, the shell with its import, the page with its imports, and its `prefetch`.
+			expect(modules.slice(4)).toStrictEqual([
+				"root",
+				"shell",
+				"crumbs",
+				"endpoints",
+				"useSuspenseQuery",
+				"queries",
+				"routes",
+			]);
+			expect(styles).toStrictEqual(["shell"]);
+		},
+	);
+
+	it("a document preloads no module of a route that does not render", async () => {
+		const missing = await headFiles("app-client", "/nope");
+		const closed = await headFiles("layouts", "/shut");
+
+		// A 404 renders the outer layout only.
+		expect(missing.modules.slice(4)).toStrictEqual(["root"]);
+		// The server layout of `/shut` renders no outlet, so its client page does not render.
+		expect(closed.modules.filter((name) => name === "plain")).toStrictEqual([]);
+	});
+
+	it("a document of a client page under server layouts preloads the page's module", async () => {
+		const { modules } = await headFiles("app", "/live");
+
+		expect(modules).toContain("live");
+	});
+
+	it("a client layout's styles apply with no JavaScript", async () => {
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const page = await context.newPage();
+		await page.goto(`${base("app-client")}/live/endpoints`);
+		const color = await page
+			.locator("#shell-counter")
+			.evaluate((node) => getComputedStyle(node).color);
+
+		expect(color).toBe("rgb(1, 2, 3)");
+
+		await context.close();
+	});
+
+	it("the modules of a document's client routes do not wait for the router's chunk", async () => {
+		const page = await browser.newPage();
+		const early: string[] = [];
+		let held = true;
+		page.on("request", (request) => {
+			if (held) {
+				early.push(new URL(request.url()).pathname);
+			}
+		});
+		// The router's chunk answers late. Before, each route's module loaded only after it ran.
+		await page.route("**/assets/router-*.js", async (route) => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+			held = false;
+			await route.continue();
+		});
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+
+		expect(
+			["root", "shell", "endpoints", "routes"].filter((name) =>
+				early.some((path) => path.startsWith(`/assets/${name}-`)),
+			),
+		).toStrictEqual(["root", "shell", "endpoints", "routes"]);
+		await expect(page.locator("li").count()).resolves.toBe(20);
+
+		await page.close();
+	});
+
 	it("a navigation under a client layout keeps the layout's state and asks for no payload", async () => {
 		const { page, requests } = await openPage("app-client", "/endpoints");
 		await page.click("#shell-counter");

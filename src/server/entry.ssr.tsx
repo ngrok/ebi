@@ -2,9 +2,11 @@
 import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
 import { Suspense, use } from "react";
 import type { ReactNode } from "react";
+import { preinit, preloadModule } from "react-dom";
 import { renderToReadableStream, renderToStaticMarkup, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
+import preloads from "virtual:ebi/preloads";
 
 import {
 	builtPayload,
@@ -12,6 +14,7 @@ import {
 	DOCUMENT_NONCE,
 	documentTags,
 	NonceContext,
+	PreloadContext,
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
@@ -36,17 +39,42 @@ function bootstrapScriptContent(): string {
 }
 
 /**
+ * Asks the browser for scripts of the client build with the document's HTML. Why: the browser else
+ * finds each script only when the script before it runs, one round trip for each step. Why in the
+ * render: React writes each one into the head, so a PPR shell holds those of its path.
+ */
+function preloadScripts(hrefs: readonly string[], nonce: string | undefined): void {
+	for (const href of hrefs) {
+		// Why `crossOrigin`: the browser loads a module in that mode, and it reuses only a preload of
+		// the same mode.
+		preloadModule(href, { as: "script", crossOrigin: "", nonce });
+	}
+}
+
+/**
  * The router on a document's payload. Why `read` runs in the render: the Flight client gives the
  * assets of each client module that it decodes to the render that is current, as preloads. `nonce`
  * is what `useNonce()` returns: a request's, or the build's placeholder.
  */
 function root(read: () => PromiseLike<Payload>, nonce: string | undefined): ReactNode {
 	let payload: PromiseLike<Payload> | undefined;
+	/** The module, the styles, and the `prefetch` chunk of a client route that renders. */
+	const preloadRoute = (routeId: string): void => {
+		const files = preloads.routes[routeId];
+		// Why the styles: a client route's module loads them only when it runs, after the first paint.
+		for (const href of files?.css ?? []) {
+			preinit(href, { as: "style", precedence: "ebi/client-route", crossOrigin: "", nonce });
+		}
+		preloadScripts(files?.js ?? [], nonce);
+	};
 	function SsrRoot(): ReactNode {
 		payload ??= read();
+		preloadScripts(preloads.entry, nonce);
 		return (
 			<NonceContext value={nonce}>
-				<Router initial={use(payload)} />
+				<PreloadContext value={preloadRoute}>
+					<Router initial={use(payload)} />
+				</PreloadContext>
 			</NonceContext>
 		);
 	}
