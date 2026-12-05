@@ -71,7 +71,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// the router, so a fetcher reads a resource route and code submits as a form does. Why 98: a
 		// click with no hover starts its data request and its module request in its own task, 73 B
 		// (100,267 → 100,340 bytes). Before, each started after the frame of the click, about 10 ms
-		// later. Why 98.1: a layout can be a client route, 48 B (100,379 → 100,427 bytes). The router
+		// later. Why 98.1: a layout can be a client route, 76 B (100,379 → 100,455 bytes). The router
 		// renders a client route's element itself, so a client layout keeps its state. It loads the
 		// modules under a client layout together, and a client route's boundary has a server route's
 		// rules.

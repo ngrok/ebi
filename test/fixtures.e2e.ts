@@ -4554,8 +4554,24 @@ describe("app with client layouts", () => {
 		// Why no other check asks for this path: the module's load must still be pending in this request.
 		const response = await fetch(`${base("app-client")}/flaky/endpoints?region=xx`);
 
+		const html = await response.text();
+
 		expect(response.status).toBe(400);
-		await expect(response.text()).resolves.toContain('<p id="shell-error">');
+		expect(html).toContain('<p id="shell-error">');
+		// The fallback reads the matches: the root, the shell, the layout that failed, and the page.
+		expect(html).toContain('<p id="shell-error-matches">4</p>');
+	});
+
+	it("the first error document of a server loads the modules of its client routes together", async () => {
+		// Why no other check asks for this path: the server must not hold the modules yet.
+		const response = await fetch(`${base("app-client")}/held/page?region=xx`);
+		const html = await response.text();
+		const spread = /<p id="held-spread">(?<ms>\d+)<\/p>/u.exec(html)?.groups?.ms;
+
+		expect(response.status).toBe(400);
+		// Each module waits 150 ms before it loads. One after the other, the last module starts 300 ms
+		// after the first.
+		expect(Number(spread ?? Number.NaN)).toBeLessThan(100);
 	});
 
 	it("a client layout's `ErrorBoundary` renders the error of a page under it after a click", async () => {
