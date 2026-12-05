@@ -6,11 +6,23 @@ import { TallyTools } from "./tally-tools.tsx";
 import { tally } from "./tally-store.ts";
 
 /**
- * Adds one. Each field asks for another answer: `fail` a 422 that changes nothing, `next` a redirect, `done` a redirect to a fragment,
+ * Adds one, or a JSON body's `add`. Each field asks for another answer: `fail` a 422 that changes nothing, `next` a redirect, `done` a redirect to a fragment,
  * `raw` a bare 204, `headers` a 201 with a header and a cookie, `theme` a cookie for the layout, and
  * `download` a redirect to a download.
  */
-export function action({ formData }: { formData: FormData }): unknown {
+export async function action({
+	formData,
+	request,
+}: {
+	formData: FormData;
+	request: Request;
+}): Promise<unknown> {
+	// A JSON body, as from `useSubmit` with `encType: "application/json"`: `{ add }` adds that many.
+	if (request.headers.get("content-type") === "application/json") {
+		const body = (await request.json()) as { add: number };
+		tally.count += body.add;
+		return { added: tally.count };
+	}
 	if (formData.has("fail")) {
 		return data({ error: "Invalid" }, { status: 422 });
 	}

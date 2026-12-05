@@ -88,9 +88,20 @@ useEffect(() => {
 }, [email, load]);
 ```
 
-An error status renders the nearest route boundary. A page route throws `EBI_FETCHER_LOAD_TARGET`: a page's data reaches the browser as rendered segments, not as JSON. The loaders of the page run again after an action, but a loaded fetcher does not load again.
+An error status renders the nearest route boundary. A page route throws `EBI_FETCHER_LOAD_TARGET`: a page's data reaches the browser as rendered segments, not as JSON. After an action, and after `revalidate()`, a loaded fetcher loads its URL again, as in React Router. A `submit` on the same fetcher ends that.
 
-`useSubmit()` from `@ngrok/ebi/react-router` submits fields from code. A POST is the same as a form's submit: a blocker can stop it, the action runs, and the page commits. The promise ends after that. A GET navigates to the action with the fields as the search. A POST to a resource route or another origin loads the document, as a form does. A JSON or text `encType`, or a method other than GET and POST, throws `EBI_SUBMIT_UNSUPPORTED`; send a JSON body with `fetch()` to a `resource()` route.
+`useSubmit()` from `@ngrok/ebi/react-router` submits fields from code. A POST is the same as a form's submit: a blocker can stop it, the action runs, and the page commits. The promise ends after that. A GET navigates to the action with the fields as the search. A POST to a resource route or another origin loads the document, as a form does.
+
+With `encType: "application/json"`, the body is the JSON of the target, and the action reads it with `await request.json()`, as in React Router; `formData` is empty. `encType: "text/plain"` sends a string, for `await request.text()`. A JSON or text body goes only to a page route, with POST: a GET, a resource route, or another origin throws `EBI_SUBMIT_UNSUPPORTED`, as does a method other than GET and POST.
+
+```tsx
+const submit = useSubmit();
+await submit({ name, plan }, { method: "post", encType: "application/json" });
+
+export async function action({ request }: ActionArgs<"/accounts/new">) {
+	const { name, plan } = (await request.json()) as { name: string; plan: string };
+}
+```
 
 ## Client routes
 

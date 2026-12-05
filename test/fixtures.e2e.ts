@@ -2258,15 +2258,63 @@ describe("site", () => {
 		await page.close();
 	});
 
-	it("useSubmit with a JSON body names EBI_SUBMIT_UNSUPPORTED and sends nothing", async () => {
+	it("useSubmit with a JSON body reaches the action, and the page and its layouts load again", async () => {
 		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
 
 		const during = await requestsDuring(requests, async () => {
 			await page.click("#tally-submit-json");
+			await page.waitForSelector("#tally-note:text('json')");
+		});
+
+		expect(during).toStrictEqual(["/tally"]);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 2}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 2}`);
+		await expect(page.textContent("#tally-action")).resolves.toBe(`{"added":${count + 2}}`);
+
+		await page.close();
+	});
+
+	it("useSubmit with a JSON body to a resource route names EBI_SUBMIT_UNSUPPORTED and sends nothing", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-submit-json-resource");
 			await page.waitForSelector("#tally-note:text('EBI_SUBMIT_UNSUPPORTED')");
 		});
 
 		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a loaded fetcher loads again after a form's action", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+
+		await page.click("#tally-add");
+
+		await expect
+			.poll(async () => page.textContent("#tally-loaded"), { timeout: 5000 })
+			.toBe(`idle ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a loaded fetcher loads again after revalidate()", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-revalidate");
+
+		await expect
+			.poll(async () => page.textContent("#tally-loaded"), { timeout: 5000 })
+			.toBe(`idle ${count + 1}`);
 
 		await page.close();
 	});

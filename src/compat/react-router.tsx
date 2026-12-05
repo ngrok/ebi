@@ -64,6 +64,7 @@ export type {
 export type {
 	//,
 	Fetcher,
+	JsonValue,
 	SubmitOptions,
 	SubmitTarget,
 	UIMatch,

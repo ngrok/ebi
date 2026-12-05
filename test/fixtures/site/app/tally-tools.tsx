@@ -93,10 +93,23 @@ function LoadAndSubmit(): ReactNode {
 				type="button"
 				id="tally-submit-json"
 				onClick={() => {
-					submit({}, { method: "post", encType: "application/json" }).catch(report);
+					void submit({ add: 2 }, { method: "post", encType: "application/json" }).then(() => {
+						setNote("json");
+					});
 				}}
 			>
-				Send JSON with useSubmit
+				Add two with JSON
+			</button>
+			<button
+				type="button"
+				id="tally-submit-json-resource"
+				onClick={() => {
+					submit({}, { method: "post", action: "/tally-bump", encType: "application/json" }).catch(
+						report,
+					);
+				}}
+			>
+				Send JSON to a resource route
 			</button>
 			<p id="tally-note">{note}</p>
 		</>
