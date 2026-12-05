@@ -4,6 +4,7 @@ import type { MetaDescriptor } from "../../../../dist/core/index.js";
 
 import { Outlet } from "../../../../dist/client/index.js";
 import { nonce } from "../../../../dist/server/index.js";
+import { ClientScript } from "./client-script.tsx";
 import { NavSheet } from "./nav-sheet.tsx";
 
 export function meta(): MetaDescriptor[] {
@@ -17,6 +18,7 @@ export default function Root(): ReactNode {
 				<meta charSet="utf-8" />
 				{/* Why: it stands in for mantle's theme script, which takes `nonce()` in a root layout. */}
 				<script nonce={nonce()}>{"document.documentElement.dataset.theme = 'light';"}</script>
+				<ClientScript />
 			</head>
 			<body>
 				<nav>

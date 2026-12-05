@@ -97,6 +97,7 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 - `suppressHydrationWarning` is necessary because the script can change the theme attributes on `<html>` before React hydrates.
 - `Main` and `SkipToMainLink` work in a server layout. Client components below the layout, such as `Tooltip` or a component that calls `useTheme`, read the providers.
 - `nonce()` gives the theme script the request's CSP nonce. With no CSP, it is `undefined`, and a prerendered page drops it, because app-server trusts a static page's scripts by their hashes.
+- A root layout that is a client component, such as one ported from React Router, gives the script `useNonce()` from `@ngrok/ebi/client` in place of `nonce()`.
 
 To pin a layout to one theme, such as a dark brand page, pass `forceTheme="dark"` to `getInitialHtmlThemeProps`, `PreventWrongThemeFlashScript`, and `ThemeProvider`. That layout reads no cookie, so its pages can stay static HTML.
 
