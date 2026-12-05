@@ -1761,7 +1761,7 @@ const loadedFetchers = new Set<() => Promise<void>>();
  * Loads the data of each loaded fetcher again. Why after the page commits: only the fetchers of the
  * page on screen load, and the commit must not replace their answers, such as an error.
  */
-async function reloadFetchers(): Promise<void> {
+async function reloadLoaded(): Promise<void> {
 	if (loadedFetchers.size === 0) {
 		return;
 	}
@@ -1774,6 +1774,8 @@ async function reloadFetchers(): Promise<void> {
 		syncRevalidation();
 	}
 }
+/** `reloadLoaded`, once a `useFetcher` renders. Why: an app with no fetcher ships none of it. */
+let reloadFetchers: (() => Promise<void>) | undefined;
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
 let following = false;
 
@@ -1906,7 +1908,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		// Why a layout effect: a fetcher that the commit removed has left `loadedFetchers` by now.
 		if (fetchersOwedAt != null && (state.nav ?? 0) >= fetchersOwedAt) {
 			fetchersOwedAt = undefined;
-			void reloadFetchers();
+			void reloadFetchers?.();
 		}
 	}, [state, navigation]);
 
@@ -2130,7 +2132,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			syncRevalidation();
 			await promise;
-			await reloadFetchers();
+			await reloadFetchers?.();
 		},
 		[reload],
 	);
@@ -2998,6 +3000,7 @@ export type Fetcher<T> = {
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
+	reloadFetchers ??= reloadLoaded;
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
 	/**
