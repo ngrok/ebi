@@ -529,20 +529,26 @@ function marker(original: string): string {
 	return `${spaces.slice(0, at)}true${spaces.slice(at + 4)}`;
 }
 
-/** The name of the function that the rsc build appends to give each client route its exports. */
-const CLIENT_FACTS = "__ebiClient";
+/**
+ * The name of the function that the rsc build appends to give each client route its exports: one
+ * that the file does not use yet, so it cannot clash with the app's own names.
+ */
+function factsName(code: string): string {
+	let name = "__ebiClient";
+	while (code.includes(name)) {
+		name += "_";
+	}
+	return name;
+}
 
 /**
- * The code that replaces a client import in the rsc build: a call that gives the module's exports,
- * padded as `marker` pads `true`. `true` when the call does not fit on one line of the import.
+ * The code that replaces a client import in the rsc build: `call`, padded as `marker` pads `true`,
+ * or `undefined` when the call does not fit on one line of the import.
  */
-function factsMarker(original: string, index: number): string {
-	const call = `${CLIENT_FACTS}(${index})`;
+function factsMarker(original: string, call: string): string | undefined {
 	const spaces = blank(original);
 	const at = spaces.search(new RegExp(` {${call.length}}`, "u"));
-	return at === -1
-		? marker(original)
-		: `${spaces.slice(0, at)}${call}${spaces.slice(at + call.length)}`;
+	return at === -1 ? undefined : `${spaces.slice(0, at)}${call}${spaces.slice(at + call.length)}`;
 }
 
 /**
@@ -582,12 +588,37 @@ function statementExports(statement: unknown): string[] | undefined {
 	if (statement.type !== "ExportNamedDeclaration") {
 		return [];
 	}
-	const declared = isNode(statement.declaration) ? declaredNames(statement.declaration) : [];
+	// Why: a type is gone at run time, so the browser's module does not have it.
+	if (statement.exportKind === "type") {
+		return [];
+	}
+	const declared = isNode(statement.declaration) ? declarationExports(statement.declaration) : [];
 	const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
 	const named = specifiers.flatMap((specifier) =>
-		isNode(specifier) && isNode(specifier.exported) ? [exportedName(specifier.exported)] : [],
+		isNode(specifier) && specifier.exportKind !== "type" && isNode(specifier.exported)
+			? [exportedName(specifier.exported)]
+			: [],
 	);
 	return declared == null ? undefined : [...declared, ...named];
+}
+
+/** The TypeScript declarations that leave nothing at run time. */
+const TYPE_DECLARATIONS = new Set([
+	"TSTypeAliasDeclaration",
+	"TSInterfaceDeclaration",
+	"TSDeclareFunction",
+]);
+
+/** The run-time names that an exported declaration gives, or `undefined` when unknown. */
+function declarationExports(declaration: Node): string[] | undefined {
+	if (TYPE_DECLARATIONS.has(declaration.type) || declaration.declare === true) {
+		return [];
+	}
+	if (declaration.type === "TSEnumDeclaration" || declaration.type === "TSModuleDeclaration") {
+		const { id } = declaration;
+		return isNode(id) && typeof id.name === "string" ? [id.name] : undefined;
+	}
+	return declaredNames(declaration);
 }
 
 /**
@@ -609,6 +640,7 @@ export function dropRouteImports(
 		isEbi,
 		moduleType,
 		clientExports,
+		unplaced,
 	}: {
 		drop: "server" | "client";
 		filename: string;
@@ -620,6 +652,8 @@ export function dropRouteImports(
 		 * when unknown. A known list replaces `true` with `{ exports }`.
 		 */
 		clientExports?: ((source: string) => readonly string[] | null) | undefined;
+		/** Gets each client import whose exports are known but whose call does not fit its line. */
+		unplaced?: ((source: string) => void) | undefined;
 	},
 ): string {
 	const file = filename.replace(/\?.*$/su, "");
@@ -644,15 +678,20 @@ export function dropRouteImports(
 	const parts: string[] = [];
 	let at = 0;
 	const facts: (readonly string[])[] = [];
+	const name = factsName(code);
 	const replaceImport = (node: Node): ((original: string) => string) => {
 		const source = importSource(node);
 		const exports = drop === "client" && source != null ? clientExports?.(source) : undefined;
-		if (exports == null) {
+		if (exports == null || source == null) {
+			return marker;
+		}
+		const placed = factsMarker(code.slice(node.start, node.end), `${name}(${facts.length})`);
+		if (placed == null) {
+			unplaced?.(source);
 			return marker;
 		}
 		facts.push(exports);
-		const index = facts.length - 1;
-		return (original) => factsMarker(original, index);
+		return () => placed;
 	};
 	const all = [
 		...ranges.map((node) => ({ node, replace: replaceImport(node) })),
@@ -677,7 +716,7 @@ export function dropRouteImports(
 	// code above keeps its positions.
 	if (facts.length > 0) {
 		const list = facts.map((exports) => `{ exports: ${JSON.stringify(exports)} }`).join(", ");
-		parts.push(`\nfunction ${CLIENT_FACTS}(i) {\n\treturn [${list}][i];\n}\n`);
+		parts.push(`\nfunction ${name}(i) {\n\treturn [${list}][i];\n}\n`);
 	}
 	return parts.join("");
 }
