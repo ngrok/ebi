@@ -7,3 +7,6 @@ export { OwnBoundary as ErrorBoundary } from "./boundaries.tsx";
 export default function FallbackClientOwn(): ReactNode {
 	return <h1>Client page with a boundary</h1>;
 }
+
+/** A type export: the build still reads the module's run-time exports. */
+export type Tab = string;
