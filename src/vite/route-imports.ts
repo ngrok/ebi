@@ -617,8 +617,8 @@ function eachCall(node: unknown, found: (call: Node) => void): void {
 
 /**
  * The module that each client route of the routes file imports, by route id. Only a route call
- * that spells out its id and has one options object has an entry: the build reads the file and
- * does not run it. Why that is enough: the server uses the entries only to preload a document's
+ * that spells out its id and has one options object has an entry, and only when no other route
+ * call of the file has the id: the build reads the file and does not run it. Why that is enough: the server uses the entries only to preload a document's
  * modules, and a route with no entry loads its module as the router asks for it.
  *
  * @example
@@ -646,10 +646,15 @@ export function clientRouteModules(
 		return modules;
 	}
 	const functions = routeFunctions(program, isEbi);
+	/** Each route id that the file spells out, and whether more than one route call has it. */
+	const repeated = new Map<string, boolean>();
 	eachCall(program, (call) => {
 		const index = optionsIndex(call.callee, functions);
 		const all: unknown[] = Array.isArray(call.arguments) ? call.arguments : [];
 		const id = staticString(unwrap(all[0]));
+		if (index != null && id != null) {
+			repeated.set(id, repeated.has(id));
+		}
 		const options = index == null ? [] : optionObjects(all[index]);
 		const [only] = options;
 		if (id == null || only == null || options.length !== 1) {
@@ -666,5 +671,12 @@ export function clientRouteModules(
 			}
 		}
 	});
+	// Why: the file does not tell which of two routes with one id the route table holds, such as
+	// two variants of which the file exports one. A preload of the other route's files is wrong.
+	for (const [id, isRepeated] of repeated) {
+		if (isRepeated) {
+			modules.delete(id);
+		}
+	}
 	return modules;
 }

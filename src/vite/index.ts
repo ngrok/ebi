@@ -17,7 +17,7 @@ import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
 import type { Preloads } from "../core/routes.js";
 import { splitPrefetch } from "./prefetch-chunk.js";
-import { preloadsOf } from "./preloads.js";
+import { assetUrls, preloadsOf } from "./preloads.js";
 import type { RouteModules } from "./preloads.js";
 import { clientRouteModules, dropRouteImports } from "./route-imports.js";
 
@@ -421,8 +421,8 @@ export function ebi({
 	 */
 	let clientRoutes: { importer: string; routes: Map<string, RouteModules> } | undefined;
 	/** The preloads of the client build, which `buildApp` writes for the ssr entry. */
-	let preloads = NO_PRELOADS;
-	let base = "/";
+	let preloads = `export default ${JSON.stringify(NO_PRELOADS)}\n`;
+	let urls = assetUrls({ base: "/" });
 	return [
 		{
 			name: "ebi",
@@ -467,7 +467,10 @@ export function ebi({
 			},
 			configResolved(config) {
 				appRoot = config.root;
-				({ base } = config);
+				urls = assetUrls({
+					base: config.base,
+					renderBuiltUrl: config.experimental.renderBuiltUrl,
+				});
 				routesFile = path.resolve(config.root, routes);
 				// Why the exact path: Vite gives a configured query back as it is.
 				configuredIds = new Set([normalizePath(routesFile)]);
@@ -790,8 +793,13 @@ export function ebi({
 							...clientRouteModules(out, { filename: id, moduleType: options?.moduleType, isEbi }),
 						].map(([routeId, module]) => [routeId, { module }]),
 					);
+					// Why only a client route with an entry: a document of a server route hydrates with no
+					// `prefetch` chunk, and the router loads each of them when the browser is idle.
 					for (const [index, routeId] of (split?.routeIds ?? []).entries()) {
-						found.set(routeId, { ...found.get(routeId), prefetch: hashes[index] });
+						const route = found.get(routeId);
+						if (route != null) {
+							route.prefetch = hashes[index];
+						}
 					}
 					clientRoutes = { importer: id, routes: found };
 				}
@@ -828,11 +836,13 @@ export function ebi({
 						return [routeId, { module: id, prefetch }] as const;
 					}),
 				);
-				preloads = preloadsOf({
-					chunks: Object.values(bundle).filter((item) => item.type === "chunk"),
-					base,
-					routes: new Map(resolved),
-				});
+				preloads = urls.code(
+					preloadsOf({
+						chunks: Object.values(bundle).filter((item) => item.type === "chunk"),
+						url: urls.url,
+						routes: new Map(resolved),
+					}),
+				);
 			},
 			buildApp: {
 				order: "post",
@@ -841,10 +851,7 @@ export function ebi({
 					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
 					// Why before the prerender: a shell holds the preloads of its path.
-					fs.writeFileSync(
-						path.join(root, "server", PRELOADS_FILE),
-						`export default ${JSON.stringify(preloads)}\n`,
-					);
+					fs.writeFileSync(path.join(root, "server", PRELOADS_FILE), preloads);
 					const { files, ppr, prefetch, headers } = await prerenderInWorker(
 						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href,
 					);

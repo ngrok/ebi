@@ -327,14 +327,18 @@ function useViewOf(router: RouterApi | null): View | undefined {
 const NO_PARAMS: Params = Object.freeze({});
 
 /**
- * On the server, asks the browser for the files of a route that renders, with the document's HTML.
- * The ssr entry gives it. Why a context: only the server has the list of the client build's files,
- * and that list changes with each build, so no client chunk can hold it.
+ * On the server, asks the browser for the files of a route that renders, with the document's HTML,
+ * and returns the route's stylesheets for the segment to render. The ssr entry gives it. Why a
+ * context: only the server has the list of the client build's files, and that list changes with
+ * each build, so no client chunk can hold it. The browser renders no stylesheet here: React keeps
+ * the server's, which are in the head.
  */
-export const PreloadContext = createContext<((routeId: string) => void) | undefined>(undefined);
+export const PreloadContext = createContext<((routeId: string) => ReactNode) | undefined>(
+	undefined,
+);
 
-function usePreload(routeId: string): void {
-	useContext(PreloadContext)?.(routeId);
+function usePreload(routeId: string): ReactNode {
+	return useContext(PreloadContext)?.(routeId);
 }
 
 /**
@@ -1520,13 +1524,14 @@ const segmentComponents = {
 			return null;
 		}
 		// Why before the wait for the page's queries: a PPR shell then holds the preloads of its page.
-		usePreload(segment.id);
+		const styles = usePreload(segment.id);
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
 				return (
 					<OutletValueContext value={context}>
 						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
 						<OutletContext value={outletAt(segments.length)}>
+							{styles}
 							<RenderBoundary boundary={plan.boundary} error={plan.error} />
 						</OutletContext>
 					</OutletValueContext>
@@ -1570,6 +1575,7 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
+				{styles}
 				{elementOf(segment, view.leaf)}
 			</OutletContext>
 		);

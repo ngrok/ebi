@@ -2,6 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
+import { execFileSync } from "node:child_process";
 import {
 	cpSync,
 	mkdirSync,
@@ -4561,6 +4562,99 @@ describe("app with client layouts", () => {
 		expect(color).toBe("rgb(1, 2, 3)");
 
 		await context.close();
+	});
+
+	/** The handler of the fixture's build. Why not its server: a host gives the nonce, and the server has none. */
+	async function builtHandler(): Promise<{
+		fetch: (request: globalThis.Request, context: { nonce: string }) => Promise<Response>;
+	}> {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(fixturesDirectory, "app-client", "build", "server", "rsc", "index.js"))
+				.href
+		)) as { default: Awaited<ReturnType<typeof builtHandler>> };
+		return build.default;
+	}
+
+	it.for(["/live/endpoints", "/endpoints"])(
+		"a client layout's stylesheet in the document of %s has the request's nonce",
+		async (path) => {
+			const handler = await builtHandler();
+			const response = await handler.fetch(new globalThis.Request(`http://app.example${path}`), {
+				nonce: "bm9uY2U",
+			});
+			const html = await response.text();
+
+			// Why: a policy with a nonce in `style-src` blocks a stylesheet with no nonce.
+			expect(/<link[^>]*rel="stylesheet"[^>]*>/u.exec(html)?.[0]).toContain('nonce="bm9uY2U"');
+		},
+	);
+
+	it("a document leaves its request to the garbage collector when it ends", () => {
+		// Why its own process: the test runner keeps the values of a test in memory.
+		const kept = execFileSync(
+			process.execPath,
+			["--expose-gc", join(import.meta.dirname, "request-memory.ts"), "app-client", "/endpoints"],
+			{ env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8" },
+		);
+
+		// Why: React keeps the last value of a context. A function of one render as that value kept
+		// the request of the render.
+		expect(kept.trim()).toBe("0");
+	});
+
+	it("the stylesheets of a document's routes are in route order, so a page's rule overrides its layouts' rules", async () => {
+		const { styles } = await headFiles("layouts", "/tone");
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const page = await context.newPage();
+		await page.goto(`${base("layouts")}/tone`);
+		const color = await page.locator("#tone").evaluate((node) => getComputedStyle(node).color);
+		await context.close();
+
+		// A client layout, a server layout, and a client page, as after a navigation.
+		expect(styles).toStrictEqual(["tint", "wash", "tone"]);
+		expect(color).toBe("rgb(0, 0, 255)");
+	});
+
+	it("a client page in the hole of a PPR shell has its styles when the hole fills, before the app starts", async () => {
+		const page = await browser.newPage();
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		// The entry does not arrive, so the app does not start, and no module loads a stylesheet.
+		await page.route("**/assets/index-*.js", async (route) => {
+			await held;
+			await route.continue();
+		});
+		await page.goto(`${base("layouts")}/veiled`, { waitUntil: "commit" });
+		await page.waitForSelector("#veiled");
+		const color = await page.locator("#veiled").evaluate((node) => getComputedStyle(node).color);
+		release(undefined);
+
+		expect(color).toBe("rgb(4, 5, 6)");
+
+		await page.close();
+	});
+
+	it("a document of a server page preloads no `prefetch` chunk", async () => {
+		const { modules } = await headFiles("layouts", "/tagged");
+
+		// Why: the page hydrates without it, and the router loads it when the browser is idle.
+		expect(modules.filter((name) => name === "routes" || name === "queries")).toStrictEqual([]);
+	});
+
+	it.for([
+		{ path: "/endpoints", call: /\.list\(\)/u },
+		{ path: "/endpoints/ep_0003", call: /\.detail\(/u },
+	])("the head of $path preloads the `prefetch` chunk of its own page", async ({ path, call }) => {
+		const html = await (await fetch(`${base("app-client")}${path}`)).text();
+		const head = html.slice(0, html.indexOf("</head>"));
+		const files = [...head.matchAll(/href="\/assets\/(?<file>routes-[\w-]+\.js)"/gu)].map(
+			(match) => match.groups?.file ?? "",
+		);
+		const assets = join(fixturesDirectory, "app-client", "build", "client", "assets");
+
+		expect(files).toHaveLength(1);
+		// Why the code of the chunk: it shows the route of the chunk with no read of the build's list.
+		expect(readFileSync(join(assets, files[0] ?? "none.js"), "utf8")).toMatch(call);
 	});
 
 	it("the modules of a document's client routes do not wait for the router's chunk", async () => {
