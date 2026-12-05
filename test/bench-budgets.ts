@@ -72,7 +72,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// 10 ms later.
 		jsGzipKB: 97.9,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
-		// `jsGzipKB`), and CI measured 36. It was 50 to 52 while each request started after the frame
+		// `jsGzipKB`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
 		coldMs: 45,
 		coldRequests: 2,
@@ -116,9 +116,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
 		// 97.5, 97.7, 97.8, and 97.9: see desktop.
 		jsGzipKB: 97.9,
-		// Why 200, not 250: CI measured 180 with the click's requests in its own task (see desktop).
-		// It was 182 to 206 before, and the runs of this profile differ by about 20 ms.
-		coldMs: 200,
+		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
+		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
+		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
+		coldMs: 215,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
 		prefetchedMs: 40,
