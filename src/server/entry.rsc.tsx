@@ -1096,8 +1096,11 @@ function withPagePath(response: Response, request: Request): Response {
 	const path = documentCookiePath(url.pathname.slice(0, -PAYLOAD_SEGMENT.length - 1));
 	// Why a copy: the headers of `Response.redirect()` are immutable.
 	const headers = new Headers(response.headers);
+	// Why a flag only: the header must not repeat a cookie's name or value. Why `no-store` with it:
+	// the answer is for one visitor, as each answer that sets a cookie already is.
 	if (changesCookies(cookies, request.headers.get("cookie") ?? "")) {
 		headers.set("x-ebi-cookie", "1");
+		headers.set("cache-control", "private, no-store");
 	}
 	headers.delete("set-cookie");
 	for (const cookie of cookies) {

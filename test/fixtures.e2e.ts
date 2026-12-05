@@ -2936,6 +2936,22 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a payload answer that changes a cookie carries only a flag, and is never cached", async () => {
+		const url = `${base("site")}/view-version/_ebi`;
+		const first = await fetch(url, { headers: { accept: "text/x-component" } });
+		const value = /view-version=(?<value>\d+)/u.exec(first.headers.get("set-cookie") ?? "")?.groups
+			?.value;
+		const same = await fetch(url, {
+			headers: { accept: "text/x-component", cookie: `view-version=${value ?? ""}` },
+		});
+
+		expect(first.headers.get("x-ebi-cookie")).toBe("1");
+		expect(first.headers.get("cache-control")).toBe("private, no-store");
+		expect(same.headers.get("x-ebi-cookie")).toBeNull();
+
+		await Promise.all([first.body?.cancel(), same.body?.cancel()]);
+	});
+
 	it("a fetcher reads the cookie that the page's reload set after a mutation", async () => {
 		const { page } = await openPage("site", "/view-version");
 		await page.click("#vv-load");
