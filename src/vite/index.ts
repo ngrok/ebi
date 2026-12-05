@@ -473,9 +473,16 @@ export function ebi({
 				// from `process.env`, as React Router loads them. Without the `.env` files, a static page drops
 				// what they configure. A value that the environment already sets wins.
 				dotenvKeys = [];
+				// Why: `loadEnv` gives back each `process.env` value, so a value that ebi wrote before would
+				// hide an edit to its file, and a removed key would stay.
+				for (const [name, value] of injectedEnv) {
+					if (process.env[name] === value) {
+						Reflect.deleteProperty(process.env, name);
+					}
+					injectedEnv.delete(name);
+				}
 				for (const [name, value] of Object.entries(loadEnv(config.mode, config.envDir, ""))) {
-					// Why the record: a value that ebi wrote on an earlier load is still from a `.env` file.
-					if (process.env[name] == null || injectedEnv.get(name) === process.env[name]) {
+					if (process.env[name] == null) {
 						process.env[name] = value;
 						injectedEnv.set(name, value);
 						dotenvKeys.push(name);
@@ -818,7 +825,7 @@ export function ebi({
 					// Why a notice and not an error: an app can mean it, such as a site's canonical origin.
 					for (const [routeId, keys] of Object.entries(envReads)) {
 						builder.config.logger.warn(
-							`[ebi] route \`${routeId}\`: its loader read ${keys.map((key) => `\`${key}\``).join(", ")} from a .env file at build time, so the prerendered page keeps the build's value. Read public config from \`import.meta.env\`, and read per-deploy or per-request config in a \`dynamic()\` segment.`,
+							`[ebi] route \`${routeId}\`: its prerender read ${keys.map((key) => `\`${key}\``).join(", ")} from a .env file at build time, directly or through a library, so the prerendered page keeps the build's value. Read public config from \`import.meta.env\`, and read per-deploy or per-request config in a \`dynamic()\` segment.`,
 						);
 					}
 					// Why: the text scan can miss a `prefetch`, such as one from a file that an alias names. A
