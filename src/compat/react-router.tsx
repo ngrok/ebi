@@ -45,6 +45,7 @@ export {
 	useOutlet,
 	useOutletContext,
 	useParams,
+	useRevalidator,
 	useRouteLoaderData,
 	useSearchParams,
 } from "../client/router.js";

@@ -1054,6 +1054,148 @@ async function handle(request: Request, url: URL, nonce: string | undefined): Pr
 	return pageResponse({ request, url, nonce, matches, leaf });
 }
 
+type ResponseInit = { headers: Headers; status?: number };
+
+/** The name, value, path, and expiry of a `Set-Cookie` line, or `undefined` for a bad line. */
+function setCookieOf(
+	line: string,
+): { name: string; value: string; path: string | undefined; gone: boolean } | undefined {
+	const [pair = "", ...attributes] = line.split(";");
+	const at = pair.indexOf("=");
+	if (at <= 0) {
+		return undefined;
+	}
+	const options = new Map(
+		attributes.map((attribute) => {
+			const split = attribute.indexOf("=");
+			return split === -1
+				? [attribute.trim().toLowerCase(), ""]
+				: [attribute.slice(0, split).trim().toLowerCase(), attribute.slice(split + 1).trim()];
+		}),
+	);
+	// Why the check: a browser ignores a `Max-Age` that is not a number, and reads `Expires` instead.
+	const raw = options.get("max-age");
+	const maxAge = raw != null && /^-?\d+$/u.test(raw) ? Number(raw) : undefined;
+	const expires = options.get("expires");
+	return {
+		name: pair.slice(0, at).trim(),
+		value: pair.slice(at + 1).trim(),
+		path: options.get("path") || undefined,
+		gone:
+			(maxAge != null && maxAge <= 0) ||
+			(maxAge == null && expires != null && Date.parse(expires) <= Date.now()),
+	};
+}
+
+/**
+ * The request that the loaders read after an action: a GET with the cookies that the action set.
+ * Why: the browser sends those cookies on its next request, so a loader must read them now too.
+ */
+function afterAction(request: Request, url: URL, set: Headers): Request {
+	const headers = new Headers(request.headers);
+	headers.delete("content-type");
+	headers.delete("content-length");
+	// Why a list in the request's order: two cookies can share a name with different paths, and the
+	// browser sends the more specific one first.
+	let jar = (request.headers.get("cookie") ?? "")
+		.split(";")
+		.map((pair) => pair.trim())
+		.filter((pair) => pair.indexOf("=") > 0);
+	for (const line of set.getSetCookie()) {
+		const cookie = setCookieOf(line);
+		const path = cookie?.path ?? "/";
+		// A cookie for another path does not reach this page. Why the slash: `/tal` does not match `/tally`.
+		const reaches =
+			url.pathname === path || url.pathname.startsWith(path.endsWith("/") ? path : `${path}/`);
+		if (cookie != null && reaches) {
+			jar = jar.filter((pair) => pair.slice(0, pair.indexOf("=")) !== cookie.name);
+			if (!cookie.gone) {
+				jar.push(`${cookie.name}=${cookie.value}`);
+			}
+		}
+	}
+	headers.delete("cookie");
+	if (jar.length > 0) {
+		headers.set("cookie", jar.join("; "));
+	}
+	return new Request(url, { headers });
+}
+
+/**
+ * The answer to a client submit with no redirect. Why each server segment after a success: the
+ * action can change what a layout shows, such as a name in the header or a session that its loader
+ * checks. Why only the leaf after an error or a 4xx or 5xx: the action changed nothing, as React
+ * Router's default assumes.
+ */
+async function actionAnswer({
+	request,
+	url,
+	matches,
+	leaf,
+	actionData,
+	actionError,
+	actionInit,
+}: {
+	request: Request;
+	url: URL;
+	matches: readonly Match[];
+	leaf: Match;
+	actionData: unknown;
+	actionError: { thrown: unknown } | undefined;
+	actionInit: ResponseInit;
+}): Promise<Response> {
+	const changed = actionError == null && (actionInit.status ?? 200) < 400;
+	// A fetcher stays on its page, which runs its loaders again in its own request, so the answer
+	// needs no segment.
+	if (request.headers.has("x-ebi-fetcher") && actionError == null) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return flightResponse({ segments: [], actionData, ...(changed && { revalidate: true }) });
+	}
+	// A POST from another page asks for each segment, since it shows none of them.
+	const all = changed || request.headers.get("x-ebi-page") === "all";
+	const read = changed ? afterAction(request, url, actionInit.headers) : request;
+	const render = async (): Promise<Segment[]> =>
+		renderInOrder(
+			all ? matches.filter((match) => match.route.client == null) : [leaf],
+			async (match) => {
+				if (match !== leaf) {
+					return renderSegment({ match, url, request: read });
+				}
+				// Why here: the action's status and headers win over its layouts', and the page's own
+				// loader still wins over its action, as before.
+				addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+				return renderSegment({ match, url, request: read, actionData, actionError });
+			},
+		);
+	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
+	// it streams, and must see the same request as the loaders.
+	const answer = async (): Promise<Response> =>
+		flightResponse({
+			segments: await render(),
+			...(actionError == null && { actionData }),
+			// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
+			...(changed && { revalidate: true }),
+		});
+	const store = scope.getStore();
+	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
+}
+
+/** The answer to a client submit: the redirect, the action's own `Response`, or the segments. */
+async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Promise<Response> {
+	const { leaf, actionData, actionInit } = args;
+	const redirect = redirectPayload(actionData);
+	if (redirect != null) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return redirect;
+	}
+	// A `Response` is not Flight data; the client handles its status as it does middleware's.
+	if (actionData instanceof Response) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return privateResponse(actionData);
+	}
+	return actionAnswer(args);
+}
+
 /** A page's document, or its action's answer. */
 async function pageResponse({
 	request,
@@ -1070,14 +1212,21 @@ async function pageResponse({
 }): Promise<Response> {
 	let actionData: unknown;
 	let actionError: { thrown: unknown } | undefined;
+	const actionInit: ResponseInit = { headers: new Headers() };
 	if (request.method === "POST") {
 		// Why before the action: a form on another site can POST here with the visitor's cookies (CSRF).
 		const refused = foreignOrigin(request, url);
 		if (refused != null) {
 			return refused;
 		}
+		// Why apart: a client submit's answer applies the action's status and headers after its layouts'.
+		const store = scope.getStore();
+		const run = async (): Promise<unknown> => runAction(request, url, leaf);
 		try {
-			actionData = await runAction(request, url, leaf);
+			actionData =
+				store?.response == null
+					? await run()
+					: await scope.run({ ...store, response: actionInit }, run);
 		} catch (error) {
 			const failure = actionFailure(error);
 			if (failure instanceof Response) {
@@ -1085,24 +1234,19 @@ async function pageResponse({
 			}
 			actionError = failure;
 		}
-		// A submit from the client router: answer with the leaf segment, or the redirect.
+		// A submit from the client router: answer with the segments, or the redirect.
 		if (request.headers.get("x-ebi") === "action") {
-			const redirect = redirectPayload(actionData);
-			if (redirect != null) {
-				return redirect;
-			}
-			if (actionError != null) {
-				return flightResponse({
-					segments: [await renderSegment({ match: leaf, url, request, actionError })],
-				});
-			}
-			// A `Response` is not Flight data; the client handles its status as it does middleware's.
-			if (actionData instanceof Response) {
-				return privateResponse(actionData);
-			}
-			const segment = await renderSegment({ match: leaf, url, request, actionData });
-			return flightResponse({ segments: [segment], actionData });
+			return clientActionAnswer({
+				request,
+				url,
+				matches,
+				leaf,
+				actionData,
+				actionError,
+				actionInit,
+			});
 		}
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		if (actionData instanceof Response) {
 			return privateResponse(actionData);
 		}

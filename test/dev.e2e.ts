@@ -165,6 +165,40 @@ describe("app-server start", () => {
 		await page.close();
 	});
 
+	it("an edit while a revalidation loads ends it, and its promise settles", async () => {
+		const { page } = await openPage("/");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/_ebi",
+			async (route) => {
+				if (!first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#reload");
+		await sent.promise;
+		await page.waitForSelector("#reload-state:text('loading waiting')");
+
+		edit("app/home.tsx", "note v1", "note v2");
+		await page.waitForSelector("#note:text('note v2')");
+		held.resolve(undefined);
+
+		await page.waitForSelector("#reload-state:text('idle settled')", { timeout: 5000 });
+
+		await expect(kept(page)).resolves.toBe(true);
+
+		await page.close();
+	});
+
 	it("a response from before an edit does not put the old output in the cache", async () => {
 		const { page } = await openPage("/");
 		// The first request for the slow page answers last: after the edit, and after a newer request.

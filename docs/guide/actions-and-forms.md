@@ -30,8 +30,10 @@ export default function Contact({ actionData }) {
 
 - The form is a plain `<form method="post">`. It posts to the current URL, so the page's own `action` handles it.
 - The action gets `params`, `request`, `url`, and `formData`. `formData` is the parsed body of a form post (`application/x-www-form-urlencoded` or `multipart/form-data`). For another body, such as JSON, it is empty, and the action reads the body from `request`.
-- Return data to render the page again with `actionData`. Use this for validation errors.
+- Return data to render the page again with `actionData`. After a success, each loader of the page runs again, its layouts' too, so a header that shows the changed data is current. For a validation error, return `data({ error }, { status: 422 })`: a 4xx or 5xx changes nothing, so only the page renders again, as in React Router.
 - Return or throw `redirect(to, 303)` to go to another page after a success.
+- A form that posts to another page goes to that page, as in React Router: the answer holds its page and its layouts, and the address bar shows its URL.
+- After a success, the loaders read the cookies that the action set. The action's status, headers, and cookies win over its layouts'.
 - The query string of the page stays on the POST, so tracking params such as `utm_source` reach the action.
 
 A POST to a route with no `action` fails with `EBI_ACTION_MISSING`.
@@ -48,17 +50,33 @@ A resource route's `action` gets the same check when the request has an `Origin`
 
 ## Without and with JavaScript
 
-|                  | No JavaScript                  | JavaScript                          |
-| ---------------- | ------------------------------ | ----------------------------------- |
-| Submit           | A full POST and a new document | A `fetch` POST, no document load    |
-| Validation error | The page with `actionData`     | Only the page segment renders again |
-| Redirect         | A 303 to the new page          | A client navigation to the new page |
+|                  | No JavaScript                  | JavaScript                                       |
+| ---------------- | ------------------------------ | ------------------------------------------------ |
+| Submit           | A full POST and a new document | A `fetch` POST, no document load                 |
+| Success          | The page with `actionData`     | The page and its layouts, in the action's answer |
+| Validation error | The page with `actionData`     | Only the page segment renders again              |
+| Redirect         | A 303 to the new page          | A client navigation to the new page              |
 
 `useNavigation()` returns the router's state, so a client component can show that a submit is in flight.
 
 ## In a client component
 
 `useActionData()` from `@ngrok/ebi/client` reads the last result of the route's action in a client component below the route.
+
+## Fetchers and revalidation
+
+`useFetcher()` from `@ngrok/ebi/react-router` posts to an action with no navigation. Its `data` holds the result. After a success, the page's loaders run again in one more request, and `fetcher.state` is `loading` until the page shows the new data.
+
+`useRevalidator()` from `@ngrok/ebi/client` runs the loaders of the page on screen again with no action, as for a retry button or a poll:
+
+```tsx
+const { revalidate, state } = useRevalidator();
+<button disabled={state === "loading"} onClick={() => void revalidate()}>
+	Retry
+</button>;
+```
+
+The page and its layouts load in one request. Client routes keep their segments; their data is in TanStack Query. A newer call cancels an older one, and a navigation that starts first wins.
 
 ## Client routes
 

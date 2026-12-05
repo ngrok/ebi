@@ -42,6 +42,20 @@ export default [
 				route("ctx-inner-page", "/ctx/inner", { client: () => import("./app/ctx-inner-page.tsx") }),
 			]),
 		]),
+		// Revalidation: an action, a fetcher, and `useRevalidator` load the layout's data again.
+		layout("tally", { server: () => import("./app/tally.tsx") }, [
+			route("tally-page", "/tally", { server: () => import("./app/tally-page.tsx") }),
+		]),
+		route("tally-shell", "/tally-shell", {
+			server: () => import("./app/tally-shell.tsx"),
+			prerender: true,
+		}),
+		// Why this id: it is the segment key of its client page, so a match by key alone mixes them up.
+		layout("collision-page@/collision", { server: () => import("./app/collision.tsx") }, [
+			route("collision-page", "/collision", { client: () => import("./app/collision-page.tsx") }),
+		]),
+		resource("tally-bump", "/tally-bump", { server: () => import("./app/tally-bump.ts") }),
+		resource("tally-file", "/tally-file", { server: () => import("./app/tally-file.ts") }),
 		layout("ctx-server", { server: () => import("./app/ctx-server.tsx") }, [
 			route("ctx-server-page", "/ctx-server", {
 				client: () => import("./app/ctx-server-page.tsx"),

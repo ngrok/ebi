@@ -1655,6 +1655,797 @@ describe("site", () => {
 		await page.close();
 	});
 
+	/** The server's count, and the runs of the layout's loader, which the page does not show. */
+	async function serverTally(page: Page): Promise<{ count: number; layoutRuns: number }> {
+		return page.evaluate(async () => {
+			const response = await fetch("/tally-bump");
+			const body: unknown = await response.json();
+			return body as { count: number; layoutRuns: number };
+		});
+	}
+
+	/** Holds the payload requests of a path until `release`. */
+	async function holdPayload(
+		page: Page,
+		pathname: string,
+		answer?: { status: number },
+	): Promise<{ sent: Promise<undefined>; release: () => void }> {
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname === `${pathname}/_ebi`,
+			async (route) => {
+				// Why the server first: the answer holds the data from when the request was sent.
+				const response = answer == null ? await route.fetch() : undefined;
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill(response == null ? answer : { response }).catch(() => undefined);
+			},
+		);
+		return {
+			sent: sent.promise,
+			release: () => {
+				held.resolve(undefined);
+			},
+		};
+	}
+
+	/** Lets the page run its timers and commits. */
+	async function settle(page: Page): Promise<void> {
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+		});
+	}
+
+	/** Holds each payload request of a path until `release` of its index, or `open`. */
+	async function holdEach(
+		page: Page,
+		pathname: string,
+	): Promise<{
+		sent: (index: number) => Promise<undefined>;
+		release: (index: number) => void;
+		open: () => void;
+	}> {
+		type Call = { sent: PromiseWithResolvers<undefined>; held: PromiseWithResolvers<undefined> };
+		const calls: Call[] = [];
+		let opened = false;
+		const call = (index: number): Call => {
+			calls[index] ??= { sent: Promise.withResolvers(), held: Promise.withResolvers() };
+			if (opened) {
+				calls[index].held.resolve(undefined);
+			}
+			return calls[index];
+		};
+		let count = 0;
+		await page.route(
+			(url) => url.pathname === `${pathname}/_ebi`,
+			async (route) => {
+				const held = call(count);
+				count += 1;
+				// Why the server first: the answer holds the data from when the request was sent.
+				const response = await route.fetch();
+				held.sent.resolve(undefined);
+				await held.held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		return {
+			sent: async (index) => call(index).sent.promise,
+			release: (index) => {
+				call(index).held.resolve(undefined);
+			},
+			open: () => {
+				opened = true;
+				for (const held of calls) {
+					held.held.resolve(undefined);
+				}
+			},
+		};
+	}
+
+	/**
+	 * Holds the first POST to a path until `release`. With `early`, the POST waits before it reaches
+	 * the server; else the server answers first, and the answer waits.
+	 */
+	async function holdPost(
+		page: Page,
+		pathname: string,
+		{ early = false }: { early?: boolean } = {},
+	): Promise<{ sent: Promise<undefined>; release: () => void }> {
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === pathname,
+			async (route) => {
+				if (route.request().method() !== "POST" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				if (early) {
+					sent.resolve(undefined);
+					await held.promise;
+					await route.continue().catch(() => undefined);
+					return;
+				}
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		return {
+			sent: sent.promise,
+			release: () => {
+				held.resolve(undefined);
+			},
+		};
+	}
+
+	it("a submit while the page's Suspense content streams keeps that page on screen", async () => {
+		const { page } = await openPage("site", "/items/1");
+		await page.waitForSelector("#save:text('Save item 1')");
+		const post = await holdPost(page, "/contact");
+		try {
+			await coldClick(page, "/items/held");
+			await page.waitForSelector("#item:text('Loading item')");
+			await page.evaluate(() => {
+				const form = document.createElement("form");
+				form.method = "post";
+				form.action = "/contact";
+				const button = document.createElement("button");
+				button.id = "post-contact";
+				form.append(button);
+				document.body.prepend(form);
+			});
+			await page.click("#post-contact");
+			await post.sent;
+		} finally {
+			// Why here: a check that fails must not leave the request of the page open for the next checks.
+			await fetch(`${base("site")}/items-release`);
+		}
+
+		await page.waitForSelector("#save:text('Save item held')", { timeout: 5000 });
+
+		await expect(page.locator("text=Unexpected Application Error").count()).resolves.toBe(0);
+
+		post.release();
+		await page.waitForSelector("h1:text('Contact')");
+
+		await page.close();
+	});
+
+	it("a submit during back leaves back's page at its URL", async () => {
+		const { page } = await openPage("site", "/steps");
+		await coldClick(page, "/contact");
+		await page.waitForSelector("h1:text('Contact')");
+		const send = "form:has(input[name=email]) button";
+		// Why an explicit action and a first submit: the action forgets the kept page of back.
+		await page.evaluate(() => {
+			document.querySelector("form:has(input[name=email])")?.setAttribute("action", "/contact");
+		});
+		await page.click(send);
+		await page.waitForSelector("#error");
+		const hold = await holdPayload(page, "/steps");
+		await page.evaluate(() => {
+			history.back();
+		});
+		await hold.sent;
+
+		const answered = page.waitForResponse(
+			(response) =>
+				response.request().method() === "POST" && new URL(response.url()).pathname === "/contact",
+		);
+		await page.click(send);
+		await answered;
+		hold.release();
+		await settle(page);
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/steps");
+		await expect(page.textContent("h1")).resolves.toBe("Step: start");
+
+		await page.close();
+	});
+
+	it("a fetcher's reload waits for a read that starts after its action", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdEach(page, "/tally");
+		await page.click("#tally-revalidate");
+		await hold.sent(0);
+
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("loading ${count + 1}")`);
+		hold.release(0);
+		await settle(page);
+
+		await expect(page.textContent("#tally-fetcher")).resolves.toBe(`loading ${count + 1}`);
+
+		hold.open();
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a fetcher's reload that a move to a fragment cancels loads again", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdEach(page, "/tally");
+		await page.click("#tally-revalidate");
+		await hold.sent(0);
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("loading ${count + 1}")`);
+
+		await page.click("#tally-fragment");
+		await page.waitForFunction(() => location.hash === "#review");
+		hold.open();
+
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+		await expect(page.textContent("#tally-fetcher")).resolves.toBe(`idle ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a navigation that replaces a fetcher's reload loads the layouts fresh", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdEach(page, "/tally");
+		await page.click("#tally-fetch");
+		await hold.sent(0);
+
+		await coldClick(page, "/tally?other");
+		await hold.sent(1);
+		hold.open();
+		await page.waitForFunction(() => location.search === "?other");
+		await settle(page);
+
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a form submit sends after an earlier one, and the page shows both", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const post = await holdPost(page, "/tally", { early: true });
+		await page.click("#tally-add");
+		await post.sent;
+
+		await page.click("#tally-add");
+		await settle(page);
+		post.release();
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 2}`);
+		await expect(serverTally(page)).resolves.toMatchObject({ count: count + 2 });
+
+		await page.close();
+	});
+
+	it("a form's 422 after a fetcher's action stays, with the fetcher's data", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const post = await holdPost(page, "/tally");
+		await page.click("#tally-fetch");
+		await post.sent;
+
+		await page.click("#tally-fail");
+		await settle(page);
+		post.release();
+		await page.waitForSelector("#tally-action:text('Invalid')");
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-action")).resolves.toContain("Invalid");
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a second revalidate() replaces a quiet read on its way", async () => {
+		const { page } = await openPage("site", "/tally");
+		const hold = await holdEach(page, "/tally");
+		await page.click("#tally-revalidate");
+		await hold.sent(0);
+		const { count } = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return body as { count: number };
+		});
+
+		await page.click("#tally-revalidate");
+		hold.open();
+		await page.waitForSelector(`#tally-page:text("Page ${count}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+
+		await page.close();
+	});
+
+	it("a page prefetched during a revalidation shows the new layout data", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return body as { count: number };
+		});
+		const hold = await holdEach(page, "/tally");
+		await page.click("#tally-revalidate");
+		await hold.sent(0);
+		const hovered = hover(page, "/tally?other");
+		await hold.sent(1);
+		hold.release(1);
+		await hovered;
+		hold.open();
+		await page.waitForSelector(`#tally-layout:text("Layout ${count}")`);
+
+		await coldClick(page, "/tally?other");
+		await page.waitForFunction(() => location.search === "?other");
+		await settle(page);
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+
+		await page.close();
+	});
+
+	it("a form's redirect to a download leaves the router able to reload", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const download = page.waitForEvent("download");
+		await page.click("#tally-download");
+		await download;
+
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`, { timeout: 5000 });
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 2}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("an effect that depends on revalidate runs once", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-mount");
+			await page.waitForSelector("#tally-mounted");
+			await settle(page);
+			await settle(page);
+		});
+
+		expect(during.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+
+		await page.close();
+	});
+
+	it("an action reloads the data of the page's layouts too, in its one request", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-add");
+			await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		});
+
+		expect(during).toStrictEqual(["/tally"]);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("an action's 4xx from data() does not run the layout's loader", async () => {
+		const { page } = await openPage("site", "/tally");
+		const before = await serverTally(page);
+
+		await page.click("#tally-fail");
+		await page.waitForSelector("#tally-action:text('Invalid')");
+
+		await expect(serverTally(page)).resolves.toStrictEqual(before);
+
+		await page.close();
+	});
+
+	it("a fetcher's action reloads the page, and the fetcher is loading until it shows", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdPayload(page, "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-fetch");
+			await hold.sent;
+			await page.waitForSelector(`#tally-fetcher:text("loading ${count + 1}")`);
+			hold.release();
+			await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+		});
+
+		expect(during).toHaveLength(2);
+		expect(during[0]).toBe("/tally");
+		expect(during[1]).toMatch(PAYLOAD);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a fetcher's action with a bare 2xx reloads the page", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-fetch-raw");
+
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("useRevalidator reloads the page and its layouts in one request, loading until it ends", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return body as { count: number };
+		});
+		const hold = await holdPayload(page, "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-revalidate");
+			await hold.sent;
+			await page.waitForSelector("#tally-revalidator:text('loading')");
+			hold.release();
+			await page.waitForSelector(`#tally-page:text("Page ${count}")`);
+		});
+
+		expect(during).toHaveLength(1);
+		expect(during[0]).toMatch(PAYLOAD);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+		await expect(page.textContent("#tally-revalidator")).resolves.toBe("idle");
+
+		await page.close();
+	});
+
+	it("a revalidation that answers after a form's action does not roll the page back", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-revalidate");
+		await hold.sent;
+
+		await page.click("#tally-add");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		hold.release();
+		await settle(page);
+
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+		await expect(page.textContent("#tally-revalidator")).resolves.toBe("idle");
+
+		await page.close();
+	});
+
+	it("revalidate() while a navigation loads does nothing, and the navigation wins", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const hold = await holdPayload(page, "/contact");
+		await coldClick(page, "/contact");
+		await hold.sent;
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-revalidate");
+			await settle(page);
+		});
+		hold.release();
+		await page.waitForSelector("h1:text('Contact')");
+
+		expect(during).toStrictEqual([]);
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/contact");
+
+		await page.close();
+	});
+
+	it("a fetcher's reload that fails after the visitor left does not go back to the action", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const hold = await holdPayload(page, "/tally", { status: 401 });
+		await page.click("#tally-fetch");
+		await hold.sent;
+		await coldClick(page, "/contact");
+		await page.waitForSelector("h1:text('Contact')");
+
+		const during = await requestsDuring(requests, async () => {
+			hold.release();
+			await settle(page);
+		});
+
+		expect(during).toStrictEqual([]);
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/contact");
+
+		await page.close();
+	});
+
+	it("a form that posts to another page shows that page with its layouts, at its URL", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.evaluate(() => {
+			const form = document.createElement("form");
+			form.method = "post";
+			form.action = "/tally";
+			const button = document.createElement("button");
+			button.id = "post-tally";
+			form.append(button);
+			document.body.prepend(form);
+		});
+		const { count } = await serverTally(page);
+
+		await page.click("#post-tally");
+		await page.waitForSelector(`#tally-layout:text("Layout ${count + 1}")`);
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/tally");
+		await expect(page.textContent("#tally-action")).resolves.toBe(`{"added":${count + 1}}`);
+
+		await page.close();
+	});
+
+	it("an action's redirect loads the target's layouts again too", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-next");
+		await page.waitForFunction(() => location.search === "?next");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("an action's status, header, and cookie win over its layout's", async () => {
+		const { page } = await openPage("site", "/tally");
+
+		const answer = await page.evaluate(async () => {
+			const body = new FormData();
+			body.append("headers", "1");
+			const response = await fetch("/tally", {
+				method: "POST",
+				body,
+				headers: { "x-ebi": "action" },
+			});
+			return { status: response.status, header: response.headers.get("x-tally") };
+		});
+		const cookies = await page.context().cookies(base("site"));
+
+		expect(answer).toStrictEqual({ status: 201, header: "action" });
+		expect(cookies.find(({ name }) => name === "tally-who")?.value).toBe("action");
+
+		await page.close();
+	});
+
+	it("a layout reads the cookie that the action set, in the action's answer", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-dark");
+			await page.waitForSelector("#tally-theme:text('dark')");
+		});
+
+		expect(during).toStrictEqual(["/tally"]);
+
+		await page.close();
+	});
+
+	it("a page prefetched before a revalidation shows the new layout data", async () => {
+		const { page } = await openPage("site", "/tally");
+		await hover(page, "/tally?other");
+		const { count } = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return body as { count: number };
+		});
+		await page.click("#tally-revalidate");
+		await page.waitForSelector(`#tally-layout:text("Layout ${count}")`);
+
+		await coldClick(page, "/tally?other");
+		await page.waitForFunction(() => location.search === "?other");
+		await settle(page);
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+
+		await page.close();
+	});
+
+	it("an older form answer does not drop a newer form's 422", async () => {
+		const { page } = await openPage("site", "/tally");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/tally",
+			async (route) => {
+				if (route.request().method() !== "POST" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-add");
+		await sent.promise;
+		await page.click("#tally-fail");
+		await settle(page);
+
+		held.resolve(undefined);
+		await page.waitForSelector("#tally-action:text('Invalid')");
+		await settle(page);
+
+		await expect(page.textContent("#tally-action")).resolves.toContain("Invalid");
+
+		await page.close();
+	});
+
+	it("a form submit wins over a navigation on its way", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const hold = await holdPayload(page, "/contact");
+		await coldClick(page, "/contact");
+		await hold.sent;
+
+		await page.click("#tally-add");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		hold.release();
+		await settle(page);
+
+		await expect(page.evaluate(() => location.pathname)).resolves.toBe("/tally");
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("revalidate() after a move to a fragment loads the page", async () => {
+		const { page } = await openPage("site", "/tally");
+		await page.click("#tally-fragment");
+		await page.waitForFunction(() => location.hash === "#review");
+		const { count } = await page.evaluate(async () => {
+			const response = await fetch("/tally-bump", { method: "POST" });
+			const body: unknown = await response.json();
+			return body as { count: number };
+		});
+
+		await page.click("#tally-revalidate");
+		await page.waitForSelector(`#tally-page:text("Page ${count}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count}`);
+
+		await page.close();
+	});
+
+	it("revalidate() on the old page while the next page's render suspends makes no request", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.evaluate((now) => {
+			const gate = Promise.withResolvers<undefined>();
+			Reflect.set(globalThis, "tallyGate", {
+				count: now,
+				promise: gate.promise,
+				open: gate.resolve,
+			});
+		}, count);
+		await coldClick(page, "/tally?other");
+		await page.waitForResponse((response) => new URL(response.url()).pathname === "/tally/_ebi");
+		await settle(page);
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-revalidate");
+			await settle(page);
+		});
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "tallyGate") as { open: () => void }).open();
+		});
+		await page.waitForFunction(() => location.search === "?other");
+
+		expect(during).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a fetcher's redirect to a fragment of the page loads the page again", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-fetch-done");
+		await page.waitForFunction(() => location.hash === "#done");
+
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a PPR fill that answers after a revalidation does not replace the newer data", async () => {
+		const { page } = await openPage("site", "/about");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let calls = 0;
+		await page.route(
+			(url) => url.pathname === "/tally-shell/_ebi",
+			async (route) => {
+				calls += 1;
+				const first = calls === 1;
+				const response = await route.fetch({
+					headers: { ...route.request().headers(), "x-region": first ? "old" : "fresh" },
+				});
+				if (first) {
+					sent.resolve(undefined);
+					await held.promise;
+				}
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/tally-shell";
+			link.textContent = "Shell";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/tally-shell");
+		await sent.promise;
+		await page.waitForSelector("#shell-region:text('Loading region')");
+
+		await page.click("#tally-revalidate");
+		await page.waitForSelector("#shell-region:text('Region fresh')");
+		held.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#shell-region")).resolves.toBe("Region fresh");
+
+		await page.close();
+	});
+
+	it("a fetcher stays loading until the page with the new data commits", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.evaluate((next) => {
+			const gate = Promise.withResolvers<undefined>();
+			Reflect.set(globalThis, "tallyGate", {
+				count: next,
+				promise: gate.promise,
+				open: gate.resolve,
+			});
+		}, count + 1);
+		const reloaded = page.waitForResponse((response) =>
+			PAYLOAD.test(new URL(response.url()).pathname + new URL(response.url()).search),
+		);
+
+		await page.click("#tally-fetch");
+		await reloaded;
+		await settle(page);
+
+		await expect(page.textContent("#tally-fetcher")).resolves.toBe(`loading ${count + 1}`);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count}`);
+
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "tallyGate") as { open: () => void }).open();
+		});
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
 	it("a hover on a link to an intent: false route prefetches nothing; the click loads the page", async () => {
 		const { page, requests } = await openPage("site", "/about");
 		await page.evaluate(() => {
@@ -1681,6 +2472,40 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's successful action that a newer submit replaced still reloads the page", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		let first = true;
+		await page.route(
+			(url) => url.pathname === "/tally",
+			async (route) => {
+				if (route.request().method() !== "POST" || !first) {
+					await route.continue();
+					return;
+				}
+				first = false;
+				const response = await route.fetch();
+				sent.resolve(undefined);
+				await held.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-fetch");
+		await sent.promise;
+		await page.click("#tally-fetch-fail");
+		await page.waitForSelector("#tally-fetcher-error:text('Invalid')");
+
+		held.resolve(undefined);
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`, { timeout: 5000 });
+
+		await expect(page.textContent("#tally-layout")).resolves.toBe(`Layout ${count + 1}`);
+		await expect(page.textContent("#tally-fetcher-error")).resolves.toBe("Invalid");
+
+		await page.close();
+	});
+
 	it("a hover on an intent: false link replaces the prefetch of another page", async () => {
 		const { page, requests } = await openPage("site", "/about");
 		await page.evaluate(() => {
@@ -1700,6 +2525,20 @@ describe("site", () => {
 
 		expect(clicked.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
 		await expect(page.textContent("#subscribed")).resolves.toBe("subscribed");
+
+		await page.close();
+	});
+
+	it("a revalidation of a client page whose layout id is its key keeps the page", async () => {
+		const { page } = await openPage("site", "/collision");
+		await page.fill("#collision-draft", "kept");
+
+		await page.click("#collision-revalidate");
+		await page.waitForSelector("#collision-state:text('idle')");
+		await settle(page);
+
+		await expect(page.locator(".collision-layout").count()).resolves.toBe(1);
+		await expect(page.inputValue("#collision-draft")).resolves.toBe("kept");
 
 		await page.close();
 	});
