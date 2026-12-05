@@ -411,21 +411,29 @@ function references(node: unknown, found: Node[], at?: { parent: Node; field: st
 	return found;
 }
 
-/** The node types whose own names, parameters, and `var`s are local to their body. */
-const FUNCTIONS = new Set([
+/** The function node types. */
+const FUNCTION_TYPES = new Set([
 	"FunctionDeclaration",
 	"FunctionExpression",
 	"ArrowFunctionExpression",
-	"ClassExpression",
 ]);
 
-/** The names that `var` declares in a function body, also in its blocks, not in nested functions. */
+/** The nodes that end the reach of a `var`: functions, and class static blocks and bodies. */
+const VAR_SCOPES = new Set([
+	"FunctionDeclaration",
+	"FunctionExpression",
+	"ArrowFunctionExpression",
+	"StaticBlock",
+	"ClassBody",
+]);
+
+/** The names that `var` declares in a function body or static block, also in its inner blocks. */
 function varNames(node: unknown, found: string[]): string[] {
 	if (Array.isArray(node)) {
 		for (const child of node) {
 			varNames(child, found);
 		}
-	} else if (isNode(node) && !FUNCTIONS.has(node.type)) {
+	} else if (isNode(node) && !VAR_SCOPES.has(node.type)) {
 		if (node.type === "VariableDeclaration" && node.kind === "var") {
 			found.push(...(declaredNames(node) ?? []));
 		}
@@ -450,35 +458,8 @@ function blockNames(statements: unknown): string[] {
 	);
 }
 
-/** The names that a node declares for its own subtree, such as a function's parameters. */
-function scopeNames(node: Node): string[] {
-	switch (node.type) {
-		case "BlockStatement":
-		case "StaticBlock": {
-			return blockNames(node.body);
-		}
-		case "SwitchStatement": {
-			return (Array.isArray(node.cases) ? node.cases : []).flatMap((item: unknown) =>
-				isNode(item) ? blockNames(item.consequent) : [],
-			);
-		}
-		case "CatchClause": {
-			return bindingNames(node.param) ?? [];
-		}
-		case "ForStatement": {
-			return blockNames([node.init]);
-		}
-		case "ForInStatement":
-		case "ForOfStatement": {
-			return blockNames([node.left]);
-		}
-		default: {
-			break;
-		}
-	}
-	if (!FUNCTIONS.has(node.type)) {
-		return [];
-	}
+/** The names of a function's own name and parameters, which its whole node can read. */
+function functionNames(node: Node): string[] {
 	const params: unknown[] = Array.isArray(node.params) ? node.params : [];
 	return [
 		// Why not a declaration's name: it binds in the scope around the declaration.
@@ -490,14 +471,67 @@ function scopeNames(node: Node): string[] {
 				bindingNames(isNode(param) && param.type === "AssignmentPattern" ? param.left : param) ??
 				[],
 		),
-		...varNames(node.body, []),
 	];
 }
 
 /**
- * The nodes in which `name` is a local binding: a function's own name, parameter, or `var`, a
- * block's `let`, `const`, `class`, or `function`, or a `catch` parameter. Why: a parameter named
- * `handleError` in another function is not the hook.
+ * The parts of a function in which `name` is its own: all of it for its name or a parameter, its
+ * body for a `var`. Why not all of it for a `var`: a parameter's default reads the outer binding.
+ */
+function functionParts(node: Node, name: string): unknown[] {
+	if (functionNames(node).includes(name)) {
+		return [node];
+	}
+	return varNames(node.body, []).includes(name) ? [node.body] : [];
+}
+
+/**
+ * The parts of `node` in which a binding of its own named `name` hides the hook. Why parts: a
+ * body's `var` does not reach a parameter's default, and a switch's `let` does not reach its
+ * discriminant.
+ */
+function localParts(node: Node, name: string): unknown[] {
+	if (FUNCTION_TYPES.has(node.type)) {
+		return functionParts(node, name);
+	}
+	const [names, parts] = ownBindings(node);
+	return names.includes(name) ? parts : [];
+}
+
+/** The names that a scope node other than a function declares, with the parts that they reach. */
+function ownBindings(node: Node): [string[], unknown[]] {
+	switch (node.type) {
+		case "ClassExpression": {
+			return [isNode(node.id) && typeof node.id.name === "string" ? [node.id.name] : [], [node]];
+		}
+		case "BlockStatement": {
+			return [blockNames(node.body), [node]];
+		}
+		case "StaticBlock": {
+			return [[...blockNames(node.body), ...varNames(node.body, [])], [node]];
+		}
+		case "SwitchStatement": {
+			const cases: unknown[] = Array.isArray(node.cases) ? node.cases : [];
+			return [cases.flatMap((item) => (isNode(item) ? blockNames(item.consequent) : [])), cases];
+		}
+		case "CatchClause": {
+			return [bindingNames(node.param) ?? [], [node]];
+		}
+		case "ForStatement":
+		case "ForInStatement":
+		case "ForOfStatement": {
+			return [blockNames([node.init ?? node.left]), [node]];
+		}
+		default: {
+			return [[], []];
+		}
+	}
+}
+
+/**
+ * The parts of the file in which `name` is a local binding: a function's own name, parameter, or
+ * `var`, a block's `let`, `const`, `class`, or `function`, or a `catch` parameter. Why: a parameter
+ * named `handleError` in another function is not the hook.
  */
 function shadowingScopes(node: unknown, name: string, found: Node[]): Node[] {
 	if (Array.isArray(node)) {
@@ -505,10 +539,7 @@ function shadowingScopes(node: unknown, name: string, found: Node[]): Node[] {
 			shadowingScopes(child, name, found);
 		}
 	} else if (isNode(node)) {
-		if (scopeNames(node).includes(name)) {
-			found.push(node);
-			return found;
-		}
+		found.push(...localParts(node, name).filter((part) => isNode(part)));
 		for (const [field, child] of Object.entries(node)) {
 			if (field !== "type" && typeof child === "object") {
 				shadowingScopes(child, name, found);

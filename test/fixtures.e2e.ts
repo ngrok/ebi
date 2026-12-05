@@ -5832,18 +5832,25 @@ export default function Write({ params, loaderData }) {
 				) => Promise<Response>;
 			};
 		};
-		const serve = async (path: string): Promise<{ framework: unknown[]; thrown: unknown[] }> => {
+		const serve = async (
+			path: string,
+			userAgent = "Mozilla/5.0",
+		): Promise<{ status?: number; framework: unknown[]; thrown: unknown[] }> => {
 			const framework: unknown[] = [];
 			const thrown: unknown[] = [];
+			let status: number | undefined;
 			try {
 				const response = await build.default.fetch(
-					new globalThis.Request(`http://app.example${path}`),
+					new globalThis.Request(`http://app.example${path}`, {
+						headers: { "user-agent": userAgent },
+					}),
 					{
 						onError: (error) => {
 							framework.push(error);
 						},
 					},
 				);
+				status = response.status;
 				await response.text();
 			} catch (error) {
 				thrown.push(error);
@@ -5851,16 +5858,23 @@ export default function Write({ params, loaderData }) {
 			const message = (error: unknown): string =>
 				error instanceof Error ? error.message : String(error);
 			return {
+				...(status != null && { status }),
 				framework: framework.map((error) => message(error)),
 				thrown: thrown.map((error) => message(error)),
 			};
 		};
 
-		expect({ rethrow: await serve("/rethrow"), void: await serve("/void-throw") }).toStrictEqual({
+		expect({
+			rethrow: await serve("/rethrow"),
+			void: await serve("/void-throw"),
+			// A bot waits for the whole page, so an error under `Suspense` comes before the first byte.
+			voidSuspense: await serve("/void-suspense", "Googlebot/2.1"),
+		}).toStrictEqual({
 			// The boundary throws the widget's error again, so it goes to the host only as the handler's.
 			rethrow: { framework: [], thrown: ["the widget and its fallback failed"] },
-			// A thrown `undefined` is an error too.
-			void: { framework: ["undefined"], thrown: [] },
+			// A thrown `undefined` is an error too, and the boundary renders in its place.
+			void: { status: 500, framework: ["undefined"], thrown: [] },
+			voidSuspense: { status: 500, framework: ["undefined"], thrown: [] },
 		});
 	});
 

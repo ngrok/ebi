@@ -37,6 +37,7 @@ export default [
 		]),
 		route("rethrow", "/rethrow", { server: () => import("./app/rethrow.tsx") }),
 		route("void-throw", "/void-throw", { server: () => import("./app/void-throw.tsx") }),
+		route("void-suspense", "/void-suspense", { server: () => import("./app/void-suspense.tsx") }),
 		layout("hdr", { server: () => import("./app/hdr.tsx") }, [
 			route("hdr-page", "/hdr", { server: () => import("./app/hdr-page.tsx") }),
 		]),

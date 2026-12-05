@@ -1700,6 +1700,8 @@ async function renderDocument(
 	const html = await ssr();
 	const store = scope.getStore();
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
+	// Why a flag apart from `thrown`: a component can throw `undefined` or `null`.
+	let threw = false;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
 	// Why held until the outcome is known: an error before the first byte can end in a rethrow, and
@@ -1727,13 +1729,14 @@ async function renderDocument(
 				}
 			},
 			onRenderError: (error, depth) => {
-				if (thrown == null) {
+				if (!threw) {
+					threw = true;
 					thrown = error;
 					thrownAt = depth;
 				}
 			},
 		});
-		if (thrown == null) {
+		if (!threw) {
 			release();
 			markRendered(store);
 			return new Response(stream, {
