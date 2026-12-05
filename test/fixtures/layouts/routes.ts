@@ -1,15 +1,53 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
 import type { HandleError } from "../../../dist/core/index.js";
-import { hintQuery, lazyQuery, plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
+import {
+	brokenQuery,
+	hintQuery,
+	lateQuery,
+	lazyQuery,
+	noPrefetch,
+	plainQuery,
+	shapeQuery,
+	slowQuery,
+	stuckQuery,
+	tardyQuery,
+	whereQuery,
+} from "./app/queries.ts";
+import { tabSearch } from "./app/search.ts";
 import { capture } from "./app/tracker.ts";
 
 export const handleError: HandleError = capture;
 
 export default [
 	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
+	// A root layout declares a query that misses its budget. One reader is under a boundary, and one
+	// has no wait of its own.
+	layout(
+		"slow-root",
+		{
+			server: () => import("./app/slow-root.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(lateQuery);
+			},
+			queryTimeoutMs: 1,
+		},
+		[route("rooted", "/rooted", { server: () => import("./app/still.tsx") })],
+	),
+	// A root layout declares a query that fails after its budget, as a query does at its deadline.
+	layout(
+		"sunk-root",
+		{
+			server: () => import("./app/sunk-root.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(brokenQuery);
+			},
+			queryTimeoutMs: 1,
+		},
+		[route("sunk", "/sunk", { server: () => import("./app/still.tsx") })],
+	),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `frame`: the root has no Suspense boundary, so the page's queries suspend the whole
-		// document, and the shell of the build has an empty prelude.
+		// document. The build has no HTML before the hole, so the page gets no shell.
 		route("bare", "/bare", {
 			client: () => import("./app/bare.tsx"),
 			prefetch: ({ prefetch }) => {
@@ -17,6 +55,92 @@ export default [
 			},
 			prerender: true,
 		}),
+		// The same, with a query that misses its budget: the document waits for the query.
+		route("bare-late", "/bare-late", {
+			client: () => import("./app/slow.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(tardyQuery);
+			},
+			queryTimeoutMs: 1,
+			prerender: true,
+		}),
+		// The page's query fails after its budget, with no Suspense boundary above the page.
+		route("late-fails", "/late-fails", {
+			client: () => import("./app/fails.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(brokenQuery);
+			},
+			queryTimeoutMs: 1,
+		}),
+		// The page reads its late query with no wait of its own.
+		route("plain-late", "/plain-late", {
+			client: () => import("./app/plain-late.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(tardyQuery);
+			},
+			queryTimeoutMs: 1,
+		}),
+		// The same for a query that fails after its budget.
+		route("plain-fails", "/plain-fails", {
+			client: () => import("./app/plain-fails.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(brokenQuery);
+			},
+			queryTimeoutMs: 1,
+		}),
+		// The layout's query misses its budget, and the search params of its client page can be
+		// invalid. The router then waits for the page's module before its first commit on a new server.
+		layout(
+			"lag",
+			{
+				server: () => import("./app/lag.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(lateQuery);
+				},
+				queryTimeoutMs: 1,
+			},
+			[route("lagged", "/lagged", { client: () => import("./app/calm.tsx"), search: tabSearch })],
+		),
+		// The layout's `prefetch` throws, and the action of its page throws too.
+		layout(
+			"sour",
+			{
+				server: () => import("./app/sour.tsx"),
+				prefetch: () => {
+					throw new Error("declaring queries failed");
+				},
+			},
+			[route("soured", "/soured", { server: () => import("./app/acted.tsx") })],
+		),
+		// The same under a layout whose loader data one render uses up.
+		layout("once", { server: () => import("./app/once.tsx") }, [
+			route("once-late", "/once-late", {
+				client: () => import("./app/slow.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(tardyQuery);
+				},
+				queryTimeoutMs: 1,
+			}),
+		]),
+		// The layout's query answers in time, and the page's query misses its budget.
+		layout(
+			"desk",
+			{
+				server: () => import("./app/desk.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(whereQuery);
+				},
+			},
+			[
+				route("desk-late", "/desk-late", {
+					client: () => import("./app/slow.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(tardyQuery);
+					},
+					queryTimeoutMs: 1,
+				}),
+			],
+		),
 		layout("frame", { server: () => import("./app/frame.tsx") }, [
 			// The server sends this page's query as JSON text.
 			route("plain", "/plain", {
@@ -67,6 +191,41 @@ export default [
 				},
 				prerender: true,
 			}),
+			// The layout's `prefetch` has no value, and the `prefetch` of its page throws for each
+			// request. Why prerendered: a request then resumes the shell, and renders the document once.
+			layout("ghost", { server: () => import("./app/ghost.tsx"), prefetch: noPrefetch }, [
+				route("ghosted", "/ghosted", {
+					client: () => import("./app/faulty.tsx"),
+					prefetch: () => {
+						throw new Error("declaring queries failed");
+					},
+					prerender: true,
+				}),
+			]),
+			// The page's `prefetch` declares its query after a wait.
+			route("deferred", "/deferred", {
+				client: () => import("./app/deferred.tsx"),
+				prefetch: async ({ prefetch }) => {
+					await Promise.resolve();
+					prefetch(whereQuery);
+				},
+			}),
+			// The page's query never answers.
+			route("stuck", "/stuck", {
+				client: () => import("./app/stuck.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(stuckQuery);
+				},
+				queryTimeoutMs: 1,
+			}),
+			// The page's `prefetch` fails after a wait.
+			route("refuses", "/refuses", {
+				client: () => import("./app/plain.tsx"),
+				prefetch: async () => {
+					await Promise.resolve();
+					throw new Error("declaring queries failed after a wait");
+				},
+			}),
 			// A server page with its own tags, whose query misses the budget.
 			route("tagged", "/tagged", {
 				server: () => import("./app/tagged.tsx"),
@@ -87,6 +246,74 @@ export default [
 					prerender: true,
 				}),
 			]),
+			// A client layout declares the query, and its page is static. The data of the query must be
+			// that of each request, not that of the build.
+			layout(
+				"account",
+				{
+					client: () => import("./app/account.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(whereQuery);
+					},
+				},
+				[
+					route("profile", "/profile", {
+						server: () => import("./app/still.tsx"),
+						prerender: true,
+					}),
+				],
+			),
+			// The same for a server layout, whose client component reads the query.
+			layout(
+				"team",
+				{
+					server: () => import("./app/team.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(whereQuery);
+					},
+				},
+				[
+					route("roster", "/roster", { server: () => import("./app/still.tsx"), prerender: true }),
+					// The page's `prefetch` throws, and the page has its own error boundary.
+					route("faulty", "/faulty", {
+						client: () => import("./app/faulty.tsx"),
+						prefetch: () => {
+							throw new Error("declaring queries failed");
+						},
+					}),
+					// The same for a server page.
+					route("spoiled", "/spoiled", {
+						server: () => import("./app/acted.tsx"),
+						prefetch: () => {
+							throw new Error("declaring queries failed");
+						},
+					}),
+					// The page's loader throws a 404, and its `prefetch` throws too.
+					route("gone", "/gone", {
+						server: () => import("./app/gone.tsx"),
+						prefetch: () => {
+							throw new Error("declaring queries failed");
+						},
+					}),
+					// The page's action throws, and the page has its own error boundary.
+					route("acted", "/acted", { server: () => import("./app/acted.tsx") }),
+					// The page declares the query of its layout.
+					route("twin", "/twin", {
+						client: () => import("./app/deferred.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(whereQuery);
+						},
+					}),
+					// The layout and the page each declare a query.
+					route("member", "/member", {
+						client: () => import("./app/member.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(plainQuery);
+						},
+						prerender: true,
+					}),
+				],
+			),
 		]),
 		// This layout renders no outlet, so the page's queries make no hole and the page is static.
 		layout("closed", { server: () => import("./app/closed.tsx") }, [

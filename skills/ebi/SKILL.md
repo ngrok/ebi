@@ -36,7 +36,7 @@ For UI, use mantle, ngrok's design system, before you write custom components. I
 - `app/routes.ts` is the one source of URLs. Read the route table before you edit it, and add a page with `add_route` or `ebi add route`.
 - Choose a server route for content and forms, and a client route for interactive pages with TanStack Query. A layout is a server route or a client route, as a page is.
 - Write links as plain `<a href>`, or `Link` from `@ngrok/ebi/client` for a typed link. Do not add a prefetch listener: the router prefetches on hover and focus.
-- Declare a client route's first queries in its `prefetch`, so the server streams them into the first load. Put a `Suspense` boundary above a route that suspends.
+- Declare a route's first queries in its `prefetch`, so the server streams them into the first load. A layout can declare `prefetch` too, and each route waits for its own queries. Put a `Suspense` boundary above a route that declares `prefetch`. A `prefetch` can be `async`, and the server then waits for it. Do not declare `prefetch` on a root layout unless each document can wait for it: no boundary can be above a root layout.
 - A form on a server route is a plain `<form method="post">` that the route's `action` handles. It works with no JavaScript.
 - Give your own inline script in a server component `nonce={nonce()}` from `@ngrok/ebi/server`.
 
