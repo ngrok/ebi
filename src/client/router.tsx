@@ -131,6 +131,7 @@ let fetcherReloads:
 			start: (id: number, path?: string) => void;
 			/** Sees a payload answer before the router reads it. */
 			read: (response: Response) => void;
+			drop: () => void;
 	  }
 	| undefined;
 
@@ -2271,6 +2272,9 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 					if (required) {
 						fetcherReloads?.start(latestNavigation);
 					}
+				} else {
+					// Why: the early GETs of the read on its way started before this write.
+					fetcherReloads?.drop();
 				}
 			} else {
 				revalidations.push({ id: latestNavigation, resolve: end });
@@ -3152,6 +3156,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 	fetcherReloads ??= {
 		reload: reloadLoaded,
 		start: startFetcherReloads,
+		drop: dropEarlyLoads,
 		read: (response) => {
 			// Why: a page read that changed a cookie can change a fetcher's answer, so the fetcher GETs
 			// that started before it load again at the commit.

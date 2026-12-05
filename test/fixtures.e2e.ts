@@ -2915,6 +2915,40 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a mutation during another mutation's read drops that read's early fetcher GETs", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		// Why two gates: the redirect's read and the second mutation's read are released apart.
+		const gates = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		const sent = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		let reads = 0;
+		await page.route(
+			(url) => url.pathname === "/tally/_ebi",
+			async (route) => {
+				const at = Math.min(reads, 1);
+				reads += 1;
+				const response = await route.fetch();
+				sent[at]?.resolve(undefined);
+				await gates[at]?.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-fetch-done");
+		await sent[0]?.promise;
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("loading ${count + 2}")`);
+
+		gates[0]?.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		gates[1]?.resolve(undefined);
+		await page.close();
+	});
+
 	it("a newer fetcher.load during a mutation's read is not rolled back by its early GET", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
