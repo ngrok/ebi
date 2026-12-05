@@ -2857,6 +2857,34 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's action reloads a loaded fetcher beside the page's read, once", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		const start = requests.length;
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-fetch");
+			await hold.sent;
+
+			// Why while the read is held: the fetcher's GET must not wait for the page's commit.
+			await expect
+				.poll(() => requests.slice(start).includes("/tally-bump"), { timeout: 3000 })
+				.toBe(true);
+
+			hold.release();
+			await page.waitForSelector(`#tally-loaded:text("idle ${count + 1}")`);
+			await settle(page);
+		});
+
+		expect(during.filter((path) => path === "/tally-bump")).toHaveLength(1);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
 	it("a fetcher's action with a bare 2xx reloads the page", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
