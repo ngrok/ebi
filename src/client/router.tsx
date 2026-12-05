@@ -650,6 +650,11 @@ let reloadShown: (() => void) | undefined;
 const revalidation = createStore<"idle" | "loading">("idle");
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
 let leaving = false;
+/**
+ * The count of navigations and form submits that the visitor started, with no quiet reload. Why: a
+ * fetcher's redirect must not leave a page that the visitor went to after its submit.
+ */
+let foreground = 0;
 /** The writes on their way: a form submit sends after them, so its answer is the newest. */
 const writes = new Set<Promise<undefined>>();
 
@@ -684,6 +689,9 @@ function startNavigation(
 	{ quiet, fresh }: { quiet: boolean; fresh: boolean },
 ): boolean {
 	quietRead = quiet ? id : undefined;
+	if (!quiet) {
+		foreground += 1;
+	}
 	// Why: an owed reload, such as a mutation's, needs a read that starts after it.
 	return carry(id) || fresh;
 }
@@ -2127,6 +2135,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			});
 		}
 		async function submit(action: URL, body: FormData): Promise<void> {
+			foreground += 1;
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
 			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
 			const op = pendingOps;
@@ -2901,6 +2910,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			latest.current += 1;
 			const sent = latest.current;
+			const at = foreground;
 			// Why a write until its reload is asked for: a form submit sends after it, so the submit's
 			// answer carries that reload and shows last.
 			const done = startWrite();
@@ -2928,6 +2938,13 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					const failed = payload.segments.find((segment) => segment.error != null)?.error;
 					if (failed != null) {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
+						return null;
+					}
+					// Why: the visitor went to another page during the POST, so its redirect does not
+					// leave that page or its blocker's draft. The action ran, so the page loads again.
+					if (payload.redirect != null && at !== foreground) {
+						setState({ state: "idle", formAction, data: payload.actionData });
+						await owe();
 						return null;
 					}
 					if (payload.redirect != null) {

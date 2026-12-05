@@ -1485,6 +1485,40 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's redirect after the visitor went to another page keeps that page and its draft", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		const post = await holdPost(page, "/contact");
+		await page.click("#fetcher-subscribe");
+		await post.sent;
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft?second";
+			link.textContent = "Second";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/draft?second");
+		await page.waitForFunction(() => location.search === "?second");
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+
+		const during = await requestsDuring(requests, async () => {
+			post.release();
+			await page.waitForResponse((response) => PAYLOAD.test(new URL(response.url()).pathname));
+			await settle(page);
+		});
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft?second", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+		expect(during.filter((path) => PAYLOAD.test(path))).toHaveLength(1);
+
+		await page.close();
+	});
+
 	it("a pointer click that a blocker stops makes no request, also after the intent delay", async () => {
 		const { page, requests } = await openPage("site", "/draft");
 		await page.fill("#draft", "unsaved");
