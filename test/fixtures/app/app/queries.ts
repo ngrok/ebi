@@ -1,10 +1,17 @@
 // Query options as plain objects, so the route table and server modules import no React Query code.
 import type { Endpoint } from "./data.ts";
 
+/**
+ * The data module, loaded once on the server. Why one promise: an `import()` on each request costs
+ * about 33 µs of module lookup, which the other variants' fixtures do not pay. Why not a static
+ * import: the browser build then drops the module, since only the server branch reads it.
+ */
+let dataModule: Promise<typeof import("./data.ts")> | undefined;
+
 async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
 	// The server calls the data module directly; the browser fetches the API.
 	if (import.meta.env.SSR) {
-		const { serve } = await import("./data.ts");
+		const { serve } = await (dataModule ??= import("./data.ts"));
 		return (await serve(path)) as T;
 	}
 	const response = await fetch(path, { signal });

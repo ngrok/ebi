@@ -2884,6 +2884,24 @@ describe("site", () => {
 });
 
 describe("app", () => {
+	it("the client's route table holds no `prefetch` body or query code, and each `prefetch` is its own chunk", () => {
+		const assets = join(fixturesDirectory, "app", "build", "client", "assets");
+		const read = (file: string): string => readFileSync(join(assets, file), "utf8");
+		const tables = readdirSync(assets).filter(
+			(file) => file.endsWith(".js") && read(file).includes("/endpoints/:endpointId"),
+		);
+		const table = read(tables[0] ?? "none.js");
+		// The stubs import the chunks, in the table or in the preload list that Vite writes beside it.
+		const chunks = new Set(table.match(/routes-[\w-]+\.js/gu));
+		const bodies = [...chunks].map((file) => read(file));
+
+		expect(tables).toHaveLength(1);
+		expect(table).not.toMatch(/\.slow\(\)|\.detail\(|\.list\(\)|from"\.\/queries-/u);
+		// Six routes have `prefetch`. The three that prefetch `slow()` have the same code, so they share a chunk.
+		expect(chunks.size).toBe(4);
+		expect(bodies.every((body) => /\.(?:slow|detail|list|get)\(/u.test(body))).toBe(true);
+	});
+
 	it("a suspending client route with no Suspense boundary runs its query once", async () => {
 		const { page } = await openPage("app", "/live");
 		await page.waitForSelector("#live:text('live data')");
