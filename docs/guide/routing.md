@@ -207,7 +207,7 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
-- The answer to a navigation or a submit is `text/x-component` when it holds a rendered segment, and `application/vnd.ebi+json` when it holds none, such as a redirect. App-server middleware that reads the `content-type` of an answer must take both.
+- The answer to a navigation or a submit is `text/x-component` when it holds a rendered segment, or a value that JSON does not hold, such as a `Date`. An answer with neither, such as a redirect, is `application/vnd.ebi+json` when the request's `accept` names that type, as the router's requests do. A `Response` that an action returns keeps its own type. App-server middleware that reads the `content-type` of an answer must take both.
 - A static prerendered page gets its headers once, at build time, with empty `loaderHeaders`. On `@ngrok/app-server`, the build writes them to `.app-server.json`, and the server and the Vercel output serve the file with them. A `Set-Cookie` at build time stops the build with `EBI_PRERENDER_SET_COOKIE`, because each visitor gets the same file. A PPR page and a dynamic page run `headers` on each request.
 - A client route has no `headers`. Its document gets the headers of the nearest server route's `headers`, or set them in app-server middleware.
 

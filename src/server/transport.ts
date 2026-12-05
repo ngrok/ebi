@@ -13,21 +13,31 @@ function payloadHeaders(type: string): Record<string, string> {
  * JSON holds is JSON text: a redirect, or the data of a fetcher's action. Each other answer is
  * Flight, which `flight` encodes, because a segment holds a React element.
  *
- * Why JSON first: the request of a resource's redirect takes 47 µs of CPU with a JSON answer and
- * 66 µs with a Flight one, and the browser reads it with no Flight decode.
+ * Why only for a request that accepts the JSON type: a tab that loaded before a deploy reads only
+ * Flight, and it must still follow a redirect and show its action data. Why `exact`: a form and a
+ * fetcher that call one action must get the same data, and the form's answer is Flight.
+ *
+ * Why JSON first: the request of a resource's redirect takes 52 µs of CPU with a JSON answer and
+ * 69 µs with a Flight one, and the browser reads it with no Flight decode.
  *
  * @example
- * payloadResponse({ segments: [], redirect: "/login" }, flight).headers.get("content-type");
+ * const request = new Request("https://app.example/a/_ebi", { headers: { accept: PAYLOAD_ACCEPT } });
+ * payloadResponse({ segments: [], redirect: "/login" }, { request, flight }).headers.get("content-type");
  * // => "application/vnd.ebi+json;charset=utf-8"
  */
 export function payloadResponse(
 	payload: NavPayload,
-	flight: (payload: NavPayload) => ReadableStream<Uint8Array>,
+	{
+		request,
+		flight,
+	}: { request: Request; flight: (payload: NavPayload) => ReadableStream<Uint8Array> },
 ): Response {
 	// Why only `actionData`: the other fields of an answer with no segment are strings and booleans.
 	// Why `undefined` passes: JSON drops the key, and the browser then reads `undefined`.
 	const plain =
-		payload.segments.length === 0 && (payload.actionData == null || isJson(payload.actionData));
+		payload.segments.length === 0 &&
+		request.headers.get("accept")?.includes(JSON_TYPE) === true &&
+		(payload.actionData == null || isJson(payload.actionData, { exact: true }));
 	return plain
 		? Response.json(payload, { headers: payloadHeaders(JSON_TYPE) })
 		: new Response(flight(payload), { headers: payloadHeaders(FLIGHT_TYPE) });

@@ -121,11 +121,21 @@ function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
 }
 
 /** The payload of a navigation or action request. */
-async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
+async function fetchPayload(
+	url: string | URL,
+	init: Omit<RequestInit, "headers"> & { headers?: Record<string, string> },
+): Promise<NavPayload> {
 	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
 	// must not keep such a redirect for the next request.
-	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
+	// Why `accept` on each request, a POST too: the server sends JSON text only to a browser that
+	// reads it, and a tab from before a deploy reads only Flight.
+	const response = await fetch(url, {
+		...init,
+		headers: { ...init.headers, accept: PAYLOAD_ACCEPT },
+		redirect: "manual",
+		cache: "no-store",
+	});
 	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
 	// 205, and 304: they have no body, whatever their type says.
 	const payload = [401, 204, 205, 304].includes(response.status)
@@ -941,10 +951,7 @@ async function fetchDynamic(
 	const base = pathname === "/" ? "" : pathname;
 	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
-	const payload = await fetchPayload(url, {
-		headers: { accept: PAYLOAD_ACCEPT },
-		signal: signal ?? null,
-	});
+	const payload = await fetchPayload(url, { signal: signal ?? null });
 	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
 	if (payload.redirect != null) {
 		return { to: payload.redirect, document: payload.reload === true };

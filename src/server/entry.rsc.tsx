@@ -982,8 +982,11 @@ async function queryData(
 }
 
 /** The answer to a navigation or a submit, in the format that `payloadResponse` picks. */
-function answerResponse(payload: NavPayload): Response {
-	return payloadResponse(payload, (answer) => renderToReadableStream(answer, flightOptions()));
+function answerResponse(payload: NavPayload, request: Request): Response {
+	return payloadResponse(payload, {
+		request,
+		flight: (answer) => renderToReadableStream(answer, flightOptions()),
+	});
 }
 
 /**
@@ -1102,7 +1105,7 @@ function privateResponse(response: Response): Response {
  * other value. Why the cookies: a redirect after a login or a logout sets the session, and the
  * client router follows only the location.
  */
-function redirectPayload(value: unknown): Response | null {
+function redirectPayload(value: unknown, request: Request): Response | null {
 	const location = value instanceof Response ? value.headers.get("location") : null;
 	// Why the status check: a 201 has a `Location` too, and it is not a redirect.
 	if (!isRedirect(value) || location == null) {
@@ -1110,7 +1113,10 @@ function redirectPayload(value: unknown): Response | null {
 	}
 	// A `redirectDocument` response asks the client for a document load.
 	const reload = value.headers.has(RELOAD_DOCUMENT_HEADER);
-	const response = answerResponse({ segments: [], redirect: location, ...(reload && { reload }) });
+	const response = answerResponse(
+		{ segments: [], redirect: location, ...(reload && { reload }) },
+		request,
+	);
 	for (const cookie of value.headers.getSetCookie()) {
 		response.headers.append("set-cookie", cookie);
 	}
@@ -1134,16 +1140,15 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	}
 	// A resource renders no segment. The client loads it as a document; a redirect to itself says so.
 	if (matches.at(-1)?.route.kind === "resource") {
-		return answerResponse({ segments: [], redirect: target.pathname + target.search });
+		return answerResponse({ segments: [], redirect: target.pathname + target.search }, request);
 	}
 	// Why a document load before the loaders: a cookie they set with no `Path` must get the page's
 	// path, and no `Path` attribute can hold this one.
 	if (documentCookiePath(target.pathname) == null) {
-		return answerResponse({
-			segments: [],
-			redirect: target.pathname + target.search,
-			reload: true,
-		});
+		return answerResponse(
+			{ segments: [], redirect: target.pathname + target.search, reload: true },
+			request,
+		);
 	}
 	// Why one param for each key: a key holds its path, and a path can hold a comma.
 	const keys = new Set(url.searchParams.getAll(PAYLOAD_KEY));
@@ -1158,9 +1163,9 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				request: new Request(target, { headers: request.headers }),
 			}),
 		);
-		return answerResponse({ segments });
+		return answerResponse({ segments }, request);
 	} catch (error) {
-		const redirect = redirectPayload(error);
+		const redirect = redirectPayload(error, request);
 		if (redirect != null) {
 			return redirect;
 		}
@@ -1429,7 +1434,10 @@ async function actionAnswer({
 	// needs no segment.
 	if (request.headers.has("x-ebi-fetcher") && actionError == null) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
-		return answerResponse({ segments: [], actionData, ...(changed && { revalidate: true }) });
+		return answerResponse(
+			{ segments: [], actionData, ...(changed && { revalidate: true }) },
+			request,
+		);
 	}
 	// A POST from another page asks for each segment, since it shows none of them.
 	const all = changed || request.headers.get("x-ebi-page") === "all";
@@ -1450,20 +1458,23 @@ async function actionAnswer({
 	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
 	// it streams, and must see the same request as the loaders.
 	const answer = async (): Promise<Response> =>
-		answerResponse({
-			segments: await render(),
-			...(actionError == null && { actionData }),
-			// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
-			...(changed && { revalidate: true }),
-		});
+		answerResponse(
+			{
+				segments: await render(),
+				...(actionError == null && { actionData }),
+				// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
+				...(changed && { revalidate: true }),
+			},
+			request,
+		);
 	const store = scope.getStore();
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
 
 /** The answer to a client submit: the redirect, the action's own `Response`, or the segments. */
 async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Promise<Response> {
-	const { leaf, actionData, actionInit } = args;
-	const redirect = redirectPayload(actionData);
+	const { leaf, actionData, actionInit, request } = args;
+	const redirect = redirectPayload(actionData, request);
 	if (redirect != null) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		return redirect;
@@ -1832,7 +1843,8 @@ async function handler(
 				if (!(error instanceof Response)) {
 					throw error;
 				}
-				const redirect = request.headers.get("x-ebi") === "action" ? redirectPayload(error) : null;
+				const redirect =
+					request.headers.get("x-ebi") === "action" ? redirectPayload(error, request) : null;
 				return redirect ?? privateResponse(error);
 			}
 		});

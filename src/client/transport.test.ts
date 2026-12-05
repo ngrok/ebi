@@ -9,7 +9,9 @@ async function flight(): Promise<NavPayload> {
 	return fromFlight;
 }
 
-function answer(type: string | null, body = '{"segments":[],"redirect":"/from-json"}'): Response {
+/** Why bytes: a string body gives a response with no type the type `text/plain`. */
+function answer(type: string | null): Response {
+	const body = new TextEncoder().encode('{"segments":[],"redirect":"/from-json"}');
 	return new Response(body, { headers: type == null ? {} : { "content-type": type } });
 }
 
@@ -31,6 +33,9 @@ describe("readPayload", () => {
 		["the HTML of a login page", "text/html;charset=utf-8"],
 		["an answer with no type", null],
 	])("reads %s as no payload", (_name, type) => {
-		expect(readPayload(answer(type), flight)).toBeUndefined();
+		const response = answer(type);
+
+		expect(response.headers.get("content-type")).toBe(type);
+		expect(readPayload(response, flight)).toBeUndefined();
 	});
 });

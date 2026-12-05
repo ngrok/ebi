@@ -10,5 +10,8 @@ export const FLIGHT_TYPE = "text/x-component";
  */
 export const JSON_TYPE = "application/vnd.ebi+json";
 
-/** The `accept` header of a navigation request. The server does not read it to choose a format. */
+/**
+ * The `accept` header of each navigation and submit request. The server sends JSON text only to a
+ * request that names `JSON_TYPE` here, so a tab from before a deploy still gets Flight.
+ */
 export const PAYLOAD_ACCEPT = `${JSON_TYPE}, ${FLIGHT_TYPE}`;
