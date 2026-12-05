@@ -28,6 +28,10 @@ export default [
 			server: () => import("./app/ppr-visitor.tsx"),
 			prerender: true,
 		}),
+		route("ppr-strict", "/ppr-strict", {
+			server: () => import("./app/ppr-strict.tsx"),
+			prerender: true,
+		}),
 		route("preview", "/preview", { server: () => import("./app/preview.tsx"), prerender: true }),
 		route("clash", "/clash", { server: () => import("./app/clash.tsx"), prerender: true }),
 		resource("clash-file", "/clash/index.html", {

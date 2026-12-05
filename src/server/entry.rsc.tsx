@@ -335,8 +335,8 @@ function isNoindex(value: unknown): boolean {
  * The `X-Robots-Tag` that a PPR page's routes' `headers` give for its bare URL, as for a fully static
  * page, or `undefined` when it can be different for each request. Why run `headers` here: a PPR
  * page's headers come at request time, so the manifest has none. Why `undefined` when `headers`
- * reads the request or `isPrerendering()`: the build's answer is not the visitor's, and a failed read
- * here must not fail the build, as the page reads the request at request time.
+ * reads the request or `isPrerendering()`, or throws: the build's answer is not the visitor's, and
+ * this check must not fail a build that has no other error.
  */
 async function pprRobotsHeader(
 	matches: readonly Match[],
@@ -351,11 +351,10 @@ async function pprRobotsHeader(
 	let own: Headers;
 	try {
 		own = await scope.run({ request, prerender }, async () => routeHeaders(matches, empty));
-	} catch (error) {
-		if (prerender.failure != null) {
-			return undefined;
-		}
-		throw error;
+	} catch {
+		// Why no error: the request runs `headers` with its own loader headers and request, and
+		// reports an error there.
+		return undefined;
 	}
 	return prerender.prerenderingRead === true ? undefined : (own.get("x-robots-tag") ?? undefined);
 }

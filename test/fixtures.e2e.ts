@@ -323,6 +323,7 @@ describe("site", () => {
 				"<url><loc>https://example.com/pricing</loc></url>",
 				"<url><loc>https://example.com/gallery</loc></url>",
 				"<url><loc>https://example.com/ppr-visitor</loc></url>",
+				"<url><loc>https://example.com/ppr-strict</loc></url>",
 				"<url><loc>https://example.com/preview</loc></url>",
 				"<url><loc>https://example.com/clash</loc></url>",
 				"<url><loc>https://example.com/thanks</loc></url>",
