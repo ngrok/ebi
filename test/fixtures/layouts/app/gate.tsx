@@ -1,0 +1,33 @@
+import type { ReactNode } from "react";
+
+import { Outlet } from "../../../../dist/client/index.js";
+import { notFound, redirect } from "../../../../dist/server/index.js";
+
+export { HydrateFallback } from "./gate-fallback.tsx";
+
+/**
+ * A session gate, as the dashboard's authn layout. It is `dynamic`: the build runs no loader here,
+ * and each request runs it after the shell went out. Why the wait: a slow session fetch must not
+ * hold back the shell.
+ */
+export async function loader({ request, url }: { request: Request; url: URL }): Promise<string> {
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	if (url.searchParams.has("gone")) {
+		throw notFound();
+	}
+	const user = /(?:^|;\s*)user=(?<name>\w+)/u.exec(request.headers.get("cookie") ?? "")?.groups
+		?.name;
+	if (user == null) {
+		throw redirect("/bare");
+	}
+	return user;
+}
+
+export default function Gate({ loaderData }: { loaderData: string }): ReactNode {
+	return (
+		<section id="gate">
+			<p id="user">{loaderData}</p>
+			<Outlet />
+		</section>
+	);
+}

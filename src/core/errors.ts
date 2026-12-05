@@ -164,6 +164,16 @@ export const errors = {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
 		fix: 'Move the `ErrorBoundary` into a module that starts with `"use client"`, and export it again from the route module: `export { ErrorBoundary } from "./error-boundary"`.',
 	},
+	EBI_FALLBACK_NOT_CLIENT: {
+		cause:
+			'A server route or layout exports a `HydrateFallback` that is not from a `"use client"` module.',
+		fix: "Move the `HydrateFallback` into a module that starts with `\"use client\"` and export it again from the route module. A `dynamic` route's PPR shell renders it in the browser's tree.",
+	},
+	EBI_DYNAMIC_HEADERS: {
+		cause:
+			"The loader of a `dynamic` route set a status or a header, such as a cookie, with `data()`. On a PPR page it runs after the shell went out with its status and headers.",
+		fix: "Set the cookie or the status before the shell: in an app-server `beforeStatic` plugin, such as the one that checks the session. Or do not prerender the page.",
+	},
 	EBI_HANDLE_NOT_CLIENT: {
 		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
 		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',

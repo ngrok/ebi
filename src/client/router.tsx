@@ -7,6 +7,7 @@ import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
+	Suspense,
 	use,
 	useCallback,
 	useContext,
@@ -349,26 +350,38 @@ export function builtPayload({
 	built,
 	page,
 	queries,
+	holes = [],
 }: {
 	/** The build's document. Its last segment is the page of the build. */
 	built: Payload;
 	page: BuiltPage;
 	queries: Promise<QueryEntry[]> | null;
+	/** The segments that the request rendered, one for each place in `page.holes`. */
+	holes?: readonly Segment[];
 }): Payload {
 	const { leaf, key, url, heads } = page;
-	const layouts = built.segments.slice(0, -1);
-	if (heads != null) {
-		// Why a write to the segment: this document alone holds the decoded value.
-		for (const [depth, layout] of layouts.entries()) {
-			layout.head = heads[depth] ?? undefined;
-		}
-	}
+	const last = built.segments.length - 1;
 	return {
 		...built,
-		segments: [
-			...layouts,
-			{ id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> },
-		],
+		segments: built.segments.map((segment, index) => {
+			const at = page.holes?.indexOf(index) ?? -1;
+			const hole = at === -1 ? undefined : holes[at];
+			if (hole != null) {
+				return hole;
+			}
+			if (index !== last) {
+				// Why a write to the segment: this document alone holds the decoded value.
+				if (heads != null) {
+					segment.head = heads[index] ?? undefined;
+				}
+				return segment;
+			}
+			// Why the build's segment of a server page: a prerendered page ignores the query, so its
+			// output is the build's. The key is the request's, for the router's cache.
+			return page.client === true
+				? { id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> }
+				: { ...segment, key };
+		}),
 		leaf,
 		url,
 		queries,
@@ -376,6 +389,44 @@ export function builtPayload({
 }
 
 // ---------- route data ----------
+
+/**
+ * A segment's element. A `dynamic` segment renders in a Suspense boundary of the router. Why the
+ * router's: the build and each request render it at the same place, so a request resumes the hole
+ * that the build left.
+ */
+function SegmentElement({ segment }: { segment: Segment }): ReactNode {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+	const element = segment.element as ReactNode;
+	if (segment.dynamic == null) {
+		return element;
+	}
+	return <Suspense fallback={fallbackOf(segment.dynamic.fallback)}>{element}</Suspense>;
+}
+
+/** The fallback of a `dynamic` segment: its route's `HydrateFallback`, or none. */
+function fallbackOf(fallback: unknown): ReactNode {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+	const Fallback = fallback as ComponentType | undefined;
+	return Fallback == null ? null : <Fallback />;
+}
+
+/**
+ * The segment of a `dynamic` route whose loader redirected after the PPR shell went out. With JS, the
+ * router follows the redirect. With no JS, the `<meta>` in `<noscript>` does: the parser reads it
+ * only when scripts are off.
+ */
+export function HoleRedirect({ to }: { to: string }): ReactNode {
+	const navigate = useNavigate();
+	useEffect(() => {
+		navigate(to, { replace: true });
+	}, [navigate, to]);
+	return (
+		<noscript>
+			<meta httpEquiv="refresh" content={`0;url=${to}`} />
+		</noscript>
+	);
+}
 
 const DataContext = createContext<{ id?: string; loaderData?: unknown; actionData?: unknown }>({});
 
@@ -1036,6 +1087,8 @@ async function fetchView(
 	const hasFile = (match: Match): boolean =>
 		!fresh &&
 		leaf.route.prerender === true &&
+		// Why: a `dynamic` route renders for each request, so the build wrote no file for it.
+		match.route.dynamic !== true &&
 		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
 	const found = new Map<string, Segment>();
@@ -1515,10 +1568,7 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
-				{
-					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
-					segment.element as ReactNode
-				}
+				<SegmentElement segment={segment} />
 			</OutletContext>
 		);
 		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.

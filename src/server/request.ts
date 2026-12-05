@@ -35,6 +35,8 @@ export type Scope = {
 		nonceRead?: boolean;
 		/** The app read `isPrerendering()`, so its output can be for the build only. */
 		prerenderingRead?: boolean;
+		/** A `dynamic` route left its hole. Apart from `dynamicReached`: a request renders that hole itself. */
+		holeReached?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
@@ -42,6 +44,19 @@ export type Scope = {
 };
 
 export const scope = new AsyncLocalStorage<Scope>();
+
+/** The hole of a `dynamic` route in a prerender: as `dynamic()`, but the build knows that a request renders it. */
+export async function routeHole(): Promise<never> {
+	const s = scope.getStore();
+	if (s?.prerender == null) {
+		throw new Error("routeHole() outside a prerender");
+	}
+	s.prerender.holeReached = true;
+	s.prerender.onDynamic();
+	return new Promise<never>(() => {
+		// Never settles: the build cuts off the render.
+	});
+}
 
 /**
  * Marks the rest of a server component as request-time. Await it before you read request data.

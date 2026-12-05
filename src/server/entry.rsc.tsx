@@ -9,7 +9,7 @@ import type { PostponedState } from "react-dom/static";
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, ClientRoute, HoleRedirect, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
@@ -36,6 +36,7 @@ import {
 import type {
 	BuiltPage,
 	HeadersArgs,
+	HoleData,
 	Match,
 	MetaDescriptor,
 	NavPayload,
@@ -61,7 +62,7 @@ import type {
 	tagsHtml,
 } from "./entry.ssr.js";
 import { isJson } from "./json.js";
-import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
+import { addResponseInit, isPrerendering, loaderParams, routeHole, scope } from "./request.js";
 import type { Scope } from "./request.js";
 import { isData } from "../core/data.js";
 
@@ -275,7 +276,15 @@ export type PprManifest = Record<
 		 * `layoutData` of its render. `prelude` then holds the script that gives the browser the text,
 		 * and `at` is the place in `prelude` of the script with the request's page. See `builtPage`.
 		 */
-		built?: { flight: string; data: string; at: number } | undefined;
+		built?:
+			| {
+					flight: string;
+					data: string;
+					at: number;
+					/** The place of each `dynamic` segment: a request renders only those (see `holeDocument`). */
+					holes?: number[];
+			  }
+			| undefined;
 	} | null
 >;
 
@@ -419,6 +428,7 @@ function builtPage({
 		leaf: payload.leaf,
 		key: page.key,
 		url: payload.url,
+		client: true,
 		...(payload.queries != null && { sent: [] }),
 		...(heads != null && { heads }),
 	};
@@ -506,6 +516,9 @@ function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
 	if (module.handle != null && !isClientReference(module.handle)) {
 		throw new EbiError({ code: "EBI_HANDLE_NOT_CLIENT", detail: `route \`${route.id}\`` });
 	}
+	if (module.HydrateFallback != null && !isClientReference(module.HydrateFallback)) {
+		throw new EbiError({ code: "EBI_FALLBACK_NOT_CLIENT", detail: `route \`${route.id}\`` });
+	}
 }
 
 /** The segment of a client route: the browser renders it, after the server checks its search params. */
@@ -541,7 +554,7 @@ function clientSegment(match: Match, url: URL): Segment {
 }
 
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
-async function renderSegment({
+async function routeSegment({
 	match,
 	url,
 	request,
@@ -666,6 +679,40 @@ async function renderSegment({
 		);
 	}
 	return segment;
+}
+
+/**
+ * A hole that the build leaves for a `dynamic` route: it waits for the request, so the router's
+ * Suspense boundary goes into the PPR shell with the route's fallback.
+ */
+async function DynamicHole(): Promise<null> {
+	await routeHole();
+	return null;
+}
+
+/** The `HydrateFallback` of a `dynamic` server route. A client route has none on the server. */
+async function dynamicFallback(route: RouteDef): Promise<unknown> {
+	return typeof route.server === "function"
+		? (await serverModule(route.server)).HydrateFallback
+		: undefined;
+}
+
+/**
+ * Renders one segment, as `routeSegment`. A `dynamic` route renders as a hole in a prerender, so the
+ * build runs no loader and no `meta` of it, and its segment says so for each request too.
+ */
+async function renderSegment(args: Parameters<typeof routeSegment>[0]): Promise<Segment> {
+	const { route, key } = args.match;
+	if (route.dynamic !== true) {
+		return routeSegment(args);
+	}
+	const dynamic = { fallback: await dynamicFallback(route) };
+	// Why not `isPrerendering()`: it marks the render as one for the build only, and ebi's own read
+	// must not stop a request from taking the build's segments.
+	if (scope.getStore()?.prerender != null) {
+		return { id: route.id, key, dynamic, element: <DynamicHole /> };
+	}
+	return { ...(await routeSegment(args)), dynamic };
 }
 
 function ignoreRejection(): void {
@@ -1578,15 +1625,20 @@ async function pageResponse({
 		}
 	}
 
-	// PPR: the prerendered shell goes out at once; the request renders only the holes.
-	// Why `Object.hasOwn`: a route id can be the name of an `Object.prototype` member, such as
-	// `constructor`, and a read of that name from the manifest gives the member, not a shell.
-	const shell =
-		request.method === "GET" &&
-		!url.searchParams.has("__noppr") &&
-		Object.hasOwn(pprManifest, leaf.route.id)
-			? pprManifest[leaf.route.id]
-			: undefined;
+	const shell = shellFor(request, url, leaf);
+	// A page with `dynamic` routes: the shell goes out before any loader runs.
+	if (shell?.built?.holes != null) {
+		return holeDocument({
+			shell,
+			built: shell.built,
+			holes: shell.built.holes,
+			matches,
+			leaf,
+			url,
+			request,
+			nonce,
+		});
+	}
 	try {
 		const payload = await documentPayload({
 			url,
@@ -1610,6 +1662,117 @@ async function pageResponse({
 		}
 		throw error;
 	}
+}
+
+/**
+ * The segment of a `dynamic` route for a request that already sent its PPR shell. Why no throw for a
+ * redirect: the status went out with the shell, so the segment follows the redirect in the browser.
+ * Why a set header fails: it would come after the shell's headers.
+ */
+async function holeSegment(args: Parameters<typeof renderSegment>[0]): Promise<Segment> {
+	const response: { headers: Headers; status?: number } = { headers: new Headers() };
+	const store = scope.getStore();
+	try {
+		const segment =
+			store == null
+				? await renderSegment(args)
+				: await scope.run({ ...store, response }, async () => renderSegment(args));
+		if (response.status != null || [...response.headers.keys()].length > 0) {
+			throw new EbiError({
+				code: "EBI_DYNAMIC_HEADERS",
+				detail: `route \`${args.match.route.id}\``,
+			});
+		}
+		return segment;
+	} catch (error) {
+		const location = isRedirect(error) ? error.headers.get("location") : null;
+		if (location == null) {
+			throw error;
+		}
+		const { route, key } = args.match;
+		return {
+			id: route.id,
+			key,
+			dynamic: { fallback: await dynamicFallback(route) },
+			element: <HoleRedirect to={location} />,
+		};
+	}
+}
+
+/**
+ * The document of a PPR page with `dynamic` routes (see `BuiltPage.holes`): the shell goes out at
+ * once, and only the `dynamic` segments render for the request, then stream in. The other segments,
+ * their loaders and `meta` included, are the build's.
+ */
+async function holeDocument({
+	shell,
+	built,
+	holes,
+	matches,
+	leaf,
+	url,
+	request,
+	nonce,
+}: {
+	shell: NonNullable<PprManifest[string]>;
+	built: NonNullable<NonNullable<PprManifest[string]>["built"]>;
+	holes: readonly number[];
+	matches: readonly Match[];
+	leaf: Match;
+	url: URL;
+	request: Request;
+	nonce: string | undefined;
+}): Promise<Response> {
+	const data: HoleData = {
+		segments: Promise.all(
+			holes.map(async (index) => {
+				const match = matches[index];
+				if (match == null) {
+					throw new EbiError({ code: "EBI_NOT_FOUND", detail: url.pathname });
+				}
+				return holeSegment({ match, url, request });
+			}),
+		),
+		queries: serverQueries(leaf, url.search),
+	};
+	data.segments.catch(ignoreRejection);
+	const page: BuiltPage = {
+		leaf: { id: leaf.route.id, params: leaf.params },
+		key: leaf.key,
+		url: url.pathname + url.search,
+		holes: [...holes],
+		...(leaf.route.client != null && { client: true }),
+	};
+	const html = await ssr();
+	const body = html.resumeBuilt({
+		shell,
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
+		postponed: JSON.parse(shell.postponed) as PostponedState,
+		nonce,
+		// Why the build's tags: the request renders only the `dynamic` segments, after the shell.
+		tags: shell.tags?.html,
+		onServerError: htmlErrorReporter(),
+		built,
+		page,
+		queries: null,
+		holes: renderToReadableStream(data, flightOptions()),
+	});
+	// Why: the routes' `headers` apply, as to each PPR shell. A `dynamic` loader sets none.
+	markRendered(scope.getStore());
+	return new Response(body, { headers: { ...htmlHeaders, "x-ebi": "ppr" } });
+}
+
+/**
+ * The PPR shell of a request: the prerendered shell goes out at once; the request renders only the
+ * holes. Why `Object.hasOwn`: a route id can be the name of an `Object.prototype` member, such as
+ * `constructor`, and a read of that name from the manifest gives the member, not a shell.
+ */
+function shellFor(request: Request, url: URL, leaf: Match): PprManifest[string] | undefined {
+	return request.method === "GET" &&
+		!url.searchParams.has("__noppr") &&
+		Object.hasOwn(pprManifest, leaf.route.id)
+		? pprManifest[leaf.route.id]
+		: undefined;
 }
 
 /** The document of a page with a PPR shell: the shell with its resumed holes, or a new render. */
@@ -1898,6 +2061,8 @@ async function prerenderPayload<Value>({
 	nonceRead: boolean;
 	/** The app read `isPrerendering()`, so the data can be for the build only. */
 	prerenderingRead: boolean;
+	/** A `dynamic` route left a hole, which each request renders. `partial` does not count it. */
+	holes: boolean;
 	value: Value;
 }> {
 	const controller = new AbortController();
@@ -1906,6 +2071,7 @@ async function prerenderPayload<Value>({
 		dynamicReached: false,
 		nonceRead: false,
 		prerenderingRead: false,
+		holeReached: false,
 		nonce,
 		failure: undefined as EbiError | undefined,
 		onDynamic: () => {
@@ -1955,6 +2121,7 @@ async function prerenderPayload<Value>({
 		partial: prerender.dynamicReached,
 		nonceRead: prerender.nonceRead,
 		prerenderingRead: prerender.prerenderingRead,
+		holes: prerender.holeReached,
 		value: result.value,
 	};
 }
@@ -2056,6 +2223,11 @@ function buildToken(): string {
 	return String(100_000_000_000_000n + (random % 900_000_000_000_000n));
 }
 
+/** Whether a prerender left a hole: a `dynamic()` call or a `dynamic` route. */
+function hasOpenHoles(flight: { partial: boolean; holes: boolean }): boolean {
+	return flight.partial || flight.holes;
+}
+
 /**
  * Whether a request can take its layouts from a document of the build (see `builtPage`). Why only a
  * client page: the request then makes one segment, `ClientRoute`, with no render. Why `partial`
@@ -2065,8 +2237,19 @@ function buildToken(): string {
  */
 function isReusable(
 	leaf: Match,
-	flight: { partial: boolean; nonceRead: boolean; prerenderingRead: boolean; value: Payload },
+	flight: {
+		partial: boolean;
+		nonceRead: boolean;
+		prerenderingRead: boolean;
+		holes: boolean;
+		value: Payload;
+	},
 ): boolean {
+	// A page with `dynamic` routes: a request renders only those, so the rest is the build's, also
+	// a server page and a layout with loader data. `partial` is a `dynamic()` hole of another route.
+	if (flight.holes) {
+		return !flight.partial && !flight.nonceRead && !flight.prerenderingRead;
+	}
 	return (
 		leaf.route.client != null &&
 		!flight.partial &&
@@ -2099,6 +2282,9 @@ function shellOf({
 	/** Where the document tags go in `prelude`, and the HTML of the build's tags. */
 	tags: { at: number; html: string } | undefined;
 }): PprManifest[string] {
+	const holes = payload.segments.flatMap((segment, index) =>
+		segment.dynamic == null ? [] : [index],
+	);
 	const keyed = placedKeyed(payload);
 	const placed = metaText(payload, "placed", keyed);
 	if (placed == null) {
@@ -2127,6 +2313,7 @@ function shellOf({
 					flight: built.flight,
 					data: layoutData(payload),
 					at: built.at + built.script.length,
+					...(holes.length > 0 && { holes }),
 				},
 			};
 }
@@ -2214,7 +2401,7 @@ export async function build(): Promise<{
 		});
 		const page = await html.prerenderHtml({
 			flight: flight.bytes,
-			partial: flight.partial,
+			partial: hasOpenHoles(flight),
 			queries: leaf.route.prefetch != null,
 			reusable: isReusable(leaf, flight),
 			placeholder,
@@ -2253,9 +2440,13 @@ export async function build(): Promise<{
 			});
 		}
 		// Segment files for client navigation from a CDN. Client routes need none.
+		// A `dynamic` segment renders for each request, so it gets no file.
 		const segments = matches.filter(
 			(match) =>
-				match.route.client == null && !segmentsDone.has(match.key) && !(isParam && match === leaf),
+				match.route.client == null &&
+				match.route.dynamic !== true &&
+				!segmentsDone.has(match.key) &&
+				!(isParam && match === leaf),
 		);
 		for (const match of segments) {
 			segmentsDone.add(match.key);
@@ -2266,7 +2457,7 @@ export async function build(): Promise<{
 			});
 			checkStatic(out.bytes, match.route);
 			const data = new Uint8Array(out.bytes.length + 1);
-			data[0] = out.partial ? SEGMENT_PARTIAL : SEGMENT_FULL;
+			data[0] = hasOpenHoles(out) ? SEGMENT_PARTIAL : SEGMENT_FULL;
 			data.set(out.bytes, 1);
 			files.push({
 				path: segmentFile(match.key, { directory: segmentDirectory }),

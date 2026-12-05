@@ -4,7 +4,14 @@ import { hydrateRoot } from "react-dom/client";
 import { rscStream } from "rsc-html-stream/client";
 
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, NavPayload, Payload, QueryEntry, Segment } from "../core/routes.js";
+import type {
+	BuiltPage,
+	HoleData,
+	NavPayload,
+	Payload,
+	QueryEntry,
+	Segment,
+} from "../core/routes.js";
 import { builtPayload, CLIENT_RENDER_DIGEST, Router, setDecoder } from "./router.js";
 
 setDecoder({
@@ -46,8 +53,13 @@ async function sentQueries(sent: (string | 0)[]): Promise<QueryEntry[]> {
 async function builtDocument(page: BuiltPage): Promise<Payload> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server writes this text with the page.
 	const text = Reflect.get(globalThis, BUILT_DOCUMENT) as string;
+	const built = await createFromReadableStream<Payload>(new Blob([text]).stream());
+	if (page.holes != null) {
+		const data = await createFromReadableStream<HoleData>(stream);
+		return builtPayload({ built, page, queries: data.queries, holes: await data.segments });
+	}
 	return builtPayload({
-		built: await createFromReadableStream<Payload>(new Blob([text]).stream()),
+		built,
 		page,
 		queries: page.sent == null ? null : sentQueries(page.sent),
 	});
