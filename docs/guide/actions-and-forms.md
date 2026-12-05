@@ -88,7 +88,7 @@ useEffect(() => {
 }, [email, load]);
 ```
 
-An error status renders the nearest route boundary. A page route throws `EBI_FETCHER_LOAD_TARGET`: a page's data reaches the browser as rendered segments, not as JSON. After an action, and after `revalidate()`, a loaded fetcher loads its URL again, as in React Router. A `submit` on the same fetcher ends that.
+An error status renders the nearest route boundary. A page route throws `EBI_FETCHER_LOAD_TARGET`: a page's data reaches the browser as rendered segments, not as JSON. After an action that changes data (a success or a redirect), and after `revalidate()`, a loaded fetcher loads its URL again, as in React Router. It loads once the page with the new data commits, so only the fetchers of that page load, and `revalidate()` and `useRevalidator()` stay `loading` until they answer. A `submit` on the same fetcher ends that.
 
 `useSubmit()` from `@ngrok/ebi/react-router` submits fields from code. A POST is the same as a form's submit: a blocker can stop it, the action runs, and the page commits. The promise ends after that. A GET navigates to the action with the fields as the search. A POST to a resource route or another origin loads the document, as a form does.
 
