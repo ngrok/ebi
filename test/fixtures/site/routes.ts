@@ -31,6 +31,7 @@ export default [
 		route("again", "/again", { server: () => import("./app/again.tsx") }),
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
+		route("quiet", "/quiet", { server: () => import("./app/quiet.tsx"), intent: false }),
 		// Outlet context: a client frame passes it; a nested layout's `Outlet` passes none.
 		layout("ctx", { server: () => import("./app/ctx.tsx") }, [
 			route("ctx-page", "/ctx", { client: () => import("./app/ctx-page.tsx") }),

@@ -193,6 +193,11 @@ export type RouteDef = {
 	prerender?: boolean;
 	/** The server's time budget for streamed queries on a document load. After it, the client resumes them. */
 	queryTimeoutMs?: number;
+	/**
+	 * `false`: hover, focus, and touch do not prefetch the page's payload or run its `prefetch`, so
+	 * its loader runs only on the click. A client route still loads its module. Pages only.
+	 */
+	intent?: false;
 	children?: readonly RouteDef[];
 };
 
@@ -202,13 +207,16 @@ type SearchOf<Schema> = Schema extends StandardSchemaV1 ? InferOutput<Schema> : 
 type CommonOptions = Pick<RouteDef, "server" | "client" | "prerender" | "queryTimeoutMs">;
 
 /** The options of `route()`, typed by the page's path and search schema. */
-export type RouteOptions<Path extends string, Schema> = CommonOptions & {
-	search?: Schema;
-	prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
-};
+export type RouteOptions<Path extends string, Schema> = CommonOptions &
+	Pick<RouteDef, "intent"> & {
+		search?: Schema;
+		prefetch?: (args: PrefetchArgs<PathParams<Path>, SearchOf<Schema>>) => void;
+	};
 
 /** The options of `layout()`. A layout has no params and no search schema of its own. */
 export type LayoutOptions = CommonOptions & {
+	/** Pages only. Why `never`: a spread object must not set it on a layout either. */
+	intent?: never;
 	prefetch?: (args: PrefetchArgs<Record<string, never>, SearchRecord>) => void;
 };
 
@@ -276,7 +284,12 @@ export type ResourceRoute<Id extends string, Path extends string> = RouteDef & {
 export function resource<const Id extends string, const Path extends string>(
 	id: Id,
 	path: Path,
-	options: { server: () => Promise<ResourceModule<PathParams<Path>>>; prerender?: boolean },
+	options: {
+		server: () => Promise<ResourceModule<PathParams<Path>>>;
+		prerender?: boolean;
+		/** Pages only. */
+		intent?: never;
+	},
 ): ResourceRoute<Id, Path> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the module type keeps the typed params; `RouteDef` widens them at run time only.
 	return { id, path, kind: "resource", ...options } as unknown as ResourceRoute<Id, Path>;

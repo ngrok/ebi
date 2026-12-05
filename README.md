@@ -55,6 +55,7 @@ export default [
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
 - `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`. Pass `query: { client: "./app/query-client.ts" }` to use the app's own `QueryClient`.
+- `intent: false`: hover, focus, and touch on a link to the page do not prefetch it, so its loader runs only on the click. Pages only.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
 
 Run `app-server start` in development and `vite build` for production. `app-server start` runs Vite inside the `@ngrok/app-server` pipeline, so development gets the same headers, CSP, and plugins as production. Plain `vite dev` stops with `EBI_DEV_NEEDS_APP_SERVER`. `build/client` goes to a CDN, and `build/server/rsc/index.js` exports `{ fetch }`.

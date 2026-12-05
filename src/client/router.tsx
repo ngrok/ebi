@@ -1764,6 +1764,24 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				clearTimeout(pending.timer);
 			}
 			const timer = setTimeout(() => {
+				// Why check again: the page can remove the link's href, or start a document load, in the dwell.
+				if (leaving || sameOriginAnchor(anchor) == null) {
+					return;
+				}
+				const target = new URL(anchor.href);
+				const path = target.pathname + target.search;
+				const leaf = findMatches(path)?.at(-1)?.route;
+				// Why only the module: the route opted out because its loader costs the server on each hover.
+				if (leaf?.intent === false) {
+					// A new intent replaces the prefetched page, as a prefetch does, so a later click asks again.
+					if (handoff?.path !== path) {
+						dropHandoff();
+					}
+					if (typeof leaf.client === "function") {
+						void loadClient(leaf.id).catch(ignore);
+					}
+					return;
+				}
 				prefetch(anchor.href);
 			}, INTENT_MS);
 			pending = { anchor, timer };

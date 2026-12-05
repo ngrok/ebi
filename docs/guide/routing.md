@@ -92,6 +92,7 @@ A context with state or functions comes from a client component of the layout, a
 A link is a plain `<a href>`. The router enhances it from a document listener, so a server component renders links with no client code.
 
 - Hover or focus on a link for 65 ms prefetches the next page's segments and its route queries. The click then renders from the cache, with no request.
+- A page whose loader is costly for each hover, such as a report, opts out with `route("report", "/report", { server: () => import("./report.tsx"), intent: false })`. Hover, focus, and touch then fetch nothing for it except a client route's module, and the click loads the page as usual. `usePrefetch()` still prefetches it.
 - `NavLink` from `@ngrok/ebi/client` adds `aria-current="page"` to the active link.
 - `useNavigate()` navigates from code. `usePrefetch()` prefetches a path, as hover does. The router keeps one prefetched page, so a new prefetch replaces the one before it.
 - `useParams()`, `useSearch()`, `useLocation()`, `useSearchParams()`, and `useNavigation()` read the router state in a client component.
