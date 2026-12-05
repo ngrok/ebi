@@ -1,6 +1,6 @@
 {
   "name": "@ngrok/ebi",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A React Server Components framework on Vite for sites and apps: partial prerendering, near-zero client JavaScript, instant prefetched navigation, and TanStack Query built in.",
   "homepage": "https://github.com/ngrok/ebi#readme",
   "bugs": {
