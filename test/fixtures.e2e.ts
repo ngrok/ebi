@@ -1005,11 +1005,15 @@ describe("site", () => {
 		expect({
 			loader: await sent("/fallback"),
 			render: await sent("/fallback-render"),
+			two: await sent("/fallback-two"),
 		}).toStrictEqual({
 			// The layout's boundary renders, so its `headers` wins and sees the 503's headers.
 			loader: [503, "fallback", "down", true],
 			// A component that throws while it renders: the same boundary, with no error headers.
 			render: [500, "fallback", "none", true],
+			// A layout that fails with a plain error above a page that throws a 503: the boundary gets
+			// the 503's headers, as in React Router.
+			two: [500, "fallback", "down", true],
 		});
 	});
 

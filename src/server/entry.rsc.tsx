@@ -165,6 +165,12 @@ async function routeHeaders(
 	const boundary = failing === -1 ? -1 : await boundaryIndex(matches, failing);
 	// Why to the boundary: the routes below it do not render, so their `headers` do not apply.
 	const walked = boundary === -1 ? matches : matches.slice(0, boundary + 1);
+	// Why the first route from the boundary down with error headers: as in React Router, a route
+	// above may fail with a plain error while the route below it threw a `Response`.
+	const errorHeaders = matches
+		.slice(Math.max(boundary, 0))
+		.map((match) => recorded.error.get(match.route.id))
+		.find((headers) => headers != null);
 	let parentHeaders = new Headers();
 	for (const [index, match] of walked.entries()) {
 		const module = await routeServerExports(match.route);
@@ -175,10 +181,7 @@ async function routeHeaders(
 						loaderHeaders: new Headers(recorded.loader.get(match.route.id)),
 						parentHeaders: new Headers(parentHeaders),
 						actionHeaders: match === matches.at(-1) ? new Headers(recorded.action) : new Headers(),
-						// Why the failing route's: the boundary's route renders that error, as in React Router.
-						errorHeaders: new Headers(
-							index === boundary ? recorded.error.get(matches[failing]?.route.id ?? "") : undefined,
-						),
+						errorHeaders: new Headers(index === boundary ? errorHeaders : undefined),
 					});
 		// Why: the headers of a static page go to each visitor, as the CDN serves the file.
 		if (atBuild && own != null && own.getSetCookie().length > 0) {

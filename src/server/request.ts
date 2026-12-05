@@ -21,7 +21,10 @@ export type Scope = {
 		loader: Map<string, Headers>;
 		action: Headers;
 		error: Map<string, Headers>;
-		/** The routes whose loader or action failed, so their nearest `ErrorBoundary` renders. */
+		/**
+		 * The server routes whose loader or action failed, or whose component threw in the HTML render,
+		 * so their nearest `ErrorBoundary` renders.
+		 */
 		failed: Set<string>;
 		/** Set when ebi rendered the document, so the routes' `headers` apply to it. */
 		rendered?: boolean;
