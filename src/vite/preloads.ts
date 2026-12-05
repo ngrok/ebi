@@ -7,6 +7,8 @@ export type ClientChunk = {
 	name: string;
 	isEntry: boolean;
 	moduleIds: readonly string[];
+	/** The module that a dynamic import of the chunk gives, when the chunk is the target of one. */
+	facadeModuleId?: string | null | undefined;
 	/** The file name of each chunk that this chunk imports statically. */
 	imports: readonly string[];
 	viteMetadata?: { importedCss?: ReadonlySet<string> } | undefined;
@@ -15,52 +17,129 @@ export type ClientChunk = {
 /** What a client route loads: the id of its module, and the hash in the id of its `prefetch` chunk. */
 export type RouteModules = { module?: string | undefined; prefetch?: string | undefined };
 
-/** A chunk and each chunk that it imports statically, at any depth, in the order of the imports. */
-function withImports(
+/**
+ * What the app's `experimental.renderBuiltUrl` returns for a file of the client build: a URL, or the
+ * code of an expression that gives the URL when the server runs.
+ */
+type BuiltUrl = string | { relative?: boolean; runtime?: string } | undefined;
+
+/**
+ * The URL of each file of the client build, and the code of the module that holds the preloads.
+ * Why `renderBuiltUrl`: plugin-rsc makes the URL of each other asset of a document with it, such
+ * as for a CDN, and the browser reuses a preload only for the same URL. Without it, a URL is
+ * `base` and the file name.
+ *
+ * @example
+ * const urls = assetUrls({ base: "/" });
+ * urls.code({ entry: [urls.url("assets/index-1a2b.js")], routes: {} });
+ * // => 'export default {"entry":["/assets/index-1a2b.js"],"routes":{}}\n'
+ */
+export function assetUrls({
+	base,
+	renderBuiltUrl,
+}: {
+	base: string;
+	renderBuiltUrl?:
+		| ((
+				file: string,
+				context: { type: "asset"; hostType: "js"; ssr: true; hostId: string },
+		  ) => BuiltUrl)
+		| undefined;
+}): { url: (file: string) => string; code: (preloads: Preloads) => string } {
+	/** The code of each URL that only the running server knows. A mark stands for it in the list. */
+	const runtimes: string[] = [];
+	return {
+		url(file) {
+			const built = renderBuiltUrl?.(file, {
+				type: "asset",
+				hostType: "js",
+				ssr: true,
+				hostId: "",
+			});
+			if (typeof built === "string") {
+				return built;
+			}
+			if (built?.runtime == null) {
+				return base + file;
+			}
+			runtimes.push(built.runtime);
+			return `__ebi_runtime_url_${runtimes.length - 1}__`;
+		},
+		code(preloads) {
+			let json = JSON.stringify(preloads);
+			for (const [index, runtime] of runtimes.entries()) {
+				json = json.replaceAll(`"__ebi_runtime_url_${index}__"`, `(${runtime})`);
+			}
+			return `export default ${json}\n`;
+		},
+	};
+}
+
+/** The chunks that a start chunk loads, and their styles, each in the order that the browser needs. */
+type Loaded = { chunks: Set<ClientChunk>; styles: Set<string> };
+
+/**
+ * Adds a chunk and each chunk that it imports statically, at any depth, in the order of the
+ * imports. The styles of a chunk go after those of the chunks that it imports, as Vite's own loader
+ * of a dynamic import orders them. Why: a module's rule must override the rule of a module that it
+ * imports, as it does after a navigation.
+ */
+function addWithImports(
 	chunk: ClientChunk,
 	byFile: ReadonlyMap<string, ClientChunk>,
-	seen = new Set<ClientChunk>(),
-): Set<ClientChunk> {
-	if (!seen.has(chunk)) {
-		seen.add(chunk);
+	into: Loaded,
+): Loaded {
+	if (!into.chunks.has(chunk)) {
+		into.chunks.add(chunk);
 		for (const file of chunk.imports) {
 			const imported = byFile.get(file);
 			if (imported != null) {
-				withImports(imported, byFile, seen);
+				addWithImports(imported, byFile, into);
 			}
 		}
+		for (const file of chunk.viteMetadata?.importedCss ?? []) {
+			into.styles.add(file);
+		}
 	}
-	return seen;
+	return into;
 }
 
 /**
  * The preloads of a client bundle. `routes` has what each client route loads, by route id, and
- * `base` is the URL of the bundle's directory. A module that the bundle does not hold gives no file.
+ * `url` gives the URL of a file of the bundle. A module that the bundle does not hold gives no file.
  *
  * @example
- * preloadsOf({ chunks, base: "/", routes: new Map([["home", { module: "/app/home.tsx" }]]) });
+ * preloadsOf({ chunks, url: (file) => `/${file}`, routes: new Map([["home", { module: "/app/home.tsx" }]]) });
  * // => { entry: ["/assets/index-1a2b.js"], routes: { home: { js: ["/assets/home-3c4d.js"], css: [] } } }
  */
 export function preloadsOf({
 	chunks,
-	base,
+	url,
 	routes,
 }: {
 	chunks: readonly ClientChunk[];
-	base: string;
+	url: (file: string) => string;
 	routes: ReadonlyMap<string, RouteModules>;
 }): Preloads {
 	const byFile = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
 	const entryChunk = chunks.find((chunk) => chunk.isEntry && chunk.name === "index");
-	const entry = entryChunk == null ? new Set<ClientChunk>() : withImports(entryChunk, byFile);
-	const url = (file: string): string => base + file;
+	const entry =
+		entryChunk == null
+			? new Set<ClientChunk>()
+			: addWithImports(entryChunk, byFile, { chunks: new Set(), styles: new Set() }).chunks;
 	return {
 		entry: [...entry].map((chunk) => url(chunk.fileName)),
 		routes: Object.fromEntries(
 			[...routes].map(([id, { module, prefetch }]) => {
-				const loaded = new Set<ClientChunk>();
+				const loaded: Loaded = { chunks: new Set(), styles: new Set() };
 				const starts = [
-					module == null ? undefined : chunks.find((chunk) => chunk.moduleIds.includes(module)),
+					// Why the facade first: when two routes import one module, the bundler can give a
+					// dynamic import a chunk of its own that holds no module and imports the module's
+					// chunk. The router imports that chunk.
+					module == null
+						? undefined
+						: (chunks.find((chunk) => chunk.facadeModuleId === module) ??
+							chunks.find((chunk) => chunk.moduleIds.includes(module))),
 					prefetch == null
 						? undefined
 						: chunks.find((chunk) =>
@@ -69,23 +148,17 @@ export function preloadsOf({
 				];
 				for (const start of starts) {
 					if (start != null) {
-						withImports(start, byFile, loaded);
-					}
-				}
-				const css = new Set<string>();
-				for (const chunk of loaded) {
-					for (const file of chunk.viteMetadata?.importedCss ?? []) {
-						css.add(file);
+						addWithImports(start, byFile, loaded);
 					}
 				}
 				return [
 					id,
 					{
 						// Why not the entry's chunks: each document preloads them once, from `entry`.
-						js: [...loaded]
+						js: [...loaded.chunks]
 							.filter((chunk) => !entry.has(chunk))
 							.map((chunk) => url(chunk.fileName)),
-						css: [...css].map((file) => url(file)),
+						css: [...loaded.styles].map((file) => url(file)),
 					},
 				];
 			}),

@@ -327,14 +327,18 @@ function useViewOf(router: RouterApi | null): View | undefined {
 const NO_PARAMS: Params = Object.freeze({});
 
 /**
- * On the server, asks the browser for the files of a route that renders, with the document's HTML.
- * The ssr entry gives it. Why a context: only the server has the list of the client build's files,
- * and that list changes with each build, so no client chunk can hold it.
+ * On the server, asks the browser for the files of a route that renders, with the document's HTML,
+ * and returns the route's stylesheets for the segment to render. The ssr entry gives it. Why a
+ * context: only the server has the list of the client build's files, and that list changes with
+ * each build, so no client chunk can hold it. The browser renders no stylesheet here: React keeps
+ * the server's, which are in the head.
  */
-export const PreloadContext = createContext<((routeId: string) => void) | undefined>(undefined);
+export const PreloadContext = createContext<((routeId: string) => ReactNode) | undefined>(
+	undefined,
+);
 
-function usePreload(routeId: string): void {
-	useContext(PreloadContext)?.(routeId);
+function usePreload(routeId: string): ReactNode {
+	return useContext(PreloadContext)?.(routeId);
 }
 
 /**
@@ -1525,13 +1529,14 @@ const segmentComponents = {
 			return null;
 		}
 		// Why before the wait for the queries: a PPR shell then holds the preloads of its page.
-		usePreload(segment.id);
+		const styles = usePreload(segment.id);
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
 				return (
 					<OutletValueContext value={context}>
 						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
 						<OutletContext value={outletAt(segments.length)}>
+							{styles}
 							<RenderBoundary boundary={plan.boundary} error={plan.error} />
 						</OutletContext>
 					</OutletValueContext>
@@ -1577,6 +1582,7 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
+				{styles}
 				{elementOf(segment, view.leaf)}
 			</OutletContext>
 		);
@@ -1698,6 +1704,21 @@ function boundaryOf(segment: Segment): unknown {
 	// order of the calls. A call that a later try skips gives the next call its promise, so a
 	// parent's lookup would throw the error of the module that failed.
 	return use(loadClient(segment.id).settled)?.ErrorBoundary;
+}
+
+/**
+ * Asks for the module of each client route from the segment with a payload's error up to the root.
+ * Why: `boundaryOf` waits for one module at a time, so the modules of an error document would else
+ * load one after the other. Why each of them: the lookup reads each module up to the boundary, and
+ * each route above the boundary renders.
+ */
+function loadForError(segments: readonly Segment[]): void {
+	const index = segments.findIndex((segment) => segment.error != null);
+	for (const segment of segments.slice(0, index + 1)) {
+		if (typeof routesById.get(segment.id)?.client === "function") {
+			void loadClient(segment.id);
+		}
+	}
 }
 
 /**
@@ -2775,6 +2796,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		settleScroll();
 	}, [state]);
 
+	loadForError(state.segments);
 	const plan = errorPlan(state.segments, boundaryOf);
 	const routeError = plan?.error;
 	// Each boundary fallback on screen for an error in the browser. Why each: two outlets can each show
@@ -3041,6 +3063,8 @@ export type UIMatch = {
 /**
  * Each segment of the current page, outermost first, with its loader data and `handle`. A server
  * route's `handle` comes in the payload as a client reference; a client route's comes from its module.
+ * Why `settled`: a module that failed to load has no `handle`, and its error must not throw in a
+ * boundary's fallback that reads the matches.
  */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useView();
@@ -3052,7 +3076,7 @@ export function useMatches(): UIMatch[] {
 		loaderData: segment.data,
 		handle:
 			typeof routesById.get(segment.id)?.client === "function"
-				? use(loadClient(segment.id)).handle
+				? use(loadClient(segment.id).settled)?.handle
 				: segment.handle,
 	}));
 }

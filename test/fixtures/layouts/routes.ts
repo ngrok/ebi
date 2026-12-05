@@ -155,5 +155,16 @@ export default [
 				prerender: true,
 			}),
 		]),
+		// A client layout, a server layout, and a client page each have a rule for one element. The
+		// page's rule must win in a document, as it does after a navigation.
+		layout("tint", { client: () => import("./app/tint.tsx") }, [
+			layout("wash", { server: () => import("./app/wash.tsx") }, [
+				route("tone", "/tone", { client: () => import("./app/tone.tsx") }),
+			]),
+		]),
+		// The layout renders its outlet in a hole, so the page's styles arrive after the head.
+		layout("veil", { server: () => import("./app/veil.tsx") }, [
+			route("veiled", "/veiled", { client: () => import("./app/veiled.tsx"), prerender: true }),
+		]),
 	]),
 ];

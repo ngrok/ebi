@@ -42,6 +42,15 @@ export default [
 				}),
 			]),
 		]),
+		// Each module of this branch waits before it loads on the server, and the page refuses a region.
+		layout("held-outer", { client: () => import("./app/held-outer.tsx") }, [
+			layout("held-inner", { client: () => import("./app/held-inner.tsx") }, [
+				route("held-page", "/held/page", {
+					client: () => import("./app/held-page.tsx"),
+					search: regionSearch,
+				}),
+			]),
+		]),
 		// A second client layout, so a navigation enters a layout whose module the page lacks.
 		layout("team", { client: () => import("./app/team.tsx") }, [
 			route("members", "/team/members", { client: () => import("./app/members.tsx") }),

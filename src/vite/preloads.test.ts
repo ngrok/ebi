@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { preloadsOf } from "./preloads.js";
+import { assetUrls, preloadsOf } from "./preloads.js";
 import type { ClientChunk } from "./preloads.js";
 
 function chunk(fileName: string, fields: Partial<ClientChunk> = {}): ClientChunk {
@@ -30,7 +30,7 @@ const chunks = [
 
 describe("preloadsOf", () => {
 	it("gives the entry with each chunk that it imports, at any depth", () => {
-		const { entry } = preloadsOf({ chunks, base: "/", routes: new Map() });
+		const { entry } = preloadsOf({ chunks, url: (file) => `/${file}`, routes: new Map() });
 
 		expect(entry).toStrictEqual([
 			"/assets/index-1.js",
@@ -42,7 +42,7 @@ describe("preloadsOf", () => {
 	it("gives a route the chunks and the styles of its module and of its `prefetch`, without the entry's chunks", () => {
 		const { routes } = preloadsOf({
 			chunks,
-			base: "/console/",
+			url: assetUrls({ base: "/console/" }).url,
 			routes: new Map([
 				["shell", { module: "/app/shell.tsx", prefetch: "0123456789abcdef" }],
 				["other", { module: "/app/other.tsx" }],
@@ -57,7 +57,8 @@ describe("preloadsOf", () => {
 					"/console/assets/routes-1.js",
 					"/console/assets/queries-1.js",
 				],
-				css: ["/console/assets/shell-1.css", "/console/assets/crumbs-1.css"],
+				// Why `crumbs` first: the shell imports it, so the shell's rules must come after its rules.
+				css: ["/console/assets/crumbs-1.css", "/console/assets/shell-1.css"],
 			},
 			other: { js: ["/console/assets/other-1.js"], css: [] },
 		});
@@ -69,7 +70,7 @@ describe("preloadsOf", () => {
 		];
 		const { routes } = preloadsOf({
 			chunks: inEntry,
-			base: "/",
+			url: (file) => `/${file}`,
 			routes: new Map([
 				["home", { module: "/app/home.tsx" }],
 				["gone", { module: "/app/gone.tsx", prefetch: "ffffffffffffffff" }],
@@ -82,5 +83,42 @@ describe("preloadsOf", () => {
 			gone: { js: [], css: [] },
 			unresolved: { js: [], css: [] },
 		});
+	});
+
+	it("gives a route the chunk that the router imports, when the bundler makes one that holds no module", () => {
+		const { routes } = preloadsOf({
+			chunks: [
+				chunk("assets/seq-1.js", { moduleIds: ["/app/seq.tsx"] }),
+				chunk("assets/seq-2.js", { facadeModuleId: "/app/seq.tsx", imports: ["assets/seq-1.js"] }),
+			],
+			url: (file) => `/${file}`,
+			routes: new Map([["seq", { module: "/app/seq.tsx" }]]),
+		});
+
+		expect(routes).toStrictEqual({
+			seq: { js: ["/assets/seq-2.js", "/assets/seq-1.js"], css: [] },
+		});
+	});
+});
+
+describe("assetUrls", () => {
+	it("gives the URL of the app's `renderBuiltUrl`, and `base` with the file name without one", () => {
+		const cdn = assetUrls({
+			base: "/",
+			renderBuiltUrl: (file) => (file.endsWith(".css") ? undefined : `https://cdn.example/${file}`),
+		});
+
+		expect(cdn.url("assets/a.js")).toBe("https://cdn.example/assets/a.js");
+		expect(cdn.url("assets/a.css")).toBe("/assets/a.css");
+	});
+
+	it("writes a URL that only the running server knows as code", () => {
+		const urls = assetUrls({
+			base: "/",
+			renderBuiltUrl: (file) => ({ runtime: `globalThis.cdn + ${JSON.stringify(file)}` }),
+		});
+		const code = urls.code({ entry: [urls.url("assets/a.js")], routes: {} });
+
+		expect(code).toBe('export default {"entry":[(globalThis.cdn + "assets/a.js")],"routes":{}}\n');
 	});
 });

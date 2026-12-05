@@ -322,4 +322,15 @@ export default [
 
 		expect(found).toStrictEqual([]);
 	});
+
+	it("gives no module for an id that two route calls have", () => {
+		// Why: the file exports one of the two lists, and only a run of the file tells which.
+		const found =
+			modules(`${head}const a = page("variant", "/v", { client: () => import("./a.tsx") });
+const b = page("variant", "/v", { server: () => import("./b.tsx") });
+export default [a, page("one", "/one", { client: () => import("./one.tsx") })];
+`);
+
+		expect(found).toStrictEqual([["one", "./one.tsx"]]);
+	});
 });
