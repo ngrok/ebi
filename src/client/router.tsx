@@ -3,7 +3,7 @@
 // It also renders on the server (ssr environment) for the first HTML.
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
 import type { QueryClient } from "virtual:ebi/query";
-import { QueryClientProvider } from "virtual:ebi/query";
+import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
@@ -2036,13 +2036,42 @@ function applyState(current: State, next: SetStateAction<State>): State {
 }
 
 /**
- * The router root. The ssr and browser entries render it with the document's payload and one Query
- * client. Why not a client in the router's state: a root that suspends before its first commit,
- * such as for a query with no `Suspense` boundary above it or for the module of an error boundary,
- * loses its state, and React renders it again. A client in that state would be new on each try. It
- * would start each query again in the browser, and hold no late query of the server's on the server.
+ * The browser's one Query client: the document owns it. The client comes from the app's
+ * `ebi({ query: { client } })` module, or ebi's default.
  */
-export function Router({ initial, client }: { initial: Payload; client: QueryClient }): ReactNode {
+let browserQueryClient: QueryClient | undefined;
+
+/**
+ * The Query client of each document that the server renders, by the document's payload. Why a
+ * client for each document: a client shared between requests would give one visitor's data to
+ * another. Why by the payload: each render of a document decodes its own payload, and the client
+ * goes with it.
+ */
+const serverClients = new WeakMap<Payload, QueryClient>();
+
+/**
+ * The Query client of a document. Why not in the router's state: a root that suspends before its
+ * first commit, such as for a query with no `Suspense` boundary above it or for the module of an
+ * error boundary, loses its state, and React renders it again. A client in that state would be new
+ * on each try. It would start each query again in the browser, and hold no late query of the
+ * server's on the server.
+ */
+function clientOf(initial: Payload): QueryClient {
+	if (isBrowser) {
+		browserQueryClient ??= createQueryClient();
+		return browserQueryClient;
+	}
+	let client = serverClients.get(initial);
+	if (client == null) {
+		client = createQueryClient();
+		serverClients.set(initial, client);
+	}
+	return client;
+}
+
+/** The router root. The ssr and browser entries render it with the document's payload. */
+export function Router({ initial }: { initial: Payload }): ReactNode {
+	const client = clientOf(initial);
 	// Why a reducer: React runs it when it renders, while `useState` can run an updater when it is
 	// dispatched. A navigation's updater must see a newer navigation that starts before React renders.
 	const [state, setState] = useReducer(applyState, undefined, (): State => {

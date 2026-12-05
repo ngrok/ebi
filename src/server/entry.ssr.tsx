@@ -7,7 +7,6 @@ import { renderToReadableStream, renderToStaticMarkup, resume } from "react-dom/
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 import preloads from "virtual:ebi/preloads";
-import { createQueryClient } from "virtual:ebi/query";
 
 import {
 	builtPayload,
@@ -98,9 +97,6 @@ function useRouteFiles(routeId: string): ReactNode {
  */
 function root(read: () => PromiseLike<Payload>, nonce: string | undefined): ReactNode {
 	let payload: PromiseLike<Payload> | undefined;
-	// Why one for each render, and here: a client shared between requests would give one visitor's
-	// data to another, and the router can render again before its first commit (see `Router`).
-	const client = createQueryClient();
 	function SsrRoot(): ReactNode {
 		payload ??= read();
 		preloadScripts(preloads.entry, nonce);
@@ -112,7 +108,7 @@ function root(read: () => PromiseLike<Payload>, nonce: string | undefined): Reac
 				    blocks the stylesheet, and the import of the route fails. React puts the tag in the head. */}
 				{nonce == null ? null : <meta property="csp-nonce" nonce={nonce} />}
 				<PreloadContext value={useRouteFiles}>
-					<Router initial={use(payload)} client={client} />
+					<Router initial={use(payload)} />
 				</PreloadContext>
 			</NonceContext>
 		);
