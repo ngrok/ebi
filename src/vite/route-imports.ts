@@ -411,6 +411,113 @@ function references(node: unknown, found: Node[], at?: { parent: Node; field: st
 	return found;
 }
 
+/** The node types whose own names, parameters, and `var`s are local to their body. */
+const FUNCTIONS = new Set([
+	"FunctionDeclaration",
+	"FunctionExpression",
+	"ArrowFunctionExpression",
+	"ClassExpression",
+]);
+
+/** The names that `var` declares in a function body, also in its blocks, not in nested functions. */
+function varNames(node: unknown, found: string[]): string[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			varNames(child, found);
+		}
+	} else if (isNode(node) && !FUNCTIONS.has(node.type)) {
+		if (node.type === "VariableDeclaration" && node.kind === "var") {
+			found.push(...(declaredNames(node) ?? []));
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				varNames(child, found);
+			}
+		}
+	}
+	return found;
+}
+
+/** The names that the statements of a block declare for that block only. */
+function blockNames(statements: unknown): string[] {
+	return (Array.isArray(statements) ? statements : []).flatMap((statement: unknown) =>
+		isNode(statement) &&
+		(statement.type === "ClassDeclaration" ||
+			statement.type === "FunctionDeclaration" ||
+			(statement.type === "VariableDeclaration" && statement.kind !== "var"))
+			? (declaredNames(statement) ?? [])
+			: [],
+	);
+}
+
+/** The names that a node declares for its own subtree, such as a function's parameters. */
+function scopeNames(node: Node): string[] {
+	switch (node.type) {
+		case "BlockStatement":
+		case "StaticBlock": {
+			return blockNames(node.body);
+		}
+		case "SwitchStatement": {
+			return (Array.isArray(node.cases) ? node.cases : []).flatMap((item: unknown) =>
+				isNode(item) ? blockNames(item.consequent) : [],
+			);
+		}
+		case "CatchClause": {
+			return bindingNames(node.param) ?? [];
+		}
+		case "ForStatement": {
+			return blockNames([node.init]);
+		}
+		case "ForInStatement":
+		case "ForOfStatement": {
+			return blockNames([node.left]);
+		}
+		default: {
+			break;
+		}
+	}
+	if (!FUNCTIONS.has(node.type)) {
+		return [];
+	}
+	const params: unknown[] = Array.isArray(node.params) ? node.params : [];
+	return [
+		// Why not a declaration's name: it binds in the scope around the declaration.
+		...(node.type !== "FunctionDeclaration" && isNode(node.id) && typeof node.id.name === "string"
+			? [node.id.name]
+			: []),
+		...params.flatMap(
+			(param) =>
+				bindingNames(isNode(param) && param.type === "AssignmentPattern" ? param.left : param) ??
+				[],
+		),
+		...varNames(node.body, []),
+	];
+}
+
+/**
+ * The nodes in which `name` is a local binding: a function's own name, parameter, or `var`, a
+ * block's `let`, `const`, `class`, or `function`, or a `catch` parameter. Why: a parameter named
+ * `handleError` in another function is not the hook.
+ */
+function shadowingScopes(node: unknown, name: string, found: Node[]): Node[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			shadowingScopes(child, name, found);
+		}
+	} else if (isNode(node)) {
+		if (scopeNames(node).includes(name)) {
+			found.push(node);
+			return found;
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				shadowingScopes(child, name, found);
+			}
+		}
+	}
+	return found;
+}
+
 /**
  * The server-only statements of the routes file: the `handleError` export, and each import or
  * private declaration that only the dropped statements read. Why: an error tracker's server SDK
@@ -474,7 +581,12 @@ function serverOnlyStatements(program: Node, filename: string): Node[] {
 	const reads = references(program, []);
 	/** The reads of a name. Those inside the statement that declares it include its own name. */
 	const readsOf = (name: string): Node[] => reads.filter((node) => node.name === name);
-	if (readsOf("handleError").some((node) => !inside(node, hook))) {
+	const scopes = shadowingScopes(program, "handleError", []);
+	if (
+		readsOf("handleError").some(
+			(node) => !inside(node, hook) && !scopes.some((scope) => inside(node, scope)),
+		)
+	) {
 		refuse();
 	}
 	const dropped = [hook];
