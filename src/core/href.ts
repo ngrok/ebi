@@ -68,10 +68,16 @@ export type SearchRecord = Record<string, string | string[]>;
 
 type PageAt<Path> = Extract<RegisteredPage, { readonly path: Path }>;
 
+/**
+ * The search schema of the page at `Path`. Why the wide-schema check: a page with no schema keeps
+ * `RouteDef`'s `StandardSchemaV1`, whose output is `unknown`, so its search params read as raw.
+ */
 type SchemaOf<Path> = [PageAt<Path>] extends [never]
 	? undefined
 	: PageAt<Path> extends { readonly search?: infer Schema }
-		? Schema
+		? StandardSchemaV1 extends Schema
+			? undefined
+			: Schema
 		: undefined;
 
 /** The search params that a link to `Path` passes: the schema's input, else any values. */
