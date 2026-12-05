@@ -2211,20 +2211,25 @@ function waitsForAll(request: Request | undefined): boolean {
  * status too. A streamed boundary that throws after the first byte keeps the status, and the browser
  * renders the route's error boundary in its place, as for a PPR hole.
  */
-async function renderDocument(payload: Payload): Promise<Response> {
+async function renderDocument(
+	payload: Payload,
+	retry?: { held: unknown[]; decided: boolean },
+): Promise<Response> {
 	const html = await ssr();
 	const store = scope.getStore();
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
 	// Why held until the outcome is known: an error before the first byte can end in a rethrow, and
-	// the host reports that one itself.
+	// the host reports that one itself. Why one record for the retry too: its boundary can throw an
+	// error that the first render held.
 	const report = htmlErrorReporter();
-	const held: unknown[] = [];
-	let decided = false;
-	const release = (except?: unknown): void => {
-		decided = true;
-		for (const error of held.filter((candidate) => candidate !== except)) {
+	const outcome = retry ?? { held: [], decided: false };
+	const { held } = outcome;
+	// Why a rest parameter: an error can be `undefined`, so `release()` must not except it.
+	const release = (...except: unknown[]): void => {
+		outcome.decided = true;
+		for (const error of held.filter((candidate) => !except.includes(candidate))) {
 			report(error);
 		}
 	};
@@ -2233,7 +2238,7 @@ async function renderDocument(payload: Payload): Promise<Response> {
 			allReady: waitsForAll(store?.request),
 			nonce: store?.nonce,
 			onServerError: (error) => {
-				if (decided) {
+				if (outcome.decided) {
 					report(error);
 				} else {
 					held.push(error);
@@ -2272,14 +2277,16 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		release(thrown);
 		throw thrown;
 	}
-	release();
 	// Why: the routes' `headers` then stop at the boundary that renders this error.
 	store?.routeHeaders?.failed.add(segment.id);
-	return renderDocument({
-		...payload,
-		segments: payload.segments.with(depth, { ...segment, element: null, error }),
-		queries: null,
-	});
+	return renderDocument(
+		{
+			...payload,
+			segments: payload.segments.with(depth, { ...segment, element: null, error }),
+			queries: null,
+		},
+		outcome,
+	);
 }
 
 /** The id of the segment that stands in for a page when no route matches the URL. */

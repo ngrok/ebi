@@ -160,6 +160,34 @@ describe("dropRouteImports", () => {
 		expect(out).not.toContain("handleError");
 	});
 
+	it.each([
+		["a parameter", "function log(handleError) { handleError(); }"],
+		["a destructured parameter", "const log = ({ handleError }) => handleError();"],
+		["a default parameter", "const log = (handleError = () => {}) => handleError();"],
+		[
+			"a `var` in a nested block",
+			"function log() { if (true) { var handleError = 1; } return handleError; }",
+		],
+		["a `let` in a block", "{ let handleError = 1; handleError++; }"],
+		["a `const` in a block", "if (true) { const handleError = 1; console.log(handleError); }"],
+		["a `class` in a block", "{ class handleError {} new handleError(); }"],
+		["a `catch` parameter", "try {} catch (handleError) { console.log(handleError); }"],
+		["a loop variable", "for (const handleError of []) { console.log(handleError); }"],
+		["a named function expression", "const log = function handleError() { return handleError; };"],
+	])("drops `handleError` when %s in another scope shadows it", async (_, statement) => {
+		const code = `${head}import { capture } from "tracker";\n${statement}\nexport const handleError = capture;\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/tracker|export const handleError/u);
+		expect(out).toContain(statement);
+	});
+
+	it("still refuses a read of the hook next to a block that shadows it", async () => {
+		const code = `${head}{ let handleError = 1; }\nexport const handleError = () => {};\nconsole.log(handleError);\nexport default [];\n`;
+
+		await expect(drop(code, "server")).rejects.toThrow("EBI_HANDLE_ERROR_FORM");
+	});
+
 	it("keeps the statements around a dropped `handleError` apart in a file with no semicolons", async () => {
 		const code = `${head}const routes = []\nexport function handleError() {}\n(() => {})()\nexport default routes\n`;
 		const out = await drop(code, "server");
