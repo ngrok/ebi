@@ -650,11 +650,6 @@ let reloadShown: (() => void) | undefined;
 const revalidation = createStore<"idle" | "loading">("idle");
 /** The router started a document load, so this page is leaving. It then prefetches nothing. */
 let leaving = false;
-/**
- * The count of navigations and form submits that the visitor started, with no quiet reload. Why: a
- * fetcher's redirect must not leave a page that the visitor went to after its submit.
- */
-let foreground = 0;
 /** The writes on their way: a form submit sends after them, so its answer is the newest. */
 const writes = new Set<Promise<undefined>>();
 
@@ -689,9 +684,6 @@ function startNavigation(
 	{ quiet, fresh }: { quiet: boolean; fresh: boolean },
 ): boolean {
 	quietRead = quiet ? id : undefined;
-	if (!quiet) {
-		foreground += 1;
-	}
 	// Why: an owed reload, such as a mutation's, needs a read that starts after it.
 	return carry(id) || fresh;
 }
@@ -1655,6 +1647,16 @@ let shownAt: Shown = { entry: 0, index: 0, key: "", href: "" };
 let shownState: State | undefined;
 
 /**
+ * Whether the visitor left the page at `path`: another page is on screen, or a navigation or a form
+ * submit that is not a quiet reload is on its way. Why: a fetcher's redirect must not leave the page
+ * that the visitor chose after its submit, or skip that page's blocker.
+ */
+function leftPage(path: string): boolean {
+	const moving = latestNavigation !== committedNavigation && quietRead !== latestNavigation;
+	return moving || (shownState?.url ?? location.pathname + location.search) !== path;
+}
+
+/**
  * The page that a submit to `path` commits, when it is not the page on screen, and whether the
  * submit asks for each server segment.
  */
@@ -2135,7 +2137,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			});
 		}
 		async function submit(action: URL, body: FormData): Promise<void> {
-			foreground += 1;
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
 			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
 			const op = pendingOps;
@@ -2910,7 +2911,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			latest.current += 1;
 			const sent = latest.current;
-			const at = foreground;
+			const from = page.pathname + page.search;
 			// Why a write until its reload is asked for: a form submit sends after it, so the submit's
 			// answer carries that reload and shows last.
 			const done = startWrite();
@@ -2942,9 +2943,12 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					}
 					// Why: the visitor went to another page during the POST, so its redirect does not
 					// leave that page or its blocker's draft. The action ran, so the page loads again.
-					if (payload.redirect != null && at !== foreground) {
-						setState({ state: "idle", formAction, data: payload.actionData });
+					if (payload.redirect != null && leftPage(from)) {
+						setState({ state: "loading", formAction, data: payload.actionData });
 						await owe();
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction, data: payload.actionData });
+						}
 						return null;
 					}
 					if (payload.redirect != null) {
@@ -2999,7 +3003,17 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						}
 						return;
 					}
-					if (!owns) {
+					// Why the status: a redirect (0) can follow a write, as a bare 303 does; a 401 ran nothing.
+					const ran = error.status === 0;
+					// The visitor went to another page during the POST, or a newer submit owns the fetcher:
+					// the document stays, and a redirect's write loads the page again.
+					if (!owns || (loadsDocument(error) && leftPage(from))) {
+						if (ran) {
+							await owe();
+						}
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction });
+						}
 						return;
 					}
 					setState({ state: "idle", formAction });
