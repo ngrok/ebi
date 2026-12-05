@@ -301,47 +301,96 @@ describe("site", () => {
 		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
 	});
 
-	it("the build names each route whose prerendered loader read a .env value, and not a real one", async () => {
+	it("the build names each route whose prerender read a .env value, and not a real one", async () => {
 		const root = join(fixturesDirectory, ".prerender-env");
 		rmSync(root, { recursive: true, force: true });
 		cpSync(join(fixturesDirectory, "site"), root, {
 			recursive: true,
 			filter: (source) => !source.endsWith("/build"),
 		});
+		const dotenv = join(root, ".env.production");
+		const keys = ["MODULE", "COMPONENT", "META", "RESOURCE"].map((key) => `EBI_FIXTURE_${key}=x`);
 		writeFileSync(
-			join(root, ".env.production"),
-			"EBI_FIXTURE_SITE_NAME=Fixture Site\nEBI_FIXTURE_REAL=from the file\n",
+			dotenv,
+			["EBI_FIXTURE_SITE_NAME=Copy One", "EBI_FIXTURE_REAL=from the file", ...keys, ""].join("\n"),
 		);
-		const thanks = join(root, "app", "thanks.tsx");
-		writeFileSync(
-			thanks,
-			readFileSync(thanks, "utf8").replace(
-				"siteName: process.env.EBI_FIXTURE_SITE_NAME",
-				"siteName: process.env.EBI_FIXTURE_SITE_NAME ?? process.env.EBI_FIXTURE_REAL",
-			),
+		const edit = (file: string, from: string, to: string): void => {
+			const at = join(root, "app", file);
+			writeFileSync(at, readFileSync(at, "utf8").replace(from, to));
+		};
+		edit(
+			"thanks.tsx",
+			"siteName: process.env.EBI_FIXTURE_SITE_NAME",
+			"siteName: process.env.EBI_FIXTURE_SITE_NAME ?? process.env.EBI_FIXTURE_REAL",
 		);
+		// A read in a module, a component, and `meta` count for the page; a resource's for itself.
+		edit(
+			"about.tsx",
+			"export function meta",
+			"const mod = process.env.EBI_FIXTURE_MODULE;\nexport function meta",
+		);
+		edit(
+			"about.tsx",
+			'{ title: "About" }',
+			'{ title: mod == null ? "About" : process.env.EBI_FIXTURE_META }',
+		);
+		edit(
+			"about.tsx",
+			"<h1>About</h1>",
+			'<h1 data-x={"EBI_FIXTURE_COMPONENT" in process.env}>About</h1>',
+		);
+		edit(
+			"feed.ts",
+			"<title>Fixture</title>",
+			`<title>\${process.env.EBI_FIXTURE_RESOURCE}</title>`,
+		);
+		edit("feed.ts", '"<rss>', "`<rss>");
+		edit("feed.ts", '</rss>",', "</rss>`,");
 		const warnings: string[] = [];
 		const logger = createLogger("warn");
 		logger.warn = (message) => {
 			warnings.push(message);
 		};
+		const build = async (): Promise<void> =>
+			(await createBuilder({ root, customLogger: logger })).buildApp();
+		const thanksHtml = (): string =>
+			readFileSync(join(root, "build", "client", "thanks", "index.html"), "utf8");
 		// A value that the real environment sets is the deployment's, not the build machine's file.
 		process.env.EBI_FIXTURE_REAL = "from the environment";
+		let first = "";
+		let second = "";
 		try {
-			await (await createBuilder({ root, customLogger: logger })).buildApp();
+			await build();
+			first = thanksHtml();
+			// A second build in the same process reads the edited file, as after a dev server restart.
+			writeFileSync(dotenv, readFileSync(dotenv, "utf8").replace("Copy One", "Copy Two"));
+			warnings.length = 0;
+			await build();
+			second = thanksHtml();
 		} finally {
 			delete process.env.EBI_FIXTURE_REAL;
 			rmSync(root, { recursive: true, force: true });
 		}
-		const notices = warnings.filter((message) => message.startsWith("[ebi] route"));
+		const notices = warnings
+			.map(
+				(message) =>
+					/^\[ebi\] route `(?<route>[^`]+)`: its prerender read (?<keys>.*) from a \.env file/u.exec(
+						message,
+					)?.groups,
+			)
+			.filter((groups) => groups != null)
+			.map((groups) => `${groups.route}: ${groups.keys}`);
 
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toMatch(
-			/^\[ebi\] route `thanks`: its loader read `EBI_FIXTURE_SITE_NAME` from a \.env file/u,
+		expect(notices.toSorted((a, b) => a.localeCompare(b))).toStrictEqual([
+			"about: `EBI_FIXTURE_COMPONENT`, `EBI_FIXTURE_META`, `EBI_FIXTURE_MODULE`",
+			"feed: `EBI_FIXTURE_RESOURCE`",
+			"thanks: `EBI_FIXTURE_SITE_NAME`",
+		]);
+		expect(warnings.find((message) => message.includes("route `thanks`"))).toContain(
+			"import.meta.env",
 		);
-		expect(notices[0]).toContain("import.meta.env");
-		expect(notices[0]).not.toContain("EBI_FIXTURE_REAL");
-	});
+		expect([first.includes("Copy One"), second.includes("Copy Two")]).toStrictEqual([true, true]);
+	}, 120_000);
 
 	it("a prerendered resource is a file in the client build", async () => {
 		const response = await fetch(`${base("site")}/feed.xml`);
