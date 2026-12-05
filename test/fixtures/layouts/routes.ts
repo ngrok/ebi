@@ -1,7 +1,12 @@
-import { layout, route } from "../../../dist/core/index.js";
+import { layout, resource, route } from "../../../dist/core/index.js";
+import type { HandleError } from "../../../dist/core/index.js";
 import { hintQuery, plainQuery, shapeQuery, slowQuery } from "./app/queries.ts";
+import { capture } from "./app/tracker.ts";
+
+export const handleError: HandleError = capture;
 
 export default [
+	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `frame`: the root has no Suspense boundary, so the page's queries suspend the whole
 		// document, and the shell of the build has an empty prelude.
@@ -43,6 +48,14 @@ export default [
 				client: () => import("./app/hinted.tsx"),
 				prefetch: ({ prefetch }) => {
 					prefetch(hintQuery);
+				},
+				prerender: true,
+			}),
+			// The page throws in the server's render of each request, with no Flight render to report it.
+			route("breaks", "/breaks", {
+				client: () => import("./app/breaks.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(plainQuery);
 				},
 				prerender: true,
 			}),

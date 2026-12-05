@@ -3647,6 +3647,18 @@ describe("layouts", () => {
 		expect(/<script[^>]*id="page-script"[^>]*>/u.exec(html)?.[0]).toContain('nonce="bm9uY2U"');
 	});
 
+	it("handleError gets an error of the HTML render of a page on the build's layouts", async () => {
+		const html = await (await fetch(`${base("layouts")}/breaks`)).text();
+		const handled: { message: string; url: string }[] = await (
+			await fetch(`${base("layouts")}/handled`)
+		).json();
+
+		expect(html).toContain("self.__EBI_PAGE=");
+		expect(handled.filter((entry) => entry.url.endsWith("/breaks"))).toStrictEqual([
+			{ message: "the page failed on the server", url: expect.stringContaining("/breaks") },
+		]);
+	});
+
 	it("a `prefetch` that throws in the first request of a server does not stop the server", async () => {
 		// Why a new server: its first request waits for the ssr module, which the fixture's Query client
 		// makes slow. The queries' promise had no rejection handler until that module loaded, and a
