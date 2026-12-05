@@ -33,6 +33,18 @@ export default [
 		},
 		[route("rooted", "/rooted", { server: () => import("./app/still.tsx") })],
 	),
+	// A root layout declares a query that fails after its budget, as a query does at its deadline.
+	layout(
+		"sunk-root",
+		{
+			server: () => import("./app/sunk-root.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(brokenQuery);
+			},
+			queryTimeoutMs: 1,
+		},
+		[route("sunk", "/sunk", { server: () => import("./app/still.tsx") })],
+	),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `frame`: the root has no Suspense boundary, so the page's queries suspend the whole
 		// document. The build has no HTML before the hole, so the page gets no shell.

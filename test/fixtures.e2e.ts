@@ -5584,6 +5584,20 @@ describe("layouts", () => {
 		expect(kept.trim()).toBe("0");
 	});
 
+	it("the document of a root layout whose late query fails is the root's error boundary, with a 500", async () => {
+		const response = await fetch(`${base("layouts")}/sunk`, { headers: asBrowser });
+		const html = await response.text();
+		const { shown, thrown } = await loaded("/sunk");
+
+		// Why a whole error document: the root waits for its late query, so no byte leaves before the
+		// query fails. A query that passes its deadline fails in the same way.
+		expect(response.status).toBe(500);
+		expect(texts(html)).toMatchObject({ "root-error": "failed" });
+		expect(html).toContain("</html>");
+		expect(shown["root-error"]).toBe("failed");
+		expect(thrown).toStrictEqual([]);
+	});
+
 	it("the server runs a root layout's late query one time for each document", async () => {
 		/** The number of the query's run that a document shows. */
 		const run = async (): Promise<number> => {
