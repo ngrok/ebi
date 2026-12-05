@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { dropRouteImports } from "./route-imports.js";
+import { dropRouteImports, moduleExports } from "./route-imports.js";
 
 const head = 'import { layout, route as page } from "@ngrok/ebi";\n';
 
@@ -30,6 +30,50 @@ describe("dropRouteImports", () => {
 		expect(out).not.toContain("pages/app");
 		expect(out).toHaveLength(source.length);
 		expect(out.indexOf("prerender")).toBe(source.indexOf("prerender"));
+	});
+
+	it("gives the rsc build each client module's exports, and keeps each position", async () => {
+		const out = dropRouteImports(source, {
+			drop: "client",
+			filename: "routes.ts",
+			isEbi: (from) => from === "@ngrok/ebi",
+			clientExports: (from) => (from === "./pages/app).tsx" ? ["default", "ErrorBoundary"] : null),
+		});
+		const table = out.slice(0, source.length);
+
+		expect(table).toMatch(/\{ client: __ebiClient\(0\) +, prerender: true \}/u);
+		expect(table.indexOf("prerender")).toBe(source.indexOf("prerender"));
+		expect(out.slice(source.length)).toBe(
+			'\nfunction __ebiClient(i) {\n\treturn [{ exports: ["default","ErrorBoundary"] }][i];\n}\n',
+		);
+	});
+
+	it("keeps `true` for a client module whose exports are unknown", async () => {
+		const out = dropRouteImports(source, {
+			drop: "client",
+			filename: "routes.ts",
+			isEbi: (from) => from === "@ngrok/ebi",
+			clientExports: () => null,
+		});
+
+		expect(out).toBe(await drop(source, "client"));
+	});
+
+	it.each([
+		[
+			"a default and named exports",
+			"export default function P() {}\nexport const handle = 1;\nexport { B as ErrorBoundary };",
+			["default", "handle", "ErrorBoundary"],
+		],
+		[
+			"a named re-export",
+			'export { Boundary as ErrorBoundary } from "./b.tsx";',
+			["ErrorBoundary"],
+		],
+		["a namespace re-export", 'export * as ns from "./b.tsx";', ["ns"]],
+		["`export *`", 'export * from "./b.tsx";', undefined],
+	])("reads the exports of a module with %s", (_, code, names) => {
+		expect(moduleExports(code, "page.tsx")).toStrictEqual(names);
 	});
 
 	it("drops server imports for the ssr and client builds, with quoted keys", async () => {
