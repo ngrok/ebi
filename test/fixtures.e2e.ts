@@ -904,6 +904,38 @@ describe("site", () => {
 		}).toStrictEqual({ comma: true, two: true });
 	});
 
+	it("an answer with no segment is JSON text, and an answer with a segment is Flight", async () => {
+		const post = async (
+			fields: Record<string, string>,
+			headers: Record<string, string> = {},
+		): Promise<Response> =>
+			fetch(`${base("site")}/tally`, {
+				method: "POST",
+				headers: { origin: base("site"), "x-ebi": "action", ...headers },
+				body: new URLSearchParams(fields),
+				redirect: "manual",
+			});
+		const redirect = await post({ next: "1" });
+		const fetcher = await post({}, { "x-ebi-fetcher": "1" });
+		const form = await post({});
+		const type = (response: Response): string | undefined =>
+			response.headers.get("content-type")?.split(";")[0];
+
+		expect([type(redirect), type(fetcher), type(form)]).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+			"text/x-component",
+		]);
+		await expect(redirect.json()).resolves.toStrictEqual({ segments: [], redirect: "/tally?next" });
+		await expect(fetcher.json()).resolves.toStrictEqual({
+			segments: [],
+			actionData: { added: expect.any(Number) as number },
+			revalidate: true,
+		});
+
+		await form.body?.cancel();
+	});
+
 	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
 		const answer = async (fixture: Fixture, path: string): Promise<string> => {
 			const response = await fetch(`${base(fixture)}${path}`);
@@ -3922,7 +3954,7 @@ describe("app", () => {
 			headers: { cookie: "shared=1" },
 		});
 
-		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
+		expect(response.headers.get("content-type")).toBe("application/vnd.ebi+json;charset=utf-8");
 	});
 
 	it("a prerendered route's loader that sets headers stops the build", async () => {

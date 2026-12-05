@@ -1,0 +1,36 @@
+import { describe, expect, it } from "vitest";
+
+import type { NavPayload } from "../core/routes.ts";
+import { readPayload } from "./transport.ts";
+
+const fromFlight: NavPayload = { segments: [], redirect: "/from-flight" };
+
+async function flight(): Promise<NavPayload> {
+	return fromFlight;
+}
+
+function answer(type: string | null, body = '{"segments":[],"redirect":"/from-json"}'): Response {
+	return new Response(body, { headers: type == null ? {} : { "content-type": type } });
+}
+
+describe("readPayload", () => {
+	it("parses an answer of the JSON payload type", async () => {
+		await expect(
+			readPayload(answer("Application/Vnd.Ebi+JSON; charset=utf-8"), flight),
+		).resolves.toStrictEqual({ segments: [], redirect: "/from-json" });
+	});
+
+	it("gives a Flight answer to the Flight decoder", async () => {
+		await expect(readPayload(answer("text/x-component;charset=utf-8"), flight)).resolves.toBe(
+			fromFlight,
+		);
+	});
+
+	it.each([
+		["an action's own JSON `Response`", "application/json"],
+		["the HTML of a login page", "text/html;charset=utf-8"],
+		["an answer with no type", null],
+	])("reads %s as no payload", (_name, type) => {
+		expect(readPayload(answer(type), flight)).toBeUndefined();
+	});
+});

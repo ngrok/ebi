@@ -42,6 +42,7 @@ import {
 	segmentFile,
 	walkRoutes,
 } from "../core/routes.js";
+import { PAYLOAD_ACCEPT } from "../core/transport.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -50,6 +51,7 @@ import {
 	toRouteError,
 } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
+import { readPayload } from "./transport.js";
 import type {
 	BuiltPage,
 	Match,
@@ -94,14 +96,14 @@ class NoPayloadError extends Error {
 	public readonly status: number;
 
 	public constructor(status: number) {
-		super(`ebi: expected an RSC payload, got status ${status}`);
+		super(`ebi: expected a payload, got status ${status}`);
 		this.name = "NoPayloadError";
 		this.status = status;
 	}
 }
 
 /**
- * Whether an action's answer that is not Flight goes to a document load of the form's target: a 401,
+ * Whether an action's answer that is not a payload goes to a document load of the form's target: a 401,
  * or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
  */
 function loadsDocument({ status }: NoPayloadError): boolean {
@@ -109,7 +111,7 @@ function loadsDocument({ status }: NoPayloadError): boolean {
 }
 
 /**
- * The route error for an action's answer that is not Flight, such as the 403 of the origin check, a
+ * The route error for an action's answer that is not a payload, such as the 403 of the origin check, a
  * 405, or a 500 page. A 2xx, such as a 201, has none: the action ran, and the page stays.
  */
 function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
@@ -124,14 +126,16 @@ async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPa
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
 	// must not keep such a redirect for the next request.
 	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
-	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
 	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
 	// 205, and 304: they have no body, whatever their type says.
-	if ([401, 204, 205, 304].includes(response.status) || type !== "text/x-component") {
+	const payload = [401, 204, 205, 304].includes(response.status)
+		? undefined
+		: readPayload(response, decoder.fetchPayload);
+	if (payload == null) {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
-	return decoder.fetchPayload(Promise.resolve(response));
+	return payload;
 }
 
 // ---------- route modules ----------
@@ -938,7 +942,7 @@ async function fetchDynamic(
 	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
 	const payload = await fetchPayload(url, {
-		headers: { accept: "text/x-component" },
+		headers: { accept: PAYLOAD_ACCEPT },
 		signal: signal ?? null,
 	});
 	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
