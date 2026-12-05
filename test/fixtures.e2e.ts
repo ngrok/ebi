@@ -3812,6 +3812,28 @@ describe("app", () => {
 		expect(bodies.every((body) => /\.(?:slow|detail|list|get)\(/u.test(body))).toBe(true);
 	});
 
+	it("the `prefetch` chunks load after hydration in a browser that is never idle", async () => {
+		const page = await browser.newPage();
+		// Why: Chromium runs an idle callback after a frame, and a page that draws nothing more after
+		// hydration has none. Here no idle period comes at all, so only the callback's timeout runs it.
+		await page.addInitScript(() => {
+			globalThis.requestIdleCallback = (callback, options) =>
+				options?.timeout == null
+					? 0
+					: Number(
+							setTimeout(() => {
+								callback({ didTimeout: true, timeRemaining: () => 0 });
+							}, options.timeout),
+						);
+		});
+		await page.goto(`${base("app")}/endpoints`, { waitUntil: "networkidle" });
+		await prefetchChunksLoaded(page);
+
+		expect(prefetchChunkFiles()).toHaveLength(4);
+
+		await page.close();
+	});
+
 	it("a click with no hover starts its data request and its module request in the click's own task", async () => {
 		const { page } = await openPage("app", "/endpoints");
 		await prefetchChunksLoaded(page);

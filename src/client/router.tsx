@@ -2611,9 +2611,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	}, [navigate, prefetch, request, revalidate]);
 
 	useEffect(() => {
-		// Why the fallback: Safari has no `requestIdleCallback`.
+		// Why the fallback: Safari has no `requestIdleCallback`. Why the timeout: Chromium runs an idle
+		// callback after a frame, and a page that draws nothing more after hydration has no next frame.
 		if (typeof requestIdleCallback === "function") {
-			const id = requestIdleCallback(loadPrefetchChunks);
+			const id = requestIdleCallback(loadPrefetchChunks, { timeout: 200 });
 			return () => {
 				cancelIdleCallback(id);
 			};
