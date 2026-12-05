@@ -1,10 +1,23 @@
 import { Suspense } from "react";
 import type { ReactNode } from "react";
 
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { dynamic } from "../../../../dist/server/index.js";
 import { held } from "./item-gate.ts";
 
 type Params = { id?: string };
+
+/**
+ * `?offer` gives a request other JSON-LD than the build's. Why a property that is not enumerable:
+ * `JSON.stringify` does not show it, but the page renders it.
+ */
+export function meta({ url }: { url: URL }): MetaDescriptor[] {
+	return [
+		Object.defineProperty({}, "script:ld+json", {
+			value: { offer: url.searchParams.get("offer") ?? "standard" },
+		}),
+	];
+}
 
 /** The dynamic hole: it reads the param, which the build does not have. */
 async function Detail({ params }: { params: Params }): Promise<ReactNode> {

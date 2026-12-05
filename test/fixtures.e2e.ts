@@ -375,6 +375,58 @@ describe("site", () => {
 		expect(html).toContain("Loading prices");
 	});
 
+	it.each([
+		{
+			tag: "another tag of a layout than the shell's",
+			path: "/pricing?preview",
+			pattern: /<meta name="robots"[^>]*>/gu,
+			tags: ['<meta name="robots" content="noindex"/>'],
+		},
+		{
+			tag: "another tag of the page than the shell's",
+			path: "/pricing?plan=pro",
+			pattern: /<meta name="plan"[^>]*>/gu,
+			tags: ['<meta name="plan" content="pro"/>'],
+		},
+		{
+			tag: "a tag whose value JSON does not hold",
+			path: "/pricing?big",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="2"/>'],
+		},
+		{
+			tag: "a tag whose value is an object that holds itself",
+			path: "/pricing?loop",
+			pattern: /<meta name="rank"[^>]*>/gu,
+			tags: ['<meta name="rank" content="[object Object]"/>'],
+		},
+		{
+			tag: "other JSON-LD than the shell's, in a property that `JSON.stringify` does not show",
+			path: "/items/7?offer=sale",
+			pattern: /<script type="application\/ld\+json">[^<]*/gu,
+			tags: ['<script type="application/ld+json">{"offer":"sale"}'],
+		},
+	])("a request with $tag gets a new render, not the shell", async ({ path, pattern, tags }) => {
+		const response = await fetch(`${base("site")}${path}`, { headers: { "x-region": "eu" } });
+		const html = await response.text();
+
+		expect(response.status).toBe(200);
+		expect(response.headers.get("x-ebi")).toBeNull();
+		// Why the HTML and each copy of the tag: a crawler reads the HTML, and the shell holds the
+		// build's tag.
+		expect(html.match(pattern)).toStrictEqual(tags);
+		// The page's hole renders for the request too.
+		expect(html).toMatch(/Prices for (?:<!-- -->)?eu|Item (?:<!-- -->)?7/u);
+	});
+
+	it("a request with the tags of the shell resumes the shell", async () => {
+		const response = await fetch(`${base("site")}/pricing?plan=all`);
+		const html = await response.text();
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).toContain('<meta name="plan" content="all"/>');
+	});
+
 	it("a document with no PPR shell streams its shell before a slow boundary, and a bot gets the whole page", async () => {
 		/** The first chunk of `/pricing` with no PPR shell and a hole that takes 1 s. */
 		async function firstChunk(userAgent: string): Promise<string> {

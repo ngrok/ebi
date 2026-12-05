@@ -7,8 +7,13 @@ import { nonce } from "../../../../dist/server/index.js";
 import { ClientScript } from "./client-script.tsx";
 import { NavSheet } from "./nav-sheet.tsx";
 
-export function meta(): MetaDescriptor[] {
-	return [{ title: "ebi site fixture" }, { name: "description", content: "The site fixture." }];
+/** Why `?preview`: the tags then differ from the build's, as for a URL that a crawler must not index. */
+export function meta({ url }: { url: URL }): MetaDescriptor[] {
+	return [
+		{ title: "ebi site fixture" },
+		{ name: "description", content: "The site fixture." },
+		...(url.searchParams.has("preview") ? [{ name: "robots", content: "noindex" }] : []),
+	];
 }
 
 export default function Root(): ReactNode {
