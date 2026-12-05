@@ -549,6 +549,25 @@ function shadowingScopes(node: unknown, name: string, found: Node[]): Node[] {
 	return found;
 }
 
+/** Each decorator in a tree, such as `@dec(x)` on a class or a parameter. */
+function decoratorNodes(node: unknown, found: Node[]): Node[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			decoratorNodes(child, found);
+		}
+	} else if (isNode(node)) {
+		if (node.type === "Decorator") {
+			found.push(node);
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				decoratorNodes(child, found);
+			}
+		}
+	}
+	return found;
+}
+
 /**
  * The server-only statements of the routes file: the `handleError` export, and each import or
  * private declaration that only the dropped statements read. Why: an error tracker's server SDK
@@ -613,11 +632,13 @@ function serverOnlyStatements(program: Node, filename: string): Node[] {
 	/** The reads of a name. Those inside the statement that declares it include its own name. */
 	const readsOf = (name: string): Node[] => reads.filter((node) => node.name === name);
 	const scopes = shadowingScopes(program, "handleError", []);
-	if (
-		readsOf("handleError").some(
-			(node) => !inside(node, hook) && !scopes.some((scope) => inside(node, scope)),
-		)
-	) {
+	const decorators = decoratorNodes(program, []);
+	// Why each read in a decorator: a legacy decorator's argument runs outside its class, where a
+	// parameter of the same name does not reach, and a class's own decorators run before its name.
+	const isRead = (node: Node): boolean =>
+		decorators.some((decorator) => inside(node, decorator)) ||
+		!scopes.some((scope) => inside(node, scope));
+	if (readsOf("handleError").some((node) => !inside(node, hook) && isRead(node))) {
 		refuse();
 	}
 	const dropped = [hook];
