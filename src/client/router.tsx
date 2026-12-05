@@ -3,7 +3,7 @@
 // It also renders on the server (ssr environment) for the first HTML.
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
 import type { QueryClient } from "virtual:ebi/query";
-import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
+import { QueryClientProvider } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
@@ -1527,7 +1527,14 @@ function seed(client: QueryClient, entries: readonly QueryEntry[]): void {
 			const { late } = entry;
 			resumed.push(
 				client
-					.query({ queryKey: entry.key, queryFn: async () => late, staleTime: 0, retry: false })
+					.query({
+						queryKey: entry.key,
+						queryFn: async () => late,
+						staleTime: 0,
+						retry: false,
+						// Why: the function sends no request, and a client that is offline would never run it.
+						networkMode: "always",
+					})
 					.catch(ignore),
 			);
 		}
@@ -1556,10 +1563,7 @@ function settledOf(own: RouteQueries): Promise<QueriesSettled> {
  * renders no more of the shell again. Why no throw: the segment renders outside the error boundary
  * of its route, and `Thrown` throws the error inside it.
  */
-function awaitQueries(
-	own: RouteQueries | undefined,
-	depth: number,
-): { error: unknown } | undefined {
+function awaitQueries(own: RouteQueries | undefined): { error: unknown } | undefined {
 	if (own == null) {
 		return undefined;
 	}
@@ -1569,10 +1573,11 @@ function awaitQueries(
 	}
 	// A query missed the server's budget. The route waits for the server's request, on the server and
 	// in the browser, so the two render the same result. The nearest Suspense boundary shows its
-	// fallback until then. With no boundary, the document waits.
-	// Why not the root layout: no boundary can be above it, and its document must go out at the
-	// budget. A component that reads the late query waits for it at its own boundary.
-	const late = depth > 0 ? lateWaits.get(settled) : undefined;
+	// fallback until then. With no boundary, such as for a root layout, the document waits.
+	// Why the root layout too: a component that reads the late query with no wait of its own, such
+	// as with `useQuery`, would else render with no data on the server and with the data in the
+	// browser, when the query answers before the browser hydrates.
+	const late = lateWaits.get(settled);
 	if (late != null) {
 		use(late);
 	}
@@ -1649,7 +1654,7 @@ const segmentComponents = {
 		}
 		const isLeaf = depth === segments.length - 1;
 		const own = queries?.find((item) => item.id === segment.id);
-		const failure = awaitQueries(own, depth);
+		const failure = awaitQueries(own);
 		// Why in the segment: a stylesheet keeps its place in the cascade, and an `itemProp` its
 		// microdata scope. The root renders the other tags. Why the check first: most routes have no
 		// such tag, and `segmentHead` reads the tags of each deeper segment.
@@ -1814,16 +1819,6 @@ function loadForError(segments: readonly Segment[]): void {
 		}
 	}
 }
-
-/**
- * The browser's one Query client: the document owns it. Why not `useState`: a query that suspends
- * with no `Suspense` boundary above it suspends the root, so React drops the root's state and
- * renders it again. A client in that state would be new on each retry, and each new client would
- * start the query again, in a loop. The server makes a client for each request instead, because a
- * client shared between requests would give one visitor's data to another. The client comes from
- * the app's `ebi({ query: { client } })` module, or ebi's default.
- */
-let browserQueryClient: QueryClient | undefined;
 
 /** A `meta` descriptor as a head tag. React puts a `<title>`, `<meta>`, or `<link>` into the head. */
 function isStylesheet(descriptor: MetaDescriptor): boolean {
@@ -2040,11 +2035,14 @@ function applyState(current: State, next: SetStateAction<State>): State {
 	return typeof next === "function" ? next(current) : next;
 }
 
-/** The router root. The ssr and browser entries render it with the document's payload. */
-export function Router({ initial }: { initial: Payload }): ReactNode {
-	const [client] = useState(() =>
-		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
-	);
+/**
+ * The router root. The ssr and browser entries render it with the document's payload and one Query
+ * client. Why not a client in the router's state: a root that suspends before its first commit,
+ * such as for a query with no `Suspense` boundary above it or for the module of an error boundary,
+ * loses its state, and React renders it again. A client in that state would be new on each try. It
+ * would start each query again in the browser, and hold no late query of the server's on the server.
+ */
+export function Router({ initial, client }: { initial: Payload; client: QueryClient }): ReactNode {
 	// Why a reducer: React runs it when it renders, while `useState` can run an updater when it is
 	// dispatched. A navigation's updater must see a newer navigation that starts before React renders.
 	const [state, setState] = useReducer(applyState, undefined, (): State => {

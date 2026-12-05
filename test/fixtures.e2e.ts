@@ -5427,18 +5427,92 @@ describe("layouts", () => {
 		expect(errors).toStrictEqual([]);
 	});
 
-	it("the document of a root layout whose query misses its budget goes out at the budget", async () => {
+	it("the document of a root layout whose query misses its budget waits for the query", async () => {
 		// Why a browser's user agent: a document for a bot, such as Node's `fetch`, waits for each boundary.
 		const response = await fetch(`${base("layouts")}/rooted`, {
 			headers: { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0" },
 		});
 		const html = await response.text();
 
-		// Why the fallback shows it: a document that waits for the query has the data in its place.
-		expect(html).toContain('<p id="late-loading">Loading</p>');
-		// The boundary's content follows in the same response.
+		// Why no fallback: the root layout waits, so each reader renders with the data.
+		expect(html).not.toContain('id="late-loading"');
 		expect(html).toMatch(/<b id="late-where">server:\d+<\/b>/u);
+		// Why not `pending`: this reader has no wait of its own. The browser can have the answer
+		// before it hydrates, and it would then render another text than the server's.
+		expect(html).toMatch(/<b id="late-plain">server:\d+<\/b>/u);
 		expect(html).toContain('<strong id="still">still</strong>');
+	});
+
+	it("a page that reads its late query with no wait of its own has the data in the server's HTML", async () => {
+		const response = await fetch(`${base("layouts")}/plain-late`, { headers: asBrowser });
+		const html = await response.text();
+		const { shown, thrown } = await loaded("/plain-late");
+
+		// Why not `pending`: the route waits for the server's request before it renders.
+		expect(texts(html)["plain-late"]).toMatch(/^server:\d+$/u);
+		expect(shown["plain-late"]).toMatch(/^server:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a new server runs a layout's late query one time for a document with invalid search params", async () => {
+		// Why its own server: the router waits for the module of the page's error boundary before its
+		// first commit only while the server has not loaded the module.
+		const server = await serveFixture("layouts");
+		const response = await fetch(`${server.url}/lagged?tab=none`, { headers: asBrowser });
+		const html = await response.text();
+		server.close();
+
+		expect(response.status).toBe(400);
+		// Why not `server:2`: a second run means that the render got a second Query client, which
+		// holds no late query of the server's.
+		expect(texts(html)["late-where"]).toBe("server:1");
+	});
+
+	it("a document for an action's error under a layout whose `prefetch` fails renders the layout's error boundary", async () => {
+		const response = await fetch(`${base("layouts")}/soured`, {
+			method: "POST",
+			// Why the origin: the server refuses a post from another origin.
+			headers: {
+				...asBrowser,
+				origin: base("layouts"),
+				"content-type": "application/x-www-form-urlencoded",
+			},
+			body: "",
+		});
+		const html = await response.text();
+
+		// Why not the page's `422`: the layout does not render, so its boundary replaces the page's.
+		expect(response.status).toBe(500);
+		expect(texts(html)["page-error"]).toBe("error");
+	});
+
+	it("a browser whose Query client is offline hydrates a document that waited for a late query", async () => {
+		const { result, thrown } = await loaded("/bare-late?offline", async (page) =>
+			page.evaluate(() => document.documentElement.dataset.live),
+		);
+
+		// Why: the browser resumes the server's request, which needs no network.
+		expect(result).toBe("slow");
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a late query that never answers leaves its request to the garbage collector when the client leaves", () => {
+		// Why its own process: the test runner keeps the values of a test in memory.
+		const kept = execFileSync(
+			process.execPath,
+			[
+				"--expose-gc",
+				join(import.meta.dirname, "request-memory.ts"),
+				"layouts",
+				"/stuck",
+				"3",
+				"abort",
+			],
+			{ env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8" },
+		);
+
+		// Why: the timer of the query's deadline kept the request for 30 s.
+		expect(kept.trim()).toBe("0");
 	});
 
 	it("the server runs a root layout's late query one time for each document", async () => {
@@ -5477,14 +5551,6 @@ describe("layouts", () => {
 		// Why not `browser:1`: the browser resumes the server's request, and starts none.
 		expect(where).toMatch(/^server:\d+$/u);
 		expect(errors).toStrictEqual([]);
-	});
-
-	it("a root layout that reads its late query with no boundary waits for the query", async () => {
-		const response = await fetch(`${base("layouts")}/held-rooted`);
-		const html = await response.text();
-
-		expect(response.status).toBe(200);
-		expect(texts(html)["late-where"]).toMatch(/^server:\d+$/u);
 	});
 
 	it("a document holds the queries of each route of its page, layouts first", async () => {

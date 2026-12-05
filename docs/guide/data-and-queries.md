@@ -122,6 +122,7 @@ On a document load, the server waits `queryTimeoutMs` (default 300) for the rout
 
 - Each route waits for its own queries only. A layout whose queries answer in time is in the first HTML when its page's query is late.
 - The route shows the nearest `Suspense` fallback until its late query answers. With no boundary above the route, the document waits for the query.
+- No boundary can be above a root layout. So a root layout that declares `prefetch` holds the first byte of each document under it until its queries answer, past the budget too. Declare the queries in a layout under a boundary to send the document at once.
 - A late query fails when its request ends, and after 30 seconds. The route's error boundary then shows.
 - When a layout and its page declare a query with the same key, the server sends one request for it.
 - A `prefetch` can be `async`. The server waits for it before it reads the route's queries, so the wait adds to the time before the route renders.

@@ -1771,8 +1771,11 @@ async function renderDocument(payload: Payload): Promise<Response> {
 	} catch (error) {
 		thrown = error;
 	}
-	if (failed != null) {
-		// The error page itself failed: nothing is left to render it.
+	const failedAt = payload.segments.findIndex((segment) => segment.error != null);
+	if (failedAt !== -1 && (thrownAt == null || thrownAt >= failedAt)) {
+		// The error page itself failed: nothing is left to render it. Why not an error above the
+		// failed segment: a route there still renders, such as a layout whose `prefetch` failed above
+		// a page whose action threw. Its boundary renders in place of the deeper one.
 		release(thrown);
 		throw thrown;
 	}

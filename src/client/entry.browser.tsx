@@ -2,6 +2,7 @@
 import { createFromFetch, createFromReadableStream } from "@vitejs/plugin-rsc/browser";
 import { hydrateRoot } from "react-dom/client";
 import { rscStream } from "rsc-html-stream/client";
+import { createQueryClient } from "virtual:ebi/query";
 
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
 import type { BuiltPage, NavPayload, Payload, Segment } from "../core/routes.js";
@@ -48,4 +49,6 @@ async function builtDocument(page: BuiltPage): Promise<Payload> {
 const page = Reflect.get(globalThis, BUILT_PAGE) as BuiltPage | undefined;
 const initial =
 	page == null ? await createFromReadableStream<Payload>(stream) : await builtDocument(page);
-hydrateRoot(document, <Router initial={initial} />);
+// The document's one Query client, from the app's `ebi({ query: { client } })` module or ebi's default.
+const client = createQueryClient();
+hydrateRoot(document, <Router initial={initial} client={client} />);

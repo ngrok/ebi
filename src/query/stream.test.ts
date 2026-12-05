@@ -88,6 +88,45 @@ describe("runWithBudget", () => {
 		vi.useRealTimers();
 	});
 
+	it("keeps no timer of the deadline after the request of a late query that never answers aborts", async () => {
+		vi.useFakeTimers();
+		const request = new AbortController();
+		const pending = runWithBudget({
+			options: { queryKey: ["stuck"], queryFn: async () => Promise.withResolvers().promise },
+			budgetMs: 50,
+			signal: request.signal,
+		});
+		await vi.advanceTimersByTimeAsync(50);
+		const entry = await pending;
+		request.abort(new Error("the client left"));
+
+		await expect(entry.ok ? undefined : entry.late).rejects.toThrow("the client left");
+		// Why: the timer keeps the request in memory, and this query never frees it by its answer.
+		expect(vi.getTimerCount()).toBe(0);
+
+		vi.useRealTimers();
+	});
+
+	it("keeps no listener of the request after the deadline of a late query that never answers", async () => {
+		vi.useFakeTimers();
+		const request = new AbortController();
+		const remove = vi.spyOn(request.signal, "removeEventListener");
+		const pending = runWithBudget({
+			options: { queryKey: ["stuck"], queryFn: async () => Promise.withResolvers().promise },
+			budgetMs: 50,
+			signal: request.signal,
+		});
+		await vi.advanceTimersByTimeAsync(50);
+		const entry = await pending;
+		const outcome = (entry.ok ? undefined : entry.late)?.catch(() => "failed");
+		await vi.advanceTimersByTimeAsync(30_000);
+
+		await expect(outcome).resolves.toBe("failed");
+		expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+
+		vi.useRealTimers();
+	});
+
 	it("fails a late query when the signal of its request aborts", async () => {
 		const request = new AbortController();
 		const entry = await runWithBudget({
@@ -209,5 +248,34 @@ describe("routeQueries", () => {
 		});
 
 		await expect(pending).rejects.toThrow("no session");
+	});
+
+	it("ends an async `prefetch` that waits when its request ends, and starts no query for it", async () => {
+		vi.useFakeTimers();
+		const request = new AbortController();
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		const queryFn = vi.fn<() => Promise<string>>(async () => "data");
+		const pending = routeQueries({
+			search: {},
+			params: {},
+			budgetMs: 1000,
+			signal: request.signal,
+			prefetch: async ({ prefetch }) => {
+				prefetch({ queryKey: ["declared"], queryFn });
+				await held;
+			},
+		});
+		request.abort(new Error("the client left"));
+
+		await expect(pending).rejects.toThrow("the client left");
+
+		release(undefined);
+		// Each step after the end of `prefetch` runs.
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Why: the queries of a request that ended have no reader.
+		expect(queryFn).not.toHaveBeenCalled();
+
+		vi.useRealTimers();
 	});
 });

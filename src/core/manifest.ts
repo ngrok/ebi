@@ -151,7 +151,7 @@ export function routeManifest(routes: readonly RouteDef[]): ManifestRoute[] {
 /**
  * The dev warning for each root layout that declares `prefetch`. Why a warning and no error: the
  * result is correct, and the cost is the app's choice. No `Suspense` boundary can be above a root
- * layout, so its document cannot leave before the layout's queries settle or miss their budget.
+ * layout, so its document cannot leave before the layout's queries answer.
  *
  * @example
  * rootPrefetchWarnings([layout("root", { server, prefetch }, [])]); // => ["[ebi] The root layout `root` declares …"]
@@ -161,6 +161,6 @@ export function rootPrefetchWarnings(routes: readonly RouteDef[]): string[] {
 		.filter((item) => item.children != null && item.prefetch != null)
 		.map(
 			(item) =>
-				`[ebi] The root layout \`${item.id}\` declares \`prefetch\`. No \`Suspense\` boundary can be above a root layout, so each document under it waits for these queries before its first byte, up to their time budget (\`queryTimeoutMs\`). To send the document at once, declare the queries in a layout under a \`Suspense\` boundary.`,
+				`[ebi] The root layout \`${item.id}\` declares \`prefetch\`. No \`Suspense\` boundary can be above a root layout, so each document under it waits for these queries before its first byte. A query that misses its time budget (\`queryTimeoutMs\`) holds the document until it answers. To send the document at once, declare the queries in a layout under a \`Suspense\` boundary.`,
 		);
 }

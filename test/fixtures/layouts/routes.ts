@@ -12,13 +12,15 @@ import {
 	tardyQuery,
 	whereQuery,
 } from "./app/queries.ts";
+import { tabSearch } from "./app/search.ts";
 import { capture } from "./app/tracker.ts";
 
 export const handleError: HandleError = capture;
 
 export default [
 	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
-	// A root layout declares a query that misses its budget, and reads it under a boundary.
+	// A root layout declares a query that misses its budget. One reader is under a boundary, and one
+	// has no wait of its own.
 	layout(
 		"slow-root",
 		{
@@ -29,18 +31,6 @@ export default [
 			queryTimeoutMs: 1,
 		},
 		[route("rooted", "/rooted", { server: () => import("./app/still.tsx") })],
-	),
-	// The same, and the root layout reads the query with no boundary.
-	layout(
-		"held-root",
-		{
-			server: () => import("./app/held-root.tsx"),
-			prefetch: ({ prefetch }) => {
-				prefetch(lateQuery);
-			},
-			queryTimeoutMs: 1,
-		},
-		[route("held-rooted", "/held-rooted", { server: () => import("./app/still.tsx") })],
 	),
 	layout("root", { server: () => import("./app/root.tsx") }, [
 		// Why outside `frame`: the root has no Suspense boundary, so the page's queries suspend the whole
@@ -69,6 +59,38 @@ export default [
 			},
 			queryTimeoutMs: 1,
 		}),
+		// The page reads its late query with no wait of its own.
+		route("plain-late", "/plain-late", {
+			client: () => import("./app/plain-late.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(tardyQuery);
+			},
+			queryTimeoutMs: 1,
+		}),
+		// The layout's query misses its budget, and the search params of its client page can be
+		// invalid. The router then waits for the page's module before its first commit on a new server.
+		layout(
+			"lag",
+			{
+				server: () => import("./app/lag.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(lateQuery);
+				},
+				queryTimeoutMs: 1,
+			},
+			[route("lagged", "/lagged", { client: () => import("./app/calm.tsx"), search: tabSearch })],
+		),
+		// The layout's `prefetch` throws, and the action of its page throws too.
+		layout(
+			"sour",
+			{
+				server: () => import("./app/sour.tsx"),
+				prefetch: () => {
+					throw new Error("declaring queries failed");
+				},
+			},
+			[route("soured", "/soured", { server: () => import("./app/acted.tsx") })],
+		),
 		// The same under a layout whose loader data one render uses up.
 		layout("once", { server: () => import("./app/once.tsx") }, [
 			route("once-late", "/once-late", {

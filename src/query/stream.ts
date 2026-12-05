@@ -66,34 +66,48 @@ function ignore(): void {
 /**
  * Sets the end of a late query: its signal aborts at the deadline, and when `signal` aborts.
  * Why only for a late query: a query that answers in its budget then costs no timer and no
- * listener. Why a timer and a listener that end when the query settles: `AbortSignal.any` with
- * `AbortSignal.timeout` keeps its timer for the 30 s, and the timer keeps the request in memory.
+ * listener. Why a timer and a listener of its own: `AbortSignal.any` with `AbortSignal.timeout`
+ * keeps its timer for the 30 s, and the timer keeps the request in memory.
+ * Why each end frees the timer, the listener, and the request's signal: a query function that
+ * never answers keeps its reaction, and the reaction must not keep the request.
  */
 function arm(run: Run, signal: AbortSignal | undefined): AbortSignal {
 	const controller = controllerOf(run);
-	const { full } = run;
 	if (run.armed) {
 		return controller.signal;
 	}
 	run.armed = true;
-	const abort = (): void => {
-		controller.abort(signal?.reason);
+	/**
+	 * What the end of the query frees. `source` is the request's signal. Why not `signal` in a
+	 * function here: the reaction of a query that never answers would keep it.
+	 */
+	const held: {
+		source: AbortSignal | undefined;
+		timer: ReturnType<typeof setTimeout> | undefined;
+	} = { source: signal, timer: undefined };
+	const onAbort = (): void => {
+		const reason: unknown = held.source?.reason;
+		clearTimeout(held.timer);
+		held.source = undefined;
+		controller.abort(reason);
 	};
 	if (signal?.aborted === true) {
-		abort();
+		onAbort();
 		return controller.signal;
 	}
-	const timer = setTimeout(() => {
+	const free = (): void => {
+		clearTimeout(held.timer);
+		held.source?.removeEventListener("abort", onAbort);
+		held.source = undefined;
+	};
+	held.timer = setTimeout(() => {
+		free();
 		controller.abort(new DOMException("The query passed its deadline.", "TimeoutError"));
 	}, QUERY_DEADLINE_MS);
 	// Why: a query that never answers must not keep a server that stops.
-	timer.unref();
-	signal?.addEventListener("abort", abort, { once: true });
-	const release = (): void => {
-		clearTimeout(timer);
-		signal?.removeEventListener("abort", abort);
-	};
-	void full.then(release, release);
+	held.timer.unref();
+	signal?.addEventListener("abort", onAbort, { once: true });
+	void run.full.then(free, free);
 	return controller.signal;
 }
 
@@ -210,7 +224,9 @@ export async function routeQueries({
 	// must reach the route's boundary. Why the check: most `prefetch` functions return nothing, and
 	// their queries then start with no wait.
 	if (pending != null) {
-		await pending;
+		// Why `signal`: a `prefetch` that waits must not hold a request that ended, nor start its
+		// queries for it.
+		await (signal == null ? pending : untilAborted(pending, signal));
 	}
 	return Promise.all(
 		declared.map(async (options) => runWithBudget({ options, budgetMs, signal, running })),
