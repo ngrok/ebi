@@ -173,6 +173,8 @@ describe("dropRouteImports", () => {
 		["a `class` in a block", "{ class handleError {} new handleError(); }"],
 		["a `catch` parameter", "try {} catch (handleError) { console.log(handleError); }"],
 		["a loop variable", "for (const handleError of []) { console.log(handleError); }"],
+		["a static block's `var`", "class D { static { var handleError = 1; handleError++; } }"],
+		["a `let` in a switch case", "switch (1) { case 1: let handleError = 1; handleError++; }"],
 		["a named function expression", "const log = function handleError() { return handleError; };"],
 	])("drops `handleError` when %s in another scope shadows it", async (_, statement) => {
 		const code = `${head}import { capture } from "tracker";\n${statement}\nexport const handleError = capture;\nexport default [];\n`;
@@ -182,8 +184,31 @@ describe("dropRouteImports", () => {
 		expect(out).toContain(statement);
 	});
 
-	it("still refuses a read of the hook next to a block that shadows it", async () => {
-		const code = `${head}{ let handleError = 1; }\nexport const handleError = () => {};\nconsole.log(handleError);\nexport default [];\n`;
+	it.each([
+		["next to a block that shadows it", "{ let handleError = 1; }\nconsole.log(handleError);"],
+		[
+			"in a parameter default beside a body `var`",
+			"export function log(a = handleError) { var handleError = 1; return a; }",
+		],
+		[
+			"in an arrow's parameter default beside a body `var`",
+			"export const log = (a = handleError) => { var handleError = 1; return a; };",
+		],
+		["in a switch discriminant", "switch (handleError) { case 0: let handleError = 1; }"],
+		[
+			"in a class field beside a static block's `var`",
+			"export const C = class { x = handleError; static { var handleError = 1; } };",
+		],
+		[
+			"in a class heritage beside a static block's `var`",
+			"export const C = class extends handleError { static { var handleError = 1; } };",
+		],
+		[
+			"in a function beside a class's static block `var`",
+			"export function f() { class D { static { var handleError = 1; } } return handleError; }",
+		],
+	])("still refuses a read of the hook %s", async (_, statement) => {
+		const code = `${head}export const handleError = () => {};\n${statement}\nexport default [];\n`;
 
 		await expect(drop(code, "server")).rejects.toThrow("EBI_HANDLE_ERROR_FORM");
 	});
