@@ -1695,6 +1695,16 @@ let shownAt: Shown = { entry: 0, index: 0, key: "", href: "" };
 let shownState: State | undefined;
 
 /**
+ * Whether the visitor left the page at `path`: another page is on screen, or a navigation or a form
+ * submit that is not a quiet reload is on its way. Why: a fetcher's redirect must not leave the page
+ * that the visitor chose after its submit, or skip that page's blocker.
+ */
+function leftPage(path: string): boolean {
+	const moving = latestNavigation !== committedNavigation && quietRead !== latestNavigation;
+	return moving || (shownState?.url ?? location.pathname + location.search) !== path;
+}
+
+/**
  * The page that a submit to `path` commits, when it is not the page on screen, and whether the
  * submit asks for each server segment.
  */
@@ -2935,6 +2945,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState((current) => ({ state: "submitting", formAction, data: current.data }));
 			latest.current += 1;
 			const sent = latest.current;
+			const from = page.pathname + page.search;
 			// Why a write until its reload is asked for: a form submit sends after it, so the submit's
 			// answer carries that reload and shows last.
 			const done = startWrite();
@@ -2962,6 +2973,16 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 					const failed = payload.segments.find((segment) => segment.error != null)?.error;
 					if (failed != null) {
 						setState({ state: "idle", formAction, error: { value: toRouteError(failed) } });
+						return null;
+					}
+					// Why: the visitor went to another page during the POST, so its redirect does not
+					// leave that page or its blocker's draft. The action ran, so the page loads again.
+					if (payload.redirect != null && leftPage(from)) {
+						setState({ state: "loading", formAction, data: payload.actionData });
+						await owe();
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction, data: payload.actionData });
+						}
 						return null;
 					}
 					if (payload.redirect != null) {
@@ -3016,7 +3037,17 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						}
 						return;
 					}
-					if (!owns) {
+					// Why the status: a redirect (0) can follow a write, as a bare 303 does; a 401 ran nothing.
+					const ran = error.status === 0;
+					// The visitor went to another page during the POST, or a newer submit owns the fetcher:
+					// the document stays, and a redirect's write loads the page again.
+					if (!owns || (loadsDocument(error) && leftPage(from))) {
+						if (ran) {
+							await owe();
+						}
+						if (sent === latest.current) {
+							setState({ state: "idle", formAction });
+						}
 						return;
 					}
 					setState({ state: "idle", formAction });

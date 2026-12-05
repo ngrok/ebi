@@ -1662,6 +1662,123 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's redirect after the visitor went to another page keeps that page and its draft", async () => {
+		const { page, requests } = await openPage("site", "/draft");
+		const post = await holdPost(page, "/contact");
+		await page.click("#fetcher-subscribe");
+		await post.sent;
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft?second";
+			link.textContent = "Second";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/draft?second");
+		await page.waitForFunction(() => location.search === "?second");
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+
+		const during = await requestsDuring(requests, async () => {
+			post.release();
+			await page.waitForResponse((response) => PAYLOAD.test(new URL(response.url()).pathname));
+			await settle(page);
+		});
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft?second", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+		// Why the path and search: the reload must read the page on screen, not the fetcher's.
+		expect(during.filter((path) => PAYLOAD.test(path))).toStrictEqual([
+			expect.stringMatching(/^\/draft\/_ebi\?second(?:&|$)/u),
+		]);
+
+		await page.close();
+	});
+
+	it("a fetcher's late HTTP redirect after the visitor went to another page keeps that page and its draft", async () => {
+		const { page } = await openPage("site", "/draft");
+		const held = Promise.withResolvers<undefined>();
+		const sent = Promise.withResolvers<undefined>();
+		await page.route(
+			(url) => url.pathname === "/contact",
+			async (route) => {
+				if (route.request().method() !== "POST") {
+					await route.continue();
+					return;
+				}
+				sent.resolve(undefined);
+				await held.promise;
+				// Why by hand: middleware, such as a session check, answers with a plain 302.
+				await route
+					.fulfill({ status: 302, headers: { location: "/contact" } })
+					.catch(() => undefined);
+			},
+		);
+		await page.click("#fetcher-subscribe");
+		await sent.promise;
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft?second";
+			link.textContent = "Second";
+			document.body.prepend(link);
+		});
+		await coldClick(page, "/draft?second");
+		await page.waitForFunction(() => location.search === "?second");
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+
+		held.resolve(undefined);
+		await settle(page);
+		await settle(page);
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft?second", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
+	it("a fetcher on the page that a navigation leaves does not redirect from the next page", async () => {
+		const { page } = await openPage("site", "/tally");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/draft";
+			link.textContent = "Draft";
+			document.body.prepend(link);
+		});
+		const hold = await holdPayload(page, "/draft");
+		const post = await holdPost(page, "/tally");
+		await coldClick(page, "/draft");
+		await hold.sent;
+
+		await page.click("#tally-fetch-done");
+		await post.sent;
+		hold.release();
+		await page.waitForSelector("#unblocked");
+		await page.fill("#draft", "unsaved");
+		post.release();
+		await settle(page);
+		await settle(page);
+
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.hash,
+				document.querySelector("h1")?.textContent,
+			]),
+		).resolves.toStrictEqual(["/draft", "Draft"]);
+		await expect(page.inputValue("#draft")).resolves.toBe("unsaved");
+
+		await page.close();
+	});
+
 	it("a pointer click that a blocker stops makes no request, also after the intent delay", async () => {
 		const { page, requests } = await openPage("site", "/draft");
 		await page.fill("#draft", "unsaved");
