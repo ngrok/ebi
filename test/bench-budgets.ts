@@ -74,7 +74,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// later. Why 98.1: a layout can be a client route, 76 B (100,379 → 100,455 bytes). The router
 		// renders a client route's element itself, so a client layout keeps its state. It loads the
 		// modules under a client layout together, and a client route's boundary has a server route's
-		// rules. Why 98.2: each route waits for its own queries, 35 B (100,480 → 100,515 bytes). So a
+		// rules. Why 98.2: each route waits for its own queries, 60 B (100,480 → 100,540 bytes). So a
 		// layout's `prefetch` fills the document, and a late query renders on the server.
 		jsGzipKB: 98.2,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
