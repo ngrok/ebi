@@ -51,6 +51,7 @@ import {
 } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
 import type {
+	BuiltPage,
 	Match,
 	MetaDescriptor,
 	NavPayload,
@@ -333,6 +334,33 @@ export function ClientRoute({ id, params }: { id: string; params: Params }): Rea
 			{page}
 		</RouteErrorBoundary>
 	);
+}
+
+/**
+ * The payload of a document that takes its layouts from the build's document (see `BuiltPage`).
+ * Why here: the server and the browser must build the same segment for the page.
+ */
+export function builtPayload({
+	built,
+	page,
+	queries,
+}: {
+	/** The build's document. Its last segment is the page of the build. */
+	built: Payload;
+	page: BuiltPage;
+	queries: Promise<QueryEntry[]> | null;
+}): Payload {
+	const { leaf, key, url } = page;
+	return {
+		...built,
+		segments: [
+			...built.segments.slice(0, -1),
+			{ id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> },
+		],
+		leaf,
+		url,
+		queries,
+	};
 }
 
 // ---------- route data ----------
