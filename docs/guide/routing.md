@@ -39,6 +39,29 @@ A layout is always a server route. A client component inside a server route is a
 
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
+`@ngrok/ebi` types a server route's module from the registered route table, with no code generation. Name a page's path pattern to type `params`, and `search` as the output of its `search` schema. A layout names no path: its `params` are any params and its `search` is the raw search params.
+
+```tsx
+// routes.ts: route("invoice", "/invoices/:invoiceId", { server: () => import("./invoice.tsx"), search })
+import type { ActionArgs, LoaderArgs, RouteProps } from "@ngrok/ebi";
+
+export async function loader({ params, search }: LoaderArgs<"/invoices/:invoiceId">) {
+	return getInvoice(params.invoiceId, search.page);
+}
+
+export async function action({ formData }: ActionArgs<"/invoices/:invoiceId">) {
+	return { paid: formData.get("paid") === "on" };
+}
+
+export default function Invoice({
+	loaderData,
+	actionData,
+}: RouteProps<typeof import("./invoice.tsx"), "/invoices/:invoiceId">) {
+	// `loaderData` is what `loader` returns, with `data()` unwrapped and a `Response` left out.
+	// `actionData` is `undefined` until the action answers.
+}
+```
+
 ## Outlet context
 
 A layout passes a value to its child route with `<Outlet context={value} />`. The child reads it with `useOutletContext()`. Each `Outlet` passes only its own context: a route under an `Outlet` with no `context` gets `undefined`, the root route gets `null`, and a route's error boundary gets the context of the outlet that renders the route.
@@ -154,6 +177,9 @@ export function meta({ loaderData }) {
 - The server renders the tags, so they are in the HTML with no JavaScript. After a navigation, the head holds the tags of the new page only.
 - A layout stays on screen across a navigation, and so do its tags. Put a tag that depends on the URL, such as a canonical link, in the page's `meta`.
 - A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
+- A PPR shell holds the tags of the build. When `meta` returns other tags for a request, such as a `robots` tag for one search param, the server renders the whole page and sends no shell. Keep the tags of a prerendered page the same for each request to keep its shell.
+- A prerendered route with params cannot put a param or the pathname in a tag, such as a canonical link: the build stops with `EBI_PRERENDER_PARAMS_LOADER`. Remove `prerender: true` from that route.
+- A prerendered server page with `prefetch` queries renders its own tags with its queries, not in the shell. The tags are then in the `<body>`, or in no HTML when a query misses its budget. Remove `prerender: true` from a page whose tags a crawler must read.
 - Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Errors and not-found pages

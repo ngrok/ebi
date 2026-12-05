@@ -6,7 +6,13 @@ import { renderToReadableStream, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
 
-import { CLIENT_RENDER_DIGEST, Router, SEGMENT_FRAME } from "../client/router.js";
+import {
+	CLIENT_RENDER_DIGEST,
+	DOCUMENT_NONCE,
+	NonceContext,
+	Router,
+	SEGMENT_FRAME,
+} from "../client/router.js";
 import { errors, setErrorCatalog } from "../core/errors.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import type { Payload } from "../core/routes.js";
@@ -15,15 +21,24 @@ import { injectFlight } from "./inject-flight.js";
 // Why: the router renders here too, and a server error message carries the cause and the fix.
 setErrorCatalog(errors);
 
+/**
+ * Why the nonce first: `useNonce()` in the browser reads the nonce of this script, which ebi wrote,
+ * not of any script on the page, which raw HTML can put first. `currentScript` is `null` in the module.
+ */
 function bootstrapScriptContent(): string {
-	return `import(${JSON.stringify(getClientEntryUrl())})`;
+	return `self.${DOCUMENT_NONCE}=document.currentScript.nonce;import(${JSON.stringify(getClientEntryUrl())})`;
 }
 
-function root(flight: ReadableStream<Uint8Array>): ReactNode {
+/** The router for a Flight stream. `nonce` is what `useNonce()` returns: a request's, or the build's placeholder. */
+function root(flight: ReadableStream<Uint8Array>, nonce: string | undefined): ReactNode {
 	let payload: Promise<Payload> | undefined;
 	function SsrRoot(): ReactNode {
 		payload ??= createFromReadableStream<Payload>(flight);
-		return <Router initial={use(payload)} />;
+		return (
+			<NonceContext value={nonce}>
+				<Router initial={use(payload)} />
+			</NonceContext>
+		);
 	}
 	return <SsrRoot />;
 }
@@ -95,7 +110,7 @@ export async function renderHtml(
 	} = {},
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const html = await renderToReadableStream(root(forHtml), {
+	const html = await renderToReadableStream(root(forHtml, nonce), {
 		bootstrapScriptContent: bootstrapScriptContent(),
 		nonce,
 		// A no-JS form POST and a crawler wait for the whole page, so no content sits in hidden segments.
@@ -218,15 +233,18 @@ export async function prerenderHtml({
 	placeholder: string;
 }): Promise<{ prelude: string; postponed: PostponedState | null } | null> {
 	const controller = new AbortController();
-	const pending = prerender(root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight)), {
-		...PRERENDER_OPTIONS,
-		signal: controller.signal,
-		onError(error) {
-			if (!controller.signal.aborted) {
-				onError(error);
-			}
+	const pending = prerender(
+		root(partial ? holdOpen(bytesStream(flight)) : bytesStream(flight), placeholder),
+		{
+			...PRERENDER_OPTIONS,
+			signal: controller.signal,
+			onError(error) {
+				if (!controller.signal.aborted) {
+					onError(error);
+				}
+			},
 		},
-	});
+	);
 	if (partial) {
 		setTimeout(() => {
 			controller.abort(new Error("ebi: html cutoff"));
@@ -255,7 +273,7 @@ export async function resumeHtml(
 	{ postponed, nonce }: { postponed: PostponedState; nonce?: string | undefined },
 ): Promise<ReadableStream<Uint8Array>> {
 	const [forHtml, forBrowser] = flight.tee();
-	const resumed = await resume(root(forHtml), postponed, { nonce, onError });
+	const resumed = await resume(root(forHtml, nonce), postponed, { nonce, onError });
 	return resumed.pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 

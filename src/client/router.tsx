@@ -14,6 +14,7 @@ import {
 	useInsertionEffect,
 	useLayoutEffect,
 	useMemo,
+	useReducer,
 	useRef,
 	useState,
 	useSyncExternalStore,
@@ -613,6 +614,8 @@ async function waitFor(path: string): Promise<Loaded | undefined> {
 let pendingOps = 0;
 /** The pending operation whose commit sets the navigation state to `idle`, if any. */
 let settleAt: number | null = null;
+/** The operation number of each pending navigation state. */
+const opOf = new WeakMap<Navigation, number>();
 /** The newest navigation. Only it commits, so a slow older navigation cannot render over a newer one. */
 let latestNavigation = 0;
 /** The navigation that waits for its page's read, if one does. */
@@ -1043,6 +1046,27 @@ function searchOrNull(route: RouteDef, query: string): unknown {
 	}
 }
 
+/**
+ * Loads each route's `prefetch` chunk once the browser is idle after hydration. Why: a click with no
+ * hover runs `prefetch` at once, so the page's data request does not wait for its chunk. Why not
+ * before hydration: the server sent the page's data, and the chunks can hold a large API client.
+ * The build gives each moved `prefetch` an `__ebiLoad` function.
+ */
+function loadPrefetchChunks(): void {
+	for (const route of walkRoutes(routes)) {
+		const prefetch: unknown = Reflect.get(route, "prefetch");
+		const load: unknown =
+			typeof prefetch === "function" ? Reflect.get(prefetch, "__ebiLoad") : undefined;
+		if (isLoader(load)) {
+			load().catch(ignore);
+		}
+	}
+}
+
+function isLoader(value: unknown): value is () => Promise<unknown> {
+	return typeof value === "function";
+}
+
 function prefetchQueries(path: string, client: QueryClient): void {
 	const query = path.includes("?") ? path.slice(path.indexOf("?")) : "";
 	for (const match of findMatches(path) ?? []) {
@@ -1068,6 +1092,8 @@ type Navigation = {
 	formAction?: string;
 	location?: string;
 };
+/** The one `idle` state. Why one object: an effect keyed on the navigation runs once for each settle. */
+const IDLE: Navigation = Object.freeze({ state: "idle" });
 type NavigateOptions = {
 	replace?: boolean;
 	/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
@@ -1081,6 +1107,8 @@ type State = {
 	shell?: boolean | undefined;
 	/** The history entry that shows this state. Why in the state: the entry is on screen only when React commits it. */
 	at: Shown;
+	/** The pending operation that this state settles, if any. Its render reads `idle` (#98). */
+	settles?: number | undefined;
 };
 /** A history entry: the router's page id, the Navigation API key, and the URL. */
 type Shown = { entry: number; index: number; key: string; href: string };
@@ -1498,12 +1526,18 @@ function moveInPage(
 	return true;
 }
 
+function applyState(current: State, next: SetStateAction<State>): State {
+	return typeof next === "function" ? next(current) : next;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
 	const [client] = useState(() =>
 		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
 	);
-	const [state, setState] = useState<State>(() => {
+	// Why a reducer: React runs it when it renders, while `useState` can run an updater when it is
+	// dispatched. A navigation's updater must see a newer navigation that starts before React renders.
+	const [state, setState] = useReducer(applyState, undefined, (): State => {
 		// Why here: the payload arrives once, and the page's queries must hold their data before the
 		// page renders. A settled promise seeds at once; else this callback runs before React's own.
 		const queries = initial.queries as ReadablePromise<readonly QueryEntry[]> | null | undefined;
@@ -1545,7 +1579,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			at: isBrowser ? entryNow() : shownAt,
 		};
 	});
-	const [navigation] = useState(() => createStore<Navigation>({ state: "idle" }));
+	const [navigation] = useState(() => createStore<Navigation>(IDLE));
 	// Why urgent: a pending indicator and a disabled submit button must show at once. A transition
 	// waits for each other transition, such as a page that suspends.
 	const setNavigation = useCallback(
@@ -1554,6 +1588,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// state when the commit before it settles.
 			if (typeof next !== "function" && next.state !== "idle") {
 				pendingOps += 1;
+				opOf.set(next, pendingOps);
 			}
 			setStore(navigation, next);
 		},
@@ -1564,7 +1599,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	useLayoutEffect(() => {
 		if (settleAt === pendingOps) {
 			settleAt = null;
-			setStore(navigation, { state: "idle" });
+			setStore(navigation, IDLE);
 		}
 	}, [state, navigation]);
 
@@ -1594,8 +1629,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				: { href: target.href, options: { replace, preventScrollReset } };
 			prefetchQueries(path, client);
 			let loaded = viewWithNoWait({ path, matches, pop });
+			// The operation that this navigation's commit settles. Why read at the start: a submit that
+			// starts while the payload loads has a newer number, and it must stay pending (#98).
+			let op = pendingOps;
 			if (loaded == null) {
 				setNavigation({ state: "loading", location: path });
+				op = pendingOps;
 				try {
 					loaded = await readFor(id, path);
 				} catch {
@@ -1634,14 +1673,21 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			shown = committed;
 			shownIsCurrent = true;
 			const at = entryNow();
-			settleAt = pendingOps;
+			settleAt = op;
 			startTransition(() => {
-				setState({
-					at,
-					url: path,
-					segments: committed,
-					leaf: { id: leaf.route.id, params: leaf.params },
-				});
+				// Why the check: a newer navigation replaces this one. Its page must not commit while the
+				// newer one loads, as it would when its render reads the newer `loading` state (#98).
+				setState((current) =>
+					id === latestNavigation
+						? {
+								at,
+								url: path,
+								segments: committed,
+								leaf: { id: leaf.route.id, params: leaf.params },
+								settles: op,
+							}
+						: current,
+				);
 			});
 			const hole = await fillHoles(path, committed, setState);
 			// Why replace: the page committed, so its entry is the one that the redirect replaces. Why
@@ -1771,6 +1817,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		async function submit(action: URL, body: FormData): Promise<void> {
 			setNavigation({ state: "submitting", formAction: action.pathname + action.search });
+			// Why read here: a newer submit or navigation that starts during the POST has a newer number.
+			const op = pendingOps;
 			const sentAt = latestNavigation;
 			let payload: NavPayload;
 			try {
@@ -1792,16 +1840,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// Why the check: the visitor went to another page during the POST.
 				if (loadsDocument(error) && sentAt === latestNavigation) {
 					// Why idle: a document answer such as a 204 leaves this page in place.
-					setNavigation({ state: "idle" });
+					setNavigation(IDLE);
 					loadDocument(action.href);
 					return;
 				}
 				// A 2xx leaves the page as it is. Why not commit it: the leaf on screen is from before the
 				// action, so it must not count as current for back.
 				if (failed == null) {
-					setNavigation((current) =>
-						current.state === "submitting" ? { state: "idle" } : current,
-					);
+					setNavigation((current) => (current.state === "submitting" ? IDLE : current));
 					return;
 				}
 				// An error status renders the leaf's boundary, as an action's thrown error does.
@@ -1811,12 +1857,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why: the visitor went to another page during the POST, so the answer belongs to a page that
 			// is gone. Why the updater: a newer navigation can own the state now.
 			if (sentAt !== latestNavigation) {
-				setNavigation((current) => (current.state === "submitting" ? { state: "idle" } : current));
+				setNavigation((current) => (current.state === "submitting" ? IDLE : current));
 				return;
 			}
 			if (payload.redirect != null) {
 				forgetPages();
-				setNavigation({ state: "idle" });
+				setNavigation(IDLE);
 				if (payload.reload === true) {
 					loadDocument(payload.redirect);
 					return;
@@ -1828,12 +1874,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// action's result, and back to its entry must load the page again with no action data, as in
 			// React Router.
 			forgetPages();
-			settleAt = pendingOps;
+			settleAt = op;
 			startTransition(() => {
 				setState((current) => {
 					const segments = [...current.segments.slice(0, -1), ...payload.segments];
 					shown = segments;
-					return { ...current, segments };
+					return { ...current, segments, settles: op };
 				});
 			});
 		}
@@ -1856,7 +1902,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const body = new FormData(form, submitter);
 			const send = (): void => {
 				submit(action, body).catch((error: unknown) => {
-					setNavigation({ state: "idle" });
+					setNavigation(IDLE);
 					reportError(error);
 				});
 			};
@@ -1877,7 +1923,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				leaving = false;
 				keepManualScroll = false;
 				guard?.reset();
-				setNavigation({ state: "idle" });
+				setNavigation(IDLE);
 			}
 		};
 		const onPop = (): void => {
@@ -1990,6 +2036,20 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, [navigate, prefetch, request]);
 
+	useEffect(() => {
+		// Why the fallback: Safari has no `requestIdleCallback`.
+		if (typeof requestIdleCallback === "function") {
+			const id = requestIdleCallback(loadPrefetchChunks);
+			return () => {
+				cancelIdleCallback(id);
+			};
+		}
+		const timer = setTimeout(loadPrefetchChunks, 200);
+		return () => {
+			clearTimeout(timer);
+		};
+	}, []);
+
 	// Why: in development, plugin-rsc sends `rsc:update` after a server module changes, and the routes
 	// module sends `ebi:routes` after the routes file changes. The router fetches the page's server
 	// segments again and renders them in place, so client state and the Query cache stay.
@@ -2052,7 +2112,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			currentEntry = shownAt.entry;
 			currentIndex = shownIndex;
-			setNavigation({ state: "idle" });
+			setNavigation(IDLE);
 			// Why: a page that waits in a transition renders after it, so the state on screen wins, and
 			// back keeps the segments on screen for this entry.
 			if (shownState != null) {
@@ -2149,9 +2209,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			leaf,
 			queries: state.queries,
 			shell: state.shell,
+			settles: state.settles,
 			plan,
 		}),
-		[url, routerLocation, state.segments, leaf, state.queries, state.shell, plan],
+		[url, routerLocation, state.segments, leaf, state.queries, state.shell, state.settles, plan],
 	);
 	const [first] = useState(view);
 	// Why `request`: a blocker can stop a `navigate()` call. It is stable, so a hook such as
@@ -2201,6 +2262,40 @@ export type Location = {
 	readonly state: null;
 	readonly key: string;
 };
+
+/** The global that the bootstrap script sets to its own nonce, before it imports the client entry. */
+export const DOCUMENT_NONCE = "__ebiNonce";
+
+/** The nonce of the document on the server. The SSR entry provides it. */
+// Why pure: an app that never calls `useNonce` ships none of this.
+// oxlint-disable-next-line eslint/no-inline-comments -- the bundler reads this annotation only inline.
+export const NonceContext = /* @__PURE__ */ createContext<string | undefined>(undefined);
+
+/**
+ * The nonce of the document in the browser: the one that the bootstrap script stored before it
+ * imported the client entry. Not a query for any `script[nonce]`: raw HTML can put a script with
+ * another nonce before ebi's scripts. On the server the global is not set.
+ */
+function documentNonce(): string | undefined {
+	const value: unknown = Reflect.get(globalThis, DOCUMENT_NONCE);
+	return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/**
+ * The CSP nonce of the document, for an inline script that a client component renders, such as the
+ * theme script of a client root layout. It is the value of `nonce()` from `@ngrok/ebi/server`: in a
+ * prerender a placeholder that each request of a PPR shell fills in, and `undefined` when the host
+ * sends no nonce. In the browser it is the nonce of the document.
+ *
+ * Give it only to a `nonce` prop. Do not branch on it: in a prerender it is the placeholder, so a
+ * branch renders as with a nonce, also for a request that has none.
+ *
+ * @example
+ * <script nonce={useNonce()}>{themeScript}</script>
+ */
+export function useNonce(): string | undefined {
+	return use(NonceContext) ?? documentNonce();
+}
 
 /**
  * The current location. Why the router owns the object: it stays the same between renders of one
@@ -2258,7 +2353,15 @@ export function useSearch<Path extends RoutePath = RoutePath>(): SearchOutput<Pa
 }
 
 export function useNavigation(): Navigation {
-	return useStore(useRouter().navigation);
+	const { navigation } = useRouter();
+	// Why the reader's own view: an island that keeps the document's first page must not read the
+	// next page's `idle`.
+	const view = useView();
+	const current = useStore(navigation);
+	// Why: the store reaches `idle` only in the commit's layout effect. The page's own render must
+	// read `idle` already, so a part that waits for `idle` suspends in the transition, and the old
+	// page stays (#98). An urgent render reads the view on screen, so it still reads the pending state.
+	return view.settles != null && view.settles === opOf.get(current) ? IDLE : current;
 }
 
 export function useNavigate(): (to: string | number, options?: NavigateOptions) => void {

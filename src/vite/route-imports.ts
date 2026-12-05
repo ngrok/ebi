@@ -20,13 +20,13 @@ import { parseSync } from "vite";
 
 import { EbiError } from "../core/errors.js";
 
-type Node = Record<string, unknown> & { type: string; start: number; end: number };
+export type Node = Record<string, unknown> & { type: string; start: number; end: number };
 
 /**
  * The parser language of each module type or extension. Why `jsx` for JavaScript: it also reads
  * plain JavaScript, and a later plugin can compile the JSX.
  */
-const LANGS: Record<string, "jsx" | "ts" | "tsx"> = {
+export const LANGS: Record<string, "jsx" | "ts" | "tsx"> = {
 	js: "jsx",
 	mjs: "jsx",
 	jsx: "jsx",
@@ -38,14 +38,14 @@ const LANGS: Record<string, "jsx" | "ts" | "tsx"> = {
 /** The index of the options argument of each route function. */
 const OPTIONS_ARGUMENT: Record<string, number> = { route: 2, layout: 1, resource: 2 };
 
-function isNode(value: unknown): value is Node {
+export function isNode(value: unknown): value is Node {
 	return (
 		typeof value === "object" && value != null && typeof Reflect.get(value, "type") === "string"
 	);
 }
 
 /** The expression inside parentheses and TypeScript-only wrappers, such as `as` and `satisfies`. */
-function unwrap(node: unknown): unknown {
+export function unwrap(node: unknown): unknown {
 	let current = node;
 	while (
 		isNode(current) &&
@@ -61,7 +61,7 @@ function unwrap(node: unknown): unknown {
 }
 
 /** A string that the source spells out: a string literal, or a template with no `${}`. */
-function staticString(node: unknown): string | undefined {
+export function staticString(node: unknown): string | undefined {
 	if (!isNode(node)) {
 		return undefined;
 	}
@@ -100,7 +100,7 @@ function isLazyImport(node: unknown): boolean {
 }
 
 /** The key of a property, or `null` for a computed key that the source does not spell out. */
-function keyName(property: Node): string | null {
+export function keyName(property: Node): string | null {
 	const key = unwrap(property.key);
 	if (property.computed !== true && isNode(key) && key.type === "Identifier") {
 		return typeof key.name === "string" ? key.name : null;
@@ -115,7 +115,7 @@ function keyName(property: Node): string | null {
 	return staticString(key) ?? null;
 }
 
-type Functions = {
+export type Functions = {
 	/** The index of the options argument of each local name of `route`, `layout`, and `resource`. */
 	names: Map<string, number>;
 	/** The local names of namespace imports, such as `ebi` in `import * as ebi`. */
@@ -149,7 +149,7 @@ function importedFunctions(statement: Node): [local: string, index: number | und
  * whose source `isEbi` accepts. Why the source: another module can export a function with the same
  * name, and its options are not route options.
  */
-function routeFunctions(program: Node, isEbi: (source: string) => boolean): Functions {
+export function routeFunctions(program: Node, isEbi: (source: string) => boolean): Functions {
 	const functions: Functions = { names: new Map(), namespaces: new Set() };
 	const statements: unknown[] = Array.isArray(program.body) ? program.body : [];
 	const imports = statements.filter(
@@ -172,7 +172,7 @@ function routeFunctions(program: Node, isEbi: (source: string) => boolean): Func
 }
 
 /** The options index of a call to a route function: `route(...)` or `ebi.route(...)`. */
-function optionsIndex(node: unknown, functions: Functions): number | undefined {
+export function optionsIndex(node: unknown, functions: Functions): number | undefined {
 	const callee = unwrap(node);
 	if (isNode(callee) && callee.type === "Identifier") {
 		return functions.names.get(String(callee.name));
@@ -228,7 +228,7 @@ function checkOptions(options: Node, walk: Walk): void {
 }
 
 /** The object literals that options can be, also in each arm of `? :`, `||`, `&&`, and `??`. */
-function optionObjects(node: unknown): Node[] {
+export function optionObjects(node: unknown): Node[] {
 	const current = unwrap(node);
 	if (!isNode(current)) {
 		return [];
@@ -287,7 +287,7 @@ function visit(node: unknown, walk: Walk, ranges: Node[]): void {
  * and the file needs no new source map. `true` goes in the first run of four units with no line
  * break; `() => import("")` always has one.
  */
-const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
+export const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
 
 function marker(original: string): string {
 	// Why indexes and not a `u` regex: a regex with `u` reads a surrogate pair as one character.

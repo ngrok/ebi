@@ -44,6 +44,11 @@ export const errors = {
 			"A route's `server` or `client` is not `() => import(\"./file\")` in the routes file, so the build cannot keep that module out of the other side's bundle.",
 		fix: 'Write each `server` and `client` in the routes file as `() => import("./file.tsx")`, in the options object of `route()`, `layout()`, or `resource()`. Do not pass them in a variable, a spread, a wrapper function, or a block body. Name the routes file itself in `ebi({ routes })`, with its own extension, such as `./app/routes.ts`.',
 	},
+	EBI_PREFETCH_CLOSURE: {
+		cause:
+			"A route's `prefetch` in the routes file reads a local name that is not an import, such as a module-level `const`, or a parameter of an enclosing function. The client build moves each `prefetch` into its own chunk, and it can take only imports with it: a copy of another name would not be the same value.",
+		fix: "Move the code or the value that `prefetch` reads into another module, and import it in the routes file.",
+	},
 	EBI_RESOURCE_CLIENT: {
 		cause: "A resource route has a `client` module.",
 		fix: "Give it `server: () => import(...)`. A resource route answers on the server with a `Response`.",
@@ -159,7 +164,7 @@ export const errors = {
 		fix: "Make an absolute URL from the site's origin in the app's configuration, such as an environment value. Or read the origin in a component after `await dynamic()`, or remove `prerender: true` from the route.",
 	},
 	EBI_PRERENDER_ROUTE_ERROR: {
-		cause: "A prerendered route's loader threw or returned an error at build time.",
+		cause: "A prerendered route's loader threw or returned an error or a redirect at build time.",
 		fix: "Fix the loader, or remove `prerender: true` from the route so that the server renders it on each request. A prerendered error page would go out with status 200.",
 	},
 	EBI_DEV_NEEDS_APP_SERVER: {

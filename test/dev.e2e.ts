@@ -1,7 +1,16 @@
 // End-to-end checks of `app-server start` in a real browser: each kind of edit updates the page in place, and
 // client state and the TanStack Query cache survive it. The checks edit a copy of the `dev` fixture.
 // Run `pnpm run build`, then `pnpm run test:fixtures`.
-import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	cpSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import { chromium } from "playwright";
@@ -375,8 +384,13 @@ describe("app-server start", () => {
 		// watch them.
 		// Why a new page: a restart makes Vite's client reload the old page, and that reload races the
 		// next `goto`.
+		// Why a save in two steps: an editor can empty the file and then write it. The watcher sends
+		// an event for the empty file and drops the event of the write that follows in 5 ms.
 		await page.close();
-		edit("board-options.ts", "{}", "{ prefetch: () => undefined }");
+		const file = openSync(join(root, "board-options.ts"), "w");
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+		writeSync(file, "export const options = { prefetch: () => undefined };\n");
+		closeSync(file);
 		await boardModule((response) => response.ok);
 		const next = await browser.newPage();
 		await next.goto(`${base}/board`, { waitUntil: "networkidle" });

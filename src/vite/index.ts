@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type { ServerResponse } from "node:http";
 import path from "node:path";
@@ -14,6 +15,7 @@ import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/error
 import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
+import { splitPrefetch } from "./prefetch-chunk.js";
 import { dropRouteImports } from "./route-imports.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
@@ -60,6 +62,11 @@ const APP_SERVER = "virtual:ebi/app-server";
 /** The plugin that `app-server start` adds to the Vite config. */
 const APP_SERVER_START = "@ngrok/app-server:http-server";
 const PPR = "virtual:ebi/ppr-manifest";
+/**
+ * The query of a chunk that holds one route's `prefetch`, after the path of the routes file. Why a
+ * hash of its code: a new body gets a new id, so a browser or Vite's cache never keeps an old one.
+ */
+const PREFETCH_CHUNK = /\?ebi-prefetch=(?<hash>[\da-f]{16})$/u;
 const PPR_FILE = "__ebi_ppr.js";
 const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
@@ -78,6 +85,11 @@ const COMPILER_RUNTIME =
 	/(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'][^"'\n]*react[\\/_-]compiler-runtime(?:\.[cm]?js)?(?:\?[^"'\n]*)?["']/u;
 /** The word that turns Query on. Why `\b`: `usePrefetch` is not a route `prefetch`. */
 const PREFETCH = /\bprefetch\b/u;
+/**
+ * How long after a watcher event the plugin reads the files that turn Query on. Why 20 ms: the
+ * watcher drops the events of a file for 5 ms after one, and a restart takes about a second.
+ */
+const SAVE_SETTLES_MS = 20;
 /** A static import or re-export of a relative path: `from "./x"` or `import "./x"`. */
 const RELATIVE_IMPORT =
 	/(?:\bfrom|^\s*import)(?:\s|\/\*[\s\S]*?\*\/)*["'](?<specifier>\.\.?\/[^"']+)["']/gmu;
@@ -346,6 +358,10 @@ export function ebi({
 		return [...found.values()].some((text) => PREFETCH.test(text)) && hasReactQuery(appRoot);
 	}
 	let withQuery = true;
+	/** The code of each `prefetch` chunk of the client's routes file, by the hash in its id. */
+	const prefetchChunks = new Map<string, string>();
+	/** The hashes of the chunks of each version of the routes file, by its id. */
+	const chunkOwners = new Map<string, string[]>();
 	/** The app's client module from `query.client`, resolved in `configResolved`. */
 	let clientModule: string | undefined;
 	return [
@@ -446,9 +462,14 @@ export function ebi({
 						void server.restart();
 					}
 				}
+				// Why a check after the event and not at it: a save can empty the file and then write it.
+				// The watcher sends the first event and drops the events of the same file in the next
+				// 5 ms, so a check at the event can read the empty file and see no later event.
+				let settled: ReturnType<typeof setTimeout> | undefined;
 				server.watcher.on("all", (_event, file) => {
 					if (sources.has(path.resolve(file)) || sources.has(realPath(file))) {
-						check();
+						clearTimeout(settled);
+						settled = setTimeout(check, SAVE_SETTLES_MS);
 					}
 				});
 				check();
@@ -517,7 +538,14 @@ export function ebi({
 			onLog(_level, log) {
 				return !(log.code === "MODULE_LEVEL_DIRECTIVE" && log.message.includes('"use client"'));
 			},
-			resolveId(id) {
+			resolveId(id, importer) {
+				// Why: a routes file that a plugin makes has no file on disk, so Vite cannot find the
+				// chunk beside it. The chunk takes the path of the routes file, and `load` gives its code.
+				const chunk = PREFETCH_CHUNK.exec(id);
+				if (chunk != null && importer != null && id.startsWith("./")) {
+					const dir = path.dirname(importer.replace(/\?.*$/su, ""));
+					return path.join(dir, id.slice(2, chunk.index)) + chunk[0];
+				}
 				if (id === ROUTES || id === APP_SERVER || id === QUERY) {
 					return `\0${id}`;
 				}
@@ -527,7 +555,22 @@ export function ebi({
 				}
 				return null;
 			},
-			load(id) {
+			async load(id) {
+				const chunk = PREFETCH_CHUNK.exec(id);
+				if (chunk != null) {
+					const hash = chunk.groups?.hash ?? "";
+					// Why: in dev, a chunk request can come before the routes file's transform, such as
+					// after a restart of the server. Vite keeps the answer, so the routes file goes first.
+					const { environment } = this;
+					if (!prefetchChunks.has(hash) && "transformRequest" in environment) {
+						await environment.transformRequest(id.slice(0, chunk.index)).catch(() => null);
+					}
+					// Why a module with no `default` and not `null` for a hash that the routes file does not
+					// have, such as one of a page from before an edit: with `null`, Vite reads the routes
+					// file itself for the chunk. The stub skips a chunk with no `default`, and the page's own
+					// queries fetch.
+					return prefetchChunks.get(hash) ?? "export {};";
+				}
 				if (id === `\0${ROUTES}`) {
 					const file = JSON.stringify(routesFile);
 					// Why no segment directory in the client: it has the build's id, so each client chunk
@@ -644,20 +687,48 @@ export function ebi({
 				if (!isRoutesFile(id, options?.moduleType)) {
 					return null;
 				}
+				const isEbi = (source: string): boolean =>
+					source === "@ngrok/ebi" ||
+					source.startsWith("@ngrok/ebi/") ||
+					(source.startsWith(".") &&
+						isOwnFile(path.resolve(path.dirname(id.replace(/\?.*$/su, "")), source)));
 				const out = dropRouteImports(code, {
 					drop: this.environment.name === "rsc" ? "client" : "server",
 					filename: id,
 					moduleType: options?.moduleType,
 					// Why no resolve: a lookup in a transform can wait on this module. A name or a path that
 					// this test misses only skips the form check.
-					isEbi: (source) =>
-						source === "@ngrok/ebi" ||
-						source.startsWith("@ngrok/ebi/") ||
-						(source.startsWith(".") &&
-							isOwnFile(path.resolve(path.dirname(id.replace(/\?.*$/su, "")), source))),
+					isEbi,
 				});
-				// Why no map: each replacement keeps the length and line breaks of what it replaces.
-				return out === code ? null : { code: out, map: null };
+				// Why only the client: the server runs `prefetch` on a document load, and the ssr build
+				// never runs it.
+				const file = id.replace(/\?.*$/su, "");
+				const hashes: string[] = [];
+				const split =
+					this.environment.name === "client"
+						? splitPrefetch(out, {
+								filename: id,
+								moduleType: options?.moduleType,
+								isEbi,
+								chunkId: (chunk) => {
+									const hash = createHash("sha256").update(chunk).digest("hex").slice(0, 16);
+									hashes.push(hash);
+									prefetchChunks.set(hash, chunk);
+									return `./${path.basename(file)}?ebi-prefetch=${hash}`;
+								},
+							})
+						: undefined;
+				// Why: each edit makes new hashes, so the dev server forgets the ones of the last version.
+				for (const hash of chunkOwners.get(id) ?? []) {
+					if (!hashes.includes(hash)) {
+						prefetchChunks.delete(hash);
+					}
+				}
+				chunkOwners.set(id, hashes);
+				const result = split?.code ?? out;
+				// Why no map: each replacement keeps the length and line breaks of what it replaces, and the
+				// stubs go after the last line.
+				return result === code ? null : { code: result, map: null };
 			},
 			renderChunk(code, chunk) {
 				if (!code.includes(PPR)) {

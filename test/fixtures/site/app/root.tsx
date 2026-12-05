@@ -4,10 +4,16 @@ import type { MetaDescriptor } from "../../../../dist/core/index.js";
 
 import { Outlet } from "../../../../dist/client/index.js";
 import { nonce } from "../../../../dist/server/index.js";
+import { ClientScript } from "./client-script.tsx";
 import { NavSheet } from "./nav-sheet.tsx";
 
-export function meta(): MetaDescriptor[] {
-	return [{ title: "ebi site fixture" }, { name: "description", content: "The site fixture." }];
+/** Why `?preview`: the tags then differ from the build's, as for a URL that a crawler must not index. */
+export function meta({ url }: { url: URL }): MetaDescriptor[] {
+	return [
+		{ title: "ebi site fixture" },
+		{ name: "description", content: "The site fixture." },
+		...(url.searchParams.has("preview") ? [{ name: "robots", content: "noindex" }] : []),
+	];
 }
 
 export default function Root(): ReactNode {
@@ -17,6 +23,7 @@ export default function Root(): ReactNode {
 				<meta charSet="utf-8" />
 				{/* Why: it stands in for mantle's theme script, which takes `nonce()` in a root layout. */}
 				<script nonce={nonce()}>{"document.documentElement.dataset.theme = 'light';"}</script>
+				<ClientScript />
 			</head>
 			<body>
 				<nav>

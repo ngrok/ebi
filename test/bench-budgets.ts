@@ -50,9 +50,15 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
-		// route, as in React Router. Why 95.6: `intent: false` adds 56 B of router (11,900 → 11,956
-		// bytes), so a page with a costly loader runs it only on the click.
-		jsGzipKB: 95.6,
+		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3: each
+		// route's `prefetch` moves to its own chunk (#136). The route table gets a stub for each, and the
+		// router loads the chunks when the browser is idle after hydration, about 0.7 KB for the
+		// fixture's four chunks. They load after the first paint, so a click with no hover does not wait
+		// for its chunk. An app whose `prefetch` imports an API client gains more: the dashboard port's
+		// router chunk goes from 205.6 to 22.7 KB. Why 96.4: `intent: false` adds 56 B of router
+		// (11,900 → 11,956 bytes), so a page with a costly loader runs it only on the click.
+		jsGzipKB: 96.4,
 		coldMs: 60,
 		coldRequests: 2,
 		// Why 30, not 10: #75 reverted the instant commit of #59, which mounted the next page's DOM on
@@ -91,9 +97,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// own Query client and a `/who/:name` route, so the checks prove that the router uses the app's
 		// client and makes one for each request. ebi's own code is the same size. Why 95.5: outlet
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
-		// route, as in React Router. Why 95.6: `intent: false` adds 56 B of router (11,900 → 11,956
-		// bytes), so a page with a costly loader runs it only on the click.
-		jsGzipKB: 95.6,
+		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
+		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3 and
+		// 96.4: see desktop.
+		jsGzipKB: 96.4,
 		coldMs: 250,
 		coldRequests: 2,
 		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).

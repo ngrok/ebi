@@ -14,6 +14,7 @@ export {
 	useLocation,
 	useNavigate,
 	useNavigation,
+	useNonce,
 	useOutlet,
 	useOutletContext,
 	useParams,
