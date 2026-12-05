@@ -16,7 +16,7 @@ import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
 import { splitPrefetch } from "./prefetch-chunk.js";
-import { dropRouteImports } from "./route-imports.js";
+import { dropRouteImports, moduleExports } from "./route-imports.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
 setErrorCatalog(errors);
@@ -313,6 +313,31 @@ async function prerenderInWorker(entry: string): ReturnType<typeof build> {
  * @example
  * plugins: [ebi({ routes: "./app/routes.ts" })]
  */
+/** Vite's default `resolve.extensions` that a route module can have, in its order. */
+const VITE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx"];
+
+/**
+ * The exports of a client route module by its import path in the routes file, or why the build
+ * cannot read them. Why no Vite resolver: a lookup in a transform can wait on the routes module.
+ */
+function clientModuleExports(routesPath: string, source: string): readonly string[] | string {
+	if (!source.startsWith(".")) {
+		return "its path is not relative";
+	}
+	const base = path.resolve(path.dirname(routesPath), source);
+	// Why Vite's default order: the build must read the file that the browser loads.
+	const file = [base, ...VITE_EXTENSIONS.map((extension) => `${base}${extension}`)].find(
+		(candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() === true,
+	);
+	if (file == null) {
+		return "the file is not there";
+	}
+	return (
+		moduleExports(fs.readFileSync(file, "utf8"), file) ??
+		"the file does not name all its exports, as with `export *`"
+	);
+}
+
 export function ebi({
 	routes,
 	outDir = "build",
@@ -728,11 +753,18 @@ export function ebi({
 				if (!isRoutesFile(id, options?.moduleType)) {
 					return null;
 				}
+				const file = id.replace(/\?.*$/su, "");
 				const isEbi = (source: string): boolean =>
 					source === "@ngrok/ebi" ||
 					source.startsWith("@ngrok/ebi/") ||
-					(source.startsWith(".") &&
-						isOwnFile(path.resolve(path.dirname(id.replace(/\?.*$/su, "")), source)));
+					(source.startsWith(".") && isOwnFile(path.resolve(path.dirname(file), source)));
+				const { logger } = this.environment;
+				// Why a notice: the route's `ErrorBoundary` then does not stop its `headers` walk.
+				const notice = (source: string, why: string): void => {
+					logger.info(
+						`[ebi] client route \`${source}\`: ${why}, so the server does not see its exports`,
+					);
+				};
 				const out = dropRouteImports(code, {
 					drop: this.environment.name === "rsc" ? "client" : "server",
 					filename: id,
@@ -740,10 +772,20 @@ export function ebi({
 					// Why no resolve: a lookup in a transform can wait on this module. A name or a path that
 					// this test misses only skips the form check.
 					isEbi,
+					clientExports: (source) => {
+						const exports = clientModuleExports(file, source);
+						if (typeof exports !== "string") {
+							return exports;
+						}
+						notice(source, exports);
+						return null;
+					},
+					unplaced: (source) => {
+						notice(source, "its import has no line long enough for the facts call");
+					},
 				});
 				// Why only the client: the server runs `prefetch` on a document load, and the ssr build
 				// never runs it.
-				const file = id.replace(/\?.*$/su, "");
 				const hashes: string[] = [];
 				const split =
 					this.environment.name === "client"

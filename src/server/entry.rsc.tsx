@@ -29,6 +29,7 @@ import {
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
+	routeExports,
 	segmentFile,
 	staticPaths,
 	walkRoutes,
@@ -204,7 +205,12 @@ async function routeHeaders(
 async function boundaryIndex(matches: readonly Match[], failing: number): Promise<number> {
 	for (let index = failing; index > 0; index--) {
 		const route = matches[index]?.route;
-		if (route != null && (await routeServerExports(route))?.ErrorBoundary != null) {
+		// Why the client route's facts: the rsc build has no client module to load.
+		if (
+			route != null &&
+			(routeExports(route, "client")?.includes("ErrorBoundary") === true ||
+				(await routeServerExports(route))?.ErrorBoundary != null)
+		) {
 			return index;
 		}
 	}
@@ -561,6 +567,8 @@ function clientSegment(match: Match, url: URL): Segment {
 			console.error(error);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
+		// Why: the routes' `headers` then stop at the boundary that renders this error.
+		scope.getStore()?.routeHeaders?.failed.add(route.id);
 		// Why: a `search` schema that rejects the query is a 400, but one that throws is a server error.
 		return {
 			...segment,
