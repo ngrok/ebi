@@ -32,7 +32,7 @@ import routes from "virtual:ebi/routes";
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
-import { segmentHead } from "../core/head.js";
+import { isDocumentTag, relOf, segmentHead } from "../core/head.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	compileRoutes,
@@ -350,11 +350,18 @@ export function builtPayload({
 	page: BuiltPage;
 	queries: Promise<QueryEntry[]> | null;
 }): Payload {
-	const { leaf, key, url } = page;
+	const { leaf, key, url, heads } = page;
+	const layouts = built.segments.slice(0, -1);
+	if (heads != null) {
+		// Why a write to the segment: this document alone holds the decoded value.
+		for (const [depth, layout] of layouts.entries()) {
+			layout.head = heads[depth] ?? undefined;
+		}
+	}
 	return {
 		...built,
 		segments: [
-			...built.segments.slice(0, -1),
+			...layouts,
 			{ id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> },
 		],
 		leaf,
@@ -1292,7 +1299,6 @@ type State = {
 	segments: Segment[];
 	leaf: Payload["leaf"];
 	queries?: Payload["queries"];
-	shell?: boolean | undefined;
 	/** The history entry that shows this state. Why in the state: the entry is on screen only when React commits it. */
 	at: Shown;
 	/** The pending operation that this state settles, if any. Its render reads `idle` (#98). */
@@ -1440,12 +1446,16 @@ const segmentComponents = {
 				throw CLIENT_RENDER;
 			}
 		}
-		// Why in the segment: a stylesheet keeps its place in the cascade, an `itemProp` its microdata
-		// scope, and a PPR hole renders its own tags when it resumes. The root renders the other tags.
-		const head = segmentHead(
-			segments.slice(0, Math.max(plan?.depth ?? segments.length, 0)).map((item) => item.head),
-			depth,
-		).filter((descriptor) => view.shell === true || !isDocumentTag(descriptor));
+		// Why in the segment: a stylesheet keeps its place in the cascade, and an `itemProp` its
+		// microdata scope. The root renders the other tags. Why the check first: most routes have no
+		// such tag, and `segmentHead` reads the tags of each deeper segment.
+		const head =
+			segment.head?.some((descriptor) => !isDocumentTag(descriptor)) === true
+				? segmentHead(
+						segments.slice(0, Math.max(plan?.depth ?? segments.length, 0)).map((item) => item.head),
+						depth,
+					).filter((descriptor) => !isDocumentTag(descriptor))
+				: [];
 		const content = (
 			<OutletContext
 				// Why the route id on the server: the segment key has the pathname, which the build does not
@@ -1595,29 +1605,10 @@ function boundaryOf(segment: Segment): unknown {
  */
 let browserQueryClient: QueryClient | undefined;
 
-/**
- * A tag of the whole document, which the router root renders: not a link with a `stylesheet` rel,
- * which keeps its place in the cascade, and not an `itemProp`, which keeps its microdata scope.
- */
-function isDocumentTag(descriptor: MetaDescriptor): boolean {
-	return (
-		descriptor.itemProp == null &&
-		!(
-			descriptor.tagName === "link" &&
-			typeof descriptor.rel === "string" &&
-			descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet")
-		)
-	);
-}
-
 /** A `meta` descriptor as a head tag. React puts a `<title>`, `<meta>`, or `<link>` into the head. */
 function isStylesheet(descriptor: MetaDescriptor): boolean {
-	return (
-		descriptor.tagName === "link" &&
-		typeof descriptor.rel === "string" &&
-		descriptor.rel.toLowerCase().split(/\s+/u).includes("stylesheet") &&
-		!descriptor.rel.toLowerCase().split(/\s+/u).includes("alternate")
-	);
+	const rel = relOf(descriptor);
+	return descriptor.tagName === "link" && rel.includes("stylesheet") && !rel.includes("alternate");
 }
 
 /**
@@ -1629,6 +1620,28 @@ function tagKind(descriptor: MetaDescriptor): string {
 		return "css";
 	}
 	return descriptor.itemProp == null ? "head" : "scoped";
+}
+
+/**
+ * The tags of the whole document from the `meta` of each segment that renders, outer layout first.
+ * Why here: the router root renders them, and the server makes the HTML of a request's tags from
+ * the same elements for the head of a PPR shell.
+ */
+export function documentTags(
+	segments: readonly Pick<Segment, "id" | "head">[],
+): (ReactElement | null)[] {
+	const lists = segments.map((segment) => segment.head);
+	return lists.flatMap((list, depth) =>
+		segmentHead(lists, depth)
+			.filter((descriptor) => isDocumentTag(descriptor))
+			.map((descriptor) =>
+				// Why the route's id: another route's tag in the same place is a new element.
+				headElement(
+					descriptor,
+					`head:${segments[depth]?.id ?? depth}:${list?.indexOf(descriptor) ?? 0}`,
+				),
+			),
+	);
 }
 
 function headElement(descriptor: MetaDescriptor, index: string): ReactElement | null {
@@ -1645,7 +1658,14 @@ function headElement(descriptor: MetaDescriptor, index: string): ReactElement | 
 	if (rest.charSet != null) {
 		return null;
 	}
-	return <meta {...rest} key={index} />;
+	// Why text: React finds the tag of the server's HTML by its `content`, and it reads a `0` as no
+	// content. The browser would add a second tag and leave the first in the head.
+	const { content } = rest;
+	const attributes =
+		typeof content === "number" || typeof content === "bigint"
+			? { ...rest, content: String(content) }
+			: rest;
+	return <meta {...attributes} key={index} />;
 }
 
 /**
@@ -1794,7 +1814,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			segments: initial.segments,
 			leaf: initial.leaf,
 			queries: initial.queries,
-			shell: initial.shell,
 			at: isBrowser ? entryNow() : shownAt,
 		};
 	});
@@ -2577,26 +2596,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// that renders again in the browser, such as for a query that misses the server's budget, must not
 	// lose its tags in the server HTML or leave a copy behind, and two outlets give one set. Why
 	// `meta` can render here before its page: it reads only the loader's data. A route that an error
-	// replaces, and each route under it, sets no tags. A PPR shell keeps them in its segments.
+	// replaces, and each route under it, sets no tags. Why for a PPR shell too: the server writes the
+	// request's tags into the head of the shell (see `documentTags`), and React takes the tags in the
+	// head as its own when it hydrates.
 	const headDepth = Math.min(
 		plan?.depth ?? state.segments.length,
 		...catches.filter((mark) => mark.segments === state.segments).map((mark) => mark.depth),
 	);
-	const lists = state.segments.slice(0, Math.max(headDepth, 0)).map((segment) => segment.head);
-	const documentHead =
-		state.shell === true
-			? []
-			: lists.flatMap((list, depth) =>
-					segmentHead(lists, depth)
-						.filter((descriptor) => isDocumentTag(descriptor))
-						.map((descriptor) =>
-							// Why the route's id: another route's tag in the same place is a new element.
-							headElement(
-								descriptor,
-								`head:${state.segments[depth]?.id ?? depth}:${list?.indexOf(descriptor) ?? 0}`,
-							),
-						),
-				);
+	const documentHead = documentTags(state.segments.slice(0, Math.max(headDepth, 0)));
 	// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
 	// `EbiError`. The boundary still renders under it, as it does in production.
 	useEffect(() => {
@@ -2633,11 +2640,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			segments: state.segments,
 			leaf,
 			queries: state.queries,
-			shell: state.shell,
 			settles: state.settles,
 			plan,
 		}),
-		[url, routerLocation, state.segments, leaf, state.queries, state.shell, state.settles, plan],
+		[url, routerLocation, state.segments, leaf, state.queries, state.settles, plan],
 	);
 	const [first] = useState(view);
 	// Why `request`: a blocker can stop a `navigate()` call. It is stable, so a hook such as

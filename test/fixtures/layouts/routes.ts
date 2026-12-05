@@ -67,6 +67,36 @@ export default [
 				},
 				prerender: true,
 			}),
+			// A server page with its own tags, whose query misses the budget.
+			route("tagged", "/tagged", {
+				server: () => import("./app/tagged.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(slowQuery);
+				},
+				queryTimeoutMs: 1,
+				prerender: true,
+			}),
+			// The layout has a link that is the canonical link and a stylesheet.
+			layout("sheet", { server: () => import("./app/sheet.tsx") }, [
+				route("sheeted", "/sheeted", {
+					server: () => import("./app/sheeted.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(slowQuery);
+					},
+					queryTimeoutMs: 1,
+					prerender: true,
+				}),
+			]),
+		]),
+		// This layout renders no outlet, so the page's queries make no hole and the page is static.
+		layout("closed", { server: () => import("./app/closed.tsx") }, [
+			route("shut", "/shut", {
+				client: () => import("./app/plain.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(plainQuery);
+				},
+				prerender: true,
+			}),
 		]),
 		// This layout reads `isPrerendering()`, so no request takes it from the build.
 		layout("stage", { server: () => import("./app/stage.tsx") }, [
