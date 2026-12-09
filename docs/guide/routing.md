@@ -203,7 +203,8 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 }
 ```
 
-- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (a `Response` that this route's loader or the action threw). Each is empty when it does not apply.
+- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (the headers of a `Response` that a loader or the action threw, for the route whose `ErrorBoundary` renders it). Each is empty when it does not apply.
+- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply. A client page's error, such as invalid search params, does not stop the walk yet ([#190](https://github.com/ngrok/ebi/issues/190)).
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
@@ -327,7 +328,8 @@ export const loader = sitemap({
 ```
 
 - The list starts with each page that has `prerender: true` and no params. A prerender has no session, so a page that shows a visitor's data is never in it. A host can still guard a prerendered page, such as with app-server's `beforeStatic`: put such a page in `exclude`.
-- `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both, such as a prerendered page with `noindex`: the sitemap does not read the pages' robots tags.
+- `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both.
+- A prerendered sitemap leaves out each prerendered page that came out with `noindex`, from the deepest `robots` tag of its `meta` or an `X-Robots-Tag` header of its `headers`. The build renders the pages before it writes the sitemap, so it reads what each page rendered. A sitemap with no `prerender` renders on each request and has no such record: leave a `noindex` page out with `exclude`.
 - `lastmod` is a `Date`, or a date or date-time that the sitemap schema takes, such as `2026-12-05` or `2026-12-05T10:00:00Z` (with seconds and a zone).
 - The sitemap percent-encodes each path, such as `/café` to `/caf%C3%A9`, then escapes it for XML. It lists a URL once, also when two spellings name it, and sends `application/xml`.
 - The sitemap checks its input each time its loader runs, with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` or with a control character (`EBI_SITEMAP_PATH`), a `lastmod` that is not a real date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`). On a route with `prerender: true` and no params, that is at build time, so a bad entry stops the build. A sitemap with no `prerender` answers each request, and bad data gives that request a 500.
