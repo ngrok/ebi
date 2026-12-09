@@ -4,6 +4,7 @@
 import { EbiError } from "../core/errors.js";
 import { hasParams, walkRoutes } from "../core/routes.js";
 import type { RouteDef } from "../core/routes.js";
+import { scope } from "./request.js";
 
 /** One URL of a sitemap: a path of the site, and when its content last changed. */
 export type SitemapEntry = {
@@ -16,7 +17,11 @@ export type SitemapEntry = {
 export type SitemapOptions = {
 	/** The site's absolute origin, such as `https://ngrok.com`. */
 	origin: string;
-	/** Paths to leave out, such as `/blog/draft` or a prerendered page behind a sign-in. */
+	/**
+	 * Paths to leave out, such as `/blog/draft` or a prerendered page behind a sign-in. A prerendered
+	 * sitemap leaves out each prerendered page with `noindex` by itself; a sitemap that renders on
+	 * each request does not know them.
+	 */
 	exclude?: readonly string[];
 	/** The URLs that the default list does not have, such as each page of a route with params. */
 	entries?: () => Iterable<SitemapEntry> | Promise<Iterable<SitemapEntry>>;
@@ -30,6 +35,12 @@ const LIMIT = 50_000;
  */
 const LASTMOD =
 	/^(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})(?:T(?<hour>\d{2}):(?<minute>\d{2}):(?<second>\d{2})(?:\.\d+)?(?:Z|[+-](?<zoneHour>\d{2}):(?<zoneMinute>\d{2})))?$/u;
+/**
+ * Marks a loader of `sitemap()`. Why: the build looks for `noindex` pages, which can call a PPR
+ * page's `headers`, only when a prerendered sitemap reads them. Why `Symbol.for`: the build and the
+ * app can load this module twice.
+ */
+export const READS_NOINDEX = Symbol.for("ebi.sitemap.readsNoindex");
 const XML_ESCAPES: Record<string, string> = {
 	"&": "&amp;",
 	"<": "&lt;",
@@ -85,6 +96,17 @@ function realDate(groups: Record<string, string | undefined>): boolean {
 	);
 }
 
+/**
+ * The document that a URL names, to compare with `exclude`: with no fragment, and no trailing `/`,
+ * which the host redirects away.
+ */
+function documentOf(url: string): string {
+	const document = new URL(url);
+	document.hash = "";
+	document.pathname = document.pathname.replace(/(?<=.)\/+$/u, "");
+	return document.href;
+}
+
 /** The `lastmod` text, checked. A `Date` gives its ISO form. */
 function lastmodOf(path: string, lastmod: Date | string): string {
 	// Why the check first: `toISOString()` throws a bare `RangeError` for an invalid `Date`.
@@ -133,8 +155,9 @@ export function defaultPaths(table: readonly RouteDef[]): string[] {
 }
 
 /**
- * A loader that writes the site's `sitemap.xml`: each prerendered page with no params, less
- * `exclude`, then each of `entries`. It escapes the URLs, drops repeats, and fails the build for a
+ * A loader that writes the site's `sitemap.xml`: each prerendered page with no params, then each of
+ * `entries`, less `exclude`. With `prerender: true` on its route, it also leaves out each prerendered
+ * page whose `robots` tag or `X-Robots-Tag` header says `noindex`. It escapes the URLs, drops repeats, and fails the build for a
  * relative origin, a path with no leading `/`, a `lastmod` that is not a date, or more than 50,000
  * URLs.
  *
@@ -148,27 +171,33 @@ export function defaultPaths(table: readonly RouteDef[]): string[] {
  * });
  */
 export function sitemap(options: SitemapOptions): () => Promise<Response> {
-	return async () => {
+	const loader = async (): Promise<Response> => {
 		// Why here, not at the top of the module: `@ngrok/ebi/server` must import in plain Node, such as
 		// in a test that uses `redirect`, and only the ebi Vite plugin serves this module.
 		const { default: routes } = await import("virtual:ebi/routes");
 		const origin = siteOrigin(options.origin);
-		const excluded = new Set((options.exclude ?? []).map((path) => urlOf(origin, path)));
+		// Why the build's record: a page that came out with `noindex` must not be in the sitemap.
+		const excluded = new Set(
+			[...(options.exclude ?? []), ...(scope.getStore()?.prerender?.noindex ?? [])].map((path) =>
+				documentOf(urlOf(origin, path)),
+			),
+		);
 		const urls = new Map<string, string | undefined>();
 		for (const path of defaultPaths(routes)) {
 			const url = urlOf(origin, path);
-			if (!excluded.has(url)) {
+			if (!excluded.has(documentOf(url))) {
 				urls.set(url, undefined);
 			}
 		}
 		for (const { path, lastmod } of (await options.entries?.()) ?? []) {
 			const url = urlOf(origin, path);
-			if (!excluded.has(url)) {
+			if (!excluded.has(documentOf(url))) {
 				urls.set(url, lastmod == null ? undefined : lastmodOf(path, lastmod));
 			}
 		}
 		return xmlFile("urlset", "url", urls);
 	};
+	return Object.assign(loader, { [READS_NOINDEX]: true });
 }
 
 /**

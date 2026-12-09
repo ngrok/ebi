@@ -15,6 +15,29 @@ export default [
 		// Why this id: a lookup by route id must not find a member of `Object.prototype`.
 		route("constructor", "/named", { server: () => import("./app/named.tsx") }),
 		resource("feed", "/feed.xml", { server: () => import("./app/feed.ts"), prerender: true }),
+		route("hidden", "/hidden", { server: () => import("./app/hidden.tsx"), prerender: true }),
+		route("hidden-header", "/hidden-header", {
+			server: () => import("./app/hidden-header.tsx"),
+			prerender: true,
+		}),
+		route("hidden-ppr", "/hidden-ppr", {
+			server: () => import("./app/hidden-ppr.tsx"),
+			prerender: true,
+		}),
+		route("ppr-visitor", "/ppr-visitor", {
+			server: () => import("./app/ppr-visitor.tsx"),
+			prerender: true,
+		}),
+		route("ppr-strict", "/ppr-strict", {
+			server: () => import("./app/ppr-strict.tsx"),
+			prerender: true,
+		}),
+		route("preview", "/preview", { server: () => import("./app/preview.tsx"), prerender: true }),
+		route("clash", "/clash", { server: () => import("./app/clash.tsx"), prerender: true }),
+		resource("clash-file", "/clash/index.html", {
+			server: () => import("./app/clash-file.ts"),
+			prerender: true,
+		}),
 		resource("sitemap", "/sitemap.xml", {
 			server: () => import("./app/sitemap.ts"),
 			prerender: true,

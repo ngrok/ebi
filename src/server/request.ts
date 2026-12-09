@@ -40,6 +40,8 @@ export type Scope = {
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
+		/** Each prerendered page that came out with `noindex`. Only a resource's prerender has it. */
+		noindex?: ReadonlySet<string>;
 	};
 };
 
