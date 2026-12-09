@@ -17,7 +17,7 @@ pnpm exec ebi explain <code>  # the cause and the fix of an EBI_ error code
 
 ## Rules
 
-- Keep the app ESM only on Node.js 26 LTS: `"type": "module"`, `engines.node` `^26.0.0`, and no `require`, `module.exports`, `__dirname`, `__filename`, or `.cjs` file.
+- Keep the app ESM only on Node.js 26 LTS: `"type": "module"`, `engines.node` `^26.15.0`, and no `require`, `module.exports`, `__dirname`, `__filename`, or `.cjs` file.
 - `app/routes.ts` is the one source of URLs. Read `ebi routes --json` before you edit it, and add a page with `ebi add route <id> <path>`.
 - Choose a server route for content and forms, and a client route for interactive pages with TanStack Query.
 - Write links as plain `<a href>`. The router prefetches on hover and focus.

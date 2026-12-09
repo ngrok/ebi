@@ -7,6 +7,7 @@ import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
+	Suspense,
 	use,
 	useCallback,
 	useContext,
@@ -29,6 +30,7 @@ import type {
 } from "react";
 import routes from "virtual:ebi/routes";
 
+import type { HoleError, HoleSlot, holePayload } from "./hole.js";
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
@@ -195,10 +197,28 @@ const RouterContext = createContext<RouterApi | null>(null);
 
 /** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
 const outletDepths: { depth: number }[] = [];
-function outletAt(depth: number): { depth: number } {
+function outletAt(depth: number, reader?: number): { depth: number; reader?: number } {
+	if (EBI_DYNAMIC_ROUTES && reader != null) {
+		return closedAt(depth, reader);
+	}
 	return (outletDepths[depth] ??= { depth });
 }
-const OutletContext = createContext<{ depth: number }>(outletAt(0));
+const closedOutlets = new Map<string, { depth: number; reader: number }>();
+/**
+ * The outlet of a boundary: past the last segment, as a boundary has no child route. Why `reader`,
+ * the depth of the boundary's route plus one: the data hooks read it, not `depth`, to hide the data
+ * of a hole under the boundary (see `isHidden`).
+ */
+function closedAt(depth: number, reader: number): { depth: number; reader: number } {
+	const key = `${String(depth)} ${String(reader)}`;
+	let outlet = closedOutlets.get(key);
+	if (outlet == null) {
+		outlet = { depth, reader };
+		closedOutlets.set(key, outlet);
+	}
+	return outlet;
+}
+const OutletContext = createContext<{ depth: number; reader?: number }>(outletAt(0));
 /**
  * The `context` of the `<Outlet>` that renders the route. Why apart from `OutletContext`: that one
  * holds one object for each depth. Why `null`: React Router gives the root route `null`.
@@ -843,7 +863,7 @@ let pendingNavigation: { href: string; options: NavigateOptions } | null = null;
  * Loads a URL as a document, such as a login page, and ends the pending client navigation. With
  * `replace`, the document replaces the current history entry, as the navigation that started it does.
  */
-function loadDocument(href: string, { replace = false }: { replace?: boolean } = {}): void {
+export function loadDocument(href: string, { replace = false }: { replace?: boolean } = {}): void {
 	const target = new URL(href, location.href);
 	// Why: a `javascript:` or `blob:` URL from a redirect would run in this page.
 	if (target.protocol !== "https:" && target.protocol !== "http:") {
@@ -1062,10 +1082,13 @@ async function fetchView(
 	const hasFile = (match: Match): boolean =>
 		!fresh &&
 		leaf.route.prerender === true &&
+		// Why: a `dynamic` route renders for each request, so the build wrote no file for it.
+		(!EBI_DYNAMIC_ROUTES || match.route.dynamic !== true) &&
 		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
 	const found = new Map<string, Segment>();
 	const files: Promise<null>[] = [];
+	// The keys with no file, and then the keys whose file the build did not write.
 	const dynamicKeys: string[] = [];
 	for (const match of matches) {
 		const reused = reuse(match, leaf, { fresh });
@@ -1089,7 +1112,14 @@ async function fetchView(
 			dynamicKeys.push(match.key);
 		}
 	}
+	// Why before the files: a `dynamic` segment needs the server, so its request starts with them.
+	// Why only with a `dynamic` route: an app with none ships no code for it.
+	const early = EBI_DYNAMIC_ROUTES ? fetchEarly(path, dynamicKeys, signal) : undefined;
 	await Promise.all(files);
+	const redirect = EBI_DYNAMIC_ROUTES ? await takeEarly(found, early, dynamicKeys) : undefined;
+	if (redirect != null) {
+		return redirect;
+	}
 	if (dynamicKeys.length > 0) {
 		const fetched = await fetchDynamic(path, dynamicKeys, signal);
 		if (!Array.isArray(fetched)) {
@@ -1102,6 +1132,48 @@ async function fetchView(
 	await Promise.all(modules);
 	const segments = matches.map((match) => found.get(slot({ id: match.route.id, key: match.key })));
 	return segments.every((segment) => segment != null) ? segments : undefined;
+}
+
+/** Starts the request for `keys` and empties them, so a later request does not repeat them. */
+function fetchEarly(
+	path: string,
+	keys: string[],
+	signal: AbortSignal | undefined,
+): { keys: string[]; fetching: Promise<Loaded> } | undefined {
+	if (keys.length === 0) {
+		return undefined;
+	}
+	const taken = keys.splice(0);
+	const fetching = fetchDynamic(path, taken, signal);
+	fetching.catch(ignore);
+	return { keys: taken, fetching };
+}
+
+/**
+ * Puts the early request's segments in `found`, or gives back the redirect that a loader threw. Why
+ * not after a missed file: then `missed` gets the early keys back, and one request runs the loaders
+ * in their order, so an outer route's redirect wins, as on a document load.
+ */
+async function takeEarly(
+	found: Map<string, Segment>,
+	early: { keys: string[]; fetching: Promise<Loaded> } | undefined,
+	missed: string[],
+): Promise<Redirect | undefined> {
+	if (early == null) {
+		return undefined;
+	}
+	if (missed.length > 0) {
+		missed.push(...early.keys);
+		return undefined;
+	}
+	const fetched = await early.fetching;
+	if (!Array.isArray(fetched)) {
+		return fetched;
+	}
+	for (const segment of fetched) {
+		found.set(slot(segment), segment);
+	}
+	return undefined;
 }
 
 /** Starts the one prefetch. A prefetch of the page that it already holds does nothing. */
@@ -1513,7 +1585,7 @@ const segmentComponents = {
 				return (
 					<OutletValueContext value={context}>
 						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
-						<OutletContext value={outletAt(segments.length)}>
+						<OutletContext value={outletAt(segments.length, depth + 1)}>
 							<RenderBoundary boundary={plan.boundary} error={plan.error} />
 						</OutletContext>
 					</OutletValueContext>
@@ -1567,7 +1639,7 @@ const segmentComponents = {
 		return (
 			<OutletValueContext value={context}>
 				{/* Why past the last segment: the boundary's fallback has no child route, as in React Router. */}
-				<OutletContext value={outletAt(segments.length)}>
+				<OutletContext value={outletAt(segments.length, depth + 1)}>
 					<RouteErrorBoundary
 						// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 						fallback={segment.boundary as ComponentType | undefined}
@@ -1628,12 +1700,88 @@ export function useOutlet(context?: unknown): ReactElement | null {
 	const { depth } = useContext(OutletContext);
 	// Why `useViewOf`: an `<Outlet />` outside a router renders nothing, and a late hydration reads
 	// the document's first page.
-	const child = useViewOf(useContext(RouterContext))?.segments[depth] != null;
+	const segment = useViewOf(useContext(RouterContext))?.segments[depth];
+	const child = segment != null;
+	const dynamic = EBI_DYNAMIC_ROUTES ? segment?.dynamic : undefined;
 	// Why the memo: React Router returns the same element while the route and context stay.
-	return useMemo(
-		() => (child ? <SegmentAt depth={depth} context={context} /> : null),
-		[child, depth, context],
+	return useMemo(() => {
+		if (!child) {
+			return null;
+		}
+		return EBI_DYNAMIC_ROUTES ? (
+			segmentAt(dynamic, depth, context)
+		) : (
+			<SegmentAt depth={depth} context={context} />
+		);
+	}, [child, depth, context, dynamic]);
+}
+
+/**
+ * The segment at `depth`. A `dynamic` segment renders in its `slot`, a client reference that only a
+ * page with a `dynamic` route loads (see `hole.tsx`). Why above the segment: a request resumes the
+ * hole only where each element above it is the build's.
+ */
+function segmentAt(dynamic: Segment["dynamic"], depth: number, context: unknown): ReactElement {
+	const element = <SegmentAt depth={depth} context={context} />;
+	if (!EBI_DYNAMIC_ROUTES || dynamic == null) {
+		return element;
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+	const Fallback = dynamic.fallback as ComponentType | undefined;
+	// Why the outlet value around the fallback too: it renders in the route's place, as the route does.
+	return (
+		<OutletValueContext value={context}>
+			<Suspense fallback={Fallback == null ? null : <Fallback />}>
+				<HoleContent dynamic={dynamic}>{element}</HoleContent>
+			</Suspense>
+		</OutletValueContext>
 	);
+}
+
+/** A `dynamic` segment's content, from the hole module (see `loadHole`). */
+function HoleContent({
+	dynamic,
+	children,
+}: {
+	dynamic: NonNullable<Segment["dynamic"]>;
+	children: ReactNode;
+}): ReactNode {
+	const { HoleSlot } = use(loadHole());
+	return <HoleSlot dynamic={dynamic}>{children}</HoleSlot>;
+}
+
+/** The exports of `hole.tsx` that the router reads. */
+type HoleModule = {
+	HoleError: typeof HoleError;
+	HoleSlot: typeof HoleSlot;
+	holePayload: typeof holePayload;
+};
+
+let holeModule: Promise<HoleModule> | undefined;
+
+/**
+ * The client code of `dynamic` routes, loaded once. Why the status: `use` then reads a loaded module
+ * with no suspend, such as when the document loaded it before hydration.
+ */
+// oxlint-disable-next-line typescript/promise-function-async -- `use` needs the same promise on each call, not a new one.
+export function loadHole(): Promise<HoleModule> {
+	if (holeModule == null) {
+		const loading = import("./hole.js");
+		holeModule = loading;
+		void loading.then(
+			(value) => {
+				Reflect.set(loading, "status", "fulfilled");
+				Reflect.set(loading, "value", value);
+				return null;
+			},
+			(error: unknown) => {
+				Reflect.set(loading, "status", "rejected");
+				Reflect.set(loading, "reason", error);
+				return null;
+			},
+		);
+	}
+	return holeModule;
 }
 
 /** How long a pointer rests on a link before the router prefetches it. */
@@ -1670,6 +1818,11 @@ function isPlainClick(event: MouseEvent): boolean {
  * Why also a segment with no error: a client layout's boundary renders the error of a page under it.
  */
 function boundaryOf(segment: Segment): unknown {
+	// Why: a request resumes only the holes, so an error with no route boundary in its hole renders
+	// ebi's error there.
+	if (EBI_DYNAMIC_ROUTES && segment.error != null && segment.dynamic?.errorPage === true) {
+		return use(loadHole()).HoleError;
+	}
 	if (routesById.get(segment.id)?.client == null) {
 		return segment.boundary;
 	}
@@ -2850,7 +3003,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				<CatchContext value={onCatch}>
 					<OutletContext value={outletAt(0)}>
 						{documentHead}
-						<SegmentAt depth={0} context={null} />
+						{EBI_DYNAMIC_ROUTES ? (
+							segmentAt(state.segments[0]?.dynamic, 0, null)
+						) : (
+							<SegmentAt depth={0} context={null} />
+						)}
 					</OutletContext>
 				</CatchContext>
 			</QueryClientProvider>
@@ -3042,7 +3199,7 @@ export type UIMatch = {
  */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useView();
-	return segments.map((segment) => ({
+	const matches = segments.map((segment) => ({
 		id: segment.id,
 		pathname: url.pathname,
 		params: leaf.params,
@@ -3053,14 +3210,68 @@ export function useMatches(): UIMatch[] {
 				? use(loadClient(segment.id).settled)?.handle
 				: segment.handle,
 	}));
+	// Why `use`: with no `dynamic` route, the build drops the read.
+	if (EBI_DYNAMIC_ROUTES) {
+		hideHoleData(matches, segments, readerDepth(use(OutletContext)));
+	}
+	return matches;
+}
+
+/** Removes the data of each hole under the reader from `matches` (see `isHidden`). */
+function hideHoleData(matches: UIMatch[], segments: readonly Segment[], depth: number): void {
+	for (const [index, match] of matches.entries()) {
+		// oxlint-disable-next-line typescript/no-non-null-assertion -- `matches` has one entry for each segment.
+		const segment = segments[index]!;
+		if (isHidden(segment, index, depth)) {
+			match.data = undefined;
+			match.loaderData = undefined;
+			if (import.meta.env.DEV) {
+				// Why not enumerable: a spread or a log of the match must not throw, only a read of the data.
+				const get = (): never => {
+					throw new EbiError({ code: "EBI_HOLE_DATA_ABOVE", detail: `route \`${segment.id}\`` });
+				};
+				Object.defineProperty(match, "data", { get, enumerable: false });
+				Object.defineProperty(match, "loaderData", { get, enumerable: false });
+			}
+		}
+	}
 }
 
 /** The loader data of a route in the current page, by route id, or `undefined`. */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of that route's loader data.
 export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
 	const { segments } = useView();
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
-	return segments.find((segment) => segment.id === id)?.data as T | undefined;
+	if (!EBI_DYNAMIC_ROUTES) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
+		return segments.find((segment) => segment.id === id)?.data as T | undefined;
+	}
+	const depth = readerDepth(use(OutletContext));
+	const index = segments.findIndex((segment) => segment.id === id);
+	const segment = segments[index];
+	if (segment == null || !isHidden(segment, index, depth)) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
+		return segment?.data as T | undefined;
+	}
+	if (import.meta.env.DEV) {
+		throw new EbiError({ code: "EBI_HOLE_DATA_ABOVE", detail: `route \`${id}\`` });
+	}
+	return undefined;
+}
+
+/**
+ * Whether the loader data of the segment at `index` is hidden from a reader in the outlet at
+ * `depth`. A `dynamic` segment's data is only for the routes in it: a reader above it, such as a
+ * breadcrumb in a layout of the PPR shell, gets `undefined` on the server and in the browser. Why:
+ * the shell's HTML is the build's, with no such data, and hydration must render the same. In
+ * development, a read of it from above throws `EBI_HOLE_DATA_ABOVE`.
+ */
+/** The depth of the route that reads data: a boundary's outlet has no child, so its depth is past it. */
+function readerDepth({ depth, reader = depth }: { depth: number; reader?: number }): number {
+	return reader;
+}
+
+function isHidden(segment: Segment, index: number, depth: number): boolean {
+	return EBI_DYNAMIC_ROUTES && segment.dynamic != null && index >= depth;
 }
 
 type FetcherState = {
