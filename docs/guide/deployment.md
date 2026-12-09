@@ -2,10 +2,10 @@
 
 `vite build` writes two directories:
 
-- `build/client`: static files. This includes each prerendered page, each segment payload (`<build.assetsDir>/ebi/<build ID>/*.rsc`), and the hashed JavaScript and CSS. A CDN can serve all of them. Segment files are immutable, and a prerendered route is public: do not prerender a route that needs a session.
+- `build/client`: static files. This includes each prerendered page, each segment payload (`<build.assetsDir>/ebi/<build ID>/*.rsc`), and the hashed JavaScript and CSS. A CDN can serve all of them. Segment files are immutable, and a prerendered segment is public: the same for each visitor. A page that needs a session can still be prerendered when each segment that reads the session has `dynamic: true`. The build writes no file for a `dynamic` segment, and each request renders it.
 - `build/server`: the server. With app-server, `build/server/app-server.js` starts it. `build/server/rsc/index.js` exports `{ fetch }`, a standard `(Request) => Response` handler.
 
-A prefetched navigation reads segment files from `build/client`, so it reaches no server when a CDN serves them.
+A prefetched navigation reads segment files from `build/client`, so it reaches no server when a CDN serves them. A navigation to a page with a `dynamic` segment also fetches that segment from the server.
 
 ## On Node.js with `@ngrok/app-server` (recommended)
 
