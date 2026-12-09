@@ -33,7 +33,7 @@ describe("package policy: Node 26 LTS and ESM only", () => {
 	const pkg: Record<string, unknown> = JSON.parse(read("package.json"));
 
 	it("pins Node 26 in package.json, .nvmrc, and every CI setup-node step", () => {
-		expect(pkg.engines).toStrictEqual({ node: "^26.0.0" });
+		expect(pkg.engines).toStrictEqual({ node: "^26.15.0" });
 		expect(read(".nvmrc").trim()).toMatch(/^v?26\.\d+\.\d+$/u);
 
 		const workflows = tracked.filter((file) => file.startsWith(".github/workflows/"));
@@ -71,7 +71,7 @@ describe("package policy: Node 26 LTS and ESM only", () => {
 			const manifest: Record<string, unknown> = JSON.parse(read(file));
 			return (
 				manifest.type !== "module" ||
-				JSON.stringify(manifest.engines) !== JSON.stringify({ node: "^26.0.0" })
+				JSON.stringify(manifest.engines) !== JSON.stringify({ node: "^26.15.0" })
 			);
 		});
 

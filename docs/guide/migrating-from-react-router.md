@@ -36,7 +36,7 @@ These compat exports are stubs today: `Meta`, `Links`, `Scripts`, and `ScrollRes
 
 ## Step by step
 
-1. Make the app ESM only on Node.js 26 LTS: `"type": "module"` and `"engines": { "node": "^26.0.0" }` in `package.json`, and no `.cjs` config files. See [Getting started](./getting-started.md#install).
+1. Make the app ESM only on Node.js 26 LTS: `"type": "module"` and `"engines": { "node": "^26.15.0" }` in `package.json`, and no `.cjs` config files. See [Getting started](./getting-started.md#install).
 1. Install ebi and replace `@react-router/dev`'s plugin with `ebi({ routes: "./app/routes.ts" })` in `vite.config.ts`. Delete `react-router.config.ts`.
 1. Rewrite `app/routes.ts` with `layout` and `route`. Give each route an id. Choose `server` for a route with a `loader` or an `action`, and `client` for a route that loads its data with TanStack Query.
 1. Make `root.tsx` render the whole `<html>` document with an `Outlet` in the body. Remove `Meta`, `Links`, `Scripts`, and `ScrollRestoration`: the router restores scroll itself.

@@ -16,7 +16,7 @@ ebi needs Node.js 26 LTS and Vite 8, and an app that is ESM only. Its `package.j
 ```json
 {
 	"type": "module",
-	"engines": { "node": "^26.0.0" }
+	"engines": { "node": "^26.15.0" }
 }
 ```
 

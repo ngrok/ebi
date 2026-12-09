@@ -40,6 +40,7 @@ const contentTypes: Record<string, string> = {
 	".js": "text/javascript;charset=utf-8",
 	".css": "text/css;charset=utf-8",
 	".rsc": "text/x-component;charset=utf-8",
+	".xml": "application/xml;charset=utf-8",
 };
 
 /** The file of the client build for a pathname: the file itself, or its directory's `index.html`. */

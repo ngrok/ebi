@@ -54,6 +54,7 @@ export default [
 - `layout(id, options, children)`: a segment that wraps its children. A navigation between the children keeps it.
 - `route(id, path, options)`: a page. `server` makes a server route, and `client` makes a client route. A route has one of the two.
 - `prerender`: write the page at build time. A page with params or with a dynamic hole gets a PPR shell.
+- `dynamic`: on a `route()` or a `layout()`, render the segment for each request, as a hole of the PPR shell. The build runs no loader and no `meta` of it, and the shell holds its `HydrateFallback` (a `"use client"` export). A request sends the shell before any loader runs, then streams in only the `dynamic` segments. The other segments of the page are the build's. The route needs a server module; the pages under it can be client routes.
 - `prefetch`: the queries that the page mounts first. TanStack Query loads in the browser only when a route declares `prefetch`; pass `ebi({ routes, query: true })` to use Query with no `prefetch`. Pass `query: { client: "./app/query-client.ts" }` to use the app's own `QueryClient`.
 - `intent: false`: hover, focus, and touch on a link to the page do not prefetch it, so its loader runs only on the click. Pages only.
 - `queryTimeoutMs`: the server's time budget for the queries on a document load. Default 300.
@@ -143,7 +144,7 @@ appServer({ framework: ebiAdapter(), host: vercel({ cdnPages: true }) });
 
 `vite build` writes `.vercel/output`. Deploy it with `vercel deploy --prebuilt`. The CDN serves each static page, each segment file, and each asset, so a prefetched navigation and a cold navigation to a static page call no function. One function streams each PPR and rendered page and runs each action. The fixture checks build `test/fixtures/site-vercel` and serve its output with a local copy of Vercel's routing. The `Vercel Deploy Check` workflow deploys the same build to a real Vercel project when the repo has the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID`, and `VERCEL_PROJECT_ID`.
 
-A prerendered route is public. Its segment files are assets, so a `beforeStatic` check of app-server does not run for them, also with `cdnPages: false`. Do not prerender a route that needs a session.
+A prerendered route is public. Its segment files are assets, so a `beforeStatic` check of app-server does not run for them, also with `cdnPages: false`. A private page can use PPR when its session-dependent segments are `dynamic`: the build writes no file for those.
 
 ### A Content Security Policy
 
@@ -175,8 +176,9 @@ The build renders each prerendered page and segment with no visitor, and everyon
 
 - `request()` throws `EBI_REQUEST_AT_BUILD` in a prerender, and the build fails, also when the app catches the error. In a loader, use the path and the search params of the `url` argument. Read the session in a component after `await dynamic()`, in a hole that each request renders. Or do not prerender the route.
 - The URL of a prerender has a made-up origin. A prerendered route that puts it into static output, such as a canonical link from `url.href`, stops the build with `EBI_PRERENDER_ORIGIN`. Make an absolute URL from the site's origin in the app's configuration.
-- Check the session in each `loader`, `action`, and hole that reads private data, as in React Router. A loader of a prerendered route runs at build with an empty request.
-- Do not prerender a private route. Its segment files are public, and no check on the page stops a request for them.
+- Check the session in each `loader`, `action`, and hole that reads private data, as in React Router.
+- A loader of a segment that is not `dynamic` runs once, at build, with an anonymous request. Whatever it returns is in the shell and its segment file for every visitor, also a token that it fetches, such as a CSRF token, and `process.env` that it reads. Put per-request data in a `dynamic` segment.
+- A private page can use PPR when each segment that reads the session is `dynamic`, such as a session layout: `layout("app", { server, dynamic: true }, [...])`. The shell goes out at once with its fallback, and the layout's loader runs for each request. Do the cheap check, such as a cookie, in a `beforeStatic` plugin, so a visitor with no session gets a redirect before the shell. A redirect that the loader throws after the shell went out reaches the browser in the stream: the router follows it, and with no JS a `<meta http-equiv="refresh">` does. A `notFound()` there renders the boundary in place, with status 200. A `dynamic` loader that sets a header or a status with `data()` throws `EBI_DYNAMIC_HEADERS`, because the shell sent them already.
 - To keep a whole section from visitors with no session, such as an app shell at `/app`, add the check as a `beforeStatic` plugin of app-server ([Protect pages](https://github.com/ngrok/app-server#protect-pages)). It then runs before each static page and each request to ebi. The client router loads a page's data at the page's path with `/_ebi` at the end, such as `/app/usage/_ebi`, so a prefix check of the path covers it too. Collapse repeated slashes of the path before you test the prefix. The check in each loader stays the guard that counts. On Vercel, `cdnPages` keeps such a page in the function, because the check refuses the build's anonymous request.
 
 When a session ends while a page is open, answer as frontend's dashboard does: a redirect to the login page for a document, and a 401 with `no-store` for a navigation payload or an action that the router sends. The router then loads the target as a document, so the browser follows the redirect. When middleware redirects a payload request or an action instead, the router also loads the target as a document. It does not send the form again, so the visitor submits it again after the login. A prefetch of a payload or a segment file keeps no 401 or redirect, and follows neither. The JavaScript of a client route loads with `import()`, which follows a redirect: do not redirect requests under the assets directory. A redirect to another origin, from a loader or an action, also gets a document load with `location.assign()`.
@@ -317,6 +319,27 @@ How we measured:
 - Every variant sends its responses with no HTTP compression, and in every variant the `Endpoints` heading renders with the list's data.
 
 CI runs the benchmark on each pull request, writes the tables to the job summary, and uploads the samples as the `bench` artifact. `pnpm run bench --check` fails when an ebi median is over its budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts).
+
+### Memory
+
+`pnpm run bench:memory` measures the memory of the same four apps, and whether it grows with use. One run on one Linux machine, Node 26.14 and Chromium 159:
+
+| Variant        | Server heap | Server RSS | Server heap growth for each request | Page heap | Page heap growth for each navigation | DOM nodes and listeners for each navigation |
+| -------------- | ----------: | ---------: | ----------------------------------: | --------: | -----------------------------------: | ------------------------------------------: |
+| ebi            |     31.4 MB |   196.6 MB |                                 8 B |    3.3 MB |                               1.6 KB |                                           0 |
+| React Router 8 |     30.5 MB |   213.2 MB |                                25 B |    3.8 MB |                               3.2 KB |                                           0 |
+| TanStack Start |     32.8 MB |   224.1 MB |                                16 B |    3.7 MB |                               2.3 KB |                                           0 |
+| Next.js 16     |     45.1 MB |   371.6 MB |                                49 B |    4.6 MB |                                 5 KB |                                           0 |
+
+How we measured:
+
+- **The server** gets `GET /endpoints` from 50 clients: 4,000 requests to warm up, then 5 sets of 2,000. A preload in each server process (`test/memory-probe.ts`) answers with `heapUsed + external` and the RSS after two forced collections. The heap is the read after the warm-up, the RSS is the read after the last set, and the growth is the slope of the heap over the 6 reads. A server with more than one process counts each.
+- The preload turns off V8's bytecode flush in each server. With the flush on, each variant frees about 4 MB one time after 4,000 to 12,000 requests, and a read on each side of that makes the slope negative.
+- **A control** proves on each run that the bench shows a leak: a fifth server is ebi with 1,024 B kept for each request on purpose, and the check fails when the bench reads less than 80% of that over ebi's own growth. The run above read 1,092 B.
+- **The page** opens `/endpoints` in Chromium, then clicks to `/endpoints/ep_0003` and back: 30 round trips to warm up, then 4 sets of 10. After each set and a forced collection, the bench reads the heap in use (`Runtime.getHeapUsage`) and the DOM nodes and event listeners (`Memory.getDOMCounters`). Each growth is the slope over the 5 reads, for each navigation.
+- The 1.6 KB that ebi's page heap grows for each navigation has no cause yet. Each twin grows more, so a part can be the browser's own.
+
+CI runs it on each pull request as the `bench-memory` job. `pnpm run bench:memory --check` fails when ebi is over a memory budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts), or when the control does not show its leak.
 
 ## What is not done
 

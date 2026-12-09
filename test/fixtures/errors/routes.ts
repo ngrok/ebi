@@ -38,6 +38,15 @@ export default [
 		layout("hdr", { server: () => import("./app/hdr.tsx") }, [
 			route("hdr-page", "/hdr", { server: () => import("./app/hdr-page.tsx") }),
 		]),
+		layout("fallback", { server: () => import("./app/fallback.tsx") }, [
+			route("fallback-page", "/fallback", { server: () => import("./app/fallback-page.tsx") }),
+			layout("fallback-mid", { server: () => import("./app/fallback-mid.tsx") }, [
+				route("fallback-two", "/fallback-two", { server: () => import("./app/fallback-page.tsx") }),
+			]),
+			route("fallback-render", "/fallback-render", {
+				server: () => import("./app/fallback-render.tsx"),
+			}),
+		]),
 		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
 			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),
 		]),

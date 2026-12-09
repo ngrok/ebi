@@ -32,7 +32,7 @@ For UI, use mantle, ngrok's design system, before you write custom components. I
 
 ## Rules
 
-- Keep the app ESM only on Node.js 26 LTS: `"type": "module"`, `engines.node` `^26.0.0`, and no `require`, `module.exports`, `__dirname`, `__filename`, or `.cjs` file. Write config files as ESM, such as `vite.config.ts`.
+- Keep the app ESM only on Node.js 26 LTS: `"type": "module"`, `engines.node` `^26.15.0`, and no `require`, `module.exports`, `__dirname`, `__filename`, or `.cjs` file. Write config files as ESM, such as `vite.config.ts`.
 - `app/routes.ts` is the one source of URLs. Read the route table before you edit it, and add a page with `add_route` or `ebi add route`.
 - Choose a server route for content and forms, and a client route for interactive pages with TanStack Query. A layout is always a server route.
 - Write links as plain `<a href>`, or `Link` from `@ngrok/ebi/client` for a typed link. Do not add a prefetch listener: the router prefetches on hover and focus.
