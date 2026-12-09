@@ -368,7 +368,7 @@ The URL of a prerender has a made-up origin, because the build has no visitor. A
 A prerender runs loaders at build time, with the values of the app's `.env` files in `process.env`, as React Router loads them. A value that the build's environment sets wins. The page keeps the build's values, so a shell that you build once and promote from stage to production carries stage's values. When a prerender reads a `.env` value, in a route module, a loader, a component, `meta`, `headers`, or a resource, the build prints a notice that names the route and the keys. It is not an error, because a site can mean it, such as for its canonical origin. Otherwise:
 
 - Read public config, such as an analytics key, from `import.meta.env`. Vite puts it into the build on purpose.
-- Read per-deploy or per-request config in a [dynamic hole](./data-and-queries.md#dynamic-holes), which runs on each request.
+- Read per-deploy or per-request config in a [dynamic hole](./data-and-queries.md#dynamic-holes), or in a route or layout with `dynamic: true`. Both render on each request.
 
 ## Inspect the table
 
