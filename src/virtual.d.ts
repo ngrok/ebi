@@ -26,3 +26,9 @@ declare module "virtual:ebi/query" {
 	/** The app's client factory from `ebi({ query: { client } })`, or ebi's default. */
 	export function createQueryClient(): import("@tanstack/react-query").QueryClient;
 }
+
+/**
+ * Whether the app's route table has a `dynamic` route. The `ebi()` Vite plugin defines it, so a
+ * build of an app with none drops the router's hole code. Always `true` in development.
+ */
+declare const EBI_DYNAMIC_ROUTES: boolean;
