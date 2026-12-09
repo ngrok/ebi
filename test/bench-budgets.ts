@@ -132,12 +132,14 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 /**
  * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
  * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
- * not get slower with no one seeing it. Each budget is the highest of three CI runs plus about 10%.
+ * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
+ * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
+ * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
+ * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
  */
 export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
-	// PLACEHOLDER until three CI runs measure it.
-	desktop: { ttfbMs: 1000, lcpMs: 1000 },
-	mobile: { ttfbMs: 2000, lcpMs: 2000 },
+	desktop: { ttfbMs: 10, lcpMs: 80 },
+	mobile: { ttfbMs: 166, lcpMs: 242 },
 };
 
 /**
