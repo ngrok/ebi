@@ -309,6 +309,28 @@ describe("site", () => {
 		);
 	});
 
+	it("sitemap() lists the prerendered pages with no params, less exclude, then its entries", async () => {
+		const response = await fetch(`${base("site")}/sitemap.xml`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		expect(response.headers.get("content-type")).toMatch(/^application\/xml/u);
+		await expect(response.text()).resolves.toBe(
+			[
+				'<?xml version="1.0" encoding="UTF-8"?>',
+				'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+				"<url><loc>https://example.com/</loc></url>",
+				"<url><loc>https://example.com/about</loc></url>",
+				"<url><loc>https://example.com/pricing</loc></url>",
+				"<url><loc>https://example.com/gallery</loc></url>",
+				"<url><loc>https://example.com/thanks</loc></url>",
+				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
+				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
+				"</urlset>",
+				"",
+			].join("\n"),
+		);
+	});
+
 	it("a resource answers GET and HEAD from its loader, as is", async () => {
 		const url = `${base("site")}/echo/ada`;
 		const get = await fetch(url);

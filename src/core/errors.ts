@@ -227,6 +227,26 @@ export const errors = {
 			"The dev server is not `app-server start`, so no server answers a page. ebi runs on `@ngrok/app-server` in development and in production.",
 		fix: "Add `appServer({ framework: ebiAdapter() })` from `@ngrok/app-server/vite` after `ebi()` in the Vite config, and run `app-server start` in place of `vite dev`.",
 	},
+	EBI_SITEMAP_ORIGIN: {
+		cause:
+			"`sitemap()` or `sitemapIndex()` got an `origin` that is not an absolute `http:` or `https:` URL with no path.",
+		fix: "Pass the site's origin, such as `\"https://ngrok.com\"`, from the app's configuration. The build has no visitor, so it cannot read the origin from a request.",
+	},
+	EBI_SITEMAP_PATH: {
+		cause:
+			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`, or has a control character or a `\\` before its query.",
+		fix: 'Give a path of the site with no control character and `/` between its parts, such as `href("/blog/:slug", { params: { slug } })`. The sitemap adds the origin and percent-encodes the path.',
+	},
+	EBI_SITEMAP_LASTMOD: {
+		cause:
+			"A sitemap entry's `lastmod` is not a valid `Date`, or a date or date-time that the sitemap schema takes, such as 30 February or a date-time with no seconds.",
+		fix: "Pass a `Date`, or a string such as `2026-12-05` or `2026-12-05T10:00:00Z`, with seconds and a zone.",
+	},
+	EBI_SITEMAP_LIMIT: {
+		cause:
+			"A sitemap has more than 50,000 URLs, the most that the sitemaps protocol allows in one file.",
+		fix: "Split the URLs into more than one `sitemap()` route, and list those routes with `sitemapIndex()`.",
+	},
 	EBI_CSP_NONCE: {
 		cause: "The host gave the handler a CSP nonce that is not base64.",
 		fix: "Make the nonce from random bytes in base64, as app-server's `contentSecurityPolicy()` does. ebi writes it into HTML attributes.",

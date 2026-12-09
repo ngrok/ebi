@@ -9,3 +9,13 @@ export {
 	redirect,
 	request,
 } from "./request.js";
+export {
+	//,
+	sitemap,
+	sitemapIndex,
+} from "./sitemap.js";
+export type {
+	//,
+	SitemapEntry,
+	SitemapOptions,
+} from "./sitemap.js";
