@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
 import type { MetaDescriptor } from "../../../../dist/core/index.js";
+import { GateReader } from "./gate-reader.tsx";
 
 /**
  * `?hide` gives a request another tag than the build's. `?big` gives it a value that JSON does not
@@ -28,6 +29,7 @@ export default function Root(): ReactNode {
 			</head>
 			<body>
 				<p id="outer-id">{id}</p>
+				<GateReader />
 				<Outlet />
 			</body>
 		</html>

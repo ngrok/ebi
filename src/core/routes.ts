@@ -87,6 +87,8 @@ export type ServerRouteModule = {
 	 * time.
 	 */
 	headers?: ((args: HeadersArgs) => HeadersInit) | Record<string, string>;
+	/** What a PPR shell shows in place of a `dynamic` route until it streams in. A `"use client"` component. */
+	HydrateFallback?: unknown;
 };
 
 /**
@@ -217,6 +219,13 @@ export type RouteDef = {
 	search?: StandardSchemaV1;
 	/** Prerender at build time. A page with dynamic holes gets a partial prerender (PPR) shell. */
 	prerender?: boolean;
+	/**
+	 * Render the segment for each request, as a hole of a PPR shell. The build runs no loader and no
+	 * `meta` of the segment, and puts its `HydrateFallback` into the shell. A request sends the shell
+	 * at once, then runs the loaders of its `dynamic` segments and streams them in. The loaders of the
+	 * other segments of a PPR page ran once, at build: their output is in the shell for each visitor.
+	 */
+	dynamic?: boolean;
 	/** The server's time budget for streamed queries on a document load. After it, the client resumes them. */
 	queryTimeoutMs?: number;
 	/**
@@ -230,7 +239,10 @@ export type RouteDef = {
 /** The search params that a page reads: its schema's output, else a `SearchRecord`. */
 type SearchOf<Schema> = Schema extends StandardSchemaV1 ? InferOutput<Schema> : SearchRecord;
 
-type CommonOptions = Pick<RouteDef, "server" | "client" | "prerender" | "queryTimeoutMs">;
+type CommonOptions = Pick<
+	RouteDef,
+	"server" | "client" | "prerender" | "dynamic" | "queryTimeoutMs"
+>;
 
 /** The options of `route()`, typed by the page's path and search schema. */
 export type RouteOptions<Path extends string, Schema> = CommonOptions &
@@ -740,6 +752,22 @@ export type Segment = {
 	handle?: unknown;
 	/** The route's `meta` tags but JSON-LD. The router renders the page's tags into the head. */
 	head?: readonly MetaDescriptor[] | undefined;
+	/**
+	 * The route is `dynamic`. The router renders the segment in a Suspense boundary with `fallback`,
+	 * a client reference to its `HydrateFallback`. `pending` marks the build's segment, which waits
+	 * there, so the PPR shell shows the fallback. `redirect` is a redirect of its loader after the
+	 * shell went out. `errorPage` renders ebi's error in the hole, for its loader's error and for an
+	 * error that its render throws, when no route boundary is in it. Its
+	 * loader data is only for the routes in it (see `useRouteLoaderData`).
+	 */
+	dynamic?:
+		| {
+				fallback?: unknown;
+				pending?: true;
+				redirect?: { to: string; reload: boolean };
+				errorPage?: true;
+		  }
+		| undefined;
 };
 
 export type QueryEntry =
@@ -791,6 +819,20 @@ export type BuiltPage = {
 	url: string;
 	sent?: (string | 0)[] | undefined;
 	heads?: (readonly MetaDescriptor[] | null)[] | undefined;
+	/**
+	 * The place of each segment that the request renders, such as a `dynamic` layout. The document's
+	 * Flight data then holds a `HoleData` with those segments, and the build's document gives the
+	 * others. Absent when the request renders no segment.
+	 */
+	holes?: number[] | undefined;
+	/** The page is a client route: the server and the browser build its segment from `leaf`. */
+	client?: true | undefined;
+};
+
+/** The Flight data of a document with holes (see `BuiltPage`): the request's segments, and the page's queries. */
+export type HoleData = {
+	segments: Promise<Segment[]>;
+	queries: Promise<QueryEntry[]> | null;
 };
 
 /** The global with the Flight text of the build's document, which holds the layouts of a `BuiltPage`. */

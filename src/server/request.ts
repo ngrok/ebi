@@ -35,6 +35,8 @@ export type Scope = {
 		nonceRead?: boolean;
 		/** The app read `isPrerendering()`, so its output can be for the build only. */
 		prerenderingRead?: boolean;
+		/** A `dynamic` route left its hole. Apart from `dynamicReached`: a request renders that hole itself. */
+		holeReached?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
