@@ -20,4 +20,4 @@ Memory is a budget, the same as bytes and time. Each value that the framework ke
 - The router keeps segments by owner, not in a cache: the view, the last 20 history entries, and one prefetch. See [redesign before you cache](./redesign-before-you-cache.md).
 - TanStack Query owns query data, with its own garbage collection time.
 
-**Enforced by:** review, until the bench's memory checks land. Then: after many navigations, the client heap is measured after a forced garbage collection. Under sustained load, the server's heap and resident memory are measured. Each has a budget in `test/bench-budgets.ts`, and CI fails when memory grows over it.
+**Enforced by:** `pnpm run bench:memory --check` in CI. After many navigations, it reads the page's heap, DOM nodes, and event listeners after a forced garbage collection. Under sustained load, it reads the server's heap and resident memory. Each has a budget in `test/bench-budgets.ts`, and CI fails when memory grows over it. A server with a planted leak proves on each run that the bench shows one.
