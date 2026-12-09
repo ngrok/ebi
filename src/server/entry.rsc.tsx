@@ -155,11 +155,26 @@ function withParentCookies(own: Headers, parent: Headers): Headers {
  */
 async function routeHeaders(
 	matches: readonly Match[],
-	recorded: { loader: Map<string, Headers>; action: Headers; error: Map<string, Headers> },
+	recorded: {
+		loader: Map<string, Headers>;
+		action: Headers;
+		error: Map<string, Headers>;
+		failed: Set<string>;
+	},
 	atBuild = false,
 ): Promise<Headers> {
+	const failing = matches.findIndex((match) => recorded.failed.has(match.route.id));
+	const boundary = failing === -1 ? -1 : await boundaryIndex(matches, failing);
+	// Why to the boundary: the routes below it do not render, so their `headers` do not apply.
+	const walked = boundary === -1 ? matches : matches.slice(0, boundary + 1);
+	// Why the first route from the boundary down with error headers: as in React Router, a route
+	// above may fail with a plain error while the route below it threw a `Response`.
+	const errorHeaders = matches
+		.slice(Math.max(boundary, 0))
+		.map((match) => recorded.error.get(match.route.id))
+		.find((headers) => headers != null);
 	let parentHeaders = new Headers();
-	for (const match of matches) {
+	for (const [index, match] of walked.entries()) {
 		const module = await routeServerExports(match.route);
 		const own =
 			module == null
@@ -168,7 +183,7 @@ async function routeHeaders(
 						loaderHeaders: new Headers(recorded.loader.get(match.route.id)),
 						parentHeaders: new Headers(parentHeaders),
 						actionHeaders: match === matches.at(-1) ? new Headers(recorded.action) : new Headers(),
-						errorHeaders: new Headers(recorded.error.get(match.route.id)),
+						errorHeaders: new Headers(index === boundary ? errorHeaders : undefined),
 					});
 		// Why: the headers of a static page go to each visitor, as the CDN serves the file.
 		if (atBuild && own != null && own.getSetCookie().length > 0) {
@@ -185,6 +200,20 @@ async function routeHeaders(
 }
 
 /**
+ * The index of the route whose `ErrorBoundary` renders the error of `matches[failing]`: the nearest
+ * one at or above it. Why the root with none: ebi's own error page then renders in its place.
+ */
+async function boundaryIndex(matches: readonly Match[], failing: number): Promise<number> {
+	for (let index = failing; index > 0; index--) {
+		const route = matches[index]?.route;
+		if (route != null && (await routeServerExports(route))?.ErrorBoundary != null) {
+			return index;
+		}
+	}
+	return 0;
+}
+
+/**
  * The routes' `headers` of a static page at build time, by app-server's manifest key, or `{}` when
  * it has none. Why the prerender scope: a hook can read `isPrerendering()` or `nonce()`.
  */
@@ -193,7 +222,12 @@ async function staticHeaders(
 	matches: readonly Match[],
 	request: Request,
 ): Promise<Record<string, Record<string, string>>> {
-	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const empty = {
+		loader: new Map(),
+		action: new Headers(),
+		error: new Map(),
+		failed: new Set<string>(),
+	};
 	const prerender = { dynamicReached: false, nonce: "", onDynamic: () => {} };
 	const own = await scope.run({ request, prerender }, async () =>
 		routeHeaders(matches, empty, true),
@@ -676,6 +710,8 @@ function clientSegment(match: Match, url: URL): Segment {
 function failedSegment(match: Match, thrown: unknown, boundary: unknown): Segment {
 	const { route, params, key } = match;
 	keepRouteError(thrown, route);
+	// Why: the routes' `headers` then stop at the boundary that renders this error.
+	scope.getStore()?.routeHeaders?.failed.add(route.id);
 	const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
 	return {
 		id: route.id,
@@ -1740,7 +1776,13 @@ function markRendered(store: Scope | undefined): void {
 function collectRouteHeaders(matches: readonly Match[]): void {
 	const store = scope.getStore();
 	if (store != null) {
-		store.routeHeaders = { matches, loader: new Map(), action: new Headers(), error: new Map() };
+		store.routeHeaders = {
+			matches,
+			loader: new Map(),
+			action: new Headers(),
+			error: new Map(),
+			failed: new Set(),
+		};
 	}
 }
 
@@ -2203,6 +2245,8 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		throw thrown;
 	}
 	release();
+	// Why: the routes' `headers` then stop at the boundary that renders this error.
+	store?.routeHeaders?.failed.add(segment.id);
 	return renderDocument({
 		...payload,
 		segments: payload.segments.with(depth, { ...segment, element: null, error }),
