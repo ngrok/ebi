@@ -17,6 +17,7 @@ import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
 import {
+	botBudgets,
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
@@ -561,6 +562,12 @@ const botRows = variants.map((variant) => {
 	};
 });
 
+const botBudget = botBudgets[profile];
+const ebiBot = botRows[0];
+const botMisses = (["ttfbMs", "lcpMs"] as const).filter(
+	(metric) => ebiBot != null && !(ebiBot[metric] <= botBudget[metric]),
+);
+
 const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "ttfbMs", label: "TTFB", unit: " ms" },
 	{ metric: "fcpMs", label: "FCP", unit: " ms" },
@@ -630,7 +637,7 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
-		"The same document load with a Googlebot user agent, which a server may answer with its bot path. No budget.",
+		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
 		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
 		tableRow(["---", "---:", "---:", "---:"]),
@@ -642,6 +649,16 @@ process.stdout.write(
 				`${String(row.lcpMs)} ms`,
 			]),
 		),
+		tableRow([
+			"ebi budget",
+			`${String(botBudget.ttfbMs)} ms${botMisses.includes("ttfbMs") ? " ❌" : ""}`,
+			"",
+			`${String(botBudget.lcpMs)} ms${botMisses.includes("lcpMs") ? " ❌" : ""}`,
+		]),
+		"",
+		botMisses.length === 0
+			? "ebi's Googlebot row is within its budgets."
+			: `ebi's Googlebot row misses its budget for ${botMisses.map((metric) => (metric === "ttfbMs" ? "TTFB" : "LCP")).join(", ")}.`,
 		"",
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
@@ -695,6 +712,9 @@ if (values.json != null) {
 		),
 	);
 }
-if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
+if (
+	values.check &&
+	(misses.length > 0 || botMisses.length > 0 || cpuMiss || chainMiss || noShellMiss)
+) {
 	process.exitCode = 1;
 }
