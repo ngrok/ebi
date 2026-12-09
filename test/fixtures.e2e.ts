@@ -309,6 +309,28 @@ describe("site", () => {
 		);
 	});
 
+	it("sitemap() lists the prerendered pages with no params, less exclude, then its entries", async () => {
+		const response = await fetch(`${base("site")}/sitemap.xml`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		expect(response.headers.get("content-type")).toMatch(/^application\/xml/u);
+		await expect(response.text()).resolves.toBe(
+			[
+				'<?xml version="1.0" encoding="UTF-8"?>',
+				'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+				"<url><loc>https://example.com/</loc></url>",
+				"<url><loc>https://example.com/about</loc></url>",
+				"<url><loc>https://example.com/pricing</loc></url>",
+				"<url><loc>https://example.com/gallery</loc></url>",
+				"<url><loc>https://example.com/thanks</loc></url>",
+				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
+				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
+				"</urlset>",
+				"",
+			].join("\n"),
+		);
+	});
+
 	it("a resource answers GET and HEAD from its loader, as is", async () => {
 		const url = `${base("site")}/echo/ada`;
 		const get = await fetch(url);
@@ -4520,6 +4542,10 @@ describe("app", () => {
 	});
 });
 
+/** A browser's user agent. Why: `fetch` in Node sends one that ebi takes for a bot. */
+const BROWSER =
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
 describe("layouts", () => {
 	/** The text of each `<p>` and `<b>` of the fixture, by its id. */
 	function texts(html: string): Record<string, string> {
@@ -4577,6 +4603,7 @@ describe("layouts", () => {
 				"loader-data": "null",
 				// Why: the server renders from the JSON text that the browser parses, so each gets a new object.
 				params: "open",
+				"gate-reader": "none",
 			})),
 		);
 	});
@@ -4884,6 +4911,137 @@ describe("layouts", () => {
 		expect(html).not.toContain("__EBI_PAGE");
 		expect(html).toContain("__FLIGHT_DATA");
 		expect(texts(html)["loader-data"]).toBe(data);
+	});
+
+	it("a dynamic layout's shell goes out before its loader, which streams in after", async () => {
+		const started = performance.now();
+		const response = await fetch(`${base("layouts")}/gated`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+		});
+		const reader = response.body?.getReader();
+		const first = await reader?.read();
+		const firstByte = performance.now() - started;
+		let html = new TextDecoder().decode(first?.value);
+		for (let chunk = await reader?.read(); chunk?.done === false; chunk = await reader?.read()) {
+			html += new TextDecoder().decode(chunk.value);
+		}
+
+		expect([response.headers.get("x-ebi"), response.headers.get("x-gated")]).toStrictEqual([
+			"ppr",
+			"1",
+		]);
+		// The gate's loader waits 400 ms; the shell must not.
+		expect(firstByte).toBeLessThan(300);
+		// The shell's head holds the build's title, and its body the gate's fallback; the user
+		// streams in after.
+		expect(html).toMatch(/<title>Gated<\/title>.*<\/head>.*id="gate-fallback".*id="user">ana</su);
+		expect(html).toMatch(/Gated (?:<!-- -->)?at build/u);
+	});
+
+	it("a dynamic layout renders in the browser, on a document load and after a navigation", async () => {
+		const context = await browser.newContext();
+		await context.addCookies([{ name: "user", value: "ana", url: base("layouts") }]);
+		const page = await context.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		await page.goto(`${base("layouts")}/gated`, { waitUntil: "networkidle" });
+		const loaded = {
+			user: await page.textContent("#user"),
+			fallback: await page.locator("#gate-fallback").count(),
+			// Above the gate, its data is hidden in the shell and after hydration alike.
+			reader: await page.textContent("#gate-reader"),
+		};
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/gated/client";
+			link.id = "to-client";
+			link.textContent = "client";
+			document.body.append(link);
+		});
+		await page.click("#to-client");
+		await page.waitForSelector("#gated-client:text('Client loaded')");
+
+		expect(loaded).toStrictEqual({ user: "ana", fallback: 0, reader: "none" });
+		await expect(page.textContent("#user")).resolves.toBe("ana");
+		expect(errors).toStrictEqual([]);
+
+		await context.close();
+	});
+
+	it("a dynamic layout's redirect after the shell is followed with JS and with no JS", async () => {
+		const html = await (
+			await fetch(`${base("layouts")}/gated`, { headers: { "user-agent": BROWSER } })
+		).text();
+
+		// The status went out with the shell; the stream carries the redirect.
+		expect(html).toContain(
+			'<noscript><meta http-equiv="refresh" content="0;url=/bare"/></noscript>',
+		);
+
+		for (const javaScriptEnabled of [true, false]) {
+			const context = await browser.newContext({ javaScriptEnabled });
+			const page = await context.newPage();
+			await page.goto(`${base("layouts")}/gated`);
+			await page.waitForURL(/\/bare$/u);
+
+			expect({ javaScriptEnabled, path: new URL(page.url()).pathname }).toStrictEqual({
+				javaScriptEnabled,
+				path: "/bare",
+			});
+
+			await context.close();
+		}
+	});
+
+	it("a dynamic layout's notFound() after the shell renders the 404 in place", async () => {
+		const response = await fetch(`${base("layouts")}/gated?gone`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+		});
+		const html = await response.text();
+
+		// The 200 went out with the shell, as for any PPR hole that fails.
+		expect(response.status).toBe(200);
+		// The gate's boundary renders in the hole, in the HTML and not only in the Flight data.
+		expect(html).toMatch(/<p id="gate-error">404<\/p>/u);
+		expect(html).not.toContain('id="user"');
+	});
+
+	it("a dynamic loader's redirect with a cookie fails on a navigation too, with no cookie", async () => {
+		const response = await fetch(`${base("layouts")}/gated/_ebi?cookie&_ebi_key=gate`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+			redirect: "manual",
+		});
+		const body = await response.text();
+
+		// Why: the document refuses the cookie after the shell, so a click must not set it either.
+		expect(response.headers.getSetCookie()).toStrictEqual([]);
+		expect(body).toContain('"id":"gate"');
+		expect(body).toContain('"error":{"kind":"error"');
+		expect(body).not.toContain("/bare");
+	});
+
+	it("a bot gets a dynamic layout's whole page, with its status, in the HTML", async () => {
+		const bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+		const signedIn = await fetch(`${base("layouts")}/gated`, {
+			headers: { cookie: "user=ana", "user-agent": bot },
+		});
+		const gone = await fetch(`${base("layouts")}/gated?gone`, {
+			headers: { cookie: "user=ana", "user-agent": bot },
+			redirect: "manual",
+		});
+
+		// Why a full render, not the shell: a bot reads the HTML, so it waits for the request's tags,
+		// content, and status, and the build's shell holds the fallback in the hole's place.
+		expect(signedIn.headers.get("x-ebi")).toBeNull();
+		await expect(signedIn.text()).resolves.toMatch(/<title>Gated<\/title>.*id="user">ana</su);
+		expect(gone.status).toBe(404);
 	});
 });
 

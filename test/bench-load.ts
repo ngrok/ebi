@@ -89,6 +89,9 @@ async function load(server: Served, concurrency: number, ms: number): Promise<Lo
 			"--no-tui",
 			"--output-format",
 			"json",
+			// Why: oha's own user agent is a bot to `isbot`, and a server can answer a bot another way.
+			"-H",
+			"user-agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
 			`${server.url}/endpoints`,
 		]);
 		const cpu = cpuMs(server.pid) - before;

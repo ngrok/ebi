@@ -164,6 +164,41 @@ export const errors = {
 		cause: "A server route exports an `ErrorBoundary` that is not a client component.",
 		fix: 'Move the `ErrorBoundary` into a module that starts with `"use client"`, and export it again from the route module: `export { ErrorBoundary } from "./error-boundary"`.',
 	},
+	EBI_FALLBACK_NOT_CLIENT: {
+		cause:
+			'A server route or layout exports a `HydrateFallback` that is not from a `"use client"` module.',
+		fix: "Move the `HydrateFallback` into a module that starts with `\"use client\"` and export it again from the route module. A `dynamic` route's PPR shell renders it in the browser's tree.",
+	},
+	EBI_DYNAMIC_CLIENT_ROUTE: {
+		cause:
+			"A client route or layout has `dynamic: true`. A client route has no loader for a request to wait for, and the browser renders it.",
+		fix: "Remove `dynamic: true`, or give the route a server module with the loader that reads the request.",
+	},
+	EBI_DYNAMIC_SCAN: {
+		cause:
+			"A route has `dynamic: true`, but the `ebi()` Vite plugin did not find `dynamic: true` in the route table's files, so the client build has no code for holes.",
+		fix: "Write `dynamic: true` in the routes file or a file that it imports with a relative path, not in a file that an alias or a package names.",
+	},
+	EBI_HOLE_DATA_ABOVE: {
+		cause:
+			"A component above a `dynamic` route read that route's loader data with `useRouteLoaderData()` or `useMatches()`. The PPR shell renders above the hole at build time, with no such data, so the read gives `undefined`.",
+		fix: "Read the data in a route inside the `dynamic` route, or return the value from a loader that is not `dynamic` if it is the same for each visitor.",
+	},
+	EBI_DYNAMIC_DOCUMENT_TAGS: {
+		cause:
+			"The `meta` of a `dynamic` route returned a document tag, such as a title, a `robots` tag, or a canonical link. On a PPR page the shell's head goes out before that `meta` runs, so a visitor with no JavaScript gets the build's tags.",
+		fix: "Return the document tags from the `meta` of a segment that is not `dynamic`. A `dynamic` route's `meta` can still return a stylesheet link or an `itemProp` tag.",
+	},
+	EBI_DYNAMIC_HEADERS: {
+		cause:
+			"The loader of a `dynamic` route set a status or a header with `data()`, or redirected with a cookie. On a PPR page it runs after the shell went out with its status and headers, so a navigation refuses them too.",
+		fix: "Set the cookie or the status before the shell: in an app-server `beforeStatic` plugin, such as the one that checks the session. Or remove `dynamic: true` from the route.",
+	},
+	EBI_REDIRECT_SCHEME: {
+		cause:
+			"The loader of a `dynamic` route redirected to a URL whose scheme is not `http:` or `https:`, such as `javascript:`. After the PPR shell, the redirect goes in the page, where such a URL would run as script.",
+		fix: "Redirect to an `http:` or `https:` URL, or to a path.",
+	},
 	EBI_HANDLE_NOT_CLIENT: {
 		cause: 'A server route or layout exports a `handle` that is not from a `"use client"` module.',
 		fix: 'Move the `handle` into a module that starts with `"use client"`, such as `users.handle.tsx`, and export it again from the route module: `export { handle } from "./users.handle"`. Server code cannot read `handle`; `useMatches()` reads it in the browser.',
@@ -191,6 +226,26 @@ export const errors = {
 		cause:
 			"The dev server is not `app-server start`, so no server answers a page. ebi runs on `@ngrok/app-server` in development and in production.",
 		fix: "Add `appServer({ framework: ebiAdapter() })` from `@ngrok/app-server/vite` after `ebi()` in the Vite config, and run `app-server start` in place of `vite dev`.",
+	},
+	EBI_SITEMAP_ORIGIN: {
+		cause:
+			"`sitemap()` or `sitemapIndex()` got an `origin` that is not an absolute `http:` or `https:` URL with no path.",
+		fix: "Pass the site's origin, such as `\"https://ngrok.com\"`, from the app's configuration. The build has no visitor, so it cannot read the origin from a request.",
+	},
+	EBI_SITEMAP_PATH: {
+		cause:
+			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`, or has a control character or a `\\` before its query.",
+		fix: 'Give a path of the site with no control character and `/` between its parts, such as `href("/blog/:slug", { params: { slug } })`. The sitemap adds the origin and percent-encodes the path.',
+	},
+	EBI_SITEMAP_LASTMOD: {
+		cause:
+			"A sitemap entry's `lastmod` is not a valid `Date`, or a date or date-time that the sitemap schema takes, such as 30 February or a date-time with no seconds.",
+		fix: "Pass a `Date`, or a string such as `2026-12-05` or `2026-12-05T10:00:00Z`, with seconds and a zone.",
+	},
+	EBI_SITEMAP_LIMIT: {
+		cause:
+			"A sitemap has more than 50,000 URLs, the most that the sitemaps protocol allows in one file.",
+		fix: "Split the URLs into more than one `sitemap()` route, and list those routes with `sitemapIndex()`.",
 	},
 	EBI_CSP_NONCE: {
 		cause: "The host gave the handler a CSP nonce that is not base64.",
