@@ -1118,6 +1118,8 @@ describe("site", () => {
 			loader: await sent("/fallback"),
 			render: await sent("/fallback-render"),
 			two: await sent("/fallback-two"),
+			client: await sent("/fallback-client?tab=bad"),
+			clientOwn: await sent("/fallback-client-own?tab=bad"),
 		}).toStrictEqual({
 			// The layout's boundary renders, so its `headers` wins and sees the 503's headers.
 			loader: [503, "fallback", "down", true],
@@ -1126,6 +1128,10 @@ describe("site", () => {
 			// A layout that fails with a plain error above a page that throws a 503: the boundary gets
 			// the 503's headers, as in React Router.
 			two: [500, "fallback", "down", true],
+			// A client page's 400 with no boundary of its own: the outer layout's boundary renders.
+			client: [400, "fallback", "none", true],
+			// A client page with its own boundary: the walk stops there, so the layout above it wins.
+			clientOwn: [400, "mid", null, false],
 		});
 	});
 
