@@ -388,7 +388,12 @@ async function pprRobotsHeader(
 	matches: readonly Match[],
 	request: Request,
 ): Promise<string | undefined> {
-	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const empty = {
+		loader: new Map(),
+		action: new Headers(),
+		error: new Map(),
+		failed: new Set<string>(),
+	};
 	const prerender: NonNullable<Scope["prerender"]> = {
 		dynamicReached: false,
 		nonce: "",
