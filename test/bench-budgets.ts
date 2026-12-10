@@ -132,6 +132,28 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 };
 
 /**
+ * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
+ * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
+ * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
+ * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
+ * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
+ * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
+ */
+export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
+	desktop: { ttfbMs: 10, lcpMs: 80 },
+	mobile: { ttfbMs: 166, lcpMs: 242 },
+};
+
+/**
+ * The most time to the first byte of `/endpoints` for the profile's Googlebot, from Node with no
+ * throttle. Why apart from `botBudgets`: the mobile profile's 150 ms latency hid a 50 ms wait of the
+ * server, with TTFB 152 ms either way, and this probe sees it. Why 25 ms: the server answers in 3 to
+ * 5 ms, so a loader that the bot path waits for, such as the fixture API's 50 ms list, fails it.
+ * Why one budget for both profiles: the server sends it, and only the user agent differs.
+ */
+export const botFirstByteBudgetMs = 25;
+
+/**
  * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
  * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
  * loads them in turn, and takes each server's CPU over its requests in each process, with no rounding.
