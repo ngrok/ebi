@@ -130,8 +130,7 @@ function changedData(payload: NavPayload): boolean {
 let fetcherReloads:
 	| {
 			reload: (committed: number) => Promise<void>;
-			start: (id: number, path?: string) => void;
-			drop: () => void;
+			start: (id: number, to?: string, action?: URL) => void;
 	  }
 	| undefined;
 
@@ -1982,17 +1981,19 @@ function dropEarlyLoads(): void {
 
 /**
  * Sends the GET of each loaded fetcher now, after a mutation's action ended, beside the read of
- * navigation `id` to `path`, the page on screen by default. The reload at that navigation's commit
- * takes the answers. Why only for
- * the page on screen: a page that the mutation leaves loads none of its fetchers. Why it replaces
- * older early GETs: they started before this action.
+ * navigation `id`: of `to`, of the page of a form submit's `action`, or of the page on screen. With
+ * an `id` older than the newest navigation, it only drops the older early GETs. The reload at that
+ * navigation's commit takes the answers. Why only for the page on screen: a page that the mutation
+ * leaves loads none of its fetchers. Why it replaces older early GETs: they started before this
+ * action. Why none after a form submit that redirects: the redirect's own navigation commits.
  */
-function startFetcherReloads(id: number, path?: string): void {
+function startFetcherReloads(id: number, to?: string, action?: URL): void {
 	dropEarlyLoads();
 	const onScreen = shownState?.url ?? location.pathname + location.search;
-	const next = new URL(path ?? onScreen, location.href);
+	const next = new URL(action?.href ?? to ?? onScreen, location.href);
 	// Why not for an older navigation: a newer one owns the page, and its commit decides.
 	if (
+		(action != null && to != null) ||
 		loadedFetchers.size === 0 ||
 		id < latestNavigation ||
 		next.origin !== location.origin ||
@@ -2058,15 +2059,12 @@ async function reloadLoaded(committed: number): Promise<void> {
 	}
 }
 /**
- * Owes the loaded fetchers a reload at the commit of navigation `id`, and, when `path` names the
- * page that navigation reads, sends their GETs now. Why now: the action ended, so they read its
- * result beside the page's read.
+ * Owes the loaded fetchers a reload at the commit of navigation `id`, and sends their GETs now, as
+ * `startFetcherReloads` says. Why now: the action ended, so they read its result.
  */
-function oweFetchers(id: number, path?: string): void {
+function oweFetchers(id: number, to: string | undefined, action?: URL): void {
 	fetchersOwedAt = id;
-	if (path != null) {
-		fetcherReloads?.start(id, path);
-	}
+	fetcherReloads?.start(id, to, action);
 }
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
 let following = false;
@@ -2419,13 +2417,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// mutation's reloads here: the action ended, so they read its result beside this read.
 				if (free) {
 					reload();
-					if (required) {
-						fetcherReloads?.start(latestNavigation);
-					}
-				} else {
-					// Why: the early GETs of the read on its way started before this write.
-					fetcherReloads?.drop();
 				}
+				// Why -1 when the read waits: it drops the early GETs of the read on its way, which
+				// started before this write, and sends none.
+				fetcherReloads?.start(required && free ? latestNavigation : -1);
 			} else {
 				revalidations.push({ id: latestNavigation, resolve: end });
 			}
@@ -2661,9 +2656,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why: the action can change what a loaded fetcher shows, as in React Router. The commit of
 			// this page, or of the redirect's, loads them.
 			if (changedData(payload)) {
-				// Why no early GETs with a redirect: its own navigation commits, not this one.
-				// Why no early GETs with a redirect: its own navigation commits, not this one.
-				oweFetchers(sentAt, payload.redirect == null ? action.pathname + action.search : undefined);
+				oweFetchers(sentAt, payload.redirect, action);
 			}
 			if (payload.redirect != null) {
 				forgetPages();
@@ -3364,7 +3357,6 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 	fetcherReloads ??= {
 		reload: reloadLoaded,
 		start: startFetcherReloads,
-		drop: dropEarlyLoads,
 	};
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
