@@ -74,6 +74,7 @@ Short, named rules for how to work. They are the methods that meet the [north st
 - Every published change needs a changeset (`pnpm changeset`). The package is `0.x`: a breaking change is a `minor`, any other change a `patch`. A new build error, a changed error code, and a removed export are breaking ([Least surprising](./docs/north-star.md#least-surprising)).
 - A breaking change that serves the north star is welcome. Make it outright, with no deprecation and no compat shim, and say what breaks in its changeset.
 - A PR is an intermediate step, and the history gets a squash later. Fix each correctness bug that a review finds. Log the other findings in an issue and do not polish them. Do one review round for each PR, and a second round only when round one found a P1 in new code.
+- An approval lets the work continue. It does not endorse the design. Never call merged work settled or decided by its approver. Keep direction calls, such as route kinds, RSC opt-in, and API shape, easy to reverse, and name each one in the report and the PR description so that the owner can weigh in on it apart from the approval.
 - A comment says why, not what. Start it with `Why:` when it explains a choice.
 - Lint turns on every oxlint category. A rule goes off only in `.oxlintrc.json`, with a reason. A suppression comment also gives a reason: `// oxlint-disable-next-line <rule> -- <reason>`.
 - Check for no value with `== null` and `!= null`.

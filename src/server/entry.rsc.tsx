@@ -62,6 +62,7 @@ import type {
 	tagsHtml,
 } from "./entry.ssr.js";
 import { isJson } from "./json.js";
+import { READS_NOINDEX } from "./sitemap.js";
 import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import type { Scope } from "./request.js";
 import { isData } from "../core/data.js";
@@ -154,11 +155,26 @@ function withParentCookies(own: Headers, parent: Headers): Headers {
  */
 async function routeHeaders(
 	matches: readonly Match[],
-	recorded: { loader: Map<string, Headers>; action: Headers; error: Map<string, Headers> },
+	recorded: {
+		loader: Map<string, Headers>;
+		action: Headers;
+		error: Map<string, Headers>;
+		failed: Set<string>;
+	},
 	atBuild = false,
 ): Promise<Headers> {
+	const failing = matches.findIndex((match) => recorded.failed.has(match.route.id));
+	const boundary = failing === -1 ? -1 : await boundaryIndex(matches, failing);
+	// Why to the boundary: the routes below it do not render, so their `headers` do not apply.
+	const walked = boundary === -1 ? matches : matches.slice(0, boundary + 1);
+	// Why the first route from the boundary down with error headers: as in React Router, a route
+	// above may fail with a plain error while the route below it threw a `Response`.
+	const errorHeaders = matches
+		.slice(Math.max(boundary, 0))
+		.map((match) => recorded.error.get(match.route.id))
+		.find((headers) => headers != null);
 	let parentHeaders = new Headers();
-	for (const match of matches) {
+	for (const [index, match] of walked.entries()) {
 		const module = await routeServerExports(match.route);
 		const own =
 			module == null
@@ -167,7 +183,7 @@ async function routeHeaders(
 						loaderHeaders: new Headers(recorded.loader.get(match.route.id)),
 						parentHeaders: new Headers(parentHeaders),
 						actionHeaders: match === matches.at(-1) ? new Headers(recorded.action) : new Headers(),
-						errorHeaders: new Headers(recorded.error.get(match.route.id)),
+						errorHeaders: new Headers(index === boundary ? errorHeaders : undefined),
 					});
 		// Why: the headers of a static page go to each visitor, as the CDN serves the file.
 		if (atBuild && own != null && own.getSetCookie().length > 0) {
@@ -184,6 +200,20 @@ async function routeHeaders(
 }
 
 /**
+ * The index of the route whose `ErrorBoundary` renders the error of `matches[failing]`: the nearest
+ * one at or above it. Why the root with none: ebi's own error page then renders in its place.
+ */
+async function boundaryIndex(matches: readonly Match[], failing: number): Promise<number> {
+	for (let index = failing; index > 0; index--) {
+		const route = matches[index]?.route;
+		if (route != null && (await routeServerExports(route))?.ErrorBoundary != null) {
+			return index;
+		}
+	}
+	return 0;
+}
+
+/**
  * The routes' `headers` of a static page at build time, by app-server's manifest key, or `{}` when
  * it has none. Why the prerender scope: a hook can read `isPrerendering()` or `nonce()`.
  */
@@ -192,7 +222,12 @@ async function staticHeaders(
 	matches: readonly Match[],
 	request: Request,
 ): Promise<Record<string, Record<string, string>>> {
-	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const empty = {
+		loader: new Map(),
+		action: new Headers(),
+		error: new Map(),
+		failed: new Set<string>(),
+	};
 	const prerender = { dynamicReached: false, nonce: "", onDynamic: () => {} };
 	const own = await scope.run({ request, prerender }, async () =>
 		routeHeaders(matches, empty, true),
@@ -315,6 +350,96 @@ function valueText(value: unknown): readonly [string, string] | null | false {
 		return [typeof value, String(value)];
 	}
 	return false;
+}
+
+/** The robots rules that take a value after a colon. Any other word before a colon names a crawler. */
+const ROBOTS_WITH_VALUE = new Set([
+	"max-snippet",
+	"max-image-preview",
+	"max-video-preview",
+	"unavailable_after",
+]);
+
+/**
+ * Whether a `robots` value asks every search engine not to index: a whole rule `noindex` or `none`,
+ * such as in `index, NoIndex`. Why whole rules: `max-image-preview:none` keeps the page in the index.
+ * Why not a header for one crawler, such as `otherbot: noindex`: the sitemap is for each crawler,
+ * as the tag of one crawler, such as `googlebot`, does not count either.
+ */
+function isNoindex(value: unknown): boolean {
+	if (typeof value !== "string") {
+		return false;
+	}
+	const crawler = /^\s*(?<name>[\w-]+)\s*:/u.exec(value)?.groups?.name?.toLowerCase();
+	if (crawler != null && !ROBOTS_WITH_VALUE.has(crawler)) {
+		return false;
+	}
+	return value.split(",").some((rule) => /^(?:noindex|none)$/iu.test(rule.trim()));
+}
+
+/**
+ * The `X-Robots-Tag` that a PPR page's routes' `headers` give for its bare URL, as for a fully static
+ * page, or `undefined` when it can be different for each request. Why run `headers` here: a PPR
+ * page's headers come at request time, so the manifest has none. Why `undefined` when `headers`
+ * reads the request or `isPrerendering()`, or throws: the build's answer is not the visitor's, and
+ * this check must not fail a build that has no other error.
+ */
+async function pprRobotsHeader(
+	matches: readonly Match[],
+	request: Request,
+): Promise<string | undefined> {
+	const empty = {
+		loader: new Map(),
+		action: new Headers(),
+		error: new Map(),
+		failed: new Set<string>(),
+	};
+	const prerender: NonNullable<Scope["prerender"]> = {
+		dynamicReached: false,
+		nonce: "",
+		onDynamic: () => {},
+	};
+	let own: Headers;
+	try {
+		own = await scope.run({ request, prerender }, async () => routeHeaders(matches, empty));
+	} catch {
+		// Why no error: the request runs `headers` with its own loader headers and request, and
+		// reports an error there.
+		return undefined;
+	}
+	return prerender.prerenderingRead === true ? undefined : (own.get("x-robots-tag") ?? undefined);
+}
+
+/**
+ * Whether a prerendered page came out with `noindex`: a route error, whose page ebi marks
+ * `noindex`, or the winning `robots` tag (the deepest segment's), or, for a PPR page, the
+ * `X-Robots-Tag` of its `headers`. A fully static page's headers are checked where the build writes
+ * them to the manifest.
+ */
+async function pageNoindex({
+	payload,
+	matches,
+	request,
+	partial,
+}: {
+	payload: Payload;
+	matches: readonly Match[];
+	request: Request;
+	partial: boolean;
+}): Promise<boolean> {
+	if (payload.segments.some((segment) => segment.error != null)) {
+		return true;
+	}
+	const lists = payload.segments.map((segment) => segment.head);
+	const tagged = payload.segments.some((_, depth) =>
+		segmentHead(lists, depth).some(
+			(tag) =>
+				typeof tag.name === "string" &&
+				tag.name.toLowerCase() === "robots" &&
+				isNoindex(tag.content),
+		),
+	);
+	return tagged || (partial && isNoindex(await pprRobotsHeader(matches, request)));
 }
 
 /**
@@ -530,6 +655,30 @@ function checkServerModule(route: RouteDef, module: ServerRouteModule): void {
 	}
 }
 
+/**
+ * Checks each server module, and tells whether a prerendered `sitemap()` reads the build's `noindex`
+ * pages. Why each module: a route that is not prerendered must fail the build too, not its first
+ * request. Why the answer: an app with no such sitemap must not pay for the `noindex` check, which
+ * calls each PPR page's `headers`.
+ */
+async function checkServerModules(): Promise<boolean> {
+	let readsNoindex = false;
+	for (const route of walkRoutes(routes)) {
+		if (typeof route.server === "function") {
+			const module = await route.server();
+			checkServerModule(route, module);
+			// oxlint-disable-next-line typescript/unbound-method -- the check reads a mark, and calls nothing.
+			const { loader } = module;
+			readsNoindex ||=
+				route.kind === "resource" &&
+				route.prerender === true &&
+				typeof loader === "function" &&
+				READS_NOINDEX in loader;
+		}
+	}
+	return readsNoindex;
+}
+
 /** The segment of a client route: the browser renders it, after the server checks its search params. */
 function clientSegment(match: Match, url: URL): Segment {
 	const { route, params, key } = match;
@@ -566,6 +715,8 @@ function clientSegment(match: Match, url: URL): Segment {
 function failedSegment(match: Match, thrown: unknown, boundary: unknown): Segment {
 	const { route, params, key } = match;
 	keepRouteError(thrown, route);
+	// Why: the routes' `headers` then stop at the boundary that renders this error.
+	scope.getStore()?.routeHeaders?.failed.add(route.id);
 	const error = routeErrorOf(thrown, { dev: import.meta.env.DEV });
 	return {
 		id: route.id,
@@ -1630,7 +1781,13 @@ function markRendered(store: Scope | undefined): void {
 function collectRouteHeaders(matches: readonly Match[]): void {
 	const store = scope.getStore();
 	if (store != null) {
-		store.routeHeaders = { matches, loader: new Map(), action: new Headers(), error: new Map() };
+		store.routeHeaders = {
+			matches,
+			loader: new Map(),
+			action: new Headers(),
+			error: new Map(),
+			failed: new Set(),
+		};
 	}
 }
 
@@ -2093,6 +2250,8 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		throw thrown;
 	}
 	release();
+	// Why: the routes' `headers` then stop at the boundary that renders this error.
+	store?.routeHeaders?.failed.add(segment.id);
 	return renderDocument({
 		...payload,
 		segments: payload.segments.with(depth, { ...segment, element: null, error }),
@@ -2304,21 +2463,45 @@ async function prerenderPayload<Value>({
 /** One file the build writes into the client output, with a line for the build log. */
 export type BuildFile = { path: string; data: Uint8Array | string; log: string };
 
+/**
+ * The file of each prerendered resource route with no params. `check` runs on each file before the
+ * next loader, so the first bad file stops the build with its own error.
+ */
+async function resourceFiles(
+	origin: string,
+	noindex: ReadonlySet<string>,
+	check: (data: Uint8Array | string, route: RouteDef) => void,
+): Promise<BuildFile[]> {
+	const out: BuildFile[] = [];
+	for (const path of staticPaths(routes)) {
+		const leaf = findMatches(path)?.at(-1);
+		if (leaf?.route.kind === "resource") {
+			const url = new URL(path, origin);
+			const file = await resourceFile({ path, url, request: new Request(url), leaf, noindex });
+			check(file.data, leaf.route);
+			out.push(file);
+		}
+	}
+	return out;
+}
+
 /** The GET body of a prerendered resource, at its own path. A status other than 200 fails the build. */
 async function resourceFile({
 	path,
 	url,
 	request,
 	leaf,
+	noindex,
 }: {
 	path: string;
 	url: URL;
 	request: Request;
 	leaf: Match;
+	noindex: ReadonlySet<string>;
 }): Promise<BuildFile> {
 	const response = await scope.run(
 		// Why no nonce: a resource file is not a document, so it has no inline script to trust.
-		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {} } },
+		{ request, prerender: { dynamicReached: false, nonce: "", onDynamic: () => {}, noindex } },
 		async () => resourceResponse(request, url, leaf),
 	);
 	// Why a boolean: the type guard of `isRedirect` would narrow `response` to `never` below.
@@ -2538,6 +2721,8 @@ export async function build(): Promise<{
 }> {
 	const files: BuildFile[] = [];
 	const headers: Record<string, Record<string, string>> = {};
+	/** Each prerendered page that came out with `noindex`, for `sitemap()`. */
+	const noindex = new Set<string>();
 	const ppr: PprManifest = {};
 	const segmentsDone = new Set<string>();
 	// Why random: static output that holds one of these values took it from a build-time URL, and no
@@ -2560,12 +2745,7 @@ export async function build(): Promise<{
 			throw new EbiError({ code: "EBI_PRERENDER_ORIGIN", detail });
 		}
 	};
-	// Why each server module: a route that is not prerendered must fail the build too, not its first request.
-	for (const route of walkRoutes(routes)) {
-		if (typeof route.server === "function") {
-			checkServerModule(route, await route.server());
-		}
-	}
+	const readsNoindex = await checkServerModules();
 	const html = await ssr();
 	// Pages with no params, then one PPR shell per prerendered route with params, keyed by route id.
 	// `sampleOf` is the route that a path with the marker stands for.
@@ -2575,15 +2755,6 @@ export async function build(): Promise<{
 			.map((path) => ({ path })),
 		...samplePages(marker),
 	];
-	for (const path of staticPaths(routes)) {
-		const leaf = findMatches(path)?.at(-1);
-		if (leaf?.route.kind === "resource") {
-			const url = new URL(path, origin);
-			const file = await resourceFile({ path, url, request: new Request(url), leaf });
-			checkStatic(file.data, leaf.route);
-			files.push(file);
-		}
-	}
 	for (const { path, sampleOf } of pages) {
 		const matches = findMatches(path);
 		const leaf = matches?.at(-1);
@@ -2610,6 +2781,18 @@ export async function build(): Promise<{
 			reusable: isReusable(leaf, flight),
 			placeholder,
 		});
+		if (
+			readsNoindex &&
+			!isParam &&
+			(await pageNoindex({
+				payload: flight.value,
+				matches,
+				request,
+				partial: page?.postponed != null,
+			}))
+		) {
+			noindex.add(path);
+		}
 		if (page == null) {
 			ppr[leaf.route.id] = null;
 			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
@@ -2634,7 +2817,11 @@ export async function build(): Promise<{
 			// UTF-8 is base64 there.
 			checkStatic(flight.bytes, leaf.route);
 			checkStatic(page.prelude, leaf.route);
-			Object.assign(headers, await staticHeaders(path, matches, request));
+			const own = await staticHeaders(path, matches, request);
+			Object.assign(headers, own);
+			if (readsNoindex && Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))) {
+				noindex.add(path);
+			}
 			files.push({
 				path: path === "/" ? "/index.html" : `${path}/index.html`,
 				data: page.prelude,
@@ -2668,8 +2855,12 @@ export async function build(): Promise<{
 			});
 		}
 	}
+	// Why the loaders after the pages: `sitemap()` leaves out each page that came out with `noindex`.
+	// Why their files first: the host writes the list in order, so a page's file wins over a
+	// resource at the same file, such as `/clash/index.html`, as before.
+	const resources = await resourceFiles(origin, noindex, checkStatic);
 	return {
-		files,
+		files: [...resources, ...files],
 		ppr,
 		prefetch: [...walkRoutes(routes)].some((route) => route.prefetch != null),
 		dynamic: [...walkRoutes(routes)].some((route) => route.dynamic === true),

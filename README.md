@@ -320,6 +320,27 @@ How we measured:
 
 CI runs the benchmark on each pull request, writes the tables to the job summary, and uploads the samples as the `bench` artifact. `pnpm run bench --check` fails when an ebi median is over its budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts).
 
+### Memory
+
+`pnpm run bench:memory` measures the memory of the same four apps, and whether it grows with use. One run on one Linux machine, Node 26.14 and Chromium 159:
+
+| Variant        | Server heap | Server RSS | Server heap growth for each request | Page heap | Page heap growth for each navigation | DOM nodes and listeners for each navigation |
+| -------------- | ----------: | ---------: | ----------------------------------: | --------: | -----------------------------------: | ------------------------------------------: |
+| ebi            |     31.4 MB |   196.6 MB |                                 8 B |    3.3 MB |                               1.6 KB |                                           0 |
+| React Router 8 |     30.5 MB |   213.2 MB |                                25 B |    3.8 MB |                               3.2 KB |                                           0 |
+| TanStack Start |     32.8 MB |   224.1 MB |                                16 B |    3.7 MB |                               2.3 KB |                                           0 |
+| Next.js 16     |     45.1 MB |   371.6 MB |                                49 B |    4.6 MB |                                 5 KB |                                           0 |
+
+How we measured:
+
+- **The server** gets `GET /endpoints` from 50 clients: 4,000 requests to warm up, then 5 sets of 2,000. A preload in each server process (`test/memory-probe.ts`) answers with `heapUsed + external` and the RSS after two forced collections. The heap is the read after the warm-up, the RSS is the read after the last set, and the growth is the slope of the heap over the 6 reads. A server with more than one process counts each.
+- The preload turns off V8's bytecode flush in each server. With the flush on, each variant frees about 4 MB one time after 4,000 to 12,000 requests, and a read on each side of that makes the slope negative.
+- **A control** proves on each run that the bench shows a leak: a fifth server is ebi with 1,024 B kept for each request on purpose, and the check fails when the bench reads less than 80% of that over ebi's own growth. The run above read 1,092 B.
+- **The page** opens `/endpoints` in Chromium, then clicks to `/endpoints/ep_0003` and back: 30 round trips to warm up, then 4 sets of 10. After each set and a forced collection, the bench reads the heap in use (`Runtime.getHeapUsage`) and the DOM nodes and event listeners (`Memory.getDOMCounters`). Each growth is the slope over the 5 reads, for each navigation.
+- The 1.6 KB that ebi's page heap grows for each navigation has no cause yet. Each twin grows more, so a part can be the browser's own.
+
+CI runs it on each pull request as the `bench-memory` job. `pnpm run bench:memory --check` fails when ebi is over a memory budget in [`test/bench-budgets.ts`](./test/bench-budgets.ts), or when the control does not show its leak.
+
 ## What is not done
 
 - Cache invalidation after a mutation: a `revalidate` by key.
