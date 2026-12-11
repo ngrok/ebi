@@ -862,3 +862,13 @@ export type HoleData = {
 export const BUILT_DOCUMENT = "__EBI_BUILT";
 /** The global with the `BuiltPage` of a document. */
 export const BUILT_PAGE = "__EBI_PAGE";
+
+/**
+ * The files of the client build that a document asks the browser for with its HTML, as URLs: the
+ * entry with each chunk that it imports, and for each client route, by its id, the chunks and the
+ * styles of its module and of its `prefetch`. A route's list leaves out the entry's chunks.
+ */
+export type Preloads = {
+	entry: readonly string[];
+	routes: Readonly<Record<string, { js: readonly string[]; css: readonly string[] }>>;
+};

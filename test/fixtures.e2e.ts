@@ -2,6 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
+import { execFileSync } from "node:child_process";
 import {
 	cpSync,
 	existsSync,
@@ -4889,6 +4890,262 @@ describe("app with client layouts", () => {
 
 		expect(early.some((path) => /\/assets\/shell-/u.test(path))).toBe(true);
 		expect(early.some((path) => /\/assets\/endpoints-/u.test(path))).toBe(true);
+		await expect(page.locator("li").count()).resolves.toBe(20);
+
+		await page.close();
+	});
+
+	/** The file name of each script that a document's head preloads, and of each stylesheet in it. */
+	async function headFiles(
+		fixture: Fixture,
+		path: string,
+	): Promise<{ modules: string[]; styles: string[] }> {
+		const html = await (await fetch(`${base(fixture)}${path}`)).text();
+		const head = html.slice(0, html.indexOf("</head>"));
+		const files = (rel: string): string[] =>
+			(head.match(/<link[^>]*>/gu) ?? [])
+				.filter((link) => link.includes(`rel="${rel}"`))
+				.map((link) => /href="\/assets\/(?<name>[^"]*)"/u.exec(link)?.groups?.name ?? link)
+				// The name with no hash, such as `shell` for `shell-1a2b3c4d.js`.
+				.map((name) => name.replace(/-[\w-]{8}\.(?:js|css)$/u, ""));
+		return { modules: files("modulepreload"), styles: files("stylesheet") };
+	}
+
+	it.for(["/live/endpoints", "/endpoints"])(
+		"the head of %s preloads the entry with its imports, and the module, the styles, and the `prefetch` chunk of each client route",
+		async (path) => {
+			const { modules, styles } = await headFiles("app-client", path);
+
+			expect(modules.slice(0, 3)).toStrictEqual(["index", "router", "query"]);
+			// The root layout, the shell with its import, the page with its imports, and its `prefetch`.
+			expect(modules.slice(4)).toStrictEqual([
+				"root",
+				"shell",
+				"crumbs",
+				"endpoints",
+				"useSuspenseQuery",
+				"queries",
+				"routes",
+			]);
+			expect(styles).toStrictEqual(["shell"]);
+		},
+	);
+
+	it("a document preloads no module of a route that does not render", async () => {
+		const missing = await headFiles("app-client", "/nope");
+		const closed = await headFiles("layouts", "/shut");
+
+		// A 404 renders the outer layout only.
+		expect(missing.modules.slice(4)).toStrictEqual(["root"]);
+		// The server layout of `/shut` renders no outlet, so its client page does not render.
+		expect(closed.modules.filter((name) => name === "plain")).toStrictEqual([]);
+	});
+
+	it("a document of a client page under server layouts preloads the page's module", async () => {
+		const { modules } = await headFiles("app", "/live");
+
+		expect(modules).toContain("live");
+	});
+
+	it("a client layout's styles apply with no JavaScript", async () => {
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const page = await context.newPage();
+		await page.goto(`${base("app-client")}/live/endpoints`);
+		const color = await page
+			.locator("#shell-counter")
+			.evaluate((node) => getComputedStyle(node).color);
+
+		expect(color).toBe("rgb(1, 2, 3)");
+
+		await context.close();
+	});
+
+	/** The handler of the fixture's build. Why not its server: a host gives the nonce, and the server has none. */
+	async function builtHandler(): Promise<{
+		fetch: (request: globalThis.Request, context: { nonce: string }) => Promise<Response>;
+	}> {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(fixturesDirectory, "app-client", "build", "server", "rsc", "index.js"))
+				.href
+		)) as { default: Awaited<ReturnType<typeof builtHandler>> };
+		return build.default;
+	}
+
+	it.for(["/live/endpoints", "/endpoints"])(
+		"a client layout's stylesheet in the document of %s has the request's nonce",
+		async (path) => {
+			const handler = await builtHandler();
+			const response = await handler.fetch(new globalThis.Request(`http://app.example${path}`), {
+				nonce: "bm9uY2U",
+			});
+			const html = await response.text();
+
+			// Why: a policy with a nonce in `style-src` blocks a stylesheet with no nonce.
+			expect(/<link[^>]*rel="stylesheet"[^>]*>/u.exec(html)?.[0]).toContain('nonce="bm9uY2U"');
+		},
+	);
+
+	it("a document leaves its request to the garbage collector when it ends", () => {
+		// Why its own process: the test runner keeps the values of a test in memory.
+		const kept = execFileSync(
+			process.execPath,
+			["--expose-gc", join(import.meta.dirname, "request-memory.ts"), "app-client", "/endpoints"],
+			{ env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8" },
+		);
+
+		// Why: React keeps the last value of a context. A function of one render as that value kept
+		// the request of the render.
+		expect(kept.trim()).toBe("0");
+	});
+
+	it("the stylesheets of a document's routes are in route order, so a page's rule overrides its layouts' rules", async () => {
+		const { styles } = await headFiles("layouts", "/tone");
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const page = await context.newPage();
+		await page.goto(`${base("layouts")}/tone`);
+		const color = await page.locator("#tone").evaluate((node) => getComputedStyle(node).color);
+		await context.close();
+
+		// A client layout, a server layout, and a client page, as after a navigation.
+		expect(styles).toStrictEqual(["tint", "wash", "tone"]);
+		expect(color).toBe("rgb(0, 0, 255)");
+	});
+
+	it("a client page in the hole of a PPR shell has its styles when the hole fills, before the app starts", async () => {
+		const page = await browser.newPage();
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		// The entry does not arrive, so the app does not start, and no module loads a stylesheet.
+		await page.route("**/assets/index-*.js", async (route) => {
+			await held;
+			await route.continue();
+		});
+		await page.goto(`${base("layouts")}/veiled`, { waitUntil: "commit" });
+		await page.waitForSelector("#veiled");
+		const color = await page.locator("#veiled").evaluate((node) => getComputedStyle(node).color);
+		release(undefined);
+
+		expect(color).toBe("rgb(4, 5, 6)");
+
+		await page.close();
+	});
+
+	it("a document asks for the stylesheet of a client page before the page's query answers", async () => {
+		const response = await fetch(`${base("layouts")}/dyed`);
+		const reader = response.body?.getReader();
+		const first = new TextDecoder().decode((await reader?.read())?.value);
+		await reader?.cancel();
+
+		// Why: the page renders its stylesheet after its query, and the browser can load it during the wait.
+		expect(first).not.toContain('id="dyed"');
+		expect(
+			(first.match(/<link[^>]*>/gu) ?? []).filter(
+				(link) =>
+					link.includes('rel="preload"') && /href="\/assets\/dyed-[\w-]{8}\.css"/u.test(link),
+			),
+		).toHaveLength(1);
+	});
+
+	/** The tags of a document that give a nonce to Vite's loader. */
+	async function loaderNonceTags(path: string, headers: Record<string, string>): Promise<string[]> {
+		const html = await (await fetch(`${base("layouts")}${path}`, { headers })).text();
+		return html.match(/<meta property="csp-nonce"[^>]*>/gu) ?? [];
+	}
+
+	// A PPR shell, a static page, and a page that each request renders.
+	it.for(["/dyed", "/shut", "/tone"])(
+		"the document of %s has no tag for Vite's loader with no nonce",
+		async (path) => {
+			const tags = await loaderNonceTags(path, {});
+
+			// Why: the tag then says nothing, and a static page never has a nonce.
+			expect(tags).toStrictEqual([]);
+		},
+	);
+
+	it.for(["/dyed", "/tone"])(
+		"the document of %s gives Vite's loader the request's nonce",
+		async (path) => {
+			const tags = await loaderNonceTags(path, { "x-test-nonce": "bm9uY2U" });
+
+			expect(tags).toStrictEqual(['<meta property="csp-nonce" nonce="bm9uY2U"/>']);
+		},
+	);
+
+	it("a client page that waits for its query gets its styles under a policy with a nonce in `style-src`", async () => {
+		const context = await browser.newContext({ extraHTTPHeaders: { "x-test-nonce": "bm9uY2U" } });
+		const page = await context.newPage();
+		const thrown: string[] = [];
+		page.on("pageerror", (error) => {
+			thrown.push(String(error));
+		});
+		await page.goto(`${base("layouts")}/dyed`, { waitUntil: "networkidle" });
+		// Why no wait for the element: a page whose import fails has none, and the check must fail then.
+		const color = await page.evaluate(
+			"(() => { const node = document.querySelector('#dyed'); return node == null ? null : getComputedStyle(node).color; })()",
+		);
+		const sheets = await page
+			.locator('link[rel="stylesheet"][href*="/assets/dyed-"]')
+			.evaluateAll((links) =>
+				links.map((link) => (link instanceof HTMLLinkElement ? link.nonce : "")),
+			);
+		await context.close();
+
+		// Why: Vite's loader adds the page's stylesheet when the browser imports the page's module, before
+		// the server sends the page. With no nonce, the policy blocks it, and the import fails.
+		expect(thrown).toStrictEqual([]);
+		expect(color).toBe("rgb(7, 8, 9)");
+		expect(sheets.length).toBeGreaterThan(0);
+		expect(sheets.filter((nonce) => nonce !== "bm9uY2U")).toStrictEqual([]);
+	});
+
+	it("a document of a server page preloads no `prefetch` chunk", async () => {
+		const { modules } = await headFiles("layouts", "/tagged");
+
+		// Why: the page hydrates without it, and the router loads it when the browser is idle.
+		expect(modules.filter((name) => name === "routes" || name === "queries")).toStrictEqual([]);
+	});
+
+	it.for([
+		{ path: "/endpoints", call: /\.list\(\)/u },
+		{ path: "/endpoints/ep_0003", call: /\.detail\(/u },
+	])("the head of $path preloads the `prefetch` chunk of its own page", async ({ path, call }) => {
+		const html = await (await fetch(`${base("app-client")}${path}`)).text();
+		const head = html.slice(0, html.indexOf("</head>"));
+		const files = [...head.matchAll(/href="\/assets\/(?<file>routes-[\w-]+\.js)"/gu)].map(
+			(match) => match.groups?.file ?? "",
+		);
+		const assets = join(fixturesDirectory, "app-client", "build", "client", "assets");
+
+		expect(files).toHaveLength(1);
+		// Why the code of the chunk: it shows the route of the chunk with no read of the build's list.
+		expect(readFileSync(join(assets, files[0] ?? "none.js"), "utf8")).toMatch(call);
+	});
+
+	it("the modules of a document's client routes do not wait for the router's chunk", async () => {
+		const page = await browser.newPage();
+		const early: string[] = [];
+		let held = true;
+		page.on("request", (request) => {
+			if (held) {
+				early.push(new URL(request.url()).pathname);
+			}
+		});
+		// The router's chunk answers late. Before, each route's module loaded only after it ran.
+		await page.route("**/assets/router-*.js", async (route) => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+			held = false;
+			await route.continue();
+		});
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+
+		expect(
+			["root", "shell", "endpoints", "routes"].filter((name) =>
+				early.some((path) => path.startsWith(`/assets/${name}-`)),
+			),
+		).toStrictEqual(["root", "shell", "endpoints", "routes"]);
 		await expect(page.locator("li").count()).resolves.toBe(20);
 
 		await page.close();

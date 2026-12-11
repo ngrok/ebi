@@ -369,6 +369,21 @@ function useViewOf(router: RouterApi | null): View | undefined {
 const NO_PARAMS: Params = Object.freeze({});
 
 /**
+ * On the server, asks the browser for the files of a route that renders, with the document's HTML,
+ * and returns the route's stylesheets for the segment to render. The ssr entry gives it. Why a
+ * context: only the server has the list of the client build's files, and that list changes with
+ * each build, so no client chunk can hold it. The browser renders no stylesheet here: React keeps
+ * the server's, which are in the head.
+ */
+export const PreloadContext = createContext<((routeId: string) => ReactNode) | undefined>(
+	undefined,
+);
+
+function usePreload(routeId: string): ReactNode {
+	return useContext(PreloadContext)?.(routeId);
+}
+
+/**
  * Asks for the module of each client route from `depth` down to the first server route. Why: a
  * page's module else loads only after its layout's, one round trip for each level. Why not past a
  * server route, and not from the router root: only the render of a server layout tells whether it
@@ -1599,12 +1614,15 @@ const segmentComponents = {
 		if (segment == null) {
 			return null;
 		}
+		// Why before the wait for the page's queries: a PPR shell then holds the preloads of its page.
+		const styles = usePreload(segment.id);
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
 				return (
 					<OutletValueContext value={context}>
 						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
 						<OutletContext value={outletAt(segments.length, depth + 1)}>
+							{styles}
 							<RenderBoundary boundary={plan.boundary} error={plan.error} />
 						</OutletContext>
 					</OutletValueContext>
@@ -1648,6 +1666,7 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
+				{styles}
 				{elementOf(segment, view.leaf)}
 			</OutletContext>
 		);

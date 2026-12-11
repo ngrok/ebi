@@ -39,6 +39,8 @@ A layout is a server route or a client route, as a page is. A client layout rend
 
 A client component inside a server route is a module with `"use client"` at the top, as in any RSC app. A client route needs no directive.
 
+A built document preloads the module of each client route that renders, with the stylesheets that the module imports and the route's `prefetch` chunk. The browser then loads the layouts and the page of a document together, not one after the other.
+
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
 `@ngrok/ebi` types a server route's module from the registered route table, with no code generation. Name a page's path pattern to type `params`, and `search` as the output of its `search` schema. A layout names no path: its `params` are any params and its `search` is the raw search params.
