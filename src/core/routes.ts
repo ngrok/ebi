@@ -463,6 +463,23 @@ function compilePage(item: RouteDef & { path: string }, parents: readonly Match[
 	return page;
 }
 
+/**
+ * Each character that the URL parser writes as an escape in a path, such as the `é` of `/café`. Why
+ * not half of a surrogate pair (`\p{Cs}`): `encodeURIComponent` throws on it, and no request has it.
+ */
+const REQUEST_ESCAPES = /[^!-~\p{Cs}]|["#<>?^`{}]/gu;
+
+/**
+ * A route path in the spelling of a request: a browser and `new URL().pathname` give `/caf%C3%A9`
+ * for `/café`. It keeps an escape that the path has, so `/%7Eana` and `/~ana` stay two paths.
+ *
+ * @example
+ * requestSpelling("/café/:dish"); // => "/caf%C3%A9/:dish"
+ */
+export function requestSpelling(path: string): string {
+	return path.replaceAll(REQUEST_ESCAPES, encodeURIComponent);
+}
+
 /** Whether a page's pattern can match a path with `count` segments. */
 function fits(page: CompiledPage, count: number): boolean {
 	return page.splat ? count >= page.parts.length - 1 : page.parts.length === count;
@@ -611,7 +628,17 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 				const self = Object.freeze({ route: item, params: NO_PARAMS, key: item.id });
 				visit(item.children, Object.freeze([...parents, self]));
 			} else if (item.path != null) {
-				pages.push(compilePage({ ...item, path: item.path }, parents));
+				const page = compilePage({ ...item, path: item.path }, parents);
+				pages.push(page);
+				// Why a copy: the lookup matches a static part by its characters, and a request spells
+				// `/café` as `/caf%C3%A9`. The copy is beside its page, so the order of the table still
+				// decides, and it keeps the page's chain, so both spellings give one segment key. Why at
+				// compile time: a lookup then does no more work.
+				const parts = segmentsOf(requestSpelling(item.path));
+				// Why the check: the name of a param is in no request, so its spelling makes no new pattern.
+				if (parts.some((part, index) => page.names[index] == null && part !== page.parts[index])) {
+					pages.push({ ...page, parts });
+				}
 			}
 		}
 	};
@@ -672,10 +699,10 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 		}
 		const { page, params } = found;
 		const search = page.keysQuery && query !== "" ? sortedSearch(query) : "";
-		return [
-			...page.parents,
-			{ route: page.route, params, key: `${page.route.id}@${pathname}${search}` },
-		];
+		// Why the key of the chain for an exact static path: a request can spell the path another way,
+		// and the server leaves out an empty query, so both sides must name one segment.
+		const key = exact?.chain?.at(-1)?.key ?? `${page.route.id}@${pathname}`;
+		return [...page.parents, { route: page.route, params, key: key + search }];
 	};
 }
 
