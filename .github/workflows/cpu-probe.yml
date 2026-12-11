@@ -1,0 +1,41 @@
+# TEMPORARY experiment for the server CPU gate. Not for merge.
+name: CPU probe
+on:
+  pull_request:
+    paths:
+      - test/cpu-probe.ts
+      - test/cpu-plant.ts
+      - .github/workflows/cpu-probe.yml
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - name: Probe
+        env:
+          NODE_ENV: production
+        run: node test/cpu-probe.ts --repeats 2 --json probe-${{ matrix.run }}.json
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ always() }}
+        with:
+          name: probe-${{ matrix.run }}
+          path: probe-*.json

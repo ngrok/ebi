@@ -1,0 +1,219 @@
+// TEMPORARY experiment for the server CPU gate. Not for merge.
+//
+//   node test/cpu-probe.ts [--methods free,pinned] [--repeats 3] [--json out.json]
+//
+// Measures the CPU per request of ebi, ebi with a planted cost, Start, and RR8 as the bench's
+// throughput run does, with each method, and prints each ratio to Start.
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { parseArgs } from "node:util";
+
+import { buildFixture, serveFixture } from "./harness.ts";
+import type { Served } from "./harness.ts";
+
+const { values } = parseArgs({
+	options: {
+		methods: { type: "string", default: "cur,long,pinned" },
+		repeats: { type: "string", default: "3" },
+		processes: { type: "string", default: "3" },
+		rounds: { type: "string", default: "3" },
+		roundMs: { type: "string", default: "1000" },
+		build: { type: "boolean", default: true },
+		json: { type: "string" },
+	},
+	allowNegative: true,
+});
+
+const sh = (cmd: string, args: string[]): string => {
+	try {
+		return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	} catch (error) {
+		return `ERR ${(error as Error).message.split("\n")[0]}`;
+	}
+};
+
+const info = {
+	nproc: availableParallelism(),
+	model: /model name\s*:\s*(.*)/u.exec(readFileSync("/proc/cpuinfo", "utf8"))?.[1],
+	siblings: readdirSync("/sys/devices/system/cpu")
+		.filter((d) => /^cpu\d+$/u.test(d))
+		.map(
+			(d) =>
+				`${d}:${readFileSync(`/sys/devices/system/cpu/${d}/topology/thread_siblings_list`, "utf8").trim()}`,
+		)
+		.join(" "),
+	paranoid: sh("cat", ["/proc/sys/kernel/perf_event_paranoid"]),
+	perf: sh("perf", ["stat", "-x,", "-e", "instructions:u,cycles:u", "true"]),
+};
+process.stderr.write(`${JSON.stringify(info, null, 1)}\n`);
+
+const variants = [
+	{ name: "ebi", fixture: "app", plant: 0 },
+	{ name: "ebi+plant", fixture: "app", plant: 1 },
+	{ name: "start", fixture: "app-start", plant: 0 },
+	{ name: "rr8", fixture: "app-rr8", plant: 0 },
+];
+if (values.build) {
+	for (const fixture of new Set(variants.map((v) => v.fixture))) {
+		await buildFixture(fixture);
+	}
+}
+
+function tree(pid: number): number[] {
+	const children = readdirSync(`/proc/${String(pid)}/task`).flatMap((task) =>
+		readFileSync(`/proc/${String(pid)}/task/${task}/children`, "utf8")
+			.split(" ")
+			.filter(Boolean)
+			.map(Number),
+	);
+	return [pid, ...children.flatMap((child) => tree(child))];
+}
+
+/** Run and wait time in ns of every thread of a process tree, from schedstat. */
+function sched(pid: number): { run: number; wait: number; main: number } {
+	let run = 0;
+	let wait = 0;
+	let main = 0;
+	for (const id of tree(pid)) {
+		for (const task of readdirSync(`/proc/${String(id)}/task`)) {
+			try {
+				const [r = 0, w = 0] = readFileSync(`/proc/${String(id)}/task/${task}/schedstat`, "utf8")
+					.split(" ")
+					.map(Number);
+				run += r;
+				wait += w;
+				if (task === String(id)) main += r;
+			} catch {
+				// thread ended
+			}
+		}
+	}
+	return { run, wait, main };
+}
+
+const UA =
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+async function hammer(url: string, ms: number, concurrency = 50): Promise<number> {
+	const end = performance.now() + ms;
+	let count = 0;
+	await Promise.all(
+		Array.from({ length: concurrency }, async () => {
+			while (performance.now() < end) {
+				const response = await fetch(`${url}/endpoints`, { headers: { "user-agent": UA } });
+				await response.arrayBuffer();
+				if (response.status !== 200) throw new Error(String(response.status));
+				count += 1;
+			}
+		}),
+	);
+	return count;
+}
+
+const plantUrl = new URL("cpu-plant.ts", import.meta.url).href;
+async function serve(variant: (typeof variants)[number]): Promise<Served> {
+	const before = process.env.NODE_OPTIONS;
+	if (variant.plant > 0) {
+		process.env.NODE_OPTIONS = `${before ?? ""} --import ${plantUrl}`;
+	}
+	try {
+		return await serveFixture(variant.fixture);
+	} finally {
+		if (before == null) delete process.env.NODE_OPTIONS;
+		else process.env.NODE_OPTIONS = before;
+	}
+}
+
+const cpus = info.nproc;
+// Keep cpu0's sibling idle, give the client the rest.
+const sib = readFileSync("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "utf8")
+	.trim()
+	.split(/[,-]/u)
+	.map(Number);
+const clientCpus = Array.from({ length: cpus }, (_, i) => i)
+	.filter((i) => !sib.includes(i))
+	.join(",");
+
+function pin(pid: number, list: string): void {
+	for (const id of tree(pid)) {
+		sh("taskset", ["-a", "-cp", list, String(id)]);
+	}
+}
+
+type Result = { method: string; ratios: Record<string, number[]>; pooled: Record<string, number>; waitShare: Record<string, number> };
+
+const configs: Record<string, { warm: number; round: number; rewarm: number }> = {
+	cur: { warm: 1000, round: 1000, rewarm: 250 },
+	long: { warm: 4000, round: 2000, rewarm: 250 },
+	pinned: { warm: 4000, round: 2000, rewarm: 250 },
+};
+async function measure(method: string): Promise<Result> {
+	const P = Number(values.processes);
+	const R = Number(values.rounds);
+	const cfg = configs[method] ?? configs.cur!;
+	const ROUND = cfg.round;
+	const mainRun = variants.map(() => [] as number[]);
+	const run = variants.map(() => [] as number[][]);
+	const wait = variants.map(() => [] as number[]);
+	const counts = variants.map(() => [] as number[][]);
+	if (method === "pinned") pin(process.pid, clientCpus);
+	else pin(process.pid, Array.from({ length: cpus }, (_, i) => i).join(","));
+	for (let p = 0; p < P; p += 1) {
+		const servers: Served[] = [];
+		for (const v of variants) servers.push(await serve(v));
+		try {
+			if (method === "pinned") {
+				for (const s of servers) pin(s.pid, sib.join(","));
+			}
+			for (const s of servers) await hammer(s.url, cfg.warm);
+			for (const i of variants.keys()) {
+				run[i]?.push([]);
+				counts[i]?.push([]);
+			}
+			for (let r = 0; r < R; r += 1) {
+				const order = [...variants.keys()];
+				if ((p * R + r) % 2 === 1) order.reverse();
+				for (const i of order) {
+					const s = servers[i]!;
+					await hammer(s.url, cfg.rewarm);
+					const a = sched(s.pid);
+					const n = await hammer(s.url, ROUND);
+					const b = sched(s.pid);
+					run[i]?.at(-1)?.push(b.run - a.run);
+					mainRun[i]?.push(b.main - a.main);
+					wait[i]?.push((b.wait - a.wait) / Math.max(b.run - a.run, 1));
+					counts[i]?.at(-1)?.push(n);
+				}
+			}
+		} finally {
+			for (const s of servers) s.close();
+		}
+		await new Promise((r) => setTimeout(r, 300));
+	}
+	const sum = (xs: number[]): number => xs.reduce((a, b) => a + b, 0);
+	const cost = (i: number, ps: number[]): number =>
+		sum(ps.flatMap((p) => run[i]?.[p] ?? [])) / sum(ps.flatMap((p) => counts[i]?.[p] ?? []));
+	const ref = 2;
+	const ratios: Record<string, number[]> = {};
+	const pooled: Record<string, number> = {};
+	const waitShare: Record<string, number> = {};
+	const all = Array.from({ length: P }, (_, p) => p);
+	for (const [i, v] of variants.entries()) {
+		ratios[v.name] = all.map((p) => Math.round((cost(i, [p]) / cost(ref, [p])) * 1000) / 1000);
+		pooled[v.name] = Math.round((cost(i, all) / cost(ref, all)) * 1000) / 1000;
+		pooled[`${v.name}_us`] = Math.round(cost(i, all) / 1000);
+		pooled[`${v.name}_main`] = Math.round((sum(mainRun[i] ?? []) / sum(mainRun[ref] ?? []) / (sum(all.flatMap((p) => counts[i]?.[p] ?? [])) / sum(all.flatMap((p) => counts[ref]?.[p] ?? [])))) * 1000) / 1000;
+		waitShare[v.name] = Math.round(sum(wait[i] ?? []) / (wait[i]?.length ?? 1) * 1000) / 1000;
+	}
+	return { method, ratios, pooled, waitShare };
+}
+
+const results: Result[] = [];
+for (let k = 0; k < Number(values.repeats); k += 1) {
+	for (const method of values.methods.split(",")) {
+		const result = await measure(method);
+		results.push(result);
+		process.stdout.write(`${JSON.stringify(result)}\n`);
+	}
+}
+if (values.json != null) writeFileSync(values.json, JSON.stringify({ info, results }, null, 1));
