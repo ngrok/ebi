@@ -35,14 +35,14 @@ globalThis.setTimeout = ((
 	immediates.add(immediate);
 	return immediate;
 }) as typeof setTimeout;
-globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+globalThis.clearTimeout = (handle?: Parameters<typeof clearTimeout>[0]): void => {
 	if (handle != null && typeof handle === "object" && immediates.has(handle)) {
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the handle came from setImmediate.
 		clearImmediate(handle as unknown as NodeJS.Immediate);
 	} else {
 		clockClear(handle);
 	}
-}) as typeof clearTimeout;
+};
 
 const [root = ".", requests = "0", extraEvery = "0"] = process.argv.slice(2);
 const entry = `${root}/test/fixtures/app/build/server/rsc/index.js`;
