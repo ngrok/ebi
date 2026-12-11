@@ -6521,6 +6521,41 @@ describe("layouts", () => {
 		expect(html).not.toContain("ward-data:");
 	});
 
+	it("a late query under a dynamic layout whose component refuses at render time ends at once", async () => {
+		const { heldRuns: before } = await gateState();
+		const started = performance.now();
+		const { html, ...answer } = await documentOf("/gated/ward/held?render-gone", {
+			cookie: "user=ana",
+		});
+		const tookMs = performance.now() - started;
+
+		// Why 200: the shell went out before the gate's component refused.
+		expect(answer).toStrictEqual({ status: 200, mode: "ppr" });
+		// Why 5 s: the query never answers by itself, and its deadline is 30 s after its budget.
+		expect(tookMs).toBeLessThan(5000);
+		await expect(gateState()).resolves.toMatchObject({
+			heldRuns: before + 1,
+			heldQuery: "aborted",
+		});
+		expect(html).not.toContain("the held query ended");
+		// Why: the refusal and the end of the query are no error of the server.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's route writes this JSON.
+		const handled = (await (await fetch(`${base("layouts")}/handled`)).json()) as { url: string }[];
+		expect(handled.filter(({ url }) => url.includes("render-gone"))).toStrictEqual([]);
+	});
+
+	it("a query that ends after a dynamic layout's component refused is not in the document", async () => {
+		const shown = await documentOf("/gated/ward/slow", { cookie: "user=ana" });
+		const refused = await documentOf("/gated/ward/slow?render-gone", { cookie: "user=ana" });
+
+		expect(shown.html).toContain("after-gate-data");
+		expect(refused.html).not.toContain("after-gate-data");
+		expect({ status: refused.status, mode: refused.mode }).toStrictEqual({
+			status: 200,
+			mode: "ppr",
+		});
+	});
+
 	it("a document's queries start before its loaders end", async () => {
 		const { html, ...answer } = await documentOf("/beside");
 

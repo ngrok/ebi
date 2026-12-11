@@ -381,6 +381,17 @@ describe("app-server start", () => {
 		await page.close();
 	});
 
+	it("a dynamic layout whose component throws a Response shows EBI_DYNAMIC_RENDER_RESPONSE", async () => {
+		const page = await browser.newPage();
+		await page.goto(`${base}/refused`, { waitUntil: "networkidle" });
+
+		await expect(overlay(page)).resolves.toMatch(
+			/EBI_DYNAMIC_RENDER_RESPONSE[^]*route `refuser`[^]*Fix: Throw the `Response` in the layout's `loader`/u,
+		);
+
+		await page.close();
+	});
+
 	it("a loader error opens the overlay, and the fix renders in place", async () => {
 		const { page } = await openPage("/broken");
 
