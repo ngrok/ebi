@@ -6528,6 +6528,7 @@ describe("layouts", () => {
 			cookie: "user=ana",
 		});
 		const tookMs = performance.now() - started;
+		const handled: { url: string }[] = await (await fetch(`${base("layouts")}/handled`)).json();
 
 		// Why 200: the shell went out before the gate's component refused.
 		expect(answer).toStrictEqual({ status: 200, mode: "ppr" });
@@ -6539,8 +6540,6 @@ describe("layouts", () => {
 		});
 		expect(html).not.toContain("the held query ended");
 		// Why: the refusal and the end of the query are no error of the server.
-		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's route writes this JSON.
-		const handled = (await (await fetch(`${base("layouts")}/handled`)).json()) as { url: string }[];
 		expect(handled.filter(({ url }) => url.includes("render-gone"))).toStrictEqual([]);
 	});
 
