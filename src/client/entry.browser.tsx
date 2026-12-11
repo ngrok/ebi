@@ -4,8 +4,8 @@ import { hydrateRoot } from "react-dom/client";
 import { rscStream } from "rsc-html-stream/client";
 
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, NavPayload, Payload, Segment } from "../core/routes.js";
-import { builtPayload, Router, setDecoder } from "./router.js";
+import type { BuiltPage, HoleData, NavPayload, Payload, Segment } from "../core/routes.js";
+import { builtPayload, loadHole, Router, setDecoder } from "./router.js";
 import type { SentLists } from "./router.js";
 
 setDecoder({
@@ -37,8 +37,17 @@ async function sentQueries(sent: (string | 0)[]): Promise<SentLists> {
 async function builtDocument(page: BuiltPage): Promise<Payload> {
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server writes this text with the page.
 	const text = Reflect.get(globalThis, BUILT_DOCUMENT) as string;
+	const built = await createFromReadableStream<Payload>(new Blob([text]).stream());
+	// Why a dynamic import: only a page with a `dynamic` route loads the hole code.
+	if (EBI_DYNAMIC_ROUTES && page.holes != null) {
+		const [{ holePayload }, data] = await Promise.all([
+			loadHole(),
+			createFromReadableStream<HoleData>(stream),
+		]);
+		return holePayload({ built, page, queries: data.queries, holes: await data.segments });
+	}
 	return builtPayload({
-		built: await createFromReadableStream<Payload>(new Blob([text]).stream()),
+		built,
 		page,
 		lists: page.sent == null ? null : sentQueries(page.sent),
 	});

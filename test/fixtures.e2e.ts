@@ -4,8 +4,8 @@
 // `EBI_CHROME` can name a Chrome binary.
 import { execFileSync } from "node:child_process";
 import {
-	existsSync,
 	cpSync,
+	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { chromium } from "playwright";
-import { createServer as createViteServer, resolveConfig } from "vite";
+import { createBuilder, createLogger, createServer as createViteServer, resolveConfig } from "vite";
 import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -307,6 +307,97 @@ describe("site", () => {
 		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
 	});
 
+	it("the build names each route whose prerender read a .env value, and not a real one", async () => {
+		const root = join(fixturesDirectory, ".prerender-env");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "site"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const dotenv = join(root, ".env.production");
+		const keys = ["MODULE", "COMPONENT", "META", "RESOURCE"].map((key) => `EBI_FIXTURE_${key}=x`);
+		writeFileSync(
+			dotenv,
+			["EBI_FIXTURE_SITE_NAME=Copy One", "EBI_FIXTURE_REAL=from the file", ...keys, ""].join("\n"),
+		);
+		const edit = (file: string, from: string, to: string): void => {
+			const at = join(root, "app", file);
+			writeFileSync(at, readFileSync(at, "utf8").replace(from, to));
+		};
+		edit(
+			"thanks.tsx",
+			"siteName: process.env.EBI_FIXTURE_SITE_NAME",
+			"siteName: process.env.EBI_FIXTURE_SITE_NAME ?? process.env.EBI_FIXTURE_REAL",
+		);
+		// A read in a module, a component, and `meta` count for the page; a resource's for itself.
+		edit(
+			"about.tsx",
+			"export function meta",
+			"const mod = process.env.EBI_FIXTURE_MODULE;\nexport function meta",
+		);
+		edit(
+			"about.tsx",
+			'{ title: "About" }',
+			'{ title: mod == null ? "About" : process.env.EBI_FIXTURE_META }',
+		);
+		edit(
+			"about.tsx",
+			"<h1>About</h1>",
+			'<h1 data-x={"EBI_FIXTURE_COMPONENT" in process.env}>About</h1>',
+		);
+		edit(
+			"feed.ts",
+			"<title>Fixture</title>",
+			`<title>\${process.env.EBI_FIXTURE_RESOURCE}</title>`,
+		);
+		edit("feed.ts", '"<rss>', "`<rss>");
+		edit("feed.ts", '</rss>",', "</rss>`,");
+		const warnings: string[] = [];
+		const logger = createLogger("warn");
+		logger.warn = (message) => {
+			warnings.push(message);
+		};
+		const build = async (): Promise<void> =>
+			(await createBuilder({ root, customLogger: logger })).buildApp();
+		const thanksHtml = (): string =>
+			readFileSync(join(root, "build", "client", "thanks", "index.html"), "utf8");
+		// A value that the real environment sets is the deployment's, not the build machine's file.
+		process.env.EBI_FIXTURE_REAL = "from the environment";
+		let first = "";
+		let second = "";
+		try {
+			await build();
+			first = thanksHtml();
+			// A second build in the same process reads the edited file, as after a dev server restart.
+			writeFileSync(dotenv, readFileSync(dotenv, "utf8").replace("Copy One", "Copy Two"));
+			warnings.length = 0;
+			await build();
+			second = thanksHtml();
+		} finally {
+			delete process.env.EBI_FIXTURE_REAL;
+			rmSync(root, { recursive: true, force: true });
+		}
+		const notices = warnings
+			.map(
+				(message) =>
+					/^\[ebi\] route `(?<route>[^`]+)`: its prerender read (?<keys>.*) from a \.env file/u.exec(
+						message,
+					)?.groups,
+			)
+			.filter((groups) => groups != null)
+			.map((groups) => `${groups.route}: ${groups.keys}`);
+
+		expect(notices.toSorted((a, b) => a.localeCompare(b))).toStrictEqual([
+			"about: `EBI_FIXTURE_COMPONENT`, `EBI_FIXTURE_META`, `EBI_FIXTURE_MODULE`",
+			"feed: `EBI_FIXTURE_RESOURCE`",
+			"thanks: `EBI_FIXTURE_SITE_NAME`",
+		]);
+		expect(warnings.find((message) => message.includes("route `thanks`"))).toContain(
+			"import.meta.env",
+		);
+		expect([first.includes("Copy One"), second.includes("Copy Two")]).toStrictEqual([true, true]);
+	}, 120_000);
+
 	it("a prerendered resource is a file in the client build", async () => {
 		const response = await fetch(`${base("site")}/feed.xml`);
 
@@ -314,6 +405,45 @@ describe("site", () => {
 		await expect(response.text()).resolves.toBe(
 			"<rss><channel><title>Fixture</title></channel></rss>",
 		);
+	});
+
+	it("sitemap() lists the prerendered pages with no params, less exclude and noindex pages, then its entries", async () => {
+		const response = await fetch(`${base("site")}/sitemap.xml`);
+
+		expect(response.headers.get("x-static")).toBe("1");
+		expect(response.headers.get("content-type")).toMatch(/^application\/xml/u);
+		await expect(response.text()).resolves.toBe(
+			[
+				'<?xml version="1.0" encoding="UTF-8"?>',
+				'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+				"<url><loc>https://example.com/</loc></url>",
+				"<url><loc>https://example.com/about</loc></url>",
+				"<url><loc>https://example.com/pricing</loc></url>",
+				"<url><loc>https://example.com/gallery</loc></url>",
+				"<url><loc>https://example.com/ppr-visitor</loc></url>",
+				"<url><loc>https://example.com/ppr-strict</loc></url>",
+				"<url><loc>https://example.com/preview</loc></url>",
+				"<url><loc>https://example.com/clash</loc></url>",
+				"<url><loc>https://example.com/thanks</loc></url>",
+				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
+				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
+				"</urlset>",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("a build with no sitemap never calls a PPR page's headers", () => {
+		// Why `app`: it has a PPR page with `headers` and no `sitemap()`.
+		const mark = join(fixturesDirectory, "app/build/server/rsc/assets/ppr-headers-at-build");
+
+		expect(existsSync(mark)).toBe(false);
+	});
+
+	it("a page's file wins over a prerendered resource at the same file", async () => {
+		const response = await fetch(`${base("site")}/clash`);
+
+		await expect(response.text()).resolves.toContain("<h1>Clash page</h1>");
 	});
 
 	it("a resource answers GET and HEAD from its loader, as is", async () => {
@@ -911,6 +1041,78 @@ describe("site", () => {
 		}).toStrictEqual({ comma: true, two: true });
 	});
 
+	it("an answer with no segment is JSON text for a request that accepts it, and each other answer is Flight", async () => {
+		const accept = "application/vnd.ebi+json, text/x-component";
+		const post = async (
+			fields: Record<string, string>,
+			headers: Record<string, string> = {},
+		): Promise<Response> =>
+			fetch(`${base("site")}/tally`, {
+				method: "POST",
+				headers: { origin: base("site"), "x-ebi": "action", accept, ...headers },
+				body: new URLSearchParams(fields),
+				redirect: "manual",
+			});
+		const redirect = await post({ next: "1" });
+		const fetcher = await post({}, { "x-ebi-fetcher": "1" });
+		const form = await post({});
+		// A tab that loaded before a deploy: its requests name no payload type, and it reads only Flight.
+		const oldRedirect = await post({ next: "1" }, { accept: "*/*" });
+		const oldFetcher = await post({}, { "x-ebi-fetcher": "1", accept: "*/*" });
+		const type = (response: Response): string | undefined =>
+			response.headers.get("content-type")?.split(";")[0];
+
+		expect(
+			[redirect, fetcher, form, oldRedirect, oldFetcher].map((response) => type(response)),
+		).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+			"text/x-component",
+			"text/x-component",
+			"text/x-component",
+		]);
+		await expect(redirect.json()).resolves.toStrictEqual({ segments: [], redirect: "/tally?next" });
+		await expect(fetcher.json()).resolves.toStrictEqual({
+			segments: [],
+			actionData: { added: expect.any(Number) as number },
+			revalidate: true,
+		});
+
+		await Promise.all([form, oldRedirect, oldFetcher].map(async (old) => old.body?.cancel()));
+	});
+
+	it("the router's navigation, form submit, and fetcher submit each ask for the JSON payload type", async () => {
+		const { page } = await openPage("site", "/tally");
+		const asked: string[] = [];
+		const answered: string[] = [];
+		page.on("response", (response) => {
+			const request = response.request();
+			const { pathname } = new URL(request.url());
+			if (request.method() === "POST" || pathname.endsWith("/_ebi")) {
+				asked.push(`${request.method()} ${request.headers().accept ?? ""}`);
+				answered.push(response.headers()["content-type"]?.split(";")[0] ?? "");
+			}
+		});
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+		await page.click("#tally-next");
+		await page.waitForFunction(() => location.search === "?next");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+
+		const accept = "application/vnd.ebi+json, text/x-component";
+
+		expect(new Set(asked)).toStrictEqual(new Set([`POST ${accept}`, `GET ${accept}`]));
+		// The fetcher's data and the form's redirect are JSON text; each page read holds segments.
+		expect(answered.filter((type) => type !== "text/x-component")).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+		]);
+
+		await page.close();
+	});
+
 	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
 		const answer = async (fixture: Fixture, path: string): Promise<string> => {
 			const response = await fetch(`${base(fixture)}${path}`);
@@ -994,6 +1196,39 @@ describe("site", () => {
 			cache: "private, no-store",
 			page: "hdr",
 			missing: [404, "root"],
+		});
+	});
+
+	it("an error page takes the headers of the route whose boundary renders it", async () => {
+		const sent = async (path: string): Promise<unknown[]> => {
+			const response = await fetch(`${base("errors")}${path}`);
+			const html = await response.text();
+			return [
+				response.status,
+				response.headers.get("x-view"),
+				response.headers.get("x-cause"),
+				html.includes('id="fallback-error"'),
+			];
+		};
+
+		expect({
+			loader: await sent("/fallback"),
+			render: await sent("/fallback-render"),
+			two: await sent("/fallback-two"),
+			client: await sent("/fallback-client?tab=bad"),
+			clientOwn: await sent("/fallback-client-own?tab=bad"),
+		}).toStrictEqual({
+			// The layout's boundary renders, so its `headers` wins and sees the 503's headers.
+			loader: [503, "fallback", "down", true],
+			// A component that throws while it renders: the same boundary, with no error headers.
+			render: [500, "fallback", "none", true],
+			// A layout that fails with a plain error above a page that throws a 503: the boundary gets
+			// the 503's headers, as in React Router.
+			two: [500, "fallback", "down", true],
+			// A client page's 400 with no boundary of its own: the outer layout's boundary renders.
+			client: [400, "fallback", "none", true],
+			// A client page with its own boundary: the walk stops there, so the layout above it wins.
+			clientOwn: [400, "mid", null, false],
 		});
 	});
 
@@ -2864,6 +3099,144 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's action reloads a loaded fetcher beside the page's read, once", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		const start = requests.length;
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-fetch");
+			await hold.sent;
+
+			// Why while the read is held: the fetcher's GET must not wait for the page's commit.
+			await expect
+				.poll(() => requests.slice(start).includes("/tally-bump"), { timeout: 3000 })
+				.toBe(true);
+
+			hold.release();
+			await page.waitForSelector(`#tally-loaded:text("idle ${count + 1}")`);
+			await settle(page);
+		});
+
+		expect(during.filter((path) => path === "/tally-bump")).toHaveLength(1);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a canceled read's early fetcher GETs do not show at a later commit", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch-done");
+		await hold.sent;
+		// Why a fragment: it cancels the redirect's read, which then never commits.
+		await page.click("#tally-fragment");
+		hold.release();
+		await settle(page);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+		await page.evaluate(() => {
+			const again = document.createElement("a");
+			again.id = "tally-again";
+			again.href = "/tally";
+			again.textContent = "Again";
+			document.body.append(again);
+		});
+
+		await page.click("#tally-again");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a mutation during another mutation's read drops that read's early fetcher GETs", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		// Why two gates: the redirect's read and the second mutation's read are released apart.
+		const gates = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		const sent = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		let reads = 0;
+		await page.route(
+			(url) => url.pathname === "/tally/_ebi",
+			async (route) => {
+				const at = Math.min(reads, 1);
+				reads += 1;
+				const response = await route.fetch();
+				sent[at]?.resolve(undefined);
+				await gates[at]?.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-fetch-done");
+		await sent[0]?.promise;
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("loading ${count + 2}")`);
+
+		gates[0]?.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		gates[1]?.resolve(undefined);
+		await page.close();
+	});
+
+	it("a newer fetcher.load during a mutation's read is not rolled back by its early GET", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch");
+		await hold.sent;
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count + 2}")`);
+		hold.release();
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a fetcher reloaded beside a mutation's read sees a cookie that the page's loader sets on its next load", async () => {
+		const { page } = await openPage("site", "/view-version");
+		await page.click("#vv-load");
+		await page.waitForFunction(() =>
+			/^idle \d+$/u.test(document.querySelector("#vv-loaded")?.textContent ?? ""),
+		);
+		const before = Number((await page.textContent("#vv-loaded"))?.split(" ")[1]);
+
+		await page.click("#vv-act");
+		await page.waitForSelector(`#vv-page:text("Page ${before + 1}")`);
+		await settle(page);
+
+		// Why the old value: as in React Router, the fetcher's GET goes out beside the page's read,
+		// before the browser has the cookie that the read sets.
+		await expect(page.textContent("#vv-loaded")).resolves.toBe(`idle ${before}`);
+
+		await page.click("#vv-load");
+
+		await expect
+			.poll(async () => page.textContent("#vv-loaded"), { timeout: 3000 })
+			.toBe(`idle ${before + 1}`);
+
+		await page.close();
+	});
+
 	it("a fetcher's action with a bare 2xx reloads the page", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
@@ -4109,6 +4482,28 @@ describe("app", () => {
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 	});
 
+	it("a payload varies on Accept, also when a layout sets its own cache policy and Vary", async () => {
+		const headers = async (path: string, accept: string): Promise<(string | null)[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "shared=1", accept },
+			});
+			await response.body?.cancel();
+			return ["content-type", "cache-control", "vary"].map((name) => response.headers.get(name));
+		};
+
+		// The layout lets a shared cache keep the redirect, so the cache must keep one for each format.
+		// The page sets a cookie, so its segments are private.
+		expect({
+			json: await headers("/usage/_ebi?leave=plain", "application/vnd.ebi+json, text/x-component"),
+			flight: await headers("/usage/_ebi?leave=plain", "*/*"),
+			segments: await headers("/usage/_ebi", "application/vnd.ebi+json, text/x-component"),
+		}).toStrictEqual({
+			json: ["application/vnd.ebi+json;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			flight: ["text/x-component;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			segments: ["text/x-component;charset=utf-8", "private, no-store", "Accept, Cookie"],
+		});
+	});
+
 	it("a prerendered route's loader that sets headers stops the build", async () => {
 		const root = join(fixturesDirectory, ".headers-fail");
 		rmSync(root, { recursive: true, force: true });
@@ -4886,6 +5281,10 @@ describe("app with client layouts", () => {
 	});
 });
 
+/** A browser's user agent. Why: `fetch` in Node sends one that ebi takes for a bot. */
+const BROWSER =
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
 describe("layouts", () => {
 	/** The text of each `<p>` and `<b>` of the fixture, by its id. */
 	function texts(html: string): Record<string, string> {
@@ -4928,13 +5327,15 @@ describe("layouts", () => {
 
 	/**
 	 * Opens a page in the browser and returns the text of each `<p>` and `<b>` after hydration, by
-	 * its id, with each error that the page threw and the result of `after`.
+	 * its id, with each error that the page threw and the result of `after`. Why `userAgent`: ebi
+	 * takes that of headless Chromium for a bot, which gets a full render and no PPR shell.
 	 */
 	async function loaded<Result = undefined>(
 		path: string,
 		after?: (page: Page) => Promise<Result>,
+		userAgent?: string,
 	): Promise<{ shown: Record<string, string>; thrown: string[]; result: Result | undefined }> {
-		const page = await browser.newPage();
+		const page = await browser.newPage(userAgent == null ? {} : { userAgent });
 		const thrown: string[] = [];
 		page.on("pageerror", (error) => {
 			thrown.push(String(error));
@@ -4966,6 +5367,7 @@ describe("layouts", () => {
 				"loader-data": "null",
 				// Why: the page gets the params of the router's view, which are frozen, as in the browser.
 				params: "frozen",
+				"gate-reader": "none",
 			})),
 		);
 	});
@@ -5717,6 +6119,201 @@ describe("layouts", () => {
 		expect(html).not.toContain("__EBI_PAGE");
 		expect(html).toContain("__FLIGHT_DATA");
 		expect(texts(html)["loader-data"]).toBe(data);
+	});
+
+	it("a dynamic layout's shell goes out before its loader, which streams in after", async () => {
+		const started = performance.now();
+		const response = await fetch(`${base("layouts")}/gated`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+		});
+		const reader = response.body?.getReader();
+		const first = await reader?.read();
+		const firstByte = performance.now() - started;
+		let html = new TextDecoder().decode(first?.value);
+		for (let chunk = await reader?.read(); chunk?.done === false; chunk = await reader?.read()) {
+			html += new TextDecoder().decode(chunk.value);
+		}
+
+		expect([response.headers.get("x-ebi"), response.headers.get("x-gated")]).toStrictEqual([
+			"ppr",
+			"1",
+		]);
+		// The gate's loader waits 400 ms; the shell must not.
+		expect(firstByte).toBeLessThan(300);
+		// The shell's head holds the build's title, and its body the gate's fallback; the user
+		// streams in after.
+		expect(html).toMatch(/<title>Gated<\/title>.*<\/head>.*id="gate-fallback".*id="user">ana</su);
+		expect(html).toMatch(/Gated (?:<!-- -->)?at build/u);
+	});
+
+	it("a dynamic layout renders in the browser, on a document load and after a navigation", async () => {
+		const context = await browser.newContext({ userAgent: BROWSER });
+		await context.addCookies([{ name: "user", value: "ana", url: base("layouts") }]);
+		const page = await context.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		await page.goto(`${base("layouts")}/gated`, { waitUntil: "networkidle" });
+		const first = {
+			user: await page.textContent("#user"),
+			fallback: await page.locator("#gate-fallback").count(),
+			// Above the gate, its data is hidden in the shell and after hydration alike.
+			reader: await page.textContent("#gate-reader"),
+		};
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/gated/client";
+			link.id = "to-client";
+			link.textContent = "client";
+			document.body.append(link);
+		});
+		await page.click("#to-client");
+		await page.waitForSelector("#gated-client:text('Client loaded')");
+
+		expect(first).toStrictEqual({ user: "ana", fallback: 0, reader: "none" });
+		await expect(page.textContent("#user")).resolves.toBe("ana");
+		expect(errors).toStrictEqual([]);
+
+		await context.close();
+	});
+
+	it("a dynamic layout's redirect after the shell is followed with JS and with no JS", async () => {
+		const html = await (
+			await fetch(`${base("layouts")}/gated`, { headers: { "user-agent": BROWSER } })
+		).text();
+
+		// The status went out with the shell; the stream carries the redirect.
+		expect(html).toContain(
+			'<noscript><meta http-equiv="refresh" content="0;url=/bare"/></noscript>',
+		);
+
+		for (const javaScriptEnabled of [true, false]) {
+			const context = await browser.newContext({ javaScriptEnabled });
+			const page = await context.newPage();
+			await page.goto(`${base("layouts")}/gated`);
+			await page.waitForURL(/\/bare$/u);
+
+			expect({ javaScriptEnabled, path: new URL(page.url()).pathname }).toStrictEqual({
+				javaScriptEnabled,
+				path: "/bare",
+			});
+
+			await context.close();
+		}
+	});
+
+	it("a dynamic layout's notFound() after the shell renders the 404 in place", async () => {
+		const response = await fetch(`${base("layouts")}/gated?gone`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+		});
+		const html = await response.text();
+
+		// The 200 went out with the shell, as for any PPR hole that fails.
+		expect(response.status).toBe(200);
+		// The gate's boundary renders in the hole, in the HTML and not only in the Flight data.
+		expect(html).toMatch(/<p id="gate-error">404<\/p>/u);
+		expect(html).not.toContain('id="user"');
+	});
+
+	it("a dynamic loader's redirect with a cookie fails on a navigation too, with no cookie", async () => {
+		const response = await fetch(`${base("layouts")}/gated/_ebi?cookie&_ebi_key=gate`, {
+			headers: { cookie: "user=ana", "user-agent": BROWSER },
+			redirect: "manual",
+		});
+		const body = await response.text();
+
+		// Why: the document refuses the cookie after the shell, so a click must not set it either.
+		expect(response.headers.getSetCookie()).toStrictEqual([]);
+		expect(body).toContain('"id":"gate"');
+		expect(body).toContain('"error":{"kind":"error"');
+		expect(body).not.toContain("/bare");
+	});
+
+	it("a bot gets a dynamic layout's whole page, with its status, in the HTML", async () => {
+		const bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+		const signedIn = await fetch(`${base("layouts")}/gated`, {
+			headers: { cookie: "user=ana", "user-agent": bot },
+		});
+		const gone = await fetch(`${base("layouts")}/gated?gone`, {
+			headers: { cookie: "user=ana", "user-agent": bot },
+			redirect: "manual",
+		});
+
+		// Why a full render, not the shell: a bot reads the HTML, so it waits for the request's tags,
+		// content, and status, and the build's shell holds the fallback in the hole's place.
+		expect(signedIn.headers.get("x-ebi")).toBeNull();
+		await expect(signedIn.text()).resolves.toMatch(/<title>Gated<\/title>.*id="user">ana</su);
+		expect(gone.status).toBe(404);
+	});
+
+	/** A document for a browser, with the mode that the server names. */
+	async function documentOf(path: string): Promise<{ mode: string | null; html: string }> {
+		const response = await fetch(`${base("layouts")}${path}`, {
+			headers: { "user-agent": BROWSER },
+		});
+		return { mode: response.headers.get("x-ebi"), html: await response.text() };
+	}
+
+	it("a dynamic layout and its page that declare one query run it one time, after the shell", async () => {
+		const first = await documentOf("/vault/twin");
+		const second = await documentOf("/vault/twin");
+		const { shown, thrown } = await loaded("/vault/twin", undefined, BROWSER);
+		/** The number of the query's run that a reader shows. */
+		const run = (text: string | undefined): number => Number(text?.replace("server:", ""));
+		const runs = [first, second].map(({ html }) => texts(html));
+
+		expect({ mode: first.mode, thrown }).toStrictEqual({ mode: "ppr", thrown: [] });
+		// The shell holds the layout's fallback, and the request's data comes after it.
+		expect(first.html).toMatch(/id="gate-fallback".*id="vault-where">server:\d+</su);
+		// The layout and the page read the data of one run, in the server's HTML and in the browser.
+		expect([runs[0]?.["vault-where"], shown["vault-where"]]).toStrictEqual([
+			runs[0]?.where,
+			shown.where,
+		]);
+		// Why: the browser's Query client sends one request for a key, and the server must too.
+		expect(run(runs[1]?.where) - run(runs[0]?.where)).toBe(1);
+		// The browser keeps the server's data, and starts no request.
+		expect(shown.where).toMatch(/^server:\d+$/u);
+	});
+
+	it("a late query inside a dynamic layout renders on the server, after the shell", async () => {
+		const { mode, html } = await documentOf("/vault/late");
+		const { shown, thrown } = await loaded("/vault/late", undefined, BROWSER);
+
+		expect(mode).toBe("ppr");
+		// Why not `pending`: the page waits for the server's request inside the hole, so the server
+		// and the browser render the same result.
+		expect(html).toMatch(/id="gate-fallback".*id="plain-late">server:\d+</su);
+		// Why not `browser:1`: the browser resumes the server's request, and starts none. It keeps
+		// the data of the layout's query too.
+		expect(shown["plain-late"]).toMatch(/^server:\d+$/u);
+		expect(shown["vault-where"]).toMatch(/^server:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a layout above a dynamic layout waits for its own query of the request", async () => {
+		const first = await documentOf("/crypt");
+		const second = await documentOf("/crypt");
+		const { shown, thrown } = await loaded("/crypt", undefined, BROWSER);
+		const runs = [first, second].map(({ html }) => texts(html));
+
+		expect({ mode: first.mode, thrown }).toStrictEqual({ mode: "ppr", thrown: [] });
+		expect(runs[0]?.where).toMatch(/^server:\d+$/u);
+		// The `dynamic` layout under it reads the same data, in the server's HTML and in the browser.
+		expect([runs[0]?.["vault-where"], shown["vault-where"]]).toStrictEqual([
+			runs[0]?.where,
+			shown.where,
+		]);
+		// The data is of each request, not of the build.
+		expect(runs[1]?.where).not.toBe(runs[0]?.where);
+		// Why not `browser:1`: the document holds the layout's data, so the browser starts no request.
+		expect(shown.where).toMatch(/^server:\d+$/u);
 	});
 });
 
@@ -6899,6 +7496,65 @@ export default function Write({ params, loaderData }) {
 			{ message: "the layout meta failed", routeId: "twice" },
 			{ message: "the page meta failed", routeId: "twice-page" },
 		]);
+	});
+
+	it("the host gets an HTML render error once, as a framework error or as the handler's", async () => {
+		// Why the built handler: `onError` is the host's `frameworkErrors`, and this fixture has no host.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const serve = async (
+			path: string,
+			userAgent = "Mozilla/5.0",
+		): Promise<{ status?: number; framework: unknown[]; thrown: unknown[] }> => {
+			const framework: unknown[] = [];
+			const thrown: unknown[] = [];
+			let status: number | undefined;
+			try {
+				const response = await build.default.fetch(
+					new globalThis.Request(`http://app.example${path}`, {
+						headers: { "user-agent": userAgent },
+					}),
+					{
+						onError: (error) => {
+							framework.push(error);
+						},
+					},
+				);
+				status = response.status;
+				await response.text();
+			} catch (error) {
+				thrown.push(error);
+			}
+			const message = (error: unknown): string =>
+				error instanceof Error ? error.message : String(error);
+			return {
+				...(status != null && { status }),
+				framework: framework.map((error) => message(error)),
+				thrown: thrown.map((error) => message(error)),
+			};
+		};
+
+		expect({
+			rethrow: await serve("/rethrow"),
+			void: await serve("/void-throw"),
+			// A bot waits for the whole page, so an error under `Suspense` comes before the first byte.
+			voidSuspense: await serve("/void-suspense", "Googlebot/2.1"),
+		}).toStrictEqual({
+			// The boundary throws the widget's error again, so it goes to the host only as the handler's.
+			rethrow: { framework: [], thrown: ["the widget and its fallback failed"] },
+			// A thrown `undefined` is an error too, and the boundary renders in its place.
+			void: { status: 500, framework: ["undefined"], thrown: [] },
+			voidSuspense: { status: 500, framework: ["undefined"], thrown: [] },
+		});
 	});
 
 	it("an action that throws sends its status with the boundary and hides its message", async () => {

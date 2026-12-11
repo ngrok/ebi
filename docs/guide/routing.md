@@ -207,10 +207,12 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 }
 ```
 
-- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (a `Response` that this route's loader or the action threw). Each is empty when it does not apply.
+- `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (the headers of a `Response` that a loader or the action threw, for the route whose `ErrorBoundary` renders it). Each is empty when it does not apply.
+- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply. A client page's error, such as invalid search params, stops it too. The build reads which names the client module exports; when it cannot, such as for an alias path, it prints a notice, and the walk goes past that page.
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
+- The answer to a navigation or a submit is `text/x-component` when it holds a rendered segment, or a value that JSON does not hold, such as a `Date`. An answer with neither, such as a redirect, is `application/vnd.ebi+json` when the request's `accept` names that type, as the router's requests do. Both have `Vary: Accept`. A `Response` that an action returns keeps its own type. App-server middleware that reads the `content-type` of an answer must take both.
 - A static prerendered page gets its headers once, at build time, with empty `loaderHeaders`. On `@ngrok/app-server`, the build writes them to `.app-server.json`, and the server and the Vercel output serve the file with them. A `Set-Cookie` at build time stops the build with `EBI_PRERENDER_SET_COOKIE`, because each visitor gets the same file. A PPR page and a dynamic page run `headers` on each request.
 - A client route has no `headers`. Its document gets the headers of the nearest server route's `headers`, or set them in app-server middleware.
 
@@ -309,6 +311,46 @@ export async function action({ request, params }) {
 - A request to a resource's `action` that has an `Origin` header must come from the app's origin or a host in `allowedActionOrigins`, or it gets a 403 with `EBI_ACTION_ORIGIN`, as a page action does. A request with no `Origin`, such as a webhook from a server, reaches the action, which checks its own auth. See [Cross-site requests](./actions-and-forms.md#cross-site-requests).
 - With `prerender: true`, the build writes the GET body to the client build at the route's path, and the host serves it as a file. A resource with a param or a splat has no file: the server answers each request.
 
+### Sitemaps
+
+`sitemap()` from `@ngrok/ebi/server` is a resource loader that writes `sitemap.xml` from the route table. With `prerender: true` on its route, the build writes the file, and serving it calls no function. It adds no bytes to the browser.
+
+```ts
+// app/sitemap.ts
+import { href } from "@ngrok/ebi";
+import { sitemap } from "@ngrok/ebi/server";
+
+export const loader = sitemap({
+	origin: "https://ngrok.com",
+	exclude: ["/legal/draft"],
+	entries: async () =>
+		(await posts()).map((post) => ({
+			path: href("/blog/:slug", { params: { slug: post.slug } }),
+			lastmod: post.date,
+		})),
+});
+```
+
+- The list starts with each page that has `prerender: true` and no params. A prerender has no session, so a page that shows a visitor's data is never in it. A host can still guard a prerendered page, such as with app-server's `beforeStatic`: put such a page in `exclude`.
+- `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both.
+- A prerendered sitemap leaves out each prerendered page that came out with `noindex`, from the deepest `robots` tag of its `meta` or an `X-Robots-Tag` header of its `headers`. The build renders the pages before it writes the sitemap, so it reads what each page rendered. A sitemap with no `prerender` renders on each request and has no such record: leave a `noindex` page out with `exclude`.
+- `lastmod` is a `Date`, or a date or date-time that the sitemap schema takes, such as `2026-12-05` or `2026-12-05T10:00:00Z` (with seconds and a zone).
+- The sitemap percent-encodes each path, such as `/café` to `/caf%C3%A9`, then escapes it for XML. It lists a URL once, also when two spellings name it, and sends `application/xml`.
+- The sitemap checks its input each time its loader runs, with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` or with a control character (`EBI_SITEMAP_PATH`), a `lastmod` that is not a real date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`). On a route with `prerender: true` and no params, that is at build time, so a bad entry stops the build. A sitemap with no `prerender` answers each request, and bad data gives that request a 500.
+
+A site with more than 50,000 URLs, or with a sitemap for each app, lists its sitemaps with `sitemapIndex()`:
+
+```ts
+export const loader = sitemapIndex({
+	origin: "https://ngrok.com",
+	sitemaps: ["/sitemap-blog.xml", "/sitemap-docs.xml"],
+});
+```
+
+Serve each sitemap at the root of the site, as in `/sitemap-docs.xml`. A sitemap at `/docs/sitemap.xml` may list only URLs under `/docs/`, and `sitemap()` starts each list with every prerendered page, so such a sitemap must `exclude` the pages outside `/docs/`.
+
+A `robots.txt` needs no helper: it is a resource loader that returns `new Response("User-agent: *\nSitemap: https://ngrok.com/sitemap.xml\n")`.
+
 ## Prerendering
 
 `prerender: true` renders the page at build time.
@@ -327,6 +369,11 @@ A component that throws in a streamed boundary after the first byte cannot chang
 A prerendered route with params, or with a splat, cannot read its params in a `loader`, or put one into the static part of its shell, because one shell serves each URL. Each stops the build with `EBI_PRERENDER_PARAMS_LOADER`. Read them only in a dynamic hole: after `await dynamic()` in a server component, or in a client route that declares `prefetch`, which the build leaves open.
 
 The URL of a prerender has a made-up origin, because the build has no visitor. A prerendered route that puts the origin of its `url` or its `request` into static output, such as a canonical link from `url.href`, stops the build with `EBI_PRERENDER_ORIGIN`. Make an absolute URL from the site's origin in the app's configuration, such as an environment value.
+
+A prerender runs loaders at build time, with the values of the app's `.env` files in `process.env`, as React Router loads them. A value that the build's environment sets wins. The page keeps the build's values, so a shell that you build once and promote from stage to production carries stage's values. When a prerender reads a `.env` value, in a route module, a loader, a component, `meta`, `headers`, or a resource, the build prints a notice that names the route and the keys. It is not an error, because a site can mean it, such as for its canonical origin. Otherwise:
+
+- Read public config, such as an analytics key, from `import.meta.env`. Vite puts it into the build on purpose.
+- Read per-deploy or per-request config in a [dynamic hole](./data-and-queries.md#dynamic-holes), or in a route or layout with `dynamic: true`. Both render on each request.
 
 ## Inspect the table
 

@@ -1,7 +1,8 @@
 // Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
 // a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
 // requests that each navigation makes. The desktop run also measures each server's throughput for
-// the `/endpoints` document. Run `pnpm run build` first.
+// the `/endpoints` document. Each page sends a Chrome user agent, and a row loads the page with a
+// Googlebot user agent. Run `pnpm run build` first.
 //
 //   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
 //
@@ -16,6 +17,8 @@ import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
 import {
+	botBudgets,
+	botFirstByteBudgetMs,
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
@@ -56,25 +59,70 @@ type Sample = Vitals & {
 	chainColdMs: number;
 	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
 	hydratingMs: number;
+	/** The same document load with a Googlebot user agent. */
+	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs">;
 };
 
 /** How long the island of the hydrating row waits to hydrate after the click. */
 const HYDRATE_MS = 1000;
 
+/**
+ * The user agent of each page: Chrome of the browser's major version, for the profile's device, as
+ * Chrome reduces it. Why not Playwright's default: it says `HeadlessChrome`, which `isbot` counts as
+ * a bot. A server can then send the bot path, such as a render that waits for each loader before the
+ * first byte, not the page that people get.
+ */
+function chromeUserAgent(browser: Browser): string {
+	const major = browser.version().split(".")[0] ?? "";
+	return values.slow
+		? `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Mobile Safari/537.36`
+		: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
+/** Googlebot's user agent for the profile's device, for the row that crawlers get. */
+function googlebotUserAgent(browser: Browser): string {
+	const version = browser.version();
+	return values.slow
+		? `Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)`
+		: `Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Googlebot/2.1; +http://www.google.com/bot.html) Chrome/${version} Safari/537.36`;
+}
+
 async function openPage(
 	browser: Browser,
 	url: string,
-	before?: (page: Page) => Promise<void>,
+	{
+		before,
+		userAgent = chromeUserAgent(browser),
+	}: { before?: (page: Page) => Promise<void>; userAgent?: string } = {},
 ): Promise<{ page: Page; requests: string[]; scripts: Buffer[] }> {
-	const context = await browser.newContext(
-		values.slow
+	const context = await browser.newContext({
+		userAgent,
+		...(values.slow
 			? { viewport: { width: 412, height: 823 }, deviceScaleFactor: 1.75 }
-			: { viewport: { width: 1350, height: 900 } },
-	);
+			: { viewport: { width: 1350, height: 900 } }),
+	});
 	const page = await context.newPage();
 	await installVitals(page);
+	const cdp = await context.newCDPSession(page);
+	// Why: the client hints (`Sec-CH-UA`, `Sec-CH-UA-Mobile`) still say `HeadlessChrome` and desktop
+	// with only the context's user agent. This sets them for the profile, with no change to the viewport.
+	const major = browser.version().split(".")[0] ?? "";
+	await cdp.send("Emulation.setUserAgentOverride", {
+		userAgent,
+		userAgentMetadata: {
+			brands: [
+				{ brand: "Chromium", version: major },
+				{ brand: "Google Chrome", version: major },
+			],
+			fullVersion: browser.version(),
+			platform: values.slow ? "Android" : "Linux",
+			platformVersion: values.slow ? "10.0.0" : "",
+			architecture: values.slow ? "" : "x86",
+			model: values.slow ? "K" : "",
+			mobile: values.slow,
+		},
+	});
 	if (values.slow) {
-		const cdp = await context.newCDPSession(page);
 		await cdp.send("Network.emulateNetworkConditions", {
 			offline: false,
 			latency: 150,
@@ -101,7 +149,11 @@ async function openPage(
 		}
 	});
 	await before?.(page);
-	await page.goto(url, { waitUntil: "networkidle" });
+	const response = await page.goto(url, { waitUntil: "networkidle" });
+	// Why: an error page also has vitals, and a row must not count it.
+	if (response?.status() !== 200) {
+		throw new Error(`${url} answered ${String(response?.status())} to ${userAgent}`);
+	}
 	return { page, requests, scripts };
 }
 
@@ -160,6 +212,12 @@ async function measure(
 	await warm.page.waitForLoadState("networkidle");
 	const prefetchedRequests = warm.requests.length - start;
 	await warm.page.context().close();
+	// Why: a server may give a crawler its bot path, which can wait for each loader before the first byte.
+	const crawled = await openPage(browser, `${url}/endpoints`, {
+		userAgent: googlebotUserAgent(browser),
+	});
+	const { ttfbMs, fcpMs, lcpMs } = await readVitals(crawled.page);
+	await crawled.page.context().close();
 	// Why ebi only: the other variants have no `/deep` route. Why a chain: a dashboard route imports
 	// shared chunks that import more chunks, and a cold click must load them all at once.
 	let chainColdMs = Number.NaN;
@@ -177,16 +235,18 @@ async function measure(
 	// hold. A run where the island was not held is not counted.
 	let hydratingMs = Number.NaN;
 	if (variant.fixture === "app") {
-		const held = await openPage(browser, `${heldUrl}/held/one`, async (page) => {
-			await page.addInitScript(() => {
-				const release: Record<string, () => void> = {};
-				const gates = {
-					url: new Promise<void>((resolve) => {
-						release.url = resolve;
-					}),
-				};
-				Object.assign(globalThis, { ebiGates: gates, ebiRelease: release });
-			});
+		const held = await openPage(browser, `${heldUrl}/held/one`, {
+			before: async (page) => {
+				await page.addInitScript(() => {
+					const release: Record<string, () => void> = {};
+					const gates = {
+						url: new Promise<void>((resolve) => {
+							release.url = resolve;
+						}),
+					};
+					Object.assign(globalThis, { ebiGates: gates, ebiRelease: release });
+				});
+			},
 		});
 		// Why the response: the click must take a prefetch that is done, as in the prefetched row.
 		const prefetched = held.page.waitForResponse(
@@ -244,6 +304,7 @@ async function measure(
 		prefetchedRequests,
 		chainColdMs,
 		hydratingMs,
+		bot: { ttfbMs, fcpMs, lcpMs },
 	};
 }
 
@@ -259,6 +320,10 @@ type Throughput = {
 	cpuMsPerRequest: number;
 };
 
+/** The user agent of the throughput run: desktop Chrome, as a browser sends. */
+const SERVER_USER_AGENT =
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
 /** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
 async function hammer(url: string, ms: number): Promise<number[]> {
 	const end = performance.now() + ms;
@@ -268,7 +333,10 @@ async function hammer(url: string, ms: number): Promise<number[]> {
 			while (performance.now() < end) {
 				const start = performance.now();
 				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
-				const response = await fetch(`${url}/endpoints`);
+				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
+				const response = await fetch(`${url}/endpoints`, {
+					headers: { "user-agent": SERVER_USER_AGENT },
+				});
 				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
 				await response.arrayBuffer();
 				if (response.status !== 200) {
@@ -402,6 +470,20 @@ const served = await Promise.all(variants.map(async (variant) => serveFixture(va
 const heldServer = await serveFixture("held");
 await buildFixture("site");
 
+/** The time to the first byte of `url` for `userAgent`, from this process, with no throttle. */
+async function firstByteMs(url: string, userAgent: string): Promise<number> {
+	const started = performance.now();
+	const response = await fetch(url, { headers: { "user-agent": userAgent } });
+	if (response.status !== 200) {
+		throw new Error(`${url} answered ${String(response.status)} to ${userAgent}`);
+	}
+	const reader = response.body?.getReader();
+	await reader?.read();
+	const elapsed = performance.now() - started;
+	await reader?.cancel();
+	return elapsed;
+}
+
 /**
  * The time to the first byte of a document with no PPR shell, whose one boundary takes 1 s: the
  * site fixture's `/pricing` with `?__noppr`, from a browser. The shell must not wait for the boundary.
@@ -435,6 +517,7 @@ const browser = await chromium.launch(
 	process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 );
 const samples: Sample[] = [];
+const botFirstByteSamples: number[] = [];
 let servers: Throughput[] = [];
 let cpu: Rounds | undefined;
 try {
@@ -445,6 +528,13 @@ try {
 				await measure(browser, variant, { url: served[index]?.url ?? "", heldUrl: heldServer.url }),
 			);
 		}
+	}
+	// Why from Node, not the browser: the mobile profile's 150 ms latency hides a server wait of up to
+	// about that long, such as a loader that only the mobile Googlebot waits for.
+	const botUserAgent = googlebotUserAgent(browser);
+	for (let round = 0; round < rounds; round += 1) {
+		// oxlint-disable-next-line no-await-in-loop -- one request at a time, so each time is its own.
+		botFirstByteSamples.push(await firstByteMs(`${served[0]?.url ?? ""}/endpoints`, botUserAgent));
 	}
 	// Why desktop only: the mobile profile throttles the browser, not the server.
 	if (!values.slow) {
@@ -465,11 +555,11 @@ try {
 type Row = Record<Metric, number> & { variant: string };
 const rows: Row[] = variants.map((variant) => {
 	const own = samples.filter((sample) => sample.variant === variant.name);
-	const pick = (key: Exclude<keyof Sample, "variant">): number =>
+	const pick = (key: Exclude<keyof Sample, "variant" | "bot">): number =>
 		median(own.map((sample) => sample[key]));
 	return {
 		variant: variant.name,
-		jsGzipKB: Math.round(pick("jsGzipBytes") / 102.4) / 10,
+		jsGzipBytes: pick("jsGzipBytes"),
 		ttfbMs: Math.round(pick("ttfbMs")),
 		fcpMs: Math.round(pick("fcpMs")),
 		lcpMs: Math.round(pick("lcpMs")),
@@ -483,6 +573,28 @@ const rows: Row[] = variants.map((variant) => {
 	};
 });
 
+const botRows = variants.map((variant) => {
+	const own = samples.filter((sample) => sample.variant === variant.name);
+	// Why NaN: `readVitals` gives 0 for a metric that the page never reported, such as a blank page
+	// with no LCP. A NaN fails the check, and a 0 would pass it.
+	const pick = (key: keyof Sample["bot"]): number => {
+		const measured = own.map((sample) => sample.bot[key]);
+		return measured.every((value) => value > 0) ? Math.round(median(measured)) : Number.NaN;
+	};
+	return {
+		variant: variant.name,
+		ttfbMs: pick("ttfbMs"),
+		fcpMs: pick("fcpMs"),
+		lcpMs: pick("lcpMs"),
+	};
+});
+
+const botBudget = botBudgets[profile];
+const ebiBot = botRows[0];
+const botMisses = (["ttfbMs", "lcpMs"] as const).filter(
+	(metric) => ebiBot != null && !(ebiBot[metric] <= botBudget[metric]),
+);
+
 const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "ttfbMs", label: "TTFB", unit: " ms" },
 	{ metric: "fcpMs", label: "FCP", unit: " ms" },
@@ -490,7 +602,7 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "cls", label: "CLS", unit: "" },
 	{ metric: "tbtMs", label: "TBT", unit: " ms" },
 	{ metric: "inpMs", label: "INP", unit: " ms" },
-	{ metric: "jsGzipKB", label: "JS (gzip)", unit: " KB" },
+	{ metric: "jsGzipBytes", label: "JS (gzip)", unit: " B" },
 	{ metric: "coldMs", label: "Cold nav", unit: " ms" },
 	{ metric: "coldRequests", label: "Requests", unit: "" },
 	{ metric: "prefetchedMs", label: "Prefetched nav", unit: " ms" },
@@ -524,6 +636,8 @@ const hydratingMs = Math.round(
 const hydratingRuns = samples.filter(
 	(sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs),
 ).length;
+const botFirstByte = Math.round(median(botFirstByteSamples));
+const botFirstByteMiss = !(botFirstByte <= botFirstByteBudgetMs);
 const noShellMs = Math.round(median(noShellSamples));
 const noShellMiss = noShellMs > noShellFirstByteBudgetMs;
 function tableRow(cells: string[]): string {
@@ -552,9 +666,34 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
+		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
+		"",
+		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
+		tableRow(["---", "---:", "---:", "---:"]),
+		...botRows.map((row) =>
+			tableRow([
+				row.variant,
+				`${String(row.ttfbMs)} ms`,
+				`${String(row.fcpMs)} ms`,
+				`${String(row.lcpMs)} ms`,
+			]),
+		),
+		tableRow([
+			"ebi budget",
+			`${String(botBudget.ttfbMs)} ms${botMisses.includes("ttfbMs") ? " ❌" : ""}`,
+			"",
+			`${String(botBudget.lcpMs)} ms${botMisses.includes("lcpMs") ? " ❌" : ""}`,
+		]),
+		"",
+		botMisses.length === 0
+			? "ebi's Googlebot row is within its budgets."
+			: `ebi's Googlebot row misses its budget for ${botMisses.map((metric) => (metric === "ttfbMs" ? "TTFB" : "LCP")).join(", ")}.`,
+		"",
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
+		"",
+		`ebi: \`/endpoints\` sends its first byte to this profile's Googlebot in ${String(botFirstByte)} ms, from Node with no throttle; the budget is ${String(botFirstByteBudgetMs)} ms${botFirstByteMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a document with no PPR shell and a boundary of 1 s (the site fixture's \`/pricing?__noppr\`) sends its first byte in ${String(noShellMs)} ms; the budget is ${String(noShellFirstByteBudgetMs)} ms${noShellMiss ? " ❌" : ""}.`,
 		"",
@@ -590,6 +729,8 @@ if (values.json != null) {
 				profile,
 				rounds,
 				rows,
+				botRows,
+				botFirstByteSamples,
 				servers,
 				cpu:
 					cpu == null
@@ -603,6 +744,14 @@ if (values.json != null) {
 		),
 	);
 }
-if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
+if (
+	values.check &&
+	(misses.length > 0 ||
+		botMisses.length > 0 ||
+		botFirstByteMiss ||
+		cpuMiss ||
+		chainMiss ||
+		noShellMiss)
+) {
 	process.exitCode = 1;
 }

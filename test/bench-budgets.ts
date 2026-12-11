@@ -12,11 +12,19 @@ export type Metric =
 	| "cls"
 	| "tbtMs"
 	| "inpMs"
-	| "jsGzipKB"
+	| "jsGzipBytes"
 	| "coldMs"
 	| "coldRequests"
 	| "prefetchedMs"
 	| "prefetchedRequests";
+
+/**
+ * The room over the measured bytes of the first-load JS, for all changes together and not for each
+ * one: the change that goes past it measures again and names its bytes. Why not 0: a change with no
+ * feature, such as a rename, moves the gzip size by a few bytes. Why 50 B: the smallest change that
+ * the history below names is 56 B, so each such change must raise the budget.
+ */
+const JS_ALLOWANCE_BYTES = 50;
 
 export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 	// CI medians: TTFB 3, FCP 32, LCP 316 (before the PPR reveal fix), TBT 0, INP 16, cold 36, prefetched 17.
@@ -71,14 +79,20 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// the router, so a fetcher reads a resource route and code submits as a form does. Why 98: a
 		// click with no hover starts its data request and its module request in its own task, 73 B
 		// (100,267 → 100,340 bytes). Before, each started after the frame of the click, about 10 ms
-		// later. Why 98.1: a layout can be a client route, 76 B (100,379 → 100,455 bytes). The router
-		// renders a client route's element itself, so a client layout keeps its state. It loads the
-		// modules under a client layout together, and a client route's boundary has a server route's
-		// rules. Why 98.2: each route waits for its own queries, 60 B (100,480 → 100,540 bytes). So a
-		// layout's `prefetch` fills the document, and a late query renders on the server.
-		jsGzipKB: 98.2,
+		// later. Why 100,441 B: the browser reads an answer with no segment, such as a redirect, as
+		// JSON text, 54 B (100,387 → 100,441 bytes). The Flight client can leave a page with no
+		// server component only after each such answer has another format (#121). Why bytes from here:
+		// each machine reads the same count for a build, and a budget rounded to 0.1 KB fails a change
+		// of 3 B when the count is near the next step. Why 100,510 B: a layout can be a client route,
+		// 54 B (100,456 → 100,510 bytes). The router renders a client route's element itself, so a
+		// client layout keeps its state. It loads the modules under a client layout together, and a
+		// client route's boundary has a server route's rules. Why 100,607 B: each route waits for its
+		// own queries, 57 B (100,550 → 100,607 bytes). So a layout's `prefetch` fills the document,
+		// and a late query renders on the server. The 100,550 B holds the 40 B of the preloads of a
+		// document's client routes, which the allowance took.
+		jsGzipBytes: 100_607 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
-		// `jsGzipKB`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
+		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
 		coldMs: 45,
 		coldRequests: 2,
@@ -120,8 +134,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, 97.9, 98, 98.1, and 98.2: see desktop.
-		jsGzipKB: 98.2,
+		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, and 100,607 B: see desktop.
+		jsGzipBytes: 100_607 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
@@ -132,6 +146,28 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		prefetchedRequests: 0,
 	},
 };
+
+/**
+ * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
+ * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
+ * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
+ * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
+ * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
+ * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
+ */
+export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
+	desktop: { ttfbMs: 10, lcpMs: 80 },
+	mobile: { ttfbMs: 166, lcpMs: 242 },
+};
+
+/**
+ * The most time to the first byte of `/endpoints` for the profile's Googlebot, from Node with no
+ * throttle. Why apart from `botBudgets`: the mobile profile's 150 ms latency hid a 50 ms wait of the
+ * server, with TTFB 152 ms either way, and this probe sees it. Why 25 ms: the server answers in 3 to
+ * 5 ms, so a loader that the bot path waits for, such as the fixture API's 50 ms list, fails it.
+ * Why one budget for both profiles: the server sends it, and only the user agent differs.
+ */
+export const botFirstByteBudgetMs = 25;
 
 /**
  * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
@@ -158,3 +194,30 @@ export const chainBudgetMs: Record<"desktop" | "mobile", number> = { desktop: 60
  * throttles only the browser.
  */
 export const noShellFirstByteBudgetMs = 100;
+
+/**
+ * The most memory that ebi may measure in `test/bench-memory.ts`. Each is the highest of 3 runs plus
+ * 10%, but for the kinds of growth, which have their own reason below.
+ * - `serverHeapMB`: the server's heap after the warm-up, read when collections free no more. The
+ *   runs measured 30.7, 30.6, and 30.7 MB.
+ * - `serverRssMB`: the server's resident memory after the last set, when V8 gave its free pages
+ *   back. The runs measured 131.8, 135.4, and 134.4 MB.
+ * - `serverGrowthBytes`: the slope of the heap for each request. The runs measured 19, 22, and 25 B.
+ *   Why 100 and not 28: that growth is warm-up, which changes with the code that a request runs.
+ *   Over 44,000 requests the heap holds still after 24,000. So a leak of about 80 B for each
+ *   request is the smallest that fails.
+ * - `pageHeapMB`: the page's heap after the warm-up. Each run measured 3.3 MB.
+ * - `pageGrowthKB`: the slope of the page's heap for each navigation. Each run measured 1.6 KB,
+ *   and the three twins measured 2.1 to 5.1 KB.
+ * - `pageNodesGrowth` and `pageListenersGrowth`: the DOM nodes and event listeners that each
+ *   navigation adds. Why 0: the two pages have the same count on each visit, and each run measured 0.
+ */
+export const memoryBudgets = {
+	serverHeapMB: 33.8,
+	serverRssMB: 149,
+	serverGrowthBytes: 100,
+	pageHeapMB: 3.7,
+	pageGrowthKB: 1.8,
+	pageNodesGrowth: 0,
+	pageListenersGrowth: 0,
+};

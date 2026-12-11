@@ -7,6 +7,7 @@ import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
 	createContext,
 	startTransition,
+	Suspense,
 	use,
 	useCallback,
 	useContext,
@@ -29,6 +30,7 @@ import type {
 } from "react";
 import routes from "virtual:ebi/routes";
 
+import type { HoleError, HoleSlot, holePayload } from "./hole.js";
 import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
@@ -42,6 +44,7 @@ import {
 	segmentFile,
 	walkRoutes,
 } from "../core/routes.js";
+import { PAYLOAD_ACCEPT } from "../core/transport.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -50,6 +53,7 @@ import {
 	toRouteError,
 } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
+import { readPayload } from "./transport.js";
 import type {
 	BuiltPage,
 	Match,
@@ -96,14 +100,14 @@ class NoPayloadError extends Error {
 	public readonly status: number;
 
 	public constructor(status: number) {
-		super(`ebi: expected an RSC payload, got status ${status}`);
+		super(`ebi: expected a payload, got status ${status}`);
 		this.name = "NoPayloadError";
 		this.status = status;
 	}
 }
 
 /**
- * Whether an action's answer that is not Flight goes to a document load of the form's target: a 401,
+ * Whether an action's answer that is not a payload goes to a document load of the form's target: a 401,
  * or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
  */
 function loadsDocument({ status }: NoPayloadError): boolean {
@@ -111,7 +115,7 @@ function loadsDocument({ status }: NoPayloadError): boolean {
 }
 
 /**
- * The route error for an action's answer that is not Flight, such as the 403 of the origin check, a
+ * The route error for an action's answer that is not a payload, such as the 403 of the origin check, a
  * 405, or a 500 page. A 2xx, such as a 201, has none: the action ran, and the page stays.
  */
 function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
@@ -120,25 +124,45 @@ function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
 	return status < 400 ? undefined : { kind: "response", status, statusText: "" };
 }
 
-/** The payload of a navigation or action request. */
 /** Whether an action's answer changed data: it asks for a reload, or it redirects. */
 function changedData(payload: NavPayload): boolean {
 	return payload.revalidate === true || payload.redirect != null;
 }
 
-async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
+/** The fetcher reloads, once a `useFetcher` renders. Why: an app with no fetcher ships none of it. */
+let fetcherReloads:
+	| {
+			reload: (committed: number) => Promise<void>;
+			start: (id: number, to?: string, action?: URL) => void;
+	  }
+	| undefined;
+
+/** The payload of a navigation or action request. */
+async function fetchPayload(
+	url: string | URL,
+	init: Omit<RequestInit, "headers"> & { headers?: Record<string, string> },
+): Promise<NavPayload> {
 	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
 	// must not keep such a redirect for the next request.
-	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
-	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+	// Why `accept` on each request, a POST too: the server sends JSON text only to a browser that
+	// reads it, and a tab from before a deploy reads only Flight.
+	const response = await fetch(url, {
+		...init,
+		headers: { ...init.headers, accept: PAYLOAD_ACCEPT },
+		redirect: "manual",
+		cache: "no-store",
+	});
 	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
 	// 205, and 304: they have no body, whatever their type says.
-	if ([401, 204, 205, 304].includes(response.status) || type !== "text/x-component") {
+	const payload = [401, 204, 205, 304].includes(response.status)
+		? undefined
+		: readPayload(response, decoder.fetchPayload);
+	if (payload == null) {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
-	return decoder.fetchPayload(Promise.resolve(response));
+	return payload;
 }
 
 // ---------- route modules ----------
@@ -197,10 +221,28 @@ const RouterContext = createContext<RouterApi | null>(null);
 
 /** The depth of each outlet. Why one object for each depth: a segment reads the page from `RouterContext`, and its outlet needs no new value. */
 const outletDepths: { depth: number }[] = [];
-function outletAt(depth: number): { depth: number } {
+function outletAt(depth: number, reader?: number): { depth: number; reader?: number } {
+	if (EBI_DYNAMIC_ROUTES && reader != null) {
+		return closedAt(depth, reader);
+	}
 	return (outletDepths[depth] ??= { depth });
 }
-const OutletContext = createContext<{ depth: number }>(outletAt(0));
+const closedOutlets = new Map<string, { depth: number; reader: number }>();
+/**
+ * The outlet of a boundary: past the last segment, as a boundary has no child route. Why `reader`,
+ * the depth of the boundary's route plus one: the data hooks read it, not `depth`, to hide the data
+ * of a hole under the boundary (see `isHidden`).
+ */
+function closedAt(depth: number, reader: number): { depth: number; reader: number } {
+	const key = `${String(depth)} ${String(reader)}`;
+	let outlet = closedOutlets.get(key);
+	if (outlet == null) {
+		outlet = { depth, reader };
+		closedOutlets.set(key, outlet);
+	}
+	return outlet;
+}
+const OutletContext = createContext<{ depth: number; reader?: number }>(outletAt(0));
 /**
  * The `context` of the `<Outlet>` that renders the route. Why apart from `OutletContext`: that one
  * holds one object for each depth. Why `null`: React Router gives the root route `null`.
@@ -889,7 +931,7 @@ let pendingNavigation: { href: string; options: NavigateOptions } | null = null;
  * Loads a URL as a document, such as a login page, and ends the pending client navigation. With
  * `replace`, the document replaces the current history entry, as the navigation that started it does.
  */
-function loadDocument(href: string, { replace = false }: { replace?: boolean } = {}): void {
+export function loadDocument(href: string, { replace = false }: { replace?: boolean } = {}): void {
 	const target = new URL(href, location.href);
 	// Why: a `javascript:` or `blob:` URL from a redirect would run in this page.
 	if (target.protocol !== "https:" && target.protocol !== "http:") {
@@ -1022,10 +1064,7 @@ async function fetchDynamic(
 	const base = pathname === "/" ? "" : pathname;
 	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
-	const payload = await fetchPayload(url, {
-		headers: { accept: "text/x-component" },
-		signal: signal ?? null,
-	});
+	const payload = await fetchPayload(url, { signal: signal ?? null });
 	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
 	if (payload.redirect != null) {
 		return { to: payload.redirect, document: payload.reload === true };
@@ -1108,10 +1147,13 @@ async function fetchView(
 	const hasFile = (match: Match): boolean =>
 		!fresh &&
 		leaf.route.prerender === true &&
+		// Why: a `dynamic` route renders for each request, so the build wrote no file for it.
+		(!EBI_DYNAMIC_ROUTES || match.route.dynamic !== true) &&
 		(match !== leaf || (Object.keys(leaf.params).length === 0 && !match.key.includes("?")));
 	const modules: Promise<ClientModule>[] = [];
 	const found = new Map<string, Segment>();
 	const files: Promise<null>[] = [];
+	// The keys with no file, and then the keys whose file the build did not write.
 	const dynamicKeys: string[] = [];
 	for (const match of matches) {
 		const reused = reuse(match, leaf, { fresh });
@@ -1135,7 +1177,14 @@ async function fetchView(
 			dynamicKeys.push(match.key);
 		}
 	}
+	// Why before the files: a `dynamic` segment needs the server, so its request starts with them.
+	// Why only with a `dynamic` route: an app with none ships no code for it.
+	const early = EBI_DYNAMIC_ROUTES ? fetchEarly(path, dynamicKeys, signal) : undefined;
 	await Promise.all(files);
+	const redirect = EBI_DYNAMIC_ROUTES ? await takeEarly(found, early, dynamicKeys) : undefined;
+	if (redirect != null) {
+		return redirect;
+	}
 	if (dynamicKeys.length > 0) {
 		const fetched = await fetchDynamic(path, dynamicKeys, signal);
 		if (!Array.isArray(fetched)) {
@@ -1148,6 +1197,48 @@ async function fetchView(
 	await Promise.all(modules);
 	const segments = matches.map((match) => found.get(slot({ id: match.route.id, key: match.key })));
 	return segments.every((segment) => segment != null) ? segments : undefined;
+}
+
+/** Starts the request for `keys` and empties them, so a later request does not repeat them. */
+function fetchEarly(
+	path: string,
+	keys: string[],
+	signal: AbortSignal | undefined,
+): { keys: string[]; fetching: Promise<Loaded> } | undefined {
+	if (keys.length === 0) {
+		return undefined;
+	}
+	const taken = keys.splice(0);
+	const fetching = fetchDynamic(path, taken, signal);
+	fetching.catch(ignore);
+	return { keys: taken, fetching };
+}
+
+/**
+ * Puts the early request's segments in `found`, or gives back the redirect that a loader threw. Why
+ * not after a missed file: then `missed` gets the early keys back, and one request runs the loaders
+ * in their order, so an outer route's redirect wins, as on a document load.
+ */
+async function takeEarly(
+	found: Map<string, Segment>,
+	early: { keys: string[]; fetching: Promise<Loaded> } | undefined,
+	missed: string[],
+): Promise<Redirect | undefined> {
+	if (early == null) {
+		return undefined;
+	}
+	if (missed.length > 0) {
+		missed.push(...early.keys);
+		return undefined;
+	}
+	const fetched = await early.fetching;
+	if (!Array.isArray(fetched)) {
+		return fetched;
+	}
+	for (const segment of fetched) {
+		found.set(slot(segment), segment);
+	}
+	return undefined;
 }
 
 /** Starts the one prefetch. A prefetch of the page that it already holds does nothing. */
@@ -1643,7 +1734,7 @@ const segmentComponents = {
 				return (
 					<OutletValueContext value={context}>
 						{/* Why past the last segment: a route's error boundary has no child route, as in React Router. */}
-						<OutletContext value={outletAt(segments.length)}>
+						<OutletContext value={outletAt(segments.length, depth + 1)}>
 							{styles}
 							<RenderBoundary boundary={plan.boundary} error={plan.error} />
 						</OutletContext>
@@ -1692,7 +1783,7 @@ const segmentComponents = {
 		return (
 			<OutletValueContext value={context}>
 				{/* Why past the last segment: the boundary's fallback has no child route, as in React Router. */}
-				<OutletContext value={outletAt(segments.length)}>
+				<OutletContext value={outletAt(segments.length, depth + 1)}>
 					<RouteErrorBoundary
 						// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
 						fallback={segment.boundary as ComponentType | undefined}
@@ -1753,12 +1844,88 @@ export function useOutlet(context?: unknown): ReactElement | null {
 	const { depth } = useContext(OutletContext);
 	// Why `useViewOf`: an `<Outlet />` outside a router renders nothing, and a late hydration reads
 	// the document's first page.
-	const child = useViewOf(useContext(RouterContext))?.segments[depth] != null;
+	const segment = useViewOf(useContext(RouterContext))?.segments[depth];
+	const child = segment != null;
+	const dynamic = EBI_DYNAMIC_ROUTES ? segment?.dynamic : undefined;
 	// Why the memo: React Router returns the same element while the route and context stay.
-	return useMemo(
-		() => (child ? <SegmentAt depth={depth} context={context} /> : null),
-		[child, depth, context],
+	return useMemo(() => {
+		if (!child) {
+			return null;
+		}
+		return EBI_DYNAMIC_ROUTES ? (
+			segmentAt(dynamic, depth, context)
+		) : (
+			<SegmentAt depth={depth} context={context} />
+		);
+	}, [child, depth, context, dynamic]);
+}
+
+/**
+ * The segment at `depth`. A `dynamic` segment renders in its `slot`, a client reference that only a
+ * page with a `dynamic` route loads (see `hole.tsx`). Why above the segment: a request resumes the
+ * hole only where each element above it is the build's.
+ */
+function segmentAt(dynamic: Segment["dynamic"], depth: number, context: unknown): ReactElement {
+	const element = <SegmentAt depth={depth} context={context} />;
+	if (!EBI_DYNAMIC_ROUTES || dynamic == null) {
+		return element;
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the client reference to the component.
+	const Fallback = dynamic.fallback as ComponentType | undefined;
+	// Why the outlet value around the fallback too: it renders in the route's place, as the route does.
+	return (
+		<OutletValueContext value={context}>
+			<Suspense fallback={Fallback == null ? null : <Fallback />}>
+				<HoleContent dynamic={dynamic}>{element}</HoleContent>
+			</Suspense>
+		</OutletValueContext>
 	);
+}
+
+/** A `dynamic` segment's content, from the hole module (see `loadHole`). */
+function HoleContent({
+	dynamic,
+	children,
+}: {
+	dynamic: NonNullable<Segment["dynamic"]>;
+	children: ReactNode;
+}): ReactNode {
+	const { HoleSlot } = use(loadHole());
+	return <HoleSlot dynamic={dynamic}>{children}</HoleSlot>;
+}
+
+/** The exports of `hole.tsx` that the router reads. */
+type HoleModule = {
+	HoleError: typeof HoleError;
+	HoleSlot: typeof HoleSlot;
+	holePayload: typeof holePayload;
+};
+
+let holeModule: Promise<HoleModule> | undefined;
+
+/**
+ * The client code of `dynamic` routes, loaded once. Why the status: `use` then reads a loaded module
+ * with no suspend, such as when the document loaded it before hydration.
+ */
+// oxlint-disable-next-line typescript/promise-function-async -- `use` needs the same promise on each call, not a new one.
+export function loadHole(): Promise<HoleModule> {
+	if (holeModule == null) {
+		const loading = import("./hole.js");
+		holeModule = loading;
+		void loading.then(
+			(value) => {
+				Reflect.set(loading, "status", "fulfilled");
+				Reflect.set(loading, "value", value);
+				return null;
+			},
+			(error: unknown) => {
+				Reflect.set(loading, "status", "rejected");
+				Reflect.set(loading, "reason", error);
+				return null;
+			},
+		);
+	}
+	return holeModule;
 }
 
 /** How long a pointer rests on a link before the router prefetches it. */
@@ -1795,6 +1962,11 @@ function isPlainClick(event: MouseEvent): boolean {
  * Why also a segment with no error: a client layout's boundary renders the error of a page under it.
  */
 function boundaryOf(segment: Segment): unknown {
+	// Why: a request resumes only the holes, so an error with no route boundary in its hole renders
+	// ebi's error there.
+	if (EBI_DYNAMIC_ROUTES && segment.error != null && segment.dynamic?.errorPage === true) {
+		return use(loadHole()).HoleError;
+	}
 	if (routesById.get(segment.id)?.client == null) {
 		return segment.boundary;
 	}
@@ -1954,30 +2126,129 @@ const { promise: submitReady, resolve: readySubmit } = Promise.withResolvers<und
 /** A form submit's fields, in the encoding that the form asks for. */
 type SubmitBody = FormData | URLSearchParams | Blob;
 /**
+ * A fetcher's GET that started before its page committed: for the URL that it loaded, while no
+ * newer load or submit of the fetcher (`version`) took over.
+ */
+type StartedLoad = {
+	href: string;
+	version: number;
+	response: Promise<Response>;
+	abort: AbortController;
+};
+/** A fetcher that loaded data with `load`. */
+type LoadedFetcher = {
+	/** Sends the GET of its last load again, or nothing when a submit replaced that load. */
+	start: () => StartedLoad | null;
+	/** Loads its data again, from `started` when that GET is for its last load. */
+	again: (started?: StartedLoad) => Promise<void>;
+};
+/**
  * The fetchers that loaded data with `load`: each loads it again after an action or a
  * `revalidate()`, as React Router's fetchers do.
  */
-const loadedFetchers = new Set<() => Promise<void>>();
+const loadedFetchers = new Set<LoadedFetcher>();
+/**
+ * The GETs of a mutation's fetcher reloads, sent beside the read of navigation `id`. Why: the
+ * fetchers then wait for no round trip after the page commits, as React Router reads both at the
+ * same time. Why the id: only that read's commit takes them, not a later page's.
+ */
+let earlyLoads: { id: number; loads: Map<LoadedFetcher, StartedLoad> } | undefined;
+
+/** Aborts the early GETs that no reload took. */
+function dropEarlyLoads(): void {
+	for (const started of earlyLoads?.loads.values() ?? []) {
+		started.abort.abort();
+	}
+	earlyLoads = undefined;
+}
 
 /**
- * Loads the data of each loaded fetcher again. Why after the page commits: only the fetchers of the
- * page on screen load, and the commit must not replace their answers, such as an error.
+ * Sends the GET of each loaded fetcher now, after a mutation's action ended, beside the read of
+ * navigation `id`: of `to`, of the page of a form submit's `action`, or of the page on screen. With
+ * an `id` older than the newest navigation, it only drops the older early GETs. The reload at that
+ * navigation's commit takes the answers. Why only for the page on screen: a page that the mutation
+ * leaves loads none of its fetchers. Why it replaces older early GETs: they started before this
+ * action. Why none after a form submit that redirects: the redirect's own navigation commits.
  */
-async function reloadLoaded(): Promise<void> {
+function startFetcherReloads(id: number, to?: string, action?: URL): void {
+	dropEarlyLoads();
+	const onScreen = shownState?.url ?? location.pathname + location.search;
+	const next = new URL(action?.href ?? to ?? onScreen, location.href);
+	// Why not for an older navigation: a newer one owns the page, and its commit decides.
+	if (
+		(action != null && to != null) ||
+		loadedFetchers.size === 0 ||
+		id < latestNavigation ||
+		next.origin !== location.origin ||
+		next.pathname + next.search !== onScreen
+	) {
+		return;
+	}
+	const loads = new Map<LoadedFetcher, StartedLoad>();
+	for (const fetcher of loadedFetchers) {
+		const started = fetcher.start();
+		if (started != null) {
+			loads.set(fetcher, started);
+		}
+	}
+	earlyLoads = { id, loads };
+}
+
+/**
+ * The early GETs for the commit of navigation `committed`. Why an older batch is aborted: its read
+ * was canceled or replaced, so its answers can be from before a newer write. A newer batch stays
+ * for its own commit.
+ */
+function takeEarlyLoads(committed: number): Map<LoadedFetcher, StartedLoad> | undefined {
+	const batch = earlyLoads;
+	if (batch == null || batch.id > committed) {
+		return undefined;
+	}
+	earlyLoads = undefined;
+	if (batch.id < committed) {
+		for (const started of batch.loads.values()) {
+			started.abort.abort();
+		}
+		return undefined;
+	}
+	return batch.loads;
+}
+
+/**
+ * Loads the data of each loaded fetcher again after the commit of navigation `committed`, from the
+ * early GETs that a mutation sent beside its read. Why after the page commits: only the fetchers of
+ * the page on screen show an answer, and the commit must not replace their answers, such as an
+ * error. A fetcher that the commit removed aborts its GET.
+ */
+async function reloadLoaded(committed: number): Promise<void> {
+	const started = takeEarlyLoads(committed);
+	for (const [fetcher, load] of started ?? []) {
+		if (!loadedFetchers.has(fetcher)) {
+			load.abort.abort();
+		}
+	}
 	if (loadedFetchers.size === 0) {
 		return;
 	}
 	reloadingFetchers += 1;
 	syncRevalidation();
 	try {
-		await Promise.all([...loadedFetchers].map(async (again) => again()));
+		await Promise.all(
+			[...loadedFetchers].map(async (fetcher) => fetcher.again(started?.get(fetcher))),
+		);
 	} finally {
 		reloadingFetchers -= 1;
 		syncRevalidation();
 	}
 }
-/** `reloadLoaded`, once a `useFetcher` renders. Why: an app with no fetcher ships none of it. */
-let reloadFetchers: (() => Promise<void>) | undefined;
+/**
+ * Owes the loaded fetchers a reload at the commit of navigation `id`, and sends their GETs now, as
+ * `startFetcherReloads` says. Why now: the action ended, so they read its result.
+ */
+function oweFetchers(id: number, to: string | undefined, action?: URL): void {
+	fetchersOwedAt = id;
+	fetcherReloads?.start(id, to, action);
+}
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
 let following = false;
 
@@ -2144,7 +2415,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		// Why a layout effect: a fetcher that the commit removed has left `loadedFetchers` by now.
 		if (fetchersOwedAt != null && (state.nav ?? 0) >= fetchersOwedAt) {
 			fetchersOwedAt = undefined;
-			void reloadFetchers?.();
+			void fetcherReloads?.reload(state.nav ?? 0);
 		}
 	}, [state, navigation]);
 
@@ -2359,16 +2630,20 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const free = latestNavigation === committedNavigation || quietRead === latestNavigation;
 			if (required || free) {
 				owed.push(end);
-				// Why now: the navigation takes the owed reloads when it starts.
+				// Why now: the navigation takes the owed reloads when it starts. Why the GETs of a
+				// mutation's reloads here: the action ended, so they read its result beside this read.
 				if (free) {
 					reload();
 				}
+				// Why -1 when the read waits: it drops the early GETs of the read on its way, which
+				// started before this write, and sends none.
+				fetcherReloads?.start(required && free ? latestNavigation : -1);
 			} else {
 				revalidations.push({ id: latestNavigation, resolve: end });
 			}
 			syncRevalidation();
 			await promise;
-			await reloadFetchers?.();
+			await fetcherReloads?.reload(committedNavigation);
 		},
 		[reload],
 	);
@@ -2598,7 +2873,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why: the action can change what a loaded fetcher shows, as in React Router. The commit of
 			// this page, or of the redirect's, loads them.
 			if (changedData(payload)) {
-				fetchersOwedAt = sentAt;
+				oweFetchers(sentAt, payload.redirect, action);
 			}
 			if (payload.redirect != null) {
 				forgetPages();
@@ -2999,7 +3274,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				<CatchContext value={onCatch}>
 					<OutletContext value={outletAt(0)}>
 						{documentHead}
-						<SegmentAt depth={0} context={null} />
+						{EBI_DYNAMIC_ROUTES ? (
+							segmentAt(state.segments[0]?.dynamic, 0, null)
+						) : (
+							<SegmentAt depth={0} context={null} />
+						)}
 					</OutletContext>
 				</CatchContext>
 			</QueryClientProvider>
@@ -3191,7 +3470,7 @@ export type UIMatch = {
  */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useView();
-	return segments.map((segment) => ({
+	const matches = segments.map((segment) => ({
 		id: segment.id,
 		pathname: url.pathname,
 		params: leaf.params,
@@ -3202,14 +3481,68 @@ export function useMatches(): UIMatch[] {
 				? use(loadClient(segment.id).settled)?.handle
 				: segment.handle,
 	}));
+	// Why `use`: with no `dynamic` route, the build drops the read.
+	if (EBI_DYNAMIC_ROUTES) {
+		hideHoleData(matches, segments, readerDepth(use(OutletContext)));
+	}
+	return matches;
+}
+
+/** Removes the data of each hole under the reader from `matches` (see `isHidden`). */
+function hideHoleData(matches: UIMatch[], segments: readonly Segment[], depth: number): void {
+	for (const [index, match] of matches.entries()) {
+		// oxlint-disable-next-line typescript/no-non-null-assertion -- `matches` has one entry for each segment.
+		const segment = segments[index]!;
+		if (isHidden(segment, index, depth)) {
+			match.data = undefined;
+			match.loaderData = undefined;
+			if (import.meta.env.DEV) {
+				// Why not enumerable: a spread or a log of the match must not throw, only a read of the data.
+				const get = (): never => {
+					throw new EbiError({ code: "EBI_HOLE_DATA_ABOVE", detail: `route \`${segment.id}\`` });
+				};
+				Object.defineProperty(match, "data", { get, enumerable: false });
+				Object.defineProperty(match, "loaderData", { get, enumerable: false });
+			}
+		}
+	}
 }
 
 /** The loader data of a route in the current page, by route id, or `undefined`. */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of that route's loader data.
 export function useRouteLoaderData<T = unknown>(id: string): T | undefined {
 	const { segments } = useView();
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
-	return segments.find((segment) => segment.id === id)?.data as T | undefined;
+	if (!EBI_DYNAMIC_ROUTES) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
+		return segments.find((segment) => segment.id === id)?.data as T | undefined;
+	}
+	const depth = readerDepth(use(OutletContext));
+	const index = segments.findIndex((segment) => segment.id === id);
+	const segment = segments[index];
+	if (segment == null || !isHidden(segment, index, depth)) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the type comes from that route's loader, which the Flight payload cannot carry.
+		return segment?.data as T | undefined;
+	}
+	if (import.meta.env.DEV) {
+		throw new EbiError({ code: "EBI_HOLE_DATA_ABOVE", detail: `route \`${id}\`` });
+	}
+	return undefined;
+}
+
+/**
+ * Whether the loader data of the segment at `index` is hidden from a reader in the outlet at
+ * `depth`. A `dynamic` segment's data is only for the routes in it: a reader above it, such as a
+ * breadcrumb in a layout of the PPR shell, gets `undefined` on the server and in the browser. Why:
+ * the shell's HTML is the build's, with no such data, and hydration must render the same. In
+ * development, a read of it from above throws `EBI_HOLE_DATA_ABOVE`.
+ */
+/** The depth of the route that reads data: a boundary's outlet has no child, so its depth is past it. */
+function readerDepth({ depth, reader = depth }: { depth: number; reader?: number }): number {
+	return reader;
+}
+
+function isHidden(segment: Segment, index: number, depth: number): boolean {
+	return EBI_DYNAMIC_ROUTES && segment.dynamic != null && index >= depth;
 }
 
 type FetcherState = {
@@ -3242,7 +3575,10 @@ export type Fetcher<T> = {
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
-	reloadFetchers ??= reloadLoaded;
+	fetcherReloads ??= {
+		reload: reloadLoaded,
+		start: startFetcherReloads,
+	};
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
 	/**
@@ -3277,7 +3613,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		},
 		[],
 	);
-	const load = useCallback(async (href: string): Promise<void> => {
+	/** Loads `href`, from `started` when a mutation already sent its GET. */
+	const run = useCallback(async (href: string, started?: StartedLoad): Promise<void> => {
 		const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
 		const from = page.pathname + page.search;
 		const target = new URL(href, page);
@@ -3287,14 +3624,15 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		}
 		loaded.current = target.href;
 		loading.current?.abort();
-		const abort = new AbortController();
+		const abort = started?.abort ?? new AbortController();
 		loading.current = abort;
 		latest.current += 1;
 		const sent = latest.current;
 		setState((current) => ({ state: "loading", data: current.data }));
 		let next: FetcherState;
 		try {
-			const response = await fetch(target, { signal: abort.signal, redirect: "manual" });
+			const response = await (started?.response ??
+				fetch(target, { signal: abort.signal, redirect: "manual" }));
 			// A redirect, such as to a login page after the session ended: the document follows it. Why the
 			// checks: a newer call owns the fetcher, and a page that the visitor went to stays.
 			if (response.type === "opaqueredirect") {
@@ -3332,19 +3670,41 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState(next);
 		}
 	}, []);
+	const load = useCallback(async (href: string): Promise<void> => run(href), [run]);
 	// Why a layout effect: a commit that removes this fetcher removes it from the set before the
 	// router's own layout effect reloads the set.
 	useLayoutEffect(() => {
-		const again = async (): Promise<void> => {
-			if (loaded.current != null) {
-				await load(loaded.current).catch(reportError);
-			}
+		const fetcher: LoadedFetcher = {
+			start: () => {
+				const href = loaded.current;
+				if (href == null) {
+					return null;
+				}
+				const abort = new AbortController();
+				const response = fetch(href, { signal: abort.signal, redirect: "manual" });
+				// Why: a GET that no reload takes is aborted, and nobody reads its error.
+				void response.catch(() => undefined);
+				return { href, version: latest.current, response, abort };
+			},
+			again: async (started) => {
+				const href = loaded.current;
+				// Why not an early GET after a newer load or submit: that one's answer is newer.
+				const fresh = started?.href === href && started?.version === latest.current;
+				if (started != null && !fresh) {
+					started.abort.abort();
+				}
+				if (href != null) {
+					await run(href, fresh ? started : undefined).catch(reportError);
+				}
+			},
 		};
-		loadedFetchers.add(again);
+		loadedFetchers.add(fetcher);
 		return () => {
-			loadedFetchers.delete(again);
+			loadedFetchers.delete(fetcher);
+			earlyLoads?.loads.get(fetcher)?.abort.abort();
+			earlyLoads?.loads.delete(fetcher);
 		};
-	}, [load]);
+	}, [run]);
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
 			// Why the page as the base: a relative action belongs to the page that this component shows.
@@ -3410,7 +3770,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						} else {
 							const to = payload.redirect;
 							// Why: the redirect's page loads the fetchers that it keeps.
-							fetchersOwedAt = latestNavigation + 1;
+							oweFetchers(latestNavigation + 1, to);
 							// Why fresh: the layouts on screen are from before the action.
 							unguarded(() => {
 								navigate(to, { fresh: true });

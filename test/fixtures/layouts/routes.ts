@@ -312,6 +312,14 @@ export default [
 						},
 						prerender: true,
 					}),
+					// A `dynamic` layout under the layout that declares the query: that layout is above the
+					// hole, so it waits for its own query.
+					layout("crypt", { server: () => import("./app/vault.tsx"), dynamic: true }, [
+						route("crypted", "/crypt", {
+							server: () => import("./app/still.tsx"),
+							prerender: true,
+						}),
+					]),
 				],
 			),
 		]),
@@ -325,6 +333,46 @@ export default [
 				prerender: true,
 			}),
 		]),
+		// A `dynamic` session gate: the shell goes out before its loader runs.
+		layout("gate", { server: () => import("./app/gate.tsx"), dynamic: true }, [
+			route("gated", "/gated", { server: () => import("./app/gated.tsx"), prerender: true }),
+			route("gated-client", "/gated/client", {
+				client: () => import("./app/gated-client.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(plainQuery);
+				},
+				prerender: true,
+			}),
+		]),
+		// A `dynamic` layout declares a query. One page under it declares the same query, and one
+		// declares a query that misses its budget.
+		layout(
+			"vault",
+			{
+				server: () => import("./app/vault.tsx"),
+				dynamic: true,
+				prefetch: ({ prefetch }) => {
+					prefetch(whereQuery);
+				},
+			},
+			[
+				route("vault-twin", "/vault/twin", {
+					client: () => import("./app/deferred.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(whereQuery);
+					},
+					prerender: true,
+				}),
+				route("vault-late", "/vault/late", {
+					client: () => import("./app/plain-late.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(tardyQuery);
+					},
+					queryTimeoutMs: 1,
+					prerender: true,
+				}),
+			],
+		),
 		// This layout reads `isPrerendering()`, so no request takes it from the build.
 		layout("stage", { server: () => import("./app/stage.tsx") }, [
 			route("staged", "/staged", {
