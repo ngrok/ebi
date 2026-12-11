@@ -662,10 +662,10 @@ function announce(mode: ScrollMode): void {
 		body.append(announcer);
 		announcer.ariaLive = "assertive";
 		announcer.ariaAtomic = "true";
-		// Why the CSSOM: a CSP with no `unsafe-inline` blocks a style attribute, not this. Why nowrap:
-		// a 1 px box wraps each word onto its own line, and a screen reader then reads them apart.
-		announcer.style.cssText =
-			"position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap";
+		// Why the CSSOM: a CSP with no `unsafe-inline` blocks a style attribute, not this. Why fixed
+		// and clipped to nothing: the region takes no space, no scroll, and no pointer, and it keeps its
+		// full width, so a screen reader reads its words together.
+		announcer.style.cssText = "position:fixed;clip-path:inset(50%)";
 	}
 	announcer.textContent = document.title || document.querySelector("h1")?.textContent || pathname;
 }
