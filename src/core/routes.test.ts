@@ -101,6 +101,7 @@ describe("matchRoutes", () => {
 			route("list", "/a list/{x}", { server }),
 			route("series", "/series/[v2]", { server }),
 			route("pipe", "/a|b", { server }),
+			route("drinks", "/hot drinks|tea", { server }),
 		]);
 
 		// Why: a browser and `new URL().pathname` never give `/café`.
@@ -109,11 +110,12 @@ describe("matchRoutes", () => {
 		expect(match(new URL("http://ebi.test/a list/{x}").pathname)?.at(-1)?.route.id).toBe("list");
 		// Why not `%5B`: a browser keeps `[` in a path, so a request has the spelling of the table.
 		expect(match(new URL("http://ebi.test/series/[v2]").pathname)?.at(-1)?.route.id).toBe("series");
-		// Why both: Chromium escapes `|` in a path, and Firefox and Node.js keep it.
-		expect([match("/a%7Cb"), match("/a|b")].map((found) => found?.at(-1)?.route.id)).toStrictEqual([
-			"pipe",
-			"pipe",
-		]);
+		// Why `|` stays: the URL parser of Node.js and Firefox keeps it in a path.
+		expect(
+			["/a|b", new URL("http://ebi.test/hot drinks|tea").pathname].map(
+				(path) => match(path)?.at(-1)?.route.id,
+			),
+		).toStrictEqual(["pipe", "drinks"]);
 	});
 
 	it("gives one segment key for a static path in each spelling, with or without a query", () => {

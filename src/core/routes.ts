@@ -456,11 +456,10 @@ function compilePage(item: RouteDef & { path: string }, parents: readonly Match[
 }
 
 /**
- * Each character that a browser writes as an escape in a path, such as the `é` of `/café`: the set
- * of the URL parser, and `|`, which Chromium also escapes. Why not half of a surrogate pair
- * (`\p{Cs}`): `encodeURIComponent` throws on it, and no request has it.
+ * Each character that the URL parser writes as an escape in a path, such as the `é` of `/café`. Why
+ * not half of a surrogate pair (`\p{Cs}`): `encodeURIComponent` throws on it, and no request has it.
  */
-const REQUEST_ESCAPES = /[^!-~\p{Cs}]|["#<>?^`{|}]/gu;
+const REQUEST_ESCAPES = /[^!-~\p{Cs}]|["#<>?^`{}]/gu;
 
 /**
  * A route path in the spelling of a request: a browser and `new URL().pathname` give `/caf%C3%A9`
