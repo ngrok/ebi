@@ -4101,6 +4101,93 @@ describe("site", () => {
 		await page.close();
 	});
 
+	/** Puts a link to `href` at the top of the page, for a URL that no fixture page links to. */
+	async function addLink(page: Page, href: string): Promise<void> {
+		await page.evaluate((to) => {
+			const anchor = globalThis.document.createElement("a");
+			anchor.href = to;
+			anchor.textContent = "Reserved";
+			globalThis.document.body.prepend(anchor);
+		}, href);
+	}
+
+	it.each([
+		// A client route: the router has each segment with no request, and the server refuses the URL.
+		{ fixture: "app", from: "/usage", to: "/live?_ebi_key=x", status: 400, hash: "" },
+		// A client route with a `prefetch`: the click must not run it for a page that does not render.
+		{ fixture: "app", from: "/usage", to: "/who/ana?_ebi_key=x", status: 400, hash: "" },
+		// A prerendered page: each segment has a static file. The fixture's host sends the page's file
+		// for the path, as a CDN does, so the document is the page, with its fragment.
+		{ fixture: "site", from: "/", to: "/about?b=?&_ebi_key=x#top", status: 200, hash: "#top" },
+	] as const)(
+		"a link to $to loads the document, so the reserved search param gets the host's answer",
+		async ({ fixture, from, to, status, hash }) => {
+			const { page, requests } = await openPage(fixture, from);
+			await addLink(page, to);
+			requests.length = 0;
+			const [document] = await Promise.all([
+				page.waitForRequest((request) => request.url().includes("_ebi_key=x")),
+				page.click(`a[href="${to}"]`),
+			]);
+			const response = await document.response();
+			await page.waitForLoadState();
+
+			// Why: with no document load, the page renders on a click and a reload can refuse it.
+			expect({
+				document: document.isNavigationRequest(),
+				// Why: the first request is the document's, so no `prefetch`, module, or payload came first.
+				first: requests[0],
+				status: response?.status(),
+				hash: await page.evaluate(() => location.hash),
+			}).toStrictEqual({ document: true, first: to.replace(hash, ""), status, hash });
+
+			await page.close();
+		},
+	);
+
+	it("a hover on a link with the reserved search param starts no request", async () => {
+		const { page, requests } = await openPage("app", "/usage");
+		await prefetchChunksLoaded(page);
+		await addLink(page, "/who/ana?_ebi_key=x");
+		requests.length = 0;
+
+		await hover(page, "/who/ana?_ebi_key=x");
+
+		// Why: the page does not render from this URL, so its `prefetch` and its module have no use.
+		expect(requests).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("back to a page with the reserved search param loads its document in place, and forward stays", async () => {
+		// The fixture's host sends the page's static file for the path, so the page is on screen.
+		const { page } = await openPage("site", "/about?_ebi_key=x");
+		await coldClick(page, "/contact");
+		await page.waitForSelector("h1:text('Contact')");
+
+		const [document] = await Promise.all([
+			page.waitForRequest((request) => request.url().includes("_ebi_key=x")),
+			page.evaluate(() => {
+				history.back();
+			}),
+		]);
+		await document.response();
+		await page.waitForSelector("h1:text('About')");
+
+		// Why: a kept page must not render a URL that the router does not render on a click.
+		expect(document.isNavigationRequest()).toBe(true);
+		// Why the entries: the document replaces the entry that the visitor went to, so forward stays.
+		await expect(
+			page.evaluate(() => [
+				location.pathname + location.search,
+				globalThis.navigation.entries().length,
+				globalThis.navigation.currentEntry?.index,
+			]),
+		).resolves.toStrictEqual(["/about?_ebi_key=x", 2, 0]);
+
+		await page.close();
+	});
+
 	it("back after an action fetches the page again and shows the new data", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await coldClick(page, "/contact");

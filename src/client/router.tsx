@@ -74,7 +74,23 @@ function indexRoutes(): Map<string, RouteDef> {
 }
 // Why `let`: in development, an edit to the routes file swaps the table, and the router indexes and compiles it again.
 let routesById = indexRoutes();
-let findMatches = compileRoutes(routes);
+let matchRoutes = compileRoutes(routes);
+/**
+ * The route chain of a path that the router renders. A path that the server answers with no page
+ * has none, as a path with no route, so the browser loads its document and the server's answer
+ * shows: a path that ends in `/_ebi` is a payload URL, also when a splat matches it, and a page's
+ * own search must not hold the payload's param, which gets a 400. Why here: a client route and a
+ * page with a static file for each segment need no request to the server, so each reader of a URL,
+ * such as a click, a prefetch, and a blocker, must have this one answer.
+ */
+function findMatches(path: string): ReturnType<typeof matchRoutes> {
+	const at = path.indexOf("?");
+	return (at === -1 ? path : path.slice(0, at)).endsWith(`/${PAYLOAD_SEGMENT}`) ||
+		// Why with its `?`: the parser drops one, and a param can have the name `?_ebi_key`.
+		(at !== -1 && new URLSearchParams(path.slice(at)).has(PAYLOAD_KEY))
+		? undefined
+		: matchRoutes(path);
+}
 const isBrowser = typeof document !== "undefined";
 function ignore(): null {
 	return null;
@@ -1103,12 +1119,6 @@ async function fetchDynamic(
 	const pathname = at === -1 ? path : path.slice(0, at);
 	// Why the raw search: a loader reads the same `url.search` as on a document load.
 	const search = at === -1 ? "" : path.slice(at + 1);
-	// The page's own search must not hold the param: the server answers its document with a 400.
-	// A path that ends in `/_ebi` is a payload URL, also when a splat matches it, so the document
-	// load shows what the server answers there.
-	if (pathname.endsWith(`/${PAYLOAD_SEGMENT}`) || new URLSearchParams(search).has(PAYLOAD_KEY)) {
-		return { to: location.origin + path, document: true };
-	}
 	const query = [
 		...(search === "" ? [] : [search]),
 		...keys.map((key) => `${PAYLOAD_KEY}=${encodeURIComponent(key)}`),
@@ -3186,7 +3196,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		const swapRoutes = (): void => {
 			routesById = indexRoutes();
-			findMatches = compileRoutes(routes);
+			matchRoutes = compileRoutes(routes);
 			clientModules.clear();
 			refresh();
 		};
