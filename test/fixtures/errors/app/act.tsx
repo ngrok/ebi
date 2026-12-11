@@ -18,20 +18,22 @@ export async function action({ formData }: { formData: FormData }): Promise<Resp
 	// oxlint-disable-next-line typescript/only-throw-error -- an action throws a `Response` for its status.
 	throw kind === "forbidden"
 		? new Response("no", { status: 403 })
-		: kind === "busy"
-			? new Response("later", {
-					status: 429,
-					headers: {
-						"retry-after": "5",
-						"set-cookie": "tries=1; Path=/",
-						// Why: these are for the body that the error page replaces.
-						"cache-control": "public, max-age=60",
-						location: "/docs",
-					},
-				})
-			: kind === "reset"
-				? new Response(null, { status: 205 })
-				: new Error("the mail server is down");
+		: kind === "unauthorized"
+			? new Response("who", { status: 401 })
+			: kind === "busy"
+				? new Response("later", {
+						status: 429,
+						headers: {
+							"retry-after": "5",
+							"set-cookie": "tries=1; Path=/",
+							// Why: these are for the body that the error page replaces.
+							"cache-control": "public, max-age=60",
+							location: "/docs",
+						},
+					})
+				: kind === "reset"
+					? new Response(null, { status: 205 })
+					: new Error("the mail server is down");
 }
 
 export default function Act(): ReactNode {
@@ -45,6 +47,11 @@ export default function Act(): ReactNode {
 			<form method="post" id="forbidden">
 				<input type="hidden" name="kind" value="forbidden" />
 				<button type="submit">Forbid</button>
+			</form>
+			{/* Why: an action's own 401 is its error to show, not a session that ended. */}
+			<form method="post" id="unauthorized">
+				<input type="hidden" name="kind" value="unauthorized" />
+				<button type="submit">Sign</button>
 			</form>
 			{/* Why `/docs`: its route has no action, so the server answers a raw 405. */}
 			<form method="post" id="no-action" action="/docs">

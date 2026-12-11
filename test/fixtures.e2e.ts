@@ -7046,6 +7046,19 @@ export default function Write({ params, loaderData }) {
 		const busy = await post("busy");
 		const created = await post("created", { "x-ebi": "action" });
 		const busyHtml = await busy.text();
+		// Why: a log or a monitor reads the status of a client submit too, as in React Router.
+		const client = await Promise.all(
+			[
+				["error", {}],
+				["forbidden", {}],
+				["unauthorized", {}],
+				["forbidden", { "x-ebi-fetcher": "1" }],
+			].map(async ([kind, extra]) => {
+				const answer = await post(kind as string, { "x-ebi": "action", ...(extra as object) });
+				await answer.body?.cancel();
+				return answer.status;
+			}),
+		);
 
 		expect(failed.status).toBe(500);
 		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
@@ -7065,12 +7078,14 @@ export default function Write({ params, loaderData }) {
 			reset: (await post("reset")).status,
 			read: (await post("read")).status,
 			created: [created.status, created.headers.get("location")],
+			client,
 		}).toStrictEqual({
 			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
 			busyPage: true,
 			reset: 205,
 			read: 422,
 			created: [201, "/docs/act/1"],
+			client: [500, 403, 401, 403],
 		});
 	});
 
@@ -7079,8 +7094,11 @@ export default function Write({ params, loaderData }) {
 			["#error", "error Unexpected Server Error"],
 			["#forbidden", "403 Forbidden"],
 			["#fetcher", "403 Forbidden"],
+			["#unauthorized", "401 Unauthorized"],
 		] as const) {
 			const { page } = await openPage("errors", "/docs/act");
+			// Why: a document load, as for a session that ended, would clear it.
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
 			const posted = page.waitForRequest((request) => request.method() === "POST");
 			await page.click(`${form} button`);
 			await page.waitForSelector(`#docs-error:text('${text}')`);
@@ -7088,6 +7106,7 @@ export default function Write({ params, loaderData }) {
 			// The router sent the form, not the browser.
 			expect((await posted).headers()["x-ebi"]).toBe("action");
 			await expect(page.content()).resolves.not.toContain("the mail server is down");
+			await expect(page.evaluate(() => "kept" in globalThis)).resolves.toBe(true);
 
 			await page.close();
 		}

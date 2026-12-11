@@ -1752,16 +1752,24 @@ async function actionAnswer({
 		);
 	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
 	// it streams, and must see the same request as the loaders.
-	const answer = async (): Promise<Response> =>
-		answerResponse(
+	const answer = async (): Promise<Response> => {
+		const segments = await render();
+		// Why: a log, a proxy, and a monitor read the status, as for the document POST and in React
+		// Router. The client reads the body by its type, so a 401 or 403 here still renders the boundary.
+		const failed = segments.find((segment) => segment.error != null)?.error;
+		if (failed != null) {
+			addResponseInit({ status: statusOf(failed) }, `route \`${leaf.route.id}\``);
+		}
+		return answerResponse(
 			{
-				segments: await render(),
+				segments,
 				...(actionError == null && { actionData }),
 				// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
 				...(changed && { revalidate: true }),
 			},
 			request,
 		);
+	};
 	const store = scope.getStore();
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
