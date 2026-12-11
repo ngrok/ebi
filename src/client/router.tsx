@@ -61,9 +61,11 @@ import type {
 	NavPayload,
 	Params,
 	Payload,
+	QueriesSettled,
 	QueryEntry,
 	QueryOptionsLike,
 	RouteDef,
+	RouteQueries,
 	Segment,
 } from "../core/routes.js";
 
@@ -399,7 +401,16 @@ function loadBelow(segments: readonly Segment[], depth: number): void {
 }
 
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
-function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
+function ClientRoute({
+	id,
+	params,
+	failure,
+}: {
+	id: string;
+	params: Params;
+	/** The error of the route's `prefetch` for the document, if it threw. */
+	failure: { error: unknown } | undefined;
+}): ReactNode {
 	const { segments } = useView();
 	// The outlet under the route's segment is one deeper.
 	const outlet = useContext(OutletContext);
@@ -408,7 +419,9 @@ function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode 
 	const module = use(loadClient(id));
 	// Why: the root drops the head tags of a route that its boundary replaces.
 	const register = useContext(CatchContext);
-	const page = <module.default params={params} />;
+	// Why here: the route's own error boundary, below, must get the error.
+	const page =
+		failure == null ? <module.default params={params} /> : <Thrown error={failure.error} />;
 	if (module.ErrorBoundary == null) {
 		return page;
 	}
@@ -430,20 +443,27 @@ function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode 
 }
 
 /**
+ * The queries that a `BuiltPage` document sends: one list for each id of `queried`. JSON holds the
+ * lists, and Flight data holds a promise of each.
+ */
+export type SentLists = readonly (QueryEntry[] | Promise<QueryEntry[]>)[];
+
+/**
  * The payload of a document that takes its layouts from the build's document (see `BuiltPage`).
  * Why here: the server and the browser must build the same segment for the page.
  */
 export function builtPayload({
 	built,
 	page,
-	queries,
+	lists,
 }: {
 	/** The build's document. Its last segment is the page of the build. */
 	built: Payload;
 	page: BuiltPage;
-	queries: Promise<QueryEntry[]> | null;
+	/** What the document sends for `page.queried`. */
+	lists: Promise<SentLists> | null;
 }): Payload {
-	const { leaf, key, url, heads } = page;
+	const { leaf, key, url, heads, queried = [] } = page;
 	const layouts = built.segments.slice(0, -1);
 	if (heads != null) {
 		// Why a write to the segment: this document alone holds the decoded value.
@@ -456,7 +476,18 @@ export function builtPayload({
 		segments: [...layouts, { id: leaf.id, key, element: null }],
 		leaf,
 		url,
-		queries,
+		queries:
+			lists == null
+				? null
+				: queried.map((id, index) => {
+						// Why no async function: it adds a promise, and `then` takes the list or its promise.
+						// oxlint-disable-next-line typescript/promise-function-async -- see above.
+						const own: RouteQueries = { id, entries: lists.then((sent) => sent[index] ?? []) };
+						// Why now: the route reads the promise in its render, and a rejection with no
+						// handler until then stops Node.
+						void settledOf(own);
+						return own;
+					}),
 	};
 }
 
@@ -643,6 +674,62 @@ function applyScroll({ mode, index }: { mode: ScrollMode; index: number }): bool
 	}
 	target.scrollIntoView({ behavior: "instant" });
 	return true;
+}
+
+/** The live region that names each new page. */
+let announcer: HTMLElement | undefined;
+/** The pathname that the visitor heard last. */
+let spokenPath = isBrowser ? location.pathname : "";
+
+/**
+ * Adds the empty live region. Why before the first navigation: Chrome with NVDA and Safari with
+ * VoiceOver skip the text of a region that comes into the page with its text, so it must be in the
+ * page first. Why after hydration: the server HTML and the first paint stay as they are.
+ */
+function addAnnouncer(): HTMLElement {
+	// Why connected: a page that sets the body's HTML, as with `dangerouslySetInnerHTML`, drops it.
+	if (announcer?.isConnected !== true) {
+		announcer = document.createElement("div");
+		announcer.ariaLive = "assertive";
+		announcer.ariaAtomic = "true";
+		// Why the CSSOM: a CSP with no `unsafe-inline` blocks a style attribute, not this. Why fixed
+		// and clipped to nothing: the region takes no space, no scroll, and no pointer, and it keeps its
+		// full width, so a screen reader reads its words together.
+		announcer.style.cssText = "position:fixed;clip-path:inset(50%)";
+		document.body.append(announcer);
+	}
+	return announcer;
+}
+
+/**
+ * Does for a committed page what a document load does for a screen reader: a navigation that resets
+ * the scroll starts the next Tab at the top of the page, and a new pathname is read out. Why the
+ * title: React writes the new page's `<title>` before this layout effect, as Next.js reads it.
+ */
+function announce(href: string, mode: ScrollMode | undefined): void {
+	// Why read first: the focus below runs blur handlers, and one can start the next navigation. Why
+	// the absolute URL: a path such as `//team/docs` reads as a host.
+	const { pathname } = new URL(href);
+	const { body } = document;
+	// Why a fragment keeps focus: the visitor goes to an element, not to the top. Why the tabindex:
+	// `<body>` takes focus only with one, and the next Tab then starts at the first stop, such as a
+	// skip link. The app's own tabindex comes back after.
+	if (mode === "reset" && !location.hash) {
+		const own = body.getAttribute("tabindex");
+		body.tabIndex = -1;
+		body.focus({ preventScroll: true });
+		if (own == null) {
+			body.removeAttribute("tabindex");
+		} else {
+			body.setAttribute("tabindex", own);
+		}
+	}
+	if (pathname === spokenPath) {
+		return;
+	}
+	spokenPath = pathname;
+	addAnnouncer().textContent =
+		document.title || document.querySelector("h1")?.textContent || pathname;
 }
 
 /** The element of a fragment: by id, then an `<a>` by `name`, first as written, then decoded. */
@@ -1443,13 +1530,16 @@ function prefetchQueries(path: string, client: QueryClient): boolean {
 		if (search == null) {
 			break;
 		}
-		match.route.prefetch?.({
-			params: match.params,
-			search,
-			prefetch: (options) => {
-				warm(client, options);
-			},
-		});
+		// Why the handler: an async `prefetch` can reject, and the page then fetches its own queries.
+		void Promise.resolve(
+			match.route.prefetch?.({
+				params: match.params,
+				search,
+				prefetch: (options) => {
+					warm(client, options);
+				},
+			}),
+		).catch(ignore);
 	}
 	return before === latestNavigation;
 }
@@ -1558,28 +1648,94 @@ type RouterApi = {
 	revalidate: (options?: { required?: boolean }) => Promise<void>;
 };
 
-/** Thrown on the server to hand a boundary to the client. Its digest keeps it out of the error logs. */
-export const CLIENT_RENDER_DIGEST = "ebi-client-render";
-const CLIENT_RENDER = Object.assign(new Error(CLIENT_RENDER_DIGEST), {
-	digest: CLIENT_RENDER_DIGEST,
-});
+/**
+ * The wait for the late queries of a route's entries. It settles when the Query client holds the
+ * result of each, its data or its error. Why by the entries: the render of a route finds the wait
+ * of the entries that it reads, and each render of a document on the server decodes its own entries.
+ */
+const lateWaits = new WeakMap<readonly QueryEntry[], Promise<unknown>>();
 
-/** Puts the server's query results into the client, once, where the document's payload arrives. */
-function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
-	for (const entry of queries) {
+/** Puts the server's query results of one route into the client, where the document's payload arrives. */
+function seed(client: QueryClient, entries: readonly QueryEntry[]): void {
+	// Why: React runs the router's initializer again when the root suspends before its first commit.
+	// `use` must get the same wait then, or the root suspends without end.
+	if (lateWaits.has(entries)) {
+		return;
+	}
+	const resumed: Promise<unknown>[] = [];
+	for (const entry of entries) {
 		if (entry.ok) {
 			client.setQueryData(entry.key, entry.data, { updatedAt: entry.at });
-		} else if (entry.late != null && isBrowser) {
+		} else if (entry.late != null) {
 			// Missed the server's time budget: resume the server's own request instead of starting another.
+			// Why on the server too: the render there reads the result of the same request.
 			// Why `staleTime: 0`: the app's client can hold fresh `initialData` for the key, and the server's
 			// result is newer. Why `retry: false`: a retry would run this function again, which gives the same
 			// failed promise, and the app's default policy must not override the query's own.
 			const { late } = entry;
-			void client
-				.query({ queryKey: entry.key, queryFn: async () => late, staleTime: 0, retry: false })
-				.catch(ignore);
+			resumed.push(
+				client
+					.query({
+						queryKey: entry.key,
+						queryFn: async () => late,
+						staleTime: 0,
+						retry: false,
+						// Why: the function sends no request, and a client that is offline would never run it.
+						networkMode: "always",
+					})
+					.catch(ignore),
+			);
 		}
 	}
+	if (resumed.length > 0) {
+		lateWaits.set(entries, Promise.all(resumed));
+	}
+}
+
+/** How the queries of a route ended (see `RouteQueries.settled`). */
+// oxlint-disable-next-line typescript/promise-function-async -- `use` needs the one promise, and an async function returns a new one for each call.
+function settledOf(own: RouteQueries): Promise<QueriesSettled> {
+	// Why `Promise.resolve`: the `then` of a promise that Flight decodes returns nothing.
+	own.settled ??= Promise.resolve<QueriesSettled>(own.entries).catch((error: unknown) => ({
+		error,
+	}));
+	return own.settled;
+}
+
+/**
+ * Waits for a route's streamed queries in the render of its segment. Returns the error of the
+ * route's `prefetch`, if it threw. The server names each route that declares queries. In a PPR
+ * shell the queries never settle, so the nearest Suspense fallback is the shell.
+ * Why at the route that declares them: a layout that reads its query must not render with the data
+ * of the build. Why in the segment: the hole of a PPR shell is then the segment, and a request
+ * renders no more of the shell again. Why no throw: the segment renders outside the error boundary
+ * of its route, and `Thrown` throws the error inside it.
+ */
+function awaitQueries(own: RouteQueries | undefined): { error: unknown } | undefined {
+	if (own == null) {
+		return undefined;
+	}
+	const settled = use(settledOf(own));
+	if ("error" in settled) {
+		return settled;
+	}
+	// A query missed the server's budget. The route waits for the server's request, on the server and
+	// in the browser, so the two render the same result. The nearest Suspense boundary shows its
+	// fallback until then. With no boundary, such as for a root layout, the document waits.
+	// Why the root layout too: a component that reads the late query with no wait of its own, such
+	// as with `useQuery`, would else render with no data on the server and with the data in the
+	// browser, when the query answers before the browser hydrates.
+	const late = lateWaits.get(settled);
+	if (late != null) {
+		use(late);
+	}
+	return undefined;
+}
+
+/** Throws the error of a route's `prefetch` in place of the route, so the route's error boundary gets it. */
+function Thrown({ error }: { error: unknown }): never {
+	// oxlint-disable-next-line typescript/only-throw-error -- the value that the route's `prefetch` threw.
+	throw error;
 }
 
 /**
@@ -1588,14 +1744,27 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
  * to another component type than the router's own, so a client layout would lose its state at the
  * first navigation.
  */
-function elementOf(segment: Segment, leaf: View["leaf"]): ReactNode {
+function elementOf(
+	segment: Segment,
+	leaf: View["leaf"],
+	failure: { error: unknown } | undefined,
+): ReactNode {
 	// Why the payload's element first: a server of a newer build can render a route on the server
 	// that is a client route in this tab's table.
 	if (segment.element != null || routesById.get(segment.id)?.client == null) {
+		if (failure != null) {
+			return <Thrown error={failure.error} />;
+		}
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
 		return segment.element as ReactNode;
 	}
-	return <ClientRoute id={segment.id} params={segment.id === leaf.id ? leaf.params : NO_PARAMS} />;
+	return (
+		<ClientRoute
+			id={segment.id}
+			params={segment.id === leaf.id ? leaf.params : NO_PARAMS}
+			failure={failure}
+		/>
+	);
 }
 
 /**
@@ -1615,7 +1784,7 @@ const segmentComponents = {
 		if (segment == null) {
 			return null;
 		}
-		// Why before the wait for the page's queries: a PPR shell then holds the preloads of its page.
+		// Why before the wait for the queries: a PPR shell then holds the preloads of its page.
 		const styles = usePreload(segment.id);
 		if (plan != null && depth >= plan.depth) {
 			if (depth === plan.depth) {
@@ -1632,15 +1801,8 @@ const segmentComponents = {
 			return plan.depth === -1 && depth === 0 ? <RenderDefault error={plan.error} /> : null;
 		}
 		const isLeaf = depth === segments.length - 1;
-		// The page's streamed queries. In a PPR shell this never resolves, so the nearest Suspense fallback is the shell.
-		if (isLeaf && queries != null) {
-			const entries = use(queries);
-			// A query missed the server's budget. The server hands this boundary to the client, which renders it
-			// fresh and resumes the server's request. Hydrating it instead would race the late data.
-			if (!isBrowser && entries.some((entry) => !entry.ok && entry.late != null)) {
-				throw CLIENT_RENDER;
-			}
-		}
+		const own = queries?.find((item) => item.id === segment.id);
+		const failure = awaitQueries(own);
 		// Why in the segment: a stylesheet keeps its place in the cascade, and an `itemProp` its
 		// microdata scope. The root renders the other tags. Why the check first: most routes have no
 		// such tag, and `segmentHead` reads the tags of each deeper segment.
@@ -1668,7 +1830,7 @@ const segmentComponents = {
 					),
 				)}
 				{styles}
-				{elementOf(segment, view.leaf)}
+				{elementOf(segment, view.leaf, failure)}
 			</OutletContext>
 		);
 		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
@@ -1886,16 +2048,6 @@ function loadForError(segments: readonly Segment[]): void {
 		}
 	}
 }
-
-/**
- * The browser's one Query client: the document owns it. Why not `useState`: a query that suspends
- * with no `Suspense` boundary above it suspends the root, so React drops the root's state and
- * renders it again. A client in that state would be new on each retry, and each new client would
- * start the query again, in a loop. The server makes a client for each request instead, because a
- * client shared between requests would give one visitor's data to another. The client comes from
- * the app's `ebi({ query: { client } })` module, or ebi's default.
- */
-let browserQueryClient: QueryClient | undefined;
 
 /** A `meta` descriptor as a head tag. React puts a `<title>`, `<meta>`, or `<link>` into the head. */
 function isStylesheet(descriptor: MetaDescriptor): boolean {
@@ -2211,24 +2363,58 @@ function applyState(current: State, next: SetStateAction<State>): State {
 	return typeof next === "function" ? next(current) : next;
 }
 
+/**
+ * The browser's one Query client: the document owns it. The client comes from the app's
+ * `ebi({ query: { client } })` module, or ebi's default.
+ */
+let browserQueryClient: QueryClient | undefined;
+
+/**
+ * The Query client of each document that the server renders, by the document's payload. Why a
+ * client for each document: a client shared between requests would give one visitor's data to
+ * another. Why by the payload: each render of a document decodes its own payload, and the client
+ * goes with it.
+ */
+const serverClients = new WeakMap<Payload, QueryClient>();
+
+/**
+ * The Query client of a document. Why not in the router's state: a root that suspends before its
+ * first commit, such as for a query with no `Suspense` boundary above it or for the module of an
+ * error boundary, loses its state, and React renders it again. A client in that state would be new
+ * on each try. It would start each query again in the browser, and hold no late query of the
+ * server's on the server.
+ */
+function clientOf(initial: Payload): QueryClient {
+	if (isBrowser) {
+		browserQueryClient ??= createQueryClient();
+		return browserQueryClient;
+	}
+	let client = serverClients.get(initial);
+	if (client == null) {
+		client = createQueryClient();
+		serverClients.set(initial, client);
+	}
+	return client;
+}
+
 /** The router root. The ssr and browser entries render it with the document's payload. */
 export function Router({ initial }: { initial: Payload }): ReactNode {
-	const [client] = useState(() =>
-		isBrowser ? (browserQueryClient ??= createQueryClient()) : createQueryClient(),
-	);
+	const client = clientOf(initial);
 	// Why a reducer: React runs it when it renders, while `useState` can run an updater when it is
 	// dispatched. A navigation's updater must see a newer navigation that starts before React renders.
 	const [state, setState] = useReducer(applyState, undefined, (): State => {
-		// Why here: the payload arrives once, and the page's queries must hold their data before the
-		// page renders. A settled promise seeds at once; else this callback runs before React's own.
-		const queries = initial.queries as ReadablePromise<readonly QueryEntry[]> | null | undefined;
-		if (queries?.status === "fulfilled" && queries.value != null) {
-			seed(client, queries.value);
-		} else {
-			void queries?.then((value) => {
-				seed(client, value);
-				return null;
-			}, ignore);
+		// Why here: the payload arrives once, and the queries must hold their data before the route
+		// that declares them renders. A settled promise seeds at once; else this callback runs before React's own.
+		for (const item of initial.queries ?? []) {
+			const entries = item.entries as ReadablePromise<readonly QueryEntry[]>;
+			if (entries.status === "fulfilled" && entries.value != null) {
+				seed(client, entries.value);
+			} else {
+				void entries.then((value) => {
+					seed(client, value);
+					return null;
+				}, ignore);
+			}
 		}
 		if (isBrowser) {
 			segmentDirectory = initial.segmentDirectory;
@@ -3054,14 +3240,28 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, []);
 
+	useEffect(() => {
+		addAnnouncer();
+	}, []);
+	const spokenAt = useRef(state.at);
 	// Why a layout effect: the scroll moves before the browser paints the committed page.
 	// Why the path: a child's layout effect can start the next navigation before this effect runs.
 	useLayoutEffect(() => {
 		guard?.commit();
-		if (pendingScroll?.path !== state.url) {
+		const waiting = pendingScroll?.path === state.url ? pendingScroll : null;
+		// Why once for each entry: a hole that fills renders the same entry again. Why apart from the
+		// scroll: a child's layout effect can go to a fragment of the new page, and settle its scroll,
+		// first.
+		if (spokenAt.current !== state.at) {
+			spokenAt.current = state.at;
+			announce(state.at.href, waiting?.mode);
+		}
+		// Why the check after `announce`: a blur handler that its focus runs can start the next
+		// navigation, which owns the scroll then.
+		if (waiting == null || waiting !== pendingScroll) {
 			return;
 		}
-		shownIndex = pendingScroll.index;
+		shownIndex = waiting.index;
 		settleScroll();
 	}, [state]);
 
