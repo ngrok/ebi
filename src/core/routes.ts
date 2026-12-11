@@ -455,6 +455,22 @@ function compilePage(item: RouteDef & { path: string }, parents: readonly Match[
 	return page;
 }
 
+/** Each character that the URL parser writes as an escape in a path, such as the `é` of `/café`. */
+const PARSER_ESCAPES = /[^!-~]|["#<>?^`{}]/gu;
+
+/**
+ * The spellings of a pattern that a request can have. A browser and the URL parser give
+ * `/caf%C3%A9` for `/café`, and a strict encoder also gives `/series/%5Bv2%5D` for `/series/[v2]`.
+ * It keeps an escape that the pattern has, so `/%7Eana` and `/~ana` stay two patterns. Why at
+ * compile time: a lookup then does no more work for these pages.
+ */
+function spellingsOf(path: string): Set<string> {
+	// Why `toWellFormed`: `encodeURIComponent` throws on half of a surrogate pair.
+	const parsed = path.toWellFormed().replaceAll(PARSER_ESCAPES, encodeURIComponent);
+	// Why `%25`: `encodeURI` gives the RFC 3986 spelling, but it also escapes the `%` of an escape.
+	return new Set([parsed, encodeURI(parsed).replaceAll("%25", "%")]);
+}
+
 /** Whether a page's pattern can match a path with `count` segments. */
 function fits(page: CompiledPage, count: number): boolean {
 	return page.splat ? count >= page.parts.length - 1 : page.parts.length === count;
@@ -603,7 +619,19 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 				const self = Object.freeze({ route: item, params: NO_PARAMS, key: item.id });
 				visit(item.children, Object.freeze([...parents, self]));
 			} else if (item.path != null) {
-				pages.push(compilePage({ ...item, path: item.path }, parents));
+				const page = compilePage({ ...item, path: item.path }, parents);
+				pages.push(page);
+				// Why a copy for each spelling: the lookup matches a static part by its characters. A copy
+				// keeps the chain of its page, so each spelling of a static page gives one segment key.
+				for (const spelling of spellingsOf(item.path)) {
+					const parts = segmentsOf(spelling);
+					// Why the check: the name of a param is in no request, so its spelling makes no new pattern.
+					if (
+						parts.some((part, index) => page.names[index] == null && part !== page.parts[index])
+					) {
+						pages.push({ ...page, parts });
+					}
+				}
 			}
 		}
 	};

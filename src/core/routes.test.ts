@@ -95,6 +95,43 @@ describe("matchRoutes", () => {
 		expect(match("/c/")?.at(-1)?.key).toBe("other@/c/");
 	});
 
+	it("matches a static path in the spelling of a request, with one segment key", () => {
+		const match = compileRoutes([
+			route("cafe", "/café", { server }),
+			route("series", "/series/[v2]", { server }),
+		]);
+
+		// Why: a browser and `new URL().pathname` never give `/café`.
+		expect(match("/caf%C3%A9")?.at(-1)?.key).toBe("cafe@/café");
+		expect(match("/caf%C3%A9")).toBe(match("/café"));
+		// Why both: the URL parser keeps `[`, and RFC 3986 asks for `%5B`.
+		expect(match("/series/[v2]")?.at(-1)?.route.id).toBe("series");
+		expect(match("/series/%5Bv2%5D")?.at(-1)?.route.id).toBe("series");
+	});
+
+	it("matches a static part of a pattern with params in the spelling of a request", () => {
+		const match = compileRoutes([route("dish", "/café/:dish", { server })]);
+
+		expect(match("/caf%C3%A9/t%C3%A9")?.at(-1)?.params).toStrictEqual({ dish: "té" });
+		expect(match("/café/té")?.at(-1)?.params).toStrictEqual({ dish: "té" });
+		expect(match("/cafe/té")).toBeUndefined();
+	});
+
+	it("keeps an escape of a pattern, so two patterns that differ by one stay two pages", () => {
+		const match = compileRoutes([
+			route("tilde", "/~ana", { server }),
+			route("escape", "/%7Eana", { server }),
+			route("encoded", "/caf%C3%A9", { server }),
+			route("plain", "/café", { server }),
+		]);
+
+		expect(match("/~ana")?.at(-1)?.route.id).toBe("tilde");
+		expect(match("/%7Eana")?.at(-1)?.route.id).toBe("escape");
+		// Why `encoded`: it comes first, and a request for `/café` has its spelling.
+		expect(match("/caf%C3%A9")?.at(-1)?.route.id).toBe("encoded");
+		expect(match("/café")?.at(-1)?.route.id).toBe("plain");
+	});
+
 	it("does not throw on a bad escape in a URL that a static part rejects", () => {
 		const match = compileRoutes([
 			route("pair", "/:x/a", { server }),
