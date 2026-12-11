@@ -6365,6 +6365,8 @@ describe("layouts", () => {
 		expect(signedIn.headers.get("x-ebi")).toBeNull();
 		await expect(signedIn.text()).resolves.toMatch(/<title>Gated<\/title>.*id="user">ana</su);
 		expect(gone.status).toBe(404);
+		// Why: a `dynamic` route runs no `meta` for its error, in a document that waits for it too.
+		await expect(gone.text()).resolves.not.toContain("Gate gone");
 	});
 
 	/** A document for a browser, with its status and the mode that the server names. */

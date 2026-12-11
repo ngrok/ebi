@@ -206,7 +206,7 @@ export function meta({ loaderData, error }) {
 ```
 
 - The tags of the failed route are the tags of the error page. They replace a layout's tags by key, as a page's tags do, so the error page has one title. Set the title here, not as a `<title>` in the `ErrorBoundary`.
-- When no route matches the URL, the outer layout's `meta` runs a second time, with the 404 as `error` and the layout's own `loaderData`. The tags of that run are the tags of the 404 page.
+- When no route matches the URL, the outer layout's `meta` runs two times. The first run has no `error`, as for each page, and the layout keeps its tags. The second run has the 404 as `error` and the layout's own `loaderData`, and its tags are the tags of the 404 page.
 - The route whose `ErrorBoundary` renders, and each route under it, sets no other tags. The layouts above it keep theirs.
 - On an error page, `meta` sets only the tags of the document, such as the title, a `<meta>`, and the canonical link. A stylesheet link, an `itemProp` tag, and a JSON-LD entry do not render, because the route's component does not.
 - A `meta` that throws on an error page sets no tags. The layouts' tags stay, and `handleError` gets the error.
