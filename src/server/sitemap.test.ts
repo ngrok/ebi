@@ -74,8 +74,9 @@ describe("sitemap", () => {
 		"2026-12-05T10:00:00+15:00",
 		"0000-01-01",
 		"0097-02-29",
-		// Why: the ISO text of a `Date` past the year 9999 has a sign and six digits of year.
+		// Why: the ISO text of a `Date` outside the years 0000 to 9999 has a sign and six digits of year.
 		new Date(Date.UTC(10_000, 0, 1)),
+		new Date(Date.UTC(-100, 0, 1)),
 	])("names EBI_SITEMAP_LASTMOD for %j", async (lastmod) => {
 		await expect(
 			body({ origin: "https://ngrok.com", entries: () => [{ path: "/a", lastmod }] }),
@@ -129,15 +130,38 @@ describe("sitemap", () => {
 		expect(text.match(/<loc>[^<]*<\/loc>/gu)).toStrictEqual(["<loc>https://ngrok.com/a</loc>"]);
 	});
 
-	it("lists one URL for each spelling of an escape, and keeps an escaped reserved character", async () => {
+	it("lists each escape as the app spelled it, because the router matches a static path by its spelling", async () => {
 		const text = await body({
 			origin: "https://ngrok.com",
 			entries: () => [{ path: "/%7eana/a%2fb" }, { path: "/~ana/a%2Fb" }],
 		});
 
 		expect(text.match(/<loc>[^<]*<\/loc>/gu)).toStrictEqual([
+			"<loc>https://ngrok.com/%7eana/a%2fb</loc>",
 			"<loc>https://ngrok.com/~ana/a%2Fb</loc>",
 		]);
+	});
+
+	it("escapes a character that the URL parser keeps and RFC 3986 has no place for, but not in the origin", async () => {
+		const text = await body({
+			origin: "http://[::1]:3000",
+			entries: () => [{ path: "/guide?tag[]=local&set={a|b}" }, { path: "/a^b" }],
+		});
+
+		expect(text.match(/<loc>[^<]*<\/loc>/gu)).toStrictEqual([
+			"<loc>http://[::1]:3000/guide?tag%5B%5D=local&amp;set=%7Ba%7Cb%7D</loc>",
+			"<loc>http://[::1]:3000/a%5Eb</loc>",
+		]);
+	});
+
+	it("takes a path of any length in exclude, because it is in no <loc>", async () => {
+		await expect(
+			body({
+				origin: "https://ngrok.com",
+				exclude: [`/${"a".repeat(2049)}`],
+				entries: () => [{ path: "/ok" }],
+			}),
+		).resolves.toContain("<loc>https://ngrok.com/ok</loc>");
 	});
 
 	it("keeps a space at the end of a path, and escapes a % that starts no escape", async () => {
@@ -219,7 +243,7 @@ describe("sitemap", () => {
 			Array.from({ length: 30_000 }, (_, index) => ({ path: `/${index}/${tail}` }));
 
 		await expect(body({ origin: "https://ngrok.com", entries })).rejects.toThrow(
-			/EBI_SITEMAP_LIMIT.*\(5\d{7} bytes\)/u,
+			/EBI_SITEMAP_LIMIT.*\(more than 52,428,800 bytes\)/u,
 		);
 	});
 
@@ -286,6 +310,17 @@ describe("sitemapIndex", () => {
 			/EBI_SITEMAP_LIMIT/u,
 		);
 		expect(errors.EBI_SITEMAP_LIMIT.fix).toContain("`Sitemap:` line");
+	});
+
+	it("stops at the limit, so a later bad path does not replace EBI_SITEMAP_LIMIT", () => {
+		const sitemaps = [
+			...Array.from({ length: 50_001 }, (_, index) => `/sitemap-${index}.xml`),
+			"no-leading-slash.xml",
+		];
+
+		expect(() => sitemapIndex({ origin: "https://ngrok.com", sitemaps })()).toThrow(
+			/EBI_SITEMAP_LIMIT/u,
+		);
 	});
 
 	it("lists each sitemap with the origin, escaped", async () => {

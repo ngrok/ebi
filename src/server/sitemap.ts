@@ -82,19 +82,16 @@ function urlOf(origin: string, path: string): string {
 	// Why before the parser: it drops a space at the end with no error, and it keeps a `%` that
 	// starts no escape, which the schema refuses.
 	const spelled = path.replaceAll(" ", "%20").replaceAll(/%(?![\dA-Fa-f]{2})/gu, "%25");
-	// Why one spelling of each escape: RFC 3986 reads `%c3%a9` as `%C3%A9` and `%7E` as `~`, so two
-	// spellings of one URL give one key, for the list and for `exclude`.
-	const url = new URL(spelled, origin).href.replaceAll(/%[\dA-Fa-f]{2}/gu, (escape) => {
-		const char = String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
-		return /[\w.~-]/u.test(char) ? char : escape.toUpperCase();
-	});
-	if (url.length > LOC_LIMIT) {
-		throw new EbiError({
-			code: "EBI_SITEMAP_PATH",
-			detail: `${url.length} characters: ${JSON.stringify(path.slice(0, 80))}`,
-		});
-	}
-	return url;
+	// Why after the parser: it keeps a character that RFC 3986 has no place for, such as the `[` of
+	// `?tag[]=a`, and the schema's `anyURI` refuses it. Why not the origin: an IPv6 host has brackets.
+	const rest = new URL(spelled, origin).href.slice(origin.length);
+	return (
+		origin +
+		rest.replaceAll(
+			/[^\w\-.~!$&'()*+,;=:@/?%#]/gu,
+			(char) => `%${(char.codePointAt(0) ?? 0).toString(16).toUpperCase()}`,
+		)
+	);
 }
 
 /** Whether the parts of a `LASTMOD` match are a real date and time, such as no 30 February. */
@@ -106,7 +103,7 @@ function realDate(groups: Record<string, string | undefined>): boolean {
 	const date = new Date(0);
 	date.setUTCFullYear(year, month - 1, day);
 	return (
-		// Why: the schema has no year 0000.
+		// Why: the pattern takes the years 0000 to 9999, and the schema has no year 0000.
 		year > 0 &&
 		date.getUTCFullYear() === year &&
 		date.getUTCMonth() === month - 1 &&
@@ -120,14 +117,20 @@ function realDate(groups: Record<string, string | undefined>): boolean {
 }
 
 /**
- * The document that a URL names, to compare with `exclude`: with no fragment, and no trailing `/`,
- * which the host redirects away.
+ * The document that a URL names, to compare with `exclude`: with no fragment, no trailing `/`,
+ * which the host redirects away, and one spelling of each escape. Why one spelling: RFC 3986 reads
+ * `%c3%a9` as `%C3%A9` and `%7E` as `~`, and so does a search engine, so `exclude` takes out each
+ * spelling of a URL. Why not in the list: ebi's router matches a static path by its spelling, so
+ * the list keeps the spelling that the app gave.
  */
 function documentOf(url: string): string {
 	const document = new URL(url);
 	document.hash = "";
 	document.pathname = document.pathname.replace(/(?<=.)\/+$/u, "");
-	return document.href;
+	return document.href.replaceAll(/%[\dA-Fa-f]{2}/gu, (escape) => {
+		const char = String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
+		return /[\w.~-]/u.test(char) ? char : escape.toUpperCase();
+	});
 }
 
 /** The `lastmod` text, checked. A `Date` gives its ISO form. */
@@ -148,8 +151,20 @@ function escapeXml(text: string): string {
 	return text.replaceAll(/[&<>"']/gu, (char) => XML_ESCAPES[char] ?? char);
 }
 
-/** Stops a file that has more URLs than the protocol allows. */
-function checkCount(urls: Map<string, string | undefined>): void {
+/**
+ * Adds one URL to a file's list. It stops a URL that is too long for the schema's `<loc>`, and a
+ * list with more URLs than the protocol allows. Why here: the read of a list stops at the limit, so
+ * a later error, such as of a generator, does not replace this one. Why not in `urlOf`: a path of
+ * `exclude` is in no `<loc>`.
+ */
+function addUrl(urls: Map<string, string | undefined>, url: string, lastmod?: string): void {
+	if (url.length > LOC_LIMIT) {
+		throw new EbiError({
+			code: "EBI_SITEMAP_PATH",
+			detail: `${url.length} characters: ${url.slice(0, 80)}`,
+		});
+	}
+	urls.set(url, lastmod);
 	if (urls.size > LIMIT) {
 		throw new EbiError({ code: "EBI_SITEMAP_LIMIT", detail: "more than 50,000 URLs" });
 	}
@@ -162,17 +177,20 @@ function xmlFile(tag: string, item: string, urls: Map<string, string | undefined
 		throw new EbiError({ code: "EBI_SITEMAP_EMPTY", detail: `<${tag}>` });
 	}
 	let body = `<?xml version="1.0" encoding="UTF-8"?>\n<${tag} xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
+	const end = `</${tag}>\n`;
 	for (const [url, lastmod] of urls) {
 		const date = lastmod == null ? "" : `<lastmod>${lastmod}</lastmod>`;
 		body += `<${item}><loc>${escapeXml(url)}</loc>${date}</${item}>\n`;
+		// Why the length: each URL is percent-encoded and each `lastmod` is digits and marks, so the
+		// file is ASCII, and its length is its size in bytes. Why for each URL: the XML escapes can
+		// grow 50,000 long URLs past the longest string that the runtime makes.
+		if (body.length + end.length > BYTE_LIMIT) {
+			throw new EbiError({ code: "EBI_SITEMAP_LIMIT", detail: "more than 52,428,800 bytes" });
+		}
 	}
-	body += `</${tag}>\n`;
-	// Why the length: each URL is percent-encoded and each `lastmod` is digits and marks, so the file
-	// is ASCII, and its length is its size in bytes.
-	if (body.length > BYTE_LIMIT) {
-		throw new EbiError({ code: "EBI_SITEMAP_LIMIT", detail: `${body.length} bytes` });
-	}
-	return new Response(body, { headers: { "content-type": "application/xml; charset=utf-8" } });
+	return new Response(body + end, {
+		headers: { "content-type": "application/xml; charset=utf-8" },
+	});
 }
 
 /**
@@ -224,10 +242,7 @@ export function sitemap(options: SitemapOptions): () => Promise<Response> {
 		const add = (path: string, lastmod?: Date | string): void => {
 			const url = urlOf(origin, path);
 			if (!excluded.has(documentOf(url))) {
-				urls.set(url, lastmod == null ? undefined : lastmodOf(path, lastmod));
-				// Why here: the read of `entries` stops at the limit, so a later error of a generator
-				// does not replace this one.
-				checkCount(urls);
+				addUrl(urls, url, lastmod == null ? undefined : lastmodOf(path, lastmod));
 			}
 		};
 		for (const path of defaultPaths(routes)) {
@@ -257,8 +272,10 @@ export function sitemapIndex({
 }): () => Response {
 	return () => {
 		const site = siteOrigin(origin);
-		const urls = new Map(sitemaps.map((path) => [urlOf(site, path), undefined]));
-		checkCount(urls);
+		const urls = new Map<string, string | undefined>();
+		for (const path of sitemaps) {
+			addUrl(urls, urlOf(site, path));
+		}
 		return xmlFile("sitemapindex", "sitemap", urls);
 	};
 }
