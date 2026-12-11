@@ -14,16 +14,16 @@ pnpm add -DE @ngrok/mantle-vite-plugins @tailwindcss/vite tailwindcss
 ```ts
 // vite.config.ts
 import { ebi } from "@ngrok/ebi/vite";
-import { mantleThemePrunePlugin } from "@ngrok/mantle-vite-plugins";
+import { mantleSourcesPlugin } from "@ngrok/mantle-vite-plugins";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-	plugins: [ebi({ routes: "./app/routes.ts" }), tailwindcss(), mantleThemePrunePlugin()],
+	plugins: [ebi({ routes: "./app/routes.ts" }), tailwindcss(), mantleSourcesPlugin()],
 });
 ```
 
-Do not add `mantleSourcesPlugin`. It changes only the CSS that the client environment transforms. The root layout is a server component, so the rsc environment transforms its CSS, and the plugin only writes a warning. Import `source-all.css` in its place.
+In `vite build`, `mantleSourcesPlugin` replaces the `source-all.css` import with the mantle files that the server and client components reach, so the CSS holds only the classes the app uses. It needs `@ngrok/mantle-vite-plugins` 1.4.0 or later in an RSC app, and it also prunes the theme, as `mantleThemePrunePlugin` does. In `vite dev`, `source-all.css` scans every mantle file.
 
 ## Add the CSS
 
