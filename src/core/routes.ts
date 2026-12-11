@@ -50,8 +50,11 @@ export type PrefetchArgs<RouteParams = Params, Search = unknown> = {
 	prefetch: (options: QueryOptionsLike) => void;
 };
 
-/** What a route's `prefetch` declares: the queries that its page mounts first. */
-export type PrefetchFn = (args: PrefetchArgs) => void;
+/**
+ * What a route's `prefetch` declares: the queries that its page mounts first. The server waits for a
+ * promise that it returns before it reads the declared queries.
+ */
+export type PrefetchFn = (args: PrefetchArgs) => void | Promise<void>;
 
 export type ServerRouteModule = {
 	default: unknown;
@@ -237,7 +240,7 @@ export type RouteDef = {
 	 * typed route still fits `RouteDef`.
 	 */
 	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance above is the point.
-	prefetch?(args: PrefetchArgs): void;
+	prefetch?(args: PrefetchArgs): void | Promise<void>;
 	/** A Standard Schema (zod, valibot, …) for the page's search params. Pages only. */
 	search?: StandardSchemaV1;
 	/** Prerender at build time. A page with dynamic holes gets a partial prerender (PPR) shell. */
@@ -797,6 +800,23 @@ export type QueryEntry =
 	| { key: readonly unknown[]; ok: true; data: unknown; at: number }
 	| { key: readonly unknown[]; ok: false; late?: Promise<unknown> };
 
+/**
+ * The streamed queries of one route of a document. Why the id from the server: the browser's route
+ * table cannot tell whether a `prefetch` that it imports is defined.
+ */
+export type RouteQueries = {
+	id: string;
+	entries: Promise<QueryEntry[]>;
+	/**
+	 * How `entries` ended, as a promise that does not reject. The router sets it one time. Why on
+	 * this object: a render must read the same promise each time, and a table of them costs more.
+	 */
+	settled?: Promise<QueriesSettled>;
+};
+
+/** How a route's streamed queries ended: their entries, or the error of the route's `prefetch`. */
+export type QueriesSettled = readonly QueryEntry[] | { error: unknown };
+
 /** The answer to a navigation or a form submit: the segments the client lacks, or a redirect. */
 export type NavPayload = {
 	segments: Segment[];
@@ -813,8 +833,11 @@ export type Payload = NavPayload & {
 	/** The page route and its params, so the client can rebuild its matches and seed queries. */
 	leaf: { id: string; params: Params };
 	url: string;
-	/** The page's streamed queries. In a PPR shell this never resolves, so it is a dynamic hole. */
-	queries?: Promise<QueryEntry[]> | null;
+	/**
+	 * The streamed queries of each route of the page that declares some, layouts first. In a PPR
+	 * shell they never settle, so the first route that declares queries is a dynamic hole.
+	 */
+	queries?: RouteQueries[] | null;
 	/**
 	 * Where the browser fetches static segment files: the build's own directory. Why in the payload
 	 * and not in the client code: the directory changes on each build, and a client chunk that held it
@@ -829,9 +852,10 @@ export type Payload = NavPayload & {
  * then renders nothing to Flight, and the server and the browser build the page's segment from
  * these values.
  *
- * `sent` is present when the page declares queries. A later script of the document pushes one item:
- * the JSON text of the queries, or 0 when JSON cannot hold them and the document's Flight data has
- * them.
+ * `sent` and `queried` are present when a route of the page declares queries. `queried` has the id
+ * of each such route, layouts first. A later script of the document pushes one item to `sent`: the
+ * JSON text of the queries, one list for each id, or 0 when JSON cannot hold them and the
+ * document's Flight data has them.
  *
  * `heads` is present when the request's document tags are not the build's: the `head` of each
  * layout, outer layout first, with `null` for a layout that has none.
@@ -841,6 +865,7 @@ export type BuiltPage = {
 	key: string;
 	url: string;
 	sent?: (string | 0)[] | undefined;
+	queried?: string[] | undefined;
 	heads?: (readonly MetaDescriptor[] | null)[] | undefined;
 	/**
 	 * The place of each segment that the request renders, such as a `dynamic` layout. The document's
@@ -852,10 +877,15 @@ export type BuiltPage = {
 	client?: true | undefined;
 };
 
-/** The Flight data of a document with holes (see `BuiltPage`): the request's segments, and the page's queries. */
+/**
+ * The Flight data of a document with holes (see `BuiltPage`): the request's segments, and the
+ * queries of each route of the page that declares some. Each route waits for its own queries in its
+ * segment. So a hole waits only for the queries of the routes inside it, and a route above each
+ * hole waits for its own as in each other document.
+ */
 export type HoleData = {
 	segments: Promise<Segment[]>;
-	queries: Promise<QueryEntry[]> | null;
+	queries: RouteQueries[] | null;
 };
 
 /** The global with the Flight text of the build's document, which holds the layouts of a `BuiltPage`. */
