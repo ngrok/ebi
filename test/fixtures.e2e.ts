@@ -3093,6 +3093,144 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's action reloads a loaded fetcher beside the page's read, once", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		const start = requests.length;
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-fetch");
+			await hold.sent;
+
+			// Why while the read is held: the fetcher's GET must not wait for the page's commit.
+			await expect
+				.poll(() => requests.slice(start).includes("/tally-bump"), { timeout: 3000 })
+				.toBe(true);
+
+			hold.release();
+			await page.waitForSelector(`#tally-loaded:text("idle ${count + 1}")`);
+			await settle(page);
+		});
+
+		expect(during.filter((path) => path === "/tally-bump")).toHaveLength(1);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a canceled read's early fetcher GETs do not show at a later commit", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch-done");
+		await hold.sent;
+		// Why a fragment: it cancels the redirect's read, which then never commits.
+		await page.click("#tally-fragment");
+		hold.release();
+		await settle(page);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+		await page.evaluate(() => {
+			const again = document.createElement("a");
+			again.id = "tally-again";
+			again.href = "/tally";
+			again.textContent = "Again";
+			document.body.append(again);
+		});
+
+		await page.click("#tally-again");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a mutation during another mutation's read drops that read's early fetcher GETs", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		// Why two gates: the redirect's read and the second mutation's read are released apart.
+		const gates = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		const sent = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		let reads = 0;
+		await page.route(
+			(url) => url.pathname === "/tally/_ebi",
+			async (route) => {
+				const at = Math.min(reads, 1);
+				reads += 1;
+				const response = await route.fetch();
+				sent[at]?.resolve(undefined);
+				await gates[at]?.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-fetch-done");
+		await sent[0]?.promise;
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("loading ${count + 2}")`);
+
+		gates[0]?.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		gates[1]?.resolve(undefined);
+		await page.close();
+	});
+
+	it("a newer fetcher.load during a mutation's read is not rolled back by its early GET", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch");
+		await hold.sent;
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count + 2}")`);
+		hold.release();
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a fetcher reloaded beside a mutation's read sees a cookie that the page's loader sets on its next load", async () => {
+		const { page } = await openPage("site", "/view-version");
+		await page.click("#vv-load");
+		await page.waitForFunction(() =>
+			/^idle \d+$/u.test(document.querySelector("#vv-loaded")?.textContent ?? ""),
+		);
+		const before = Number((await page.textContent("#vv-loaded"))?.split(" ")[1]);
+
+		await page.click("#vv-act");
+		await page.waitForSelector(`#vv-page:text("Page ${before + 1}")`);
+		await settle(page);
+
+		// Why the old value: as in React Router, the fetcher's GET goes out beside the page's read,
+		// before the browser has the cookie that the read sets.
+		await expect(page.textContent("#vv-loaded")).resolves.toBe(`idle ${before}`);
+
+		await page.click("#vv-load");
+
+		await expect
+			.poll(async () => page.textContent("#vv-loaded"), { timeout: 3000 })
+			.toBe(`idle ${before + 1}`);
+
+		await page.close();
+	});
+
 	it("a fetcher's action with a bare 2xx reloads the page", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
@@ -6366,6 +6504,65 @@ export default function Write({ params, loaderData }) {
 			{ message: "the layout meta failed", routeId: "twice" },
 			{ message: "the page meta failed", routeId: "twice-page" },
 		]);
+	});
+
+	it("the host gets an HTML render error once, as a framework error or as the handler's", async () => {
+		// Why the built handler: `onError` is the host's `frameworkErrors`, and this fixture has no host.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const serve = async (
+			path: string,
+			userAgent = "Mozilla/5.0",
+		): Promise<{ status?: number; framework: unknown[]; thrown: unknown[] }> => {
+			const framework: unknown[] = [];
+			const thrown: unknown[] = [];
+			let status: number | undefined;
+			try {
+				const response = await build.default.fetch(
+					new globalThis.Request(`http://app.example${path}`, {
+						headers: { "user-agent": userAgent },
+					}),
+					{
+						onError: (error) => {
+							framework.push(error);
+						},
+					},
+				);
+				status = response.status;
+				await response.text();
+			} catch (error) {
+				thrown.push(error);
+			}
+			const message = (error: unknown): string =>
+				error instanceof Error ? error.message : String(error);
+			return {
+				...(status != null && { status }),
+				framework: framework.map((error) => message(error)),
+				thrown: thrown.map((error) => message(error)),
+			};
+		};
+
+		expect({
+			rethrow: await serve("/rethrow"),
+			void: await serve("/void-throw"),
+			// A bot waits for the whole page, so an error under `Suspense` comes before the first byte.
+			voidSuspense: await serve("/void-suspense", "Googlebot/2.1"),
+		}).toStrictEqual({
+			// The boundary throws the widget's error again, so it goes to the host only as the handler's.
+			rethrow: { framework: [], thrown: ["the widget and its fallback failed"] },
+			// A thrown `undefined` is an error too, and the boundary renders in its place.
+			void: { status: 500, framework: ["undefined"], thrown: [] },
+			voidSuspense: { status: 500, framework: ["undefined"], thrown: [] },
+		});
 	});
 
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
