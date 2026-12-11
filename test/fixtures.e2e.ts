@@ -4119,6 +4119,41 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("back to a page that showed an action's error loads it again after back ended a navigation that waited to render", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		// Why the hold: the next page's render suspends, so the navigation has its entry but no page.
+		await page.evaluate(() => {
+			const { promise, resolve } = Promise.withResolvers<null>();
+			Reflect.set(globalThis, "ebiHold", promise);
+			Reflect.set(globalThis, "ebiRelease", () => {
+				Reflect.deleteProperty(globalThis, "ebiHold");
+				resolve(null);
+			});
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/about"]')
+				?.setAttribute("href", "/contact?again");
+		});
+		await coldClick(page, "/contact?again");
+		await page.waitForFunction(() => location.search === "?again");
+		await page.goBack();
+		await page.waitForFunction(() => location.search === "");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiRelease") as () => void)();
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Contact')");
+		await page.waitForSelector("#subscribed");
+		await page.waitForLoadState("networkidle");
+
+		await expect(page.locator("#error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
 	it("a loader redirect to its own URL keeps the entry of the page before it", async () => {
 		const { page } = await openPage("site", "/");
 		await coldClick(page, "/about");

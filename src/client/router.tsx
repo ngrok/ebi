@@ -556,17 +556,19 @@ const SCROLL_STORAGE_KEY = "ebi:scroll";
 /** The index of the history entry that `history.state` names. */
 let currentIndex = 0;
 /**
- * The page on screen, as one value: its history entry and the state that React committed. Why not
- * `currentEntry`: a navigation moves to its entry before React commits its page, and on back
- * `location` already shows the next URL. Why the entry apart from `state.at`: a move to a fragment
- * of the page changes the entry with no new state. Why one value: a canceled navigation restores
- * each part of it, in `cancelPending` (#105).
+ * The page on screen, as one value: its history entry, the state that React committed, and whether
+ * its segments are the current page of the entry (see `shownIsCurrent`). Why not `currentEntry`: a
+ * navigation moves to its entry before React commits its page, and on back `location` already shows
+ * the next URL. Why the entry apart from `state.at`: a move to a fragment of the page changes the
+ * entry with no new state. Why one value: a canceled navigation restores each part of it, in
+ * `cancelPending` (#105).
  */
-let onScreen: Shown & { readonly state?: State | undefined } = {
+let onScreen: Shown & { readonly state?: State | undefined; readonly current: boolean } = {
 	entry: 0,
 	index: 0,
 	key: "",
 	href: "",
+	current: true,
 };
 /**
  * How the commit of `path` scrolls. Why kept past one commit: a PPR page can be too short for its
@@ -1356,6 +1358,9 @@ function forgetPages(): void {
 	keptPages.clear();
 	dropHandoff();
 	shownIsCurrent = false;
+	// Why the page too: a navigation on its way sets `shownIsCurrent` for its own segments, and a
+	// cancel of it must not make the page on screen current again.
+	onScreen = { ...onScreen, current: false };
 }
 
 /**
@@ -2157,7 +2162,7 @@ function screenUrl(): string {
 
 /** The page on screen takes the current history entry, as after a move to one of its fragments. */
 function claimEntry(): void {
-	onScreen = { ...entryNow(), state: onScreen.state };
+	onScreen = { ...onScreen, ...entryNow() };
 }
 
 /** Why: a replace that did not commit already wrote its URL into the entry on screen. */
@@ -3221,8 +3226,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// Why an insertion effect: it runs before each layout effect of the page, so a navigation that a
 	// child starts there sees the page that it leaves.
 	useInsertionEffect(() => {
-		// Why the check: a fragment move gave the page a newer entry than its state names.
-		onScreen = { ...(onScreen.state?.at === state.at ? onScreen : state.at), state };
+		onScreen = {
+			// Why the check: a fragment move gave the page a newer entry than its state names.
+			...(onScreen.state?.at === state.at ? onScreen : state.at),
+			state,
+			// Why the check: `shownIsCurrent` is about `shown`, which can be the segments of a
+			// navigation on its way while the page on screen renders again.
+			current: state.segments === shown ? shownIsCurrent : onScreen.current,
+		};
 	}, [state]);
 
 	useEffect(() => {
@@ -3250,6 +3261,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				shown = committed.segments;
 				setState(committed);
 			}
+			// Why: the navigation set it for its own segments, or cleared it for a redirect's entry.
+			shownIsCurrent = onScreen.current;
 		};
 		return () => {
 			cancelPending = undefined;
