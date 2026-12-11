@@ -4101,6 +4101,37 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it.each([
+		// A client route: the router has each segment with no request.
+		{ fixture: "app", from: "/usage", to: "/live?_ebi_key=x" },
+		// A prerendered page: each segment has a static file.
+		{ fixture: "site", from: "/", to: "/about?b=?&_ebi_key=x" },
+	] as const)(
+		"a link to $to loads the document, so the reserved search param gets the server's answer",
+		async ({ fixture, from, to }) => {
+			const { page, requests } = await openPage(fixture, from);
+			await page.evaluate((href) => {
+				const anchor = globalThis.document.createElement("a");
+				anchor.href = href;
+				anchor.textContent = "Reserved";
+				globalThis.document.body.prepend(anchor);
+			}, to);
+			requests.length = 0;
+			const [document] = await Promise.all([
+				page.waitForRequest((request) => request.url().includes("_ebi_key=x")),
+				page.click(`a[href="${to}"]`),
+			]);
+
+			// Why: with no document load, the page renders on a click and a reload refuses it.
+			expect({
+				document: document.isNavigationRequest(),
+				files: requests.filter((path) => path.includes("/_ebi") || path.endsWith(".rsc")),
+			}).toStrictEqual({ document: true, files: [] });
+
+			await page.close();
+		},
+	);
+
 	it("back after an action fetches the page again and shows the new data", async () => {
 		const { page, requests } = await openPage("site", "/");
 		await coldClick(page, "/contact");

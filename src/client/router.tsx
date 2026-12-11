@@ -1093,6 +1093,21 @@ async function fetchStatic(key: string, signal: AbortSignal | undefined): Promis
 	return segment;
 }
 
+/**
+ * Whether the server answers a path with no page: a path that ends in `/_ebi` is a payload URL,
+ * also when a splat matches it, and a page's own search must not hold the payload's param, which
+ * gets a 400. A navigation to one loads the document, so the server's answer shows. Why before each
+ * source of a page: a client route and a page with a static file for each segment need no request
+ * to the server, so they would render a page that a reload refuses.
+ */
+function isPayloadPath(path: string): boolean {
+	const at = path.indexOf("?");
+	return (
+		(at === -1 ? path : path.slice(0, at)).endsWith(`/${PAYLOAD_SEGMENT}`) ||
+		(at !== -1 && new URLSearchParams(path.slice(at + 1)).has(PAYLOAD_KEY))
+	);
+}
+
 /** Fetches segments in one request. Returns the segments, or a redirect. */
 async function fetchDynamic(
 	path: string,
@@ -1103,12 +1118,6 @@ async function fetchDynamic(
 	const pathname = at === -1 ? path : path.slice(0, at);
 	// Why the raw search: a loader reads the same `url.search` as on a document load.
 	const search = at === -1 ? "" : path.slice(at + 1);
-	// The page's own search must not hold the param: the server answers its document with a 400.
-	// A path that ends in `/_ebi` is a payload URL, also when a splat matches it, so the document
-	// load shows what the server answers there.
-	if (pathname.endsWith(`/${PAYLOAD_SEGMENT}`) || new URLSearchParams(search).has(PAYLOAD_KEY)) {
-		return { to: location.origin + path, document: true };
-	}
 	const query = [
 		...(search === "" ? [] : [search]),
 		...keys.map((key) => `${PAYLOAD_KEY}=${encodeURIComponent(key)}`),
@@ -1198,6 +1207,9 @@ async function fetchView(
 	// A resource has no segment, so a prefetch of it does nothing.
 	if (matches == null || leaf == null || leaf.route.kind === "resource") {
 		return undefined;
+	}
+	if (isPayloadPath(path)) {
+		return { to: location.origin + path, document: true };
 	}
 	// A prerendered page's layouts have static files; so does the page itself when it has no params.
 	const hasFile = (match: Match): boolean =>
@@ -1450,7 +1462,7 @@ function viewWithNoWait({
 	// Why no module load here: `ClientRoute` loads its module, and the transition waits for it.
 	return (
 		(pop ? keptPages.get(entryOf(history.state) ?? -1) : undefined) ??
-		viewNow(matches) ??
+		(isPayloadPath(path) ? undefined : viewNow(matches)) ??
 		(handoff?.path === path ? handoff.done : undefined)
 	);
 }
