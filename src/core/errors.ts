@@ -247,6 +247,11 @@ export const errors = {
 			"A sitemap has more than 50,000 URLs, the most that the sitemaps protocol allows in one file.",
 		fix: "Split the URLs into more than one `sitemap()` route, and list those routes with `sitemapIndex()`.",
 	},
+	EBI_META_TAG: {
+		cause:
+			"A route's `meta` returned a tag that React refuses to render, such as a `<meta>` with text as its `style`. For a prerendered page with a PPR shell, the build stops.",
+		fix: "Fix the tag in the route's `meta`. Each key of a descriptor is an attribute of a `<title>`, `<meta>`, or `<link>` element, with the name and the type of value that React takes.",
+	},
 	EBI_CSP_NONCE: {
 		cause: "The host gave the handler a CSP nonce that is not base64.",
 		fix: "Make the nonce from random bytes in base64, as app-server's `contentSecurityPolicy()` does. ebi writes it into HTML attributes.",

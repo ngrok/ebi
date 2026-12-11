@@ -1477,9 +1477,18 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	}
 	// Why a clone: the action may read the body itself, as React Router's actions do. Why only a form
 	// body: a JSON or binary body is not form data, and the action reads it from `request`.
-	const formData = FORM_BODY.test(request.headers.get("content-type") ?? "")
-		? await request.clone().formData()
-		: new FormData();
+	let formData = new FormData();
+	if (FORM_BODY.test(request.headers.get("content-type") ?? "")) {
+		try {
+			formData = await request.clone().formData();
+		} catch {
+			// Why a 400: a body that does not parse as its `Content-Type` says, such as a multipart body
+			// with no boundary, is the sender's mistake. The action does not run, and no server error
+			// goes to `handleError`.
+			// oxlint-disable-next-line typescript/only-throw-error -- the caller renders a thrown `Response` as the leaf's error, with its status.
+			throw new Response(null, { status: 400 });
+		}
+	}
 	try {
 		const result = await module.action({ params: leaf.params, request, formData, url });
 		if (isData(result)) {

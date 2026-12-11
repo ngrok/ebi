@@ -4931,6 +4931,27 @@ describe("layouts", () => {
 		expect(html).toContain("<html");
 	});
 
+	it("a PPR page's tag that React refuses stops the build with its route and its keys", async () => {
+		const root = join(fixturesDirectory, ".meta-tag-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "layouts"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const file = join(root, "app", "tagged.tsx");
+		writeFileSync(
+			file,
+			readFileSync(file, "utf8").replace('url.searchParams.has("style")', "true"),
+		);
+		try {
+			await expect(buildFixture(".meta-tag-fail")).rejects.toThrow(
+				/EBI_META_TAG.*route `tagged`, the tag with `name`, `style`: /su,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a shell with an empty prelude renders its layouts for the request, after the doctype", async () => {
 		const response = await fetch(`${base("layouts")}/bare`);
 		const html = await response.text();
@@ -6272,6 +6293,22 @@ export default function Write({ params, loaderData }) {
 			{ message: "the layout meta failed", routeId: "twice" },
 			{ message: "the page meta failed", routeId: "twice-page" },
 		]);
+	});
+
+	it("a form body that does not parse sends a 400 with the boundary, and reports no server error", async () => {
+		const response = await fetch(`${base("errors")}/docs/act?probe=form`, {
+			method: "POST",
+			// Why: a multipart body needs a boundary, so `Request.formData()` throws for this one.
+			headers: { origin: base("errors"), "content-type": "multipart/form-data" },
+			body: "kind=created",
+		});
+		const html = await response.text();
+		const handled: { url: string }[] = await (await fetch(`${base("errors")}/handled`)).json();
+
+		// Why not a 500: the action did not run. With no `kind`, it throws an `Error`.
+		expect(response.status).toBe(400);
+		expect(html).toMatch(/id="docs-error">400 Bad Request/u);
+		expect(handled.filter((entry) => entry.url.endsWith("probe=form"))).toStrictEqual([]);
 	});
 
 	it("an action that throws sends its status with the boundary and hides its message", async () => {

@@ -15,7 +15,7 @@ import {
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
-import { errors, setErrorCatalog } from "../core/errors.js";
+import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { isDocumentTag } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
@@ -291,12 +291,43 @@ function builtDocument(
 }
 
 /**
+ * The first tag of the segments that React refuses to render, as the detail of `EBI_META_TAG`: its
+ * route, its keys, and React's message. Why a render of each tag: React's error names neither the
+ * route nor the tag, and a build that stops must say which `meta` to fix.
+ */
+function refusedTag(segments: readonly Pick<Segment, "id" | "head">[]): string | undefined {
+	for (const { id, head } of segments) {
+		for (const descriptor of head ?? []) {
+			try {
+				renderToStaticMarkup(documentTags([{ id, head: [descriptor] }]));
+			} catch (error) {
+				const keys = Object.keys(descriptor)
+					.map((key) => `\`${key}\``)
+					.join(", ");
+				return `route \`${id}\`, the tag with ${keys}: ${error instanceof Error ? error.message : String(error)}`;
+			}
+		}
+	}
+	return undefined;
+}
+
+/**
  * The HTML of the document tags of a page's segments, outer layout first. Why React's own render:
  * the browser's React takes a tag in the head as its own only when the tag matches the element that
- * the router renders, and React decides the name and the text of each attribute.
+ * the router renders, and React decides the name and the text of each attribute. A tag that React
+ * refuses, such as a `<meta>` with text as its `style`, throws `EBI_META_TAG`.
  */
 export function tagsHtml(segments: readonly Pick<Segment, "id" | "head">[]): string {
-	return renderToStaticMarkup(documentTags(segments));
+	try {
+		return renderToStaticMarkup(documentTags(segments));
+	} catch (error) {
+		// Why only here: a render that fails is the only one that pays for the search.
+		const detail = refusedTag(segments);
+		if (detail == null) {
+			throw error;
+		}
+		throw new EbiError({ code: "EBI_META_TAG", detail });
+	}
 }
 
 /**
