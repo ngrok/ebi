@@ -83,13 +83,16 @@ async function load(url: string, count: number): Promise<void> {
 	);
 }
 
-/** The memory of each process of a server, added up. A process that is gone counts as nothing. */
-async function readProbes(directory: string): Promise<ProbeMemory> {
+/**
+ * The memory of each process of a server, added up. A process that is gone counts as nothing.
+ * `settled` reads after V8 gave its free pages back, which the RSS needs.
+ */
+async function readProbes(directory: string, read: "" | "settled" = ""): Promise<ProbeMemory> {
 	const each = await Promise.all(
 		readdirSync(directory).map(async (pid): Promise<ProbeMemory | undefined> => {
 			const port = readFileSync(join(directory, pid), "utf8");
 			try {
-				return (await (await fetch(`http://127.0.0.1:${port}/`)).json()) as ProbeMemory;
+				return (await (await fetch(`http://127.0.0.1:${port}/${read}`)).json()) as ProbeMemory;
 			} catch {
 				return undefined;
 			}
@@ -110,7 +113,7 @@ type ServerRow = {
 	variant: string;
 	/** The heap in use after the warm-up. */
 	heapMB: number;
-	/** The resident set size after the last request. */
+	/** The resident set size after the last request, when V8 gave its free pages back. */
 	rssMB: number;
 	/** How much the heap in use grows for each request after the warm-up. */
 	growthBytes: number;
@@ -150,10 +153,12 @@ async function serverMemory(variant: Variant, plantedBytes = 0): Promise<ServerR
 			reads.push(await readProbes(directory));
 		}
 		const last = reads.at(-1);
+		// Why after the last heap read: the settled read drops compiled code, which moves the heap.
+		const settled = await readProbes(directory, "settled");
 		return {
 			variant: variant.name,
 			heapMB: Math.round(((reads[0]?.heap ?? Number.NaN) / MB) * 10) / 10,
-			rssMB: Math.round(((last?.rss ?? Number.NaN) / MB) * 10) / 10,
+			rssMB: Math.round((settled.rss / MB) * 10) / 10,
 			growthBytes: Math.round(slope(reads.map((read, at) => [at * SERVER_WINDOW, read.heap]))),
 			heapBytes: reads.map((read) => read.heap),
 			leaked: last?.leaked ?? 0,
@@ -336,7 +341,7 @@ process.stdout.write(
 		"",
 		`### Server memory, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}`,
 		"",
-		`Each server gets ${String(SERVER_WARM)} requests, then ${String(SERVER_WINDOWS)} sets of ${String(SERVER_WINDOW)}. The heap is the JavaScript heap in use with the memory outside it that its objects hold, after a forced collection, added up over the server's processes. The growth is the slope of the heap over the sets.`,
+		`Each server gets ${String(SERVER_WARM)} requests, then ${String(SERVER_WINDOWS)} sets of ${String(SERVER_WINDOW)}. The heap is the JavaScript heap in use with the memory outside it that its objects hold, after a forced collection, added up over the server's processes. The growth is the slope of the heap over the sets. The RSS is one more read, after V8 gave its free pages back to the system.`,
 		"",
 		tableRow([
 			"Variant",
