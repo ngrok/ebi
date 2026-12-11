@@ -234,7 +234,7 @@ export const errors = {
 	},
 	EBI_SITEMAP_PATH: {
 		cause:
-			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`, or has a control character or a `\\` before its query.",
+			"A sitemap entry, or a sitemap of `sitemapIndex()`, has a path that does not start with one `/`, has a control character or a `\\` before its query, or gives a URL of more than 2,048 characters, the most that the sitemap schema takes.",
 		fix: 'Give a path of the site with no control character and `/` between its parts, such as `href("/blog/:slug", { params: { slug } })`. The sitemap adds the origin and percent-encodes the path.',
 	},
 	EBI_SITEMAP_LASTMOD: {
@@ -244,8 +244,13 @@ export const errors = {
 	},
 	EBI_SITEMAP_LIMIT: {
 		cause:
-			"A sitemap has more than 50,000 URLs, the most that the sitemaps protocol allows in one file.",
-		fix: "Split the URLs into more than one `sitemap()` route, and list those routes with `sitemapIndex()`.",
+			"A sitemap or a sitemap index is over a limit of the sitemaps protocol for one file: 50,000 URLs, or 52,428,800 bytes (50 MiB).",
+		fix: "Split the URLs into more than one `sitemap()` route, and list those routes with `sitemapIndex()`. Split an index that is too large into more than one index, and name each on its own `Sitemap:` line of `robots.txt`.",
+	},
+	EBI_SITEMAP_EMPTY: {
+		cause:
+			"A sitemap or a sitemap index has no URL. The sitemap schema needs one or more, so a search engine reports the file as an error.",
+		fix: "Add an entry, or remove the route until the site has a URL to list. Take the route out of `sitemapIndex()` and `robots.txt` too.",
 	},
 	EBI_CSP_NONCE: {
 		cause: "The host gave the handler a CSP nonce that is not base64.",
