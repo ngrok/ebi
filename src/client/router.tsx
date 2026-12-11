@@ -74,7 +74,23 @@ function indexRoutes(): Map<string, RouteDef> {
 }
 // Why `let`: in development, an edit to the routes file swaps the table, and the router indexes and compiles it again.
 let routesById = indexRoutes();
-let findMatches = compileRoutes(routes);
+let matchRoutes = compileRoutes(routes);
+/**
+ * The route chain of a path that the router renders. A path that the server answers with no page
+ * has none, as a path with no route, so the browser loads its document and the server's answer
+ * shows: a path that ends in `/_ebi` is a payload URL, also when a splat matches it, and a page's
+ * own search must not hold the payload's param, which gets a 400. Why here: a client route and a
+ * page with a static file for each segment need no request to the server, so each reader of a URL,
+ * such as a click, a prefetch, and a blocker, must have this one answer.
+ */
+function findMatches(path: string): ReturnType<typeof matchRoutes> {
+	const at = path.indexOf("?");
+	return (at === -1 ? path : path.slice(0, at)).endsWith(`/${PAYLOAD_SEGMENT}`) ||
+		// Why with its `?`: the parser drops one, and a param can have the name `?_ebi_key`.
+		(at !== -1 && new URLSearchParams(path.slice(at)).has(PAYLOAD_KEY))
+		? undefined
+		: matchRoutes(path);
+}
 const isBrowser = typeof document !== "undefined";
 function ignore(): null {
 	return null;
@@ -1093,21 +1109,6 @@ async function fetchStatic(key: string, signal: AbortSignal | undefined): Promis
 	return segment;
 }
 
-/**
- * Whether the server answers a path with no page: a path that ends in `/_ebi` is a payload URL,
- * also when a splat matches it, and a page's own search must not hold the payload's param, which
- * gets a 400. A navigation to one loads the document, so the server's answer shows. Why before each
- * source of a page: a client route and a page with a static file for each segment need no request
- * to the server, so they would render a page that a reload refuses.
- */
-function isPayloadPath(path: string): boolean {
-	const at = path.indexOf("?");
-	return (
-		(at === -1 ? path : path.slice(0, at)).endsWith(`/${PAYLOAD_SEGMENT}`) ||
-		(at !== -1 && new URLSearchParams(path.slice(at + 1)).has(PAYLOAD_KEY))
-	);
-}
-
 /** Fetches segments in one request. Returns the segments, or a redirect. */
 async function fetchDynamic(
 	path: string,
@@ -1207,9 +1208,6 @@ async function fetchView(
 	// A resource has no segment, so a prefetch of it does nothing.
 	if (matches == null || leaf == null || leaf.route.kind === "resource") {
 		return undefined;
-	}
-	if (isPayloadPath(path)) {
-		return { to: location.origin + path, document: true };
 	}
 	// A prerendered page's layouts have static files; so does the page itself when it has no params.
 	const hasFile = (match: Match): boolean =>
@@ -1462,7 +1460,7 @@ function viewWithNoWait({
 	// Why no module load here: `ClientRoute` loads its module, and the transition waits for it.
 	return (
 		(pop ? keptPages.get(entryOf(history.state) ?? -1) : undefined) ??
-		(isPayloadPath(path) ? undefined : viewNow(matches)) ??
+		viewNow(matches) ??
 		(handoff?.path === path ? handoff.done : undefined)
 	);
 }
@@ -3198,7 +3196,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 		const swapRoutes = (): void => {
 			routesById = indexRoutes();
-			findMatches = compileRoutes(routes);
+			matchRoutes = compileRoutes(routes);
 			clientModules.clear();
 			refresh();
 		};
