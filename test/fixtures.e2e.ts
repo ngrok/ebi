@@ -6005,20 +6005,19 @@ describe("layouts", () => {
 		expect(next.status).toBe(200);
 	});
 
-	it("a page whose loader and `prefetch` both throw shows the loader's error, and reports the other one time", async () => {
+	it("a page whose loader throws shows the loader's error, and its `prefetch` does not run", async () => {
 		const response = await fetch(`${base("layouts")}/gone`, { headers: asBrowser });
 		const shown = texts(await response.text());
 		const handled: { message: string; url: string }[] = await (
 			await fetch(`${base("layouts")}/handled`)
 		).json();
 
-		// Why not a 500: the first failure of a route decides the response, as for two loaders.
 		expect(response.status).toBe(404);
+		// The layout above the page renders with the data of its own query.
 		expect(shown).toMatchObject({ where: expect.any(String), "page-error": "404" });
-		// Why a report: the error of the `prefetch` is a server error too.
-		expect(
-			handled.filter((entry) => entry.url.endsWith("/gone")).map((entry) => entry.message),
-		).toStrictEqual(["declaring queries failed"]);
+		// Why no report: the page does not render, so the server does not call its `prefetch`, which
+		// throws.
+		expect(handled.filter((entry) => entry.url.endsWith("/gone"))).toStrictEqual([]);
 	});
 
 	it("a browser whose Query client is offline hydrates a document that waited for a late query", async () => {
@@ -6266,12 +6265,19 @@ describe("layouts", () => {
 		expect(gone.status).toBe(404);
 	});
 
-	/** A document for a browser, with the mode that the server names. */
-	async function documentOf(path: string): Promise<{ mode: string | null; html: string }> {
+	/** A document for a browser, with its status and the mode that the server names. */
+	async function documentOf(
+		path: string,
+		headers: Record<string, string> = {},
+	): Promise<{ status: number; mode: string | null; html: string }> {
 		const response = await fetch(`${base("layouts")}${path}`, {
-			headers: { "user-agent": BROWSER },
+			headers: { "user-agent": BROWSER, ...headers },
 		});
-		return { mode: response.headers.get("x-ebi"), html: await response.text() };
+		return {
+			status: response.status,
+			mode: response.headers.get("x-ebi"),
+			html: await response.text(),
+		};
 	}
 
 	it("a dynamic layout and its page that declare one query run it one time, after the shell", async () => {
@@ -6328,6 +6334,83 @@ describe("layouts", () => {
 		expect(runs[1]?.where).not.toBe(runs[0]?.where);
 		// Why not `browser:1`: the document holds the layout's data, so the browser starts no request.
 		expect(shown.where).toMatch(/^server:\d+$/u);
+	});
+
+	/** The data of the query that the page under the gate declares, in a document. */
+	const PAGE_DATA = /shape\W+round/u;
+
+	/** What the gate's loader and the queries under it wrote on the server. */
+	async function gateState(): Promise<{ gateLoads: number; heldQuery: string | null }> {
+		const response = await fetch(`${base("layouts")}/gate-state`);
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's route writes this JSON.
+		return (await response.json()) as { gateLoads: number; heldQuery: string | null };
+	}
+
+	it.each([
+		["redirects", { path: "/gated/ward", headers: {}, expected: { status: 200, mode: "ppr" } }],
+		[
+			"fails",
+			{
+				path: "/gated/ward?gone",
+				headers: { cookie: "user=ana" },
+				expected: { status: 200, mode: "ppr" },
+			},
+		],
+		[
+			"fails, in a document for a bot",
+			{
+				path: "/gated/ward?gone",
+				headers: {
+					cookie: "user=ana",
+					"user-agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
+				},
+				expected: { status: 404, mode: null },
+			},
+		],
+	])(
+		"a dynamic layout that %s sends no query data of the routes under it",
+		async (_name, { path, headers, expected }) => {
+			const { html, ...answer } = await documentOf(path, headers);
+
+			expect(answer).toStrictEqual(expected);
+			// Why: the gate refused the visitor, so the document must hold no data of the layout's
+			// query or of the page's query.
+			expect(html).not.toContain("ward-data:");
+			expect(html).not.toMatch(PAGE_DATA);
+		},
+	);
+
+	it("a dynamic layout that renders sends the query data of the routes under it, with no wait for its loader", async () => {
+		const { gateLoads: before } = await gateState();
+		const { html } = await documentOf("/gated/ward", { cookie: "user=ana" });
+		const context = await browser.newContext({ userAgent: BROWSER });
+		await context.addCookies([{ name: "user", value: "ana", url: base("layouts") }]);
+		const page = await context.newPage();
+		const thrown: string[] = [];
+		page.on("pageerror", (error) => {
+			thrown.push(String(error));
+		});
+		await page.goto(`${base("layouts")}/gated/ward`, { waitUntil: "networkidle" });
+		const shown = await page.textContent("#ward");
+		await context.close();
+
+		// Why not `before + 1`: the query started before the gate's loader ended.
+		expect(texts(html).ward).toBe(`ward-data:${String(before)}`);
+		expect(html).toMatch(PAGE_DATA);
+		// Why not `browser`: the document holds the data, so the browser starts no request.
+		expect(shown).toMatch(/^ward-data:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a late query under a dynamic layout that redirects ends with the layout's loader, and so does the document", async () => {
+		const started = performance.now();
+		const { html } = await documentOf("/gated/ward/held");
+		const tookMs = performance.now() - started;
+
+		// Why 5 s: the query never answers by itself, and its deadline is 30 s after its budget.
+		expect(tookMs).toBeLessThan(5000);
+		await expect(gateState()).resolves.toMatchObject({ heldQuery: "aborted" });
+		expect(html).not.toContain("ward-data:");
 	});
 });
 

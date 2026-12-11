@@ -981,15 +981,24 @@ function ignoreRejection(): void {
  * route's time budget. Why a layout's too: the browser runs the `prefetch` of each route of a path,
  * and the document must hold the same data. Why a promise for each route: a route waits for its own
  * queries only, and the error of a `prefetch` that threw goes to that route's boundary.
+ *
+ * `signalAt` gives the signal that ends the queries of the route at a place in `matches`, when
+ * that is not the request's signal alone (see `holeQueries`).
  */
 function serverQueries(
 	matches: readonly Match[],
-	{ url, request }: { url: URL; request: Request },
+	{
+		url,
+		request,
+		signalAt,
+	}: { url: URL; request: Request; signalAt?: (index: number) => AbortSignal | undefined },
 ): RouteQueries[] | null {
-	const declaring = matches.filter(({ route }) => route.prefetch != null);
+	const declaring = matches.flatMap((match, index) =>
+		match.route.prefetch == null ? [] : [{ ...match, index }],
+	);
 	// Why only for two routes or more: one route's queries then need no text of their keys.
 	const running: RunningQueries | undefined = declaring.length > 1 ? new Map() : undefined;
-	const queries = declaring.flatMap(({ route, params }): RouteQueries[] => {
+	const queries = declaring.flatMap(({ route, params, index }): RouteQueries[] => {
 		let parsed: unknown;
 		try {
 			parsed = routeSearch(route, url.search);
@@ -1004,7 +1013,7 @@ function serverQueries(
 			search: parsed,
 			budgetMs: route.queryTimeoutMs ?? QUERY_BUDGET_MS,
 			// Why: a late query that ignores its own signal must not hold a response that has no reader.
-			signal: request.signal,
+			signal: signalAt?.(index) ?? request.signal,
 			running,
 		});
 		// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
@@ -1036,23 +1045,27 @@ async function documentPayload({
 	/** Whether the params of the leaf are stand-ins of the build. A layout has no params. */
 	sample?: boolean;
 }): Promise<Payload> {
+	const segments = await renderInOrder(matches, async (match) =>
+		renderSegment({
+			match,
+			url,
+			request,
+			...(match === leaf && { actionData, actionError }),
+			sample: sample && match === leaf,
+		}),
+	);
+	// Why only the routes above the first segment that failed: that route and each route under it do
+	// not render, so their queries must not run. A layout whose loader refuses the visitor, such as
+	// with a 403, must not send the data of the pages under it. The routes above render. An action's
+	// error is on the page's segment.
+	const failedAt = segments.findIndex((segment) => segment.error != null);
 	return {
-		segments: await renderInOrder(matches, async (match) =>
-			renderSegment({
-				match,
-				url,
-				request,
-				...(match === leaf && { actionData, actionError }),
-				sample: sample && match === leaf,
-			}),
-		),
+		segments,
 		leaf: { id: leaf.route.id, params: leaf.params },
-		// Why not the page's after an action's error: the page does not render, so its queries must
-		// not run. Its layouts can render. Why none in a prerender: the build has no data, and the ssr
-		// side puts the hole in their place.
+		// Why none in a prerender: the build has no data, and the ssr side puts the hole in their place.
 		queries: prerendering
 			? null
-			: serverQueries(actionError == null ? matches : matches.slice(0, -1), { url, request }),
+			: serverQueries(failedAt === -1 ? matches : matches.slice(0, failedAt), { url, request }),
 		url: url.pathname + url.search,
 		segmentDirectory,
 	};
@@ -1998,6 +2011,10 @@ async function redirectSegment(match: Match, redirect: Response | undefined): Pr
  * The segments of a request's `dynamic` routes, one for each place in `holes`. Why each settles: a
  * failed route renders its boundary and the others hydrate. Why the outermost redirect wins over
  * each result, also above it: as on a document with no shell, the page is not shown.
+ *
+ * `closedAt` is the place in `matches` of the outermost `dynamic` route that does not render its
+ * route: one whose loader failed, or the outermost one of all after a redirect. `undefined` when
+ * each one renders.
  */
 async function holeSegments({
 	holes,
@@ -2009,7 +2026,7 @@ async function holeSegments({
 	matches: readonly Match[];
 	url: URL;
 	request: Request;
-}): Promise<Segment[]> {
+}): Promise<{ segments: Segment[]; closedAt: number | undefined }> {
 	const placed = holes.map((index) => {
 		const match = matches[index];
 		if (match == null) {
@@ -2058,7 +2075,73 @@ async function holeSegments({
 			segment.dynamic = { ...segment.dynamic, errorPage: true };
 		}
 	}
-	return segments;
+	const closed = redirectAt === -1 ? segments.findIndex((segment) => segment.error != null) : 0;
+	return { segments, closedAt: holes[closed] };
+}
+
+/**
+ * The queries of a document with holes: those of each route of the page that declares some. The
+ * queries start with the loaders of the `dynamic` routes, so a request loses no time.
+ *
+ * A route at or under a `dynamic` route gets its queries only after each `dynamic` route at or
+ * above it rendered. Why: such a route is a gate, as one that reads the session. When its loader
+ * redirects or fails, the routes under it do not render, and the visitor must not get their data.
+ * Those routes then get an empty list, and the signal of their queries aborts, so a query that
+ * misses its budget ends with the gate and not at its deadline. A route above each `dynamic` route
+ * is not behind a gate, and its queries are those of each other document.
+ */
+function holeQueries({
+	holes,
+	matches,
+	rendered,
+	url,
+	request,
+}: {
+	holes: readonly number[];
+	matches: readonly Match[];
+	/** The result of `holeSegments`. */
+	rendered: Promise<{ closedAt: number | undefined }>;
+	url: URL;
+	request: Request;
+}): RouteQueries[] | null {
+	// One for each `dynamic` route: it ends the queries from that route down to the next one.
+	const gates = holes.map(() => new AbortController());
+	const signals = gates.map((gate) => AbortSignal.any([request.signal, gate.signal]));
+	const queries = serverQueries(matches, {
+		url,
+		request,
+		signalAt: (index) => signals[holes.findLastIndex((hole) => hole <= index)],
+	});
+	const closing = rendered.then(
+		({ closedAt }) => closedAt,
+		// Why the outermost: with no segments, no `dynamic` route renders.
+		() => holes[0],
+	);
+	void closing.then((closedAt) => {
+		for (const [at, gate] of gates.entries()) {
+			if (closedAt != null && (holes[at] ?? 0) >= closedAt) {
+				gate.abort(
+					new DOMException("A `dynamic` route above the query did not render.", "AbortError"),
+				);
+			}
+		}
+		return null;
+	});
+	const outer = holes[0] ?? 0;
+	return (
+		queries?.map((own) => {
+			const index = matches.findIndex((match) => match.route.id === own.id);
+			if (index < outer) {
+				return own;
+			}
+			const entries = closing.then(async (closedAt) =>
+				closedAt != null && index >= closedAt ? [] : own.entries,
+			);
+			// Why: the render reads the promise later (see `serverQueries`).
+			entries.catch(ignoreRejection);
+			return { id: own.id, entries };
+		}) ?? null
+	);
 }
 
 /** Whether a route among `matches` has an `ErrorBoundary` in its server module. */
@@ -2074,8 +2157,8 @@ async function hasBoundary(matches: readonly Match[]): Promise<boolean> {
 /**
  * The document of a PPR page with `dynamic` routes (see `BuiltPage.holes`): the shell goes out at
  * once, and only the `dynamic` segments render for the request, then stream in. The other segments,
- * their loaders and `meta` included, are the build's. The queries of each route are the request's,
- * as in each other document: the build has no data of a query.
+ * their loaders and `meta` included, are the build's. The queries of each route are the request's:
+ * the build has no data of a query (see `holeQueries`).
  */
 async function holeDocument({
 	shell,
@@ -2096,9 +2179,10 @@ async function holeDocument({
 	request: Request;
 	nonce: string | undefined;
 }): Promise<Response> {
+	const rendered = holeSegments({ holes, matches, url, request });
 	const data: HoleData = {
-		segments: holeSegments({ holes, matches, url, request }),
-		queries: serverQueries(matches, { url, request }),
+		segments: rendered.then(({ segments }) => segments),
+		queries: holeQueries({ holes, matches, rendered, url, request }),
 	};
 	data.segments.catch(ignoreRejection);
 	const page: BuiltPage = {
