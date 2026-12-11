@@ -437,6 +437,7 @@ describe("site", () => {
 				"<url><loc>https://example.com/ppr-strict</loc></url>",
 				"<url><loc>https://example.com/preview</loc></url>",
 				"<url><loc>https://example.com/clash</loc></url>",
+				"<url><loc>https://example.com/search</loc></url>",
 				"<url><loc>https://example.com/thanks</loc></url>",
 				"<url><loc>https://example.com/caf%C3%A9</loc></url>",
 				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
@@ -1304,6 +1305,75 @@ describe("site", () => {
 			await page.close();
 		},
 	);
+
+	/** The text of the router's live region, or null when the page has none. */
+	async function announced(page: Page): Promise<string | null> {
+		return page.evaluate(
+			() => document.querySelector('[aria-live="assertive"]')?.textContent ?? null,
+		);
+	}
+
+	async function focused(page: Page): Promise<string> {
+		return page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName || "");
+	}
+
+	it("a navigation reads out the new page's title and starts the next Tab at the top; back does too", async () => {
+		const { page } = await openPage("site", "/");
+
+		// Why empty and there: a screen reader skips the text of a region that comes in with its text.
+		await expect(announced(page)).resolves.toBe("");
+
+		await page.click('a[href="/about"]');
+		await page.waitForSelector("h1:text('About')");
+
+		// Why "About", not the home title: the router reads the title after the new head commits.
+		await expect(announced(page)).resolves.toBe("About");
+		await expect(focused(page)).resolves.toBe("BODY");
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')", { state: "detached" });
+
+		await expect(announced(page)).resolves.toBe("ebi site fixture");
+
+		await page.close();
+	});
+
+	it("preventScrollReset keeps the focus, and a search-only change reads out nothing", async () => {
+		const { page } = await openPage("site", "/search");
+		await page.locator("#search").pressSequentially("ab");
+		await page.waitForFunction(() => location.search === "?q=ab");
+
+		await expect(focused(page)).resolves.toBe("search");
+		await expect(page.inputValue("#search")).resolves.toBe("ab");
+		await expect(announced(page)).resolves.toBe("");
+
+		await page.close();
+	});
+
+	it("a redirect reads out its target once, and a blocked navigation reads out nothing", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/contact"]')
+				?.setAttribute("href", "/moved");
+		});
+		await coldClick(page, "/moved");
+		// Why the page's own element: the address bar moves before the page renders.
+		await page.waitForSelector("#region");
+
+		await expect(announced(page)).resolves.toBe("ebi site fixture");
+		await expect(focused(page)).resolves.toBe("BODY");
+
+		await page.goto(`${base("site")}/draft`, { waitUntil: "networkidle" });
+		await page.fill("#draft", "unsaved");
+		await coldClick(page, "/about");
+		await page.waitForSelector("#blocked");
+
+		await expect(announced(page)).resolves.toBe("");
+		await expect(focused(page)).resolves.toBe("draft");
+
+		await page.close();
+	});
 
 	it("a push that redirects pushes the target, keeps the offset, and back returns to the page before", async () => {
 		const { page } = await openPage("site", "/about");
@@ -5682,6 +5752,36 @@ describe("layouts", () => {
 		expect(html).toContain("<html");
 	});
 
+	it("a PPR page's tag that React refuses stops the build with its route and its keys", async () => {
+		const root = join(fixturesDirectory, ".meta-tag-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "layouts"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const file = join(root, "app", "tagged.tsx");
+		writeFileSync(
+			file,
+			readFileSync(file, "utf8").replace('url.searchParams.has("style")', "true"),
+		);
+		// Why: the page's `robots` tag replaces this one, so it does not render and is not the cause.
+		const layout = join(root, "app", "root.tsx");
+		writeFileSync(
+			layout,
+			readFileSync(layout, "utf8").replace(
+				'{ name: "robots", content: url.searchParams.has("hide") ? "noindex" : "index" }',
+				'{ name: "robots", content: "index", ...(url.pathname === "/tagged" && { style: "color: blue" }) }',
+			),
+		);
+		try {
+			await expect(buildFixture(".meta-tag-fail")).rejects.toThrow(
+				/EBI_META_TAG.*route `tagged`, the tag with `name`, `style`: /su,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a page with no HTML before its first hole gets no shell, and each request renders it", async () => {
 		const response = await fetch(`${base("layouts")}/bare`);
 		const html = await response.text();
@@ -7654,6 +7754,54 @@ export default function Write({ params, loaderData }) {
 		});
 	});
 
+	it("a form body that does not parse sends a 400 with the boundary, and reports no server error", async () => {
+		const response = await fetch(`${base("errors")}/docs/act?probe=form`, {
+			method: "POST",
+			// Why: a multipart body needs a boundary, so `Request.formData()` throws for this one.
+			headers: { origin: base("errors"), "content-type": "multipart/form-data" },
+			body: "kind=created",
+		});
+		const html = await response.text();
+		const handled: { url: string }[] = await (await fetch(`${base("errors")}/handled`)).json();
+
+		// Why not a 500: the action did not run. With no `kind`, it throws an `Error`.
+		expect(response.status).toBe(400);
+		expect(html).toMatch(/id="docs-error">400 Bad Request/u);
+		expect(handled.filter((entry) => entry.url.endsWith("probe=form"))).toStrictEqual([]);
+	});
+
+	it("a form body that the host read already is a server error, not a 400", async () => {
+		// Why the built handler: the fixture's server gives the handler a body that no one read.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const request = new globalThis.Request("http://app.example/docs/act", {
+			method: "POST",
+			headers: { origin: "http://app.example" },
+			body: new URLSearchParams({ kind: "created" }),
+		});
+		await request.text();
+		const reported: unknown[] = [];
+
+		const response = await build.default.fetch(request, {
+			onError: (error) => {
+				reported.push(error);
+			},
+		});
+		await response.text();
+
+		expect(response.status).toBe(500);
+		expect(reported).toHaveLength(1);
+	});
+
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
 		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
 			fetch(`${base("errors")}/docs/act`, {
@@ -8524,6 +8672,21 @@ describe("mantle", () => {
 			() => Reflect.get(globalThis, "__firstPaint") as { theme: string; background: string },
 		);
 	}
+
+	it("after a navigation, the first Tab stop is mantle's skip link", async () => {
+		const page = await browser.newPage();
+		await page.goto(`${base("mantle")}/`, { waitUntil: "networkidle" });
+		// Why a real click: it focuses the link, which stays in the nav after the navigation.
+		await page.click('nav a[href="/account"]');
+		await page.waitForSelector("h1:text('Account')");
+		await page.keyboard.press("Tab");
+
+		await expect(page.evaluate(() => document.activeElement?.textContent)).resolves.toMatch(
+			/skip to main/iu,
+		);
+
+		await page.close();
+	});
 
 	it("the server renders the theme of the request's cookie", async () => {
 		const response = await fetch(`${base("mantle")}/account`, {

@@ -57,6 +57,7 @@ export default [
 		route("files", "/files/*", { server: () => import("./app/files.tsx") }),
 		route("again", "/again", { server: () => import("./app/again.tsx") }),
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
+		route("search", "/search", { server: () => import("./app/search.tsx"), prerender: true }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 		// Why these paths: a request has the spelling of the URL parser, `/caf%C3%A9`, not the table's.
 		route("cafe", "/café", { server: () => import("./app/cafe.tsx"), prerender: true }),
