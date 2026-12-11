@@ -149,7 +149,11 @@ async function loadInTurn(
 				// oxlint-disable-next-line no-await-in-loop -- one server at a time.
 				await quiet(server.pid);
 			}
-			const order = run % 2 === 0 ? [...serve.keys()] : [...serve.keys()].toReversed();
+			// Why each start and both directions: a server's place in the cycle moved its ratio by up to
+			// 7%, so each server takes each place equally often over `2 × serve.length` processes.
+			const start = Math.floor(run / 2) % serve.length;
+			const cycle = [...serve.keys()].map((index) => (index + start) % serve.length);
+			const order = run % 2 === 0 ? cycle : cycle.toReversed();
 			for (const index of serve.keys()) {
 				cpu[index]?.push([]);
 				counts[index]?.push([]);
@@ -210,6 +214,8 @@ type ServerCpu = {
 	vsBaseRuns: number[];
 	/** The median over the processes of the planted control's CPU per request over ebi's. */
 	controlVsEbi: number;
+	/** The same over the merge base's: what a regression of `PLANTED_SHARE` reads in the check. */
+	controlVsBase: number;
 	plantedUs: number;
 };
 
@@ -252,6 +258,7 @@ async function serverCpu(base: string | undefined, processes: number): Promise<S
 			vsBase: Number.NaN,
 			vsBaseRuns: [],
 			controlVsEbi: Number.NaN,
+			controlVsBase: Number.NaN,
 			plantedUs: Number.NaN,
 		};
 	}
@@ -294,6 +301,7 @@ async function serverCpu(base: string | undefined, processes: number): Promise<S
 		vsBase: median(vsBaseRuns),
 		vsBaseRuns,
 		controlVsEbi: median(control.map((cost, run) => cost / (head[run] ?? Number.NaN))),
+		controlVsBase: median(control.map((cost, run) => cost / (atBase[run] ?? Number.NaN))),
 		plantedUs,
 	};
 }
@@ -321,8 +329,8 @@ for (const variant of variants) {
 const cpu = await serverCpu(values.base, Number(values.processes));
 // Why `!(… <= …)`: a ratio that is not a number comes from a failed sample, and it must not pass.
 const cpuMiss = values.base != null && !(cpu.vsBase <= serverCpuVsBase);
-/** The control fails the check when the bench sees less than half of its planted cost. */
-const controlMiss = values.base != null && !(cpu.controlVsEbi >= 1 + PLANTED_SHARE / 2);
+/** The control fails the check when its planted cost would pass the budget against the base. */
+const controlMiss = values.base != null && !(cpu.controlVsBase > serverCpuVsBase);
 process.stdout.write(
 	[
 		`### Server CPU, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}`,
@@ -345,7 +353,7 @@ process.stdout.write(
 		"",
 		values.base == null
 			? "No merge base (`--base`), so the server CPU check did not run."
-			: `ebi uses ${cpu.vsBase.toFixed(3)}× the server CPU per request of its merge base, the median of ${values.processes} processes (each: ${cpu.vsBaseRuns.map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control with a planted cost of ${cpu.plantedUs.toFixed(0)} µs per request (${String(PLANTED_SHARE * 100)}%) reads ${cpu.controlVsEbi.toFixed(3)}×; it must read at least ${String(1 + PLANTED_SHARE / 2)}×${controlMiss ? " ❌" : ""}.`,
+			: `ebi uses ${cpu.vsBase.toFixed(3)}× the server CPU per request of its merge base, the median of ${values.processes} processes (each: ${cpu.vsBaseRuns.map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control with a planted cost of ${cpu.plantedUs.toFixed(0)} µs per request (${String(PLANTED_SHARE * 100)}%) reads ${cpu.controlVsBase.toFixed(3)}× of the merge base (${cpu.controlVsEbi.toFixed(3)}× of ebi); it must read over the budget${controlMiss ? " ❌" : ""}.`,
 		"",
 	].join("\n"),
 );
