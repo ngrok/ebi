@@ -7112,6 +7112,47 @@ export default function Write({ params, loaderData }) {
 		}
 	});
 
+	it("a loader's 401 renders on a client navigation, thrown to the boundary or returned as data", async () => {
+		const visit = async (
+			mode: string,
+			shown: string,
+		): Promise<{ kept: boolean; documents: string[] }> => {
+			const { page } = await openPage("errors", "/docs");
+			const documents: string[] = [];
+			page.on("request", (request) => {
+				if (request.resourceType() === "document") {
+					documents.push(new URL(request.url()).pathname);
+				}
+			});
+			const href = `/docs/signed-out?mode=${mode}`;
+			// Why: a document load clears it.
+			await page.evaluate((target) => {
+				Object.assign(globalThis, { kept: true });
+				const link = document.createElement("a");
+				link.href = target;
+				link.textContent = "Signed out";
+				document.body.append(link);
+			}, href);
+			await coldClick(page, href);
+			await page.waitForSelector(shown);
+			const result = { kept: await page.evaluate(() => "kept" in globalThis), documents };
+			await page.close();
+			return result;
+		};
+
+		// As in React Router: a thrown `Response` is the route's error, not a session that ended. An app
+		// that must leave the page throws `redirect()`, or answers the 401 from middleware.
+		await expect(visit("throw", "#docs-error:text('401 Unauthorized')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
+		// A 401 with ebi's payload type renders its page, as on a document load and in React Router.
+		await expect(visit("data", "#signed-out:text('Signed out as nobody')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
+	});
+
 	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {
 		for (const [form, text] of [
 			["#no-action", "405"],
