@@ -82,6 +82,10 @@ export default [
 			route("collision-page", "/collision", { client: () => import("./app/collision-page.tsx") }),
 		]),
 		resource("tally-bump", "/tally-bump", { server: () => import("./app/tally-bump.ts") }),
+		route("view-version", "/view-version", { server: () => import("./app/view-version.tsx") }),
+		resource("view-version-read", "/view-version-read", {
+			server: () => import("./app/view-version-read.ts"),
+		}),
 		resource("tally-file", "/tally-file", { server: () => import("./app/tally-file.ts") }),
 		layout("ctx-server", { server: () => import("./app/ctx-server.tsx") }, [
 			route("ctx-server-page", "/ctx-server", {

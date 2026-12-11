@@ -126,6 +126,14 @@ function changedData(payload: NavPayload): boolean {
 	return payload.revalidate === true || payload.redirect != null;
 }
 
+/** The fetcher reloads, once a `useFetcher` renders. Why: an app with no fetcher ships none of it. */
+let fetcherReloads:
+	| {
+			reload: (committed: number) => Promise<void>;
+			start: (id: number, to?: string, action?: URL) => void;
+	  }
+	| undefined;
+
 async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
 	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
@@ -1935,30 +1943,129 @@ const { promise: submitReady, resolve: readySubmit } = Promise.withResolvers<und
 /** A form submit's fields, in the encoding that the form asks for. */
 type SubmitBody = FormData | URLSearchParams | Blob;
 /**
+ * A fetcher's GET that started before its page committed: for the URL that it loaded, while no
+ * newer load or submit of the fetcher (`version`) took over.
+ */
+type StartedLoad = {
+	href: string;
+	version: number;
+	response: Promise<Response>;
+	abort: AbortController;
+};
+/** A fetcher that loaded data with `load`. */
+type LoadedFetcher = {
+	/** Sends the GET of its last load again, or nothing when a submit replaced that load. */
+	start: () => StartedLoad | null;
+	/** Loads its data again, from `started` when that GET is for its last load. */
+	again: (started?: StartedLoad) => Promise<void>;
+};
+/**
  * The fetchers that loaded data with `load`: each loads it again after an action or a
  * `revalidate()`, as React Router's fetchers do.
  */
-const loadedFetchers = new Set<() => Promise<void>>();
+const loadedFetchers = new Set<LoadedFetcher>();
+/**
+ * The GETs of a mutation's fetcher reloads, sent beside the read of navigation `id`. Why: the
+ * fetchers then wait for no round trip after the page commits, as React Router reads both at the
+ * same time. Why the id: only that read's commit takes them, not a later page's.
+ */
+let earlyLoads: { id: number; loads: Map<LoadedFetcher, StartedLoad> } | undefined;
+
+/** Aborts the early GETs that no reload took. */
+function dropEarlyLoads(): void {
+	for (const started of earlyLoads?.loads.values() ?? []) {
+		started.abort.abort();
+	}
+	earlyLoads = undefined;
+}
 
 /**
- * Loads the data of each loaded fetcher again. Why after the page commits: only the fetchers of the
- * page on screen load, and the commit must not replace their answers, such as an error.
+ * Sends the GET of each loaded fetcher now, after a mutation's action ended, beside the read of
+ * navigation `id`: of `to`, of the page of a form submit's `action`, or of the page on screen. With
+ * an `id` older than the newest navigation, it only drops the older early GETs. The reload at that
+ * navigation's commit takes the answers. Why only for the page on screen: a page that the mutation
+ * leaves loads none of its fetchers. Why it replaces older early GETs: they started before this
+ * action. Why none after a form submit that redirects: the redirect's own navigation commits.
  */
-async function reloadLoaded(): Promise<void> {
+function startFetcherReloads(id: number, to?: string, action?: URL): void {
+	dropEarlyLoads();
+	const onScreen = shownState?.url ?? location.pathname + location.search;
+	const next = new URL(action?.href ?? to ?? onScreen, location.href);
+	// Why not for an older navigation: a newer one owns the page, and its commit decides.
+	if (
+		(action != null && to != null) ||
+		loadedFetchers.size === 0 ||
+		id < latestNavigation ||
+		next.origin !== location.origin ||
+		next.pathname + next.search !== onScreen
+	) {
+		return;
+	}
+	const loads = new Map<LoadedFetcher, StartedLoad>();
+	for (const fetcher of loadedFetchers) {
+		const started = fetcher.start();
+		if (started != null) {
+			loads.set(fetcher, started);
+		}
+	}
+	earlyLoads = { id, loads };
+}
+
+/**
+ * The early GETs for the commit of navigation `committed`. Why an older batch is aborted: its read
+ * was canceled or replaced, so its answers can be from before a newer write. A newer batch stays
+ * for its own commit.
+ */
+function takeEarlyLoads(committed: number): Map<LoadedFetcher, StartedLoad> | undefined {
+	const batch = earlyLoads;
+	if (batch == null || batch.id > committed) {
+		return undefined;
+	}
+	earlyLoads = undefined;
+	if (batch.id < committed) {
+		for (const started of batch.loads.values()) {
+			started.abort.abort();
+		}
+		return undefined;
+	}
+	return batch.loads;
+}
+
+/**
+ * Loads the data of each loaded fetcher again after the commit of navigation `committed`, from the
+ * early GETs that a mutation sent beside its read. Why after the page commits: only the fetchers of
+ * the page on screen show an answer, and the commit must not replace their answers, such as an
+ * error. A fetcher that the commit removed aborts its GET.
+ */
+async function reloadLoaded(committed: number): Promise<void> {
+	const started = takeEarlyLoads(committed);
+	for (const [fetcher, load] of started ?? []) {
+		if (!loadedFetchers.has(fetcher)) {
+			load.abort.abort();
+		}
+	}
 	if (loadedFetchers.size === 0) {
 		return;
 	}
 	reloadingFetchers += 1;
 	syncRevalidation();
 	try {
-		await Promise.all([...loadedFetchers].map(async (again) => again()));
+		await Promise.all(
+			[...loadedFetchers].map(async (fetcher) => fetcher.again(started?.get(fetcher))),
+		);
 	} finally {
 		reloadingFetchers -= 1;
 		syncRevalidation();
 	}
 }
-/** `reloadLoaded`, once a `useFetcher` renders. Why: an app with no fetcher ships none of it. */
-let reloadFetchers: (() => Promise<void>) | undefined;
+/**
+ * Owes the loaded fetchers a reload at the commit of navigation `id`, and sends their GETs now, as
+ * `startFetcherReloads` says. Why now: the action ended, so they read its result.
+ */
+function oweFetchers(id: number, to: string | undefined, action?: URL): void {
+	fetchersOwedAt = id;
+	fetcherReloads?.start(id, to, action);
+}
 /** A fetcher follows its redirect, so the action already ran: a blocker must not stop it. */
 let following = false;
 
@@ -2091,7 +2198,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		// Why a layout effect: a fetcher that the commit removed has left `loadedFetchers` by now.
 		if (fetchersOwedAt != null && (state.nav ?? 0) >= fetchersOwedAt) {
 			fetchersOwedAt = undefined;
-			void reloadFetchers?.();
+			void fetcherReloads?.reload(state.nav ?? 0);
 		}
 	}, [state, navigation]);
 
@@ -2306,16 +2413,20 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			const free = latestNavigation === committedNavigation || quietRead === latestNavigation;
 			if (required || free) {
 				owed.push(end);
-				// Why now: the navigation takes the owed reloads when it starts.
+				// Why now: the navigation takes the owed reloads when it starts. Why the GETs of a
+				// mutation's reloads here: the action ended, so they read its result beside this read.
 				if (free) {
 					reload();
 				}
+				// Why -1 when the read waits: it drops the early GETs of the read on its way, which
+				// started before this write, and sends none.
+				fetcherReloads?.start(required && free ? latestNavigation : -1);
 			} else {
 				revalidations.push({ id: latestNavigation, resolve: end });
 			}
 			syncRevalidation();
 			await promise;
-			await reloadFetchers?.();
+			await fetcherReloads?.reload(committedNavigation);
 		},
 		[reload],
 	);
@@ -2545,7 +2656,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// Why: the action can change what a loaded fetcher shows, as in React Router. The commit of
 			// this page, or of the redirect's, loads them.
 			if (changedData(payload)) {
-				fetchersOwedAt = sentAt;
+				oweFetchers(sentAt, payload.redirect, action);
 			}
 			if (payload.redirect != null) {
 				forgetPages();
@@ -3243,7 +3354,10 @@ export type Fetcher<T> = {
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- the caller names the type of the action's data.
 export function useFetcher<T = unknown>(): Fetcher<T> {
-	reloadFetchers ??= reloadLoaded;
+	fetcherReloads ??= {
+		reload: reloadLoaded,
+		start: startFetcherReloads,
+	};
 	const { navigate, revalidate } = useRouter();
 	const { url } = useView();
 	/**
@@ -3278,7 +3392,8 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		},
 		[],
 	);
-	const load = useCallback(async (href: string): Promise<void> => {
+	/** Loads `href`, from `started` when a mutation already sent its GET. */
+	const run = useCallback(async (href: string, started?: StartedLoad): Promise<void> => {
 		const page = new URL(shownUrl.current.pathname + shownUrl.current.search, location.origin);
 		const from = page.pathname + page.search;
 		const target = new URL(href, page);
@@ -3288,14 +3403,15 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 		}
 		loaded.current = target.href;
 		loading.current?.abort();
-		const abort = new AbortController();
+		const abort = started?.abort ?? new AbortController();
 		loading.current = abort;
 		latest.current += 1;
 		const sent = latest.current;
 		setState((current) => ({ state: "loading", data: current.data }));
 		let next: FetcherState;
 		try {
-			const response = await fetch(target, { signal: abort.signal, redirect: "manual" });
+			const response = await (started?.response ??
+				fetch(target, { signal: abort.signal, redirect: "manual" }));
 			// A redirect, such as to a login page after the session ended: the document follows it. Why the
 			// checks: a newer call owns the fetcher, and a page that the visitor went to stays.
 			if (response.type === "opaqueredirect") {
@@ -3333,19 +3449,41 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 			setState(next);
 		}
 	}, []);
+	const load = useCallback(async (href: string): Promise<void> => run(href), [run]);
 	// Why a layout effect: a commit that removes this fetcher removes it from the set before the
 	// router's own layout effect reloads the set.
 	useLayoutEffect(() => {
-		const again = async (): Promise<void> => {
-			if (loaded.current != null) {
-				await load(loaded.current).catch(reportError);
-			}
+		const fetcher: LoadedFetcher = {
+			start: () => {
+				const href = loaded.current;
+				if (href == null) {
+					return null;
+				}
+				const abort = new AbortController();
+				const response = fetch(href, { signal: abort.signal, redirect: "manual" });
+				// Why: a GET that no reload takes is aborted, and nobody reads its error.
+				void response.catch(() => undefined);
+				return { href, version: latest.current, response, abort };
+			},
+			again: async (started) => {
+				const href = loaded.current;
+				// Why not an early GET after a newer load or submit: that one's answer is newer.
+				const fresh = started?.href === href && started?.version === latest.current;
+				if (started != null && !fresh) {
+					started.abort.abort();
+				}
+				if (href != null) {
+					await run(href, fresh ? started : undefined).catch(reportError);
+				}
+			},
 		};
-		loadedFetchers.add(again);
+		loadedFetchers.add(fetcher);
 		return () => {
-			loadedFetchers.delete(again);
+			loadedFetchers.delete(fetcher);
+			earlyLoads?.loads.get(fetcher)?.abort.abort();
+			earlyLoads?.loads.delete(fetcher);
 		};
-	}, [load]);
+	}, [run]);
 	const submit = useCallback(
 		(body: FormData | Record<string, string>, options: { action?: string } = {}): void => {
 			// Why the page as the base: a relative action belongs to the page that this component shows.
@@ -3411,7 +3549,7 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						} else {
 							const to = payload.redirect;
 							// Why: the redirect's page loads the fetchers that it keeps.
-							fetchersOwedAt = latestNavigation + 1;
+							oweFetchers(latestNavigation + 1, to);
 							// Why fresh: the layouts on screen are from before the action.
 							unguarded(() => {
 								navigate(to, { fresh: true });
