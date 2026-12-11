@@ -6440,10 +6440,18 @@ describe("layouts", () => {
 	const PAGE_DATA = /shape\W+round/u;
 
 	/** What the gate's loader and the queries under it wrote on the server. */
-	async function gateState(): Promise<{ gateLoads: number; heldQuery: string | null }> {
+	async function gateState(): Promise<{
+		gateLoads: number;
+		heldQuery: string | null;
+		heldRuns: number;
+	}> {
 		const response = await fetch(`${base("layouts")}/gate-state`);
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's route writes this JSON.
-		return (await response.json()) as { gateLoads: number; heldQuery: string | null };
+		return (await response.json()) as {
+			gateLoads: number;
+			heldQuery: string | null;
+			heldRuns: number;
+		};
 	}
 
 	it.each([
@@ -6512,6 +6520,38 @@ describe("layouts", () => {
 		await expect(gateState()).resolves.toMatchObject({ heldQuery: "aborted" });
 		expect(html).not.toContain("ward-data:");
 	});
+
+	it("a document's queries start before its loaders end", async () => {
+		const { html, ...answer } = await documentOf("/beside");
+
+		// Why no `mode`: the page is not prerendered, so each request renders it whole.
+		expect(answer).toStrictEqual({ status: 200, mode: null });
+		expect(texts(html).beside).toBe("started:beside");
+	});
+
+	it.each([
+		["redirects", { path: "/gated/ward/held", cookie: "" }],
+		["fails", { path: "/gated/ward/held?gone", cookie: "user=ana" }],
+	])(
+		"a late query under a layout that %s ends with the layout's loader, in a document for a bot",
+		async (_name, { path, cookie }) => {
+			const { heldRuns: before } = await gateState();
+			const started = performance.now();
+			const { html } = await documentOf(path, {
+				cookie,
+				"user-agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
+			});
+			const tookMs = performance.now() - started;
+
+			expect(tookMs).toBeLessThan(5000);
+			// Why the run: the query started with the gate's loader, so the gate must end it.
+			await expect(gateState()).resolves.toMatchObject({
+				heldRuns: before + 1,
+				heldQuery: "aborted",
+			});
+			expect(html).not.toContain("ward-data:");
+		},
+	);
 });
 
 describe("held", () => {
