@@ -290,7 +290,16 @@ async function serverCpu(base: string | undefined, processes: number): Promise<S
 		}
 	};
 	const ebi = await loadInTurn(
-		[async () => serveFixture("app"), async () => baseHarness.serveFixture("app"), planted],
+		// TEMPORARY A/A probe: `aa` serves ebi in place of the control; `ba` starts the base first.
+		process.env.EBI_CPU_PROBE === "aa"
+			? [
+					async () => serveFixture("app"),
+					async () => baseHarness.serveFixture("app"),
+					async () => serveFixture("app"),
+				]
+			: process.env.EBI_CPU_PROBE === "ba"
+				? [async () => baseHarness.serveFixture("app"), async () => serveFixture("app"), planted]
+				: [async () => serveFixture("app"), async () => baseHarness.serveFixture("app"), planted],
 		{ processes, turns: 2, windowMs: 1000 },
 	);
 	const [head = [], atBase = [], control = []] = ebi.costs;
