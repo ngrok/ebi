@@ -17,6 +17,8 @@ import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
 import {
+	botBudgets,
+	botFirstByteBudgetMs,
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
@@ -468,6 +470,20 @@ const served = await Promise.all(variants.map(async (variant) => serveFixture(va
 const heldServer = await serveFixture("held");
 await buildFixture("site");
 
+/** The time to the first byte of `url` for `userAgent`, from this process, with no throttle. */
+async function firstByteMs(url: string, userAgent: string): Promise<number> {
+	const started = performance.now();
+	const response = await fetch(url, { headers: { "user-agent": userAgent } });
+	if (response.status !== 200) {
+		throw new Error(`${url} answered ${String(response.status)} to ${userAgent}`);
+	}
+	const reader = response.body?.getReader();
+	await reader?.read();
+	const elapsed = performance.now() - started;
+	await reader?.cancel();
+	return elapsed;
+}
+
 /**
  * The time to the first byte of a document with no PPR shell, whose one boundary takes 1 s: the
  * site fixture's `/pricing` with `?__noppr`, from a browser. The shell must not wait for the boundary.
@@ -501,6 +517,7 @@ const browser = await chromium.launch(
 	process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 );
 const samples: Sample[] = [];
+const botFirstByteSamples: number[] = [];
 let servers: Throughput[] = [];
 let cpu: Rounds | undefined;
 try {
@@ -511,6 +528,13 @@ try {
 				await measure(browser, variant, { url: served[index]?.url ?? "", heldUrl: heldServer.url }),
 			);
 		}
+	}
+	// Why from Node, not the browser: the mobile profile's 150 ms latency hides a server wait of up to
+	// about that long, such as a loader that only the mobile Googlebot waits for.
+	const botUserAgent = googlebotUserAgent(browser);
+	for (let round = 0; round < rounds; round += 1) {
+		// oxlint-disable-next-line no-await-in-loop -- one request at a time, so each time is its own.
+		botFirstByteSamples.push(await firstByteMs(`${served[0]?.url ?? ""}/endpoints`, botUserAgent));
 	}
 	// Why desktop only: the mobile profile throttles the browser, not the server.
 	if (!values.slow) {
@@ -551,8 +575,12 @@ const rows: Row[] = variants.map((variant) => {
 
 const botRows = variants.map((variant) => {
 	const own = samples.filter((sample) => sample.variant === variant.name);
-	const pick = (key: keyof Sample["bot"]): number =>
-		Math.round(median(own.map((sample) => sample.bot[key])));
+	// Why NaN: `readVitals` gives 0 for a metric that the page never reported, such as a blank page
+	// with no LCP. A NaN fails the check, and a 0 would pass it.
+	const pick = (key: keyof Sample["bot"]): number => {
+		const measured = own.map((sample) => sample.bot[key]);
+		return measured.every((value) => value > 0) ? Math.round(median(measured)) : Number.NaN;
+	};
 	return {
 		variant: variant.name,
 		ttfbMs: pick("ttfbMs"),
@@ -560,6 +588,12 @@ const botRows = variants.map((variant) => {
 		lcpMs: pick("lcpMs"),
 	};
 });
+
+const botBudget = botBudgets[profile];
+const ebiBot = botRows[0];
+const botMisses = (["ttfbMs", "lcpMs"] as const).filter(
+	(metric) => ebiBot != null && !(ebiBot[metric] <= botBudget[metric]),
+);
 
 const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "ttfbMs", label: "TTFB", unit: " ms" },
@@ -602,6 +636,8 @@ const hydratingMs = Math.round(
 const hydratingRuns = samples.filter(
 	(sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs),
 ).length;
+const botFirstByte = Math.round(median(botFirstByteSamples));
+const botFirstByteMiss = !(botFirstByte <= botFirstByteBudgetMs);
 const noShellMs = Math.round(median(noShellSamples));
 const noShellMiss = noShellMs > noShellFirstByteBudgetMs;
 function tableRow(cells: string[]): string {
@@ -630,7 +666,7 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
-		"The same document load with a Googlebot user agent, which a server may answer with its bot path. No budget.",
+		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
 		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
 		tableRow(["---", "---:", "---:", "---:"]),
@@ -642,10 +678,22 @@ process.stdout.write(
 				`${String(row.lcpMs)} ms`,
 			]),
 		),
+		tableRow([
+			"ebi budget",
+			`${String(botBudget.ttfbMs)} ms${botMisses.includes("ttfbMs") ? " ❌" : ""}`,
+			"",
+			`${String(botBudget.lcpMs)} ms${botMisses.includes("lcpMs") ? " ❌" : ""}`,
+		]),
+		"",
+		botMisses.length === 0
+			? "ebi's Googlebot row is within its budgets."
+			: `ebi's Googlebot row misses its budget for ${botMisses.map((metric) => (metric === "ttfbMs" ? "TTFB" : "LCP")).join(", ")}.`,
 		"",
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
+		"",
+		`ebi: \`/endpoints\` sends its first byte to this profile's Googlebot in ${String(botFirstByte)} ms, from Node with no throttle; the budget is ${String(botFirstByteBudgetMs)} ms${botFirstByteMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a document with no PPR shell and a boundary of 1 s (the site fixture's \`/pricing?__noppr\`) sends its first byte in ${String(noShellMs)} ms; the budget is ${String(noShellFirstByteBudgetMs)} ms${noShellMiss ? " ❌" : ""}.`,
 		"",
@@ -682,6 +730,7 @@ if (values.json != null) {
 				rounds,
 				rows,
 				botRows,
+				botFirstByteSamples,
 				servers,
 				cpu:
 					cpu == null
@@ -695,6 +744,14 @@ if (values.json != null) {
 		),
 	);
 }
-if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
+if (
+	values.check &&
+	(misses.length > 0 ||
+		botMisses.length > 0 ||
+		botFirstByteMiss ||
+		cpuMiss ||
+		chainMiss ||
+		noShellMiss)
+) {
 	process.exitCode = 1;
 }

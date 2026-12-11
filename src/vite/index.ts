@@ -16,7 +16,7 @@ import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
 import { splitPrefetch } from "./prefetch-chunk.js";
-import { dropRouteImports } from "./route-imports.js";
+import { dropRouteImports, moduleExports } from "./route-imports.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
 setErrorCatalog(errors);
@@ -284,8 +284,25 @@ function writeHostHeaders(
 	fs.writeFileSync(file, `${JSON.stringify({ ...manifest, headers: recorded }, null, "\t")}\n`);
 }
 
-async function prerenderInWorker(entry: string): ReturnType<typeof build> {
-	const worker = new Worker(packageFile("vite/prerender-worker", ".ts"), { workerData: { entry } });
+/**
+ * Each `process.env` value that ebi wrote from a `.env` file, by name, across builds in this process.
+ * Why on `globalThis`: two copies of this module in one process, such as two configs' imports, must
+ * share it, or the second reads the first one's values as the real environment's.
+ */
+declare global {
+	// oxlint-disable-next-line no-var -- a global that each copy of this module shares.
+	var ebiInjectedEnv: Map<string, string> | undefined;
+}
+globalThis.ebiInjectedEnv ??= new Map<string, string>();
+const injectedEnv = globalThis.ebiInjectedEnv;
+
+async function prerenderInWorker(
+	entry: string,
+	dotenvKeys: readonly string[],
+): ReturnType<typeof build> {
+	const worker = new Worker(packageFile("vite/prerender-worker", ".ts"), {
+		workerData: { entry, dotenvKeys },
+	});
 	type Message =
 		| { result: Awaited<ReturnType<typeof build>> }
 		| { error: { message: string; stack?: string; name?: string; code?: string } };
@@ -320,6 +337,31 @@ async function prerenderInWorker(entry: string): ReturnType<typeof build> {
  * @example
  * plugins: [ebi({ routes: "./app/routes.ts" })]
  */
+/** Vite's default `resolve.extensions` that a route module can have, in its order. */
+const VITE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx"];
+
+/**
+ * The exports of a client route module by its import path in the routes file, or why the build
+ * cannot read them. Why no Vite resolver: a lookup in a transform can wait on the routes module.
+ */
+function clientModuleExports(routesPath: string, source: string): readonly string[] | string {
+	if (!source.startsWith(".")) {
+		return "its path is not relative";
+	}
+	const base = path.resolve(path.dirname(routesPath), source);
+	// Why Vite's default order: the build must read the file that the browser loads.
+	const file = [base, ...VITE_EXTENSIONS.map((extension) => `${base}${extension}`)].find(
+		(candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() === true,
+	);
+	if (file == null) {
+		return "the file is not there";
+	}
+	return (
+		moduleExports(fs.readFileSync(file, "utf8"), file) ??
+		"the file does not name all its exports, as with `export *`"
+	);
+}
+
 export function ebi({
 	routes,
 	outDir = "build",
@@ -342,6 +384,8 @@ export function ebi({
 }): Plugin[] {
 	assertAllowedOrigins(allowedActionOrigins);
 	let routesFile = "";
+	/** The names that the last load took from the app's `.env` files, for the prerender's notice. */
+	let dotenvKeys: string[] = [];
 	/** The configured routes file, by its path and its real path. */
 	let configuredIds = new Set<string>();
 	/**
@@ -472,10 +516,23 @@ export function ebi({
 				// Why the exact path: Vite gives a configured query back as it is.
 				configuredIds = new Set([normalizePath(routesFile)]);
 				// Why: a prerender runs loaders in this process, and a loader reads the deployment's values
-				// from `process.env`. Without the `.env` files, a static page drops what they configure.
-				// A value that the environment already sets wins.
+				// from `process.env`, as React Router loads them. Without the `.env` files, a static page drops
+				// what they configure. A value that the environment already sets wins.
+				dotenvKeys = [];
+				// Why: `loadEnv` gives back each `process.env` value, so a value that ebi wrote before would
+				// hide an edit to its file, and a removed key would stay.
+				for (const [name, value] of injectedEnv) {
+					if (process.env[name] === value) {
+						Reflect.deleteProperty(process.env, name);
+					}
+					injectedEnv.delete(name);
+				}
 				for (const [name, value] of Object.entries(loadEnv(config.mode, config.envDir, ""))) {
-					process.env[name] ??= value;
+					if (process.env[name] == null) {
+						process.env[name] = value;
+						injectedEnv.set(name, value);
+						dotenvKeys.push(name);
+					}
 				}
 				// Why the assets directory and a build ID: each host serves it with an immutable cache, and
 				// Vercel puts it on its CDN, so a segment file never reaches the server. A new build gets a
@@ -749,11 +806,18 @@ export function ebi({
 				if (!isRoutesFile(id, options?.moduleType)) {
 					return null;
 				}
+				const file = id.replace(/\?.*$/su, "");
 				const isEbi = (source: string): boolean =>
 					source === "@ngrok/ebi" ||
 					source.startsWith("@ngrok/ebi/") ||
-					(source.startsWith(".") &&
-						isOwnFile(path.resolve(path.dirname(id.replace(/\?.*$/su, "")), source)));
+					(source.startsWith(".") && isOwnFile(path.resolve(path.dirname(file), source)));
+				const { logger } = this.environment;
+				// Why a notice: the route's `ErrorBoundary` then does not stop its `headers` walk.
+				const notice = (source: string, why: string): void => {
+					logger.info(
+						`[ebi] client route \`${source}\`: ${why}, so the server does not see its exports`,
+					);
+				};
 				const out = dropRouteImports(code, {
 					drop: this.environment.name === "rsc" ? "client" : "server",
 					filename: id,
@@ -761,10 +825,20 @@ export function ebi({
 					// Why no resolve: a lookup in a transform can wait on this module. A name or a path that
 					// this test misses only skips the form check.
 					isEbi,
+					clientExports: (source) => {
+						const exports = clientModuleExports(file, source);
+						if (typeof exports !== "string") {
+							return exports;
+						}
+						notice(source, exports);
+						return null;
+					},
+					unplaced: (source) => {
+						notice(source, "its import has no line long enough for the facts call");
+					},
 				});
 				// Why only the client: the server runs `prefetch` on a document load, and the ssr build
 				// never runs it.
-				const file = id.replace(/\?.*$/su, "");
 				const hashes: string[] = [];
 				const split =
 					this.environment.name === "client"
@@ -807,9 +881,16 @@ export function ebi({
 					const root = path.resolve(builder.config.root, outDir);
 					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
-					const { files, ppr, prefetch, dynamic, headers } = await prerenderInWorker(
+					const { files, ppr, prefetch, dynamic, headers, envReads } = await prerenderInWorker(
 						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href,
+						dotenvKeys,
 					);
+					// Why a notice and not an error: an app can mean it, such as a site's canonical origin.
+					for (const [routeId, keys] of Object.entries(envReads)) {
+						builder.config.logger.warn(
+							`[ebi] route \`${routeId}\`: its prerender read ${keys.map((key) => `\`${key}\``).join(", ")} from a .env file at build time, directly or through a library, so the prerendered page keeps the build's value. Read public config from \`import.meta.env\`, and read per-deploy or per-request config in a \`dynamic()\` hole or in a route or layout with \`dynamic: true\`, which render on each request.`,
+						);
+					}
 					// Why: the text scan can miss a `prefetch`, such as one from a file that an alias names. A
 					// page that prefetches needs Query, so the build stops instead of shipping the stub.
 					if (prefetch && !withQuery) {

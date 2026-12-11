@@ -1,6 +1,7 @@
 // Drops the route modules of the other side from the routes file, so they never reach a bundle.
 // The rsc build keeps `server` imports and drops `client` imports; the ssr and client builds do the
-// opposite. `true` keeps the fact that the route has that module.
+// opposite. `true` keeps the fact that the route has that module. In the rsc build, a client module
+// whose exports the plugin can read gets `{ exports }` instead, from a function at the end of the file.
 //
 // Why a syntax tree and not a regex: an import path can hold `)`, as in `routes/_void(0)/x.tsx`,
 // and a regex that stops at the first `)` cuts the call in half.
@@ -97,6 +98,13 @@ function isLazyImport(node: unknown): boolean {
 		body.type === "ImportExpression" &&
 		staticString(unwrap(body.source)) != null
 	);
+}
+
+/** The path of a lazy import, such as `./page.tsx` in `() => import("./page.tsx")`. */
+function importSource(node: unknown): string | undefined {
+	const arrow = unwrap(node);
+	const body = isNode(arrow) ? unwrap(arrow.body) : undefined;
+	return isNode(body) ? (staticString(unwrap(body.source)) ?? undefined) : undefined;
 }
 
 /** The key of a property, or `null` for a computed key that the source does not spell out. */
@@ -522,6 +530,98 @@ function marker(original: string): string {
 }
 
 /**
+ * The name of the function that the rsc build appends to give each client route its exports: one
+ * that the file does not use yet, so it cannot clash with the app's own names.
+ */
+function factsName(code: string): string {
+	let name = "__ebiClient";
+	while (code.includes(name)) {
+		name += "_";
+	}
+	return name;
+}
+
+/**
+ * The code that replaces a client import in the rsc build: `call`, padded as `marker` pads `true`,
+ * or `undefined` when the call does not fit on one line of the import.
+ */
+function factsMarker(original: string, call: string): string | undefined {
+	const spaces = blank(original);
+	const at = spaces.search(new RegExp(` {${call.length}}`, "u"));
+	return at === -1 ? undefined : `${spaces.slice(0, at)}${call}${spaces.slice(at + call.length)}`;
+}
+
+/**
+ * The names that a module exports, or `undefined` when its code does not list them all, as with
+ * `export *`. `default` names the default export.
+ *
+ * @example
+ * moduleExports('export default function Page() {}\nexport { Boundary as ErrorBoundary };', "page.tsx"); // => ["default", "ErrorBoundary"]
+ */
+export function moduleExports(code: string, filename: string): string[] | undefined {
+	const parsed = parseSync(filename, code, {
+		lang: LANGS[path.extname(filename).slice(1)] ?? "jsx",
+	});
+	if (parsed.errors.length > 0 || !Array.isArray(parsed.program.body)) {
+		return undefined;
+	}
+	const lists = parsed.program.body.map((statement: unknown) => statementExports(statement));
+	return lists.every((list) => list != null) ? lists.flat() : undefined;
+}
+
+/** The name an export gives, also a quoted one: `export { x as "y" }`. */
+function exportedName(node: Node): string {
+	return String(node.type === "Literal" ? node.value : node.name);
+}
+
+/** The names that one statement exports, or `undefined` when the code does not list them. */
+function statementExports(statement: unknown): string[] | undefined {
+	if (!isNode(statement)) {
+		return [];
+	}
+	if (statement.type === "ExportDefaultDeclaration") {
+		return ["default"];
+	}
+	if (statement.type === "ExportAllDeclaration") {
+		return isNode(statement.exported) ? [exportedName(statement.exported)] : undefined;
+	}
+	if (statement.type !== "ExportNamedDeclaration") {
+		return [];
+	}
+	// Why: a type is gone at run time, so the browser's module does not have it.
+	if (statement.exportKind === "type") {
+		return [];
+	}
+	const declared = isNode(statement.declaration) ? declarationExports(statement.declaration) : [];
+	const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
+	const named = specifiers.flatMap((specifier) =>
+		isNode(specifier) && specifier.exportKind !== "type" && isNode(specifier.exported)
+			? [exportedName(specifier.exported)]
+			: [],
+	);
+	return declared == null ? undefined : [...declared, ...named];
+}
+
+/** The TypeScript declarations that leave nothing at run time. */
+const TYPE_DECLARATIONS = new Set([
+	"TSTypeAliasDeclaration",
+	"TSInterfaceDeclaration",
+	"TSDeclareFunction",
+]);
+
+/** The run-time names that an exported declaration gives, or `undefined` when unknown. */
+function declarationExports(declaration: Node): string[] | undefined {
+	if (TYPE_DECLARATIONS.has(declaration.type) || declaration.declare === true) {
+		return [];
+	}
+	if (declaration.type === "TSEnumDeclaration" || declaration.type === "TSModuleDeclaration") {
+		const { id } = declaration;
+		return isNode(id) && typeof id.name === "string" ? [id.name] : undefined;
+	}
+	return declaredNames(declaration);
+}
+
+/**
  * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. With
  * `drop: "server"`, the `handleError` export and each import that only it reads become spaces too. Throws
  * `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` of another form in the options of a route
@@ -539,12 +639,21 @@ export function dropRouteImports(
 		filename,
 		isEbi,
 		moduleType,
+		clientExports,
+		unplaced,
 	}: {
 		drop: "server" | "client";
 		filename: string;
 		isEbi: (source: string) => boolean;
 		/** The module type that the bundler gives, such as `ts` for a virtual module. */
 		moduleType?: string | undefined;
+		/**
+		 * With `drop: "client"`, the exports of a client module by its import path, or `null`
+		 * when unknown. A known list replaces `true` with `{ exports }`.
+		 */
+		clientExports?: ((source: string) => readonly string[] | null) | undefined;
+		/** Gets each client import whose exports are known but whose call does not fit its line. */
+		unplaced?: ((source: string) => void) | undefined;
 	},
 ): string {
 	const file = filename.replace(/\?.*$/su, "");
@@ -568,8 +677,24 @@ export function dropRouteImports(
 	}
 	const parts: string[] = [];
 	let at = 0;
+	const facts: (readonly string[])[] = [];
+	const name = factsName(code);
+	const replaceImport = (node: Node): ((original: string) => string) => {
+		const source = importSource(node);
+		const exports = drop === "client" && source != null ? clientExports?.(source) : undefined;
+		if (exports == null || source == null) {
+			return marker;
+		}
+		const placed = factsMarker(code.slice(node.start, node.end), `${name}(${facts.length})`);
+		if (placed == null) {
+			unplaced?.(source);
+			return marker;
+		}
+		facts.push(exports);
+		return () => placed;
+	};
 	const all = [
-		...ranges.map((node) => ({ node, replace: marker })),
+		...ranges.map((node) => ({ node, replace: replaceImport(node) })),
 		// Why the `;`: a file with no semicolons must not join the statements around the dropped one.
 		...statements.map((node) => ({
 			node,
@@ -587,5 +712,11 @@ export function dropRouteImports(
 		}
 	}
 	parts.push(code.slice(at));
+	// Why a function declaration at the end: it is hoisted, so the route table can call it, and the
+	// code above keeps its positions.
+	if (facts.length > 0) {
+		const list = facts.map((exports) => `{ exports: ${JSON.stringify(exports)} }`).join(", ");
+		parts.push(`\nfunction ${name}(i) {\n\treturn [${list}][i];\n}\n`);
+	}
 	return parts.join("");
 }
