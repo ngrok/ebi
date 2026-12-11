@@ -5,6 +5,11 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/actions.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/cpu-probe.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'pnpm/action-setup@v6.1.1'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'

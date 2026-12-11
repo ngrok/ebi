@@ -33,7 +33,7 @@ jobs:
       - name: Probe
         env:
           NODE_ENV: production
-        run: node test/cpu-probe.ts --repeats 2 --json probe-${{ matrix.run }}.json
+        run: PATH=$PWD/node_modules/.bin:$PATH node test/cpu-probe.ts --repeats 2 --json probe-${{ matrix.run }}.json
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ always() }}
         with:
