@@ -124,6 +124,24 @@ async function serve(variant: (typeof variants)[number]): Promise<Served> {
 	}
 }
 
+const perfOk = !info.perf.startsWith("ERR");
+import { spawn } from "node:child_process";
+async function withInstructions<T>(pid: number, body: () => Promise<T>): Promise<[T, number]> {
+	if (!perfOk) return [await body(), Number.NaN];
+	const child = spawn("perf", ["stat", "-x,", "-e", "instructions:u", "-p", tree(pid).join(",")], {
+		stdio: ["ignore", "ignore", "pipe"],
+	});
+	let err = "";
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (c: string) => (err += c));
+	await new Promise((r) => setTimeout(r, 50));
+	const result = await body();
+	const done = new Promise((r) => child.once("exit", r));
+	child.kill("SIGINT");
+	await done;
+	const line = err.split("\n").find((l) => l.includes("instructions"));
+	return [result, Number(line?.split(",")[0])];
+}
 const cpus = info.nproc;
 // Keep cpu0's sibling idle, give the client the rest.
 const sib = readFileSync("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "utf8")
@@ -153,6 +171,7 @@ async function measure(method: string): Promise<Result> {
 	const cfg = configs[method] ?? configs.cur!;
 	const ROUND = cfg.round;
 	const mainRun = variants.map(() => [] as number[]);
+	const insRun = variants.map(() => [] as number[]);
 	const run = variants.map(() => [] as number[][]);
 	const wait = variants.map(() => [] as number[]);
 	const counts = variants.map(() => [] as number[][]);
@@ -177,8 +196,9 @@ async function measure(method: string): Promise<Result> {
 					const s = servers[i]!;
 					await hammer(s.url, cfg.rewarm);
 					const a = sched(s.pid);
-					const n = await hammer(s.url, ROUND);
+					const [n, ins] = await withInstructions(s.pid, async () => hammer(s.url, ROUND));
 					const b = sched(s.pid);
+					insRun[i]?.push(ins);
 					run[i]?.at(-1)?.push(b.run - a.run);
 					mainRun[i]?.push(b.main - a.main);
 					wait[i]?.push((b.wait - a.wait) / Math.max(b.run - a.run, 1));
@@ -203,6 +223,9 @@ async function measure(method: string): Promise<Result> {
 		pooled[v.name] = Math.round((cost(i, all) / cost(ref, all)) * 1000) / 1000;
 		pooled[`${v.name}_us`] = Math.round(cost(i, all) / 1000);
 		pooled[`${v.name}_main`] = Math.round((sum(mainRun[i] ?? []) / sum(mainRun[ref] ?? []) / (sum(all.flatMap((p) => counts[i]?.[p] ?? [])) / sum(all.flatMap((p) => counts[ref]?.[p] ?? [])))) * 1000) / 1000;
+		const reqs = (j: number): number => sum(all.flatMap((p) => counts[j]?.[p] ?? []));
+		pooled[`${v.name}_ins`] = Math.round((sum(insRun[i] ?? []) / reqs(i) / (sum(insRun[ref] ?? []) / reqs(ref))) * 1000) / 1000;
+		pooled[`${v.name}_kins`] = Math.round(sum(insRun[i] ?? []) / reqs(i) / 1000);
 		waitShare[v.name] = Math.round(sum(wait[i] ?? []) / (wait[i]?.length ?? 1) * 1000) / 1000;
 	}
 	return { method, ratios, pooled, waitShare };
