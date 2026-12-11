@@ -212,16 +212,17 @@ type ServerCpu = {
 	vsBase: number;
 	/** The same ratio in each process, to show the spread. */
 	vsBaseRuns: number[];
-	/** The median over the processes of the planted control's CPU per request over ebi's. */
-	controlVsEbi: number;
-	/** The same over the merge base's: what a regression of `PLANTED_SHARE` reads in the check. */
+	/**
+	 * The median over the processes of the planted control's CPU per request over the merge base's:
+	 * what a regression of `PLANTED_SHARE` reads in the check.
+	 */
 	controlVsBase: number;
 	plantedUs: number;
 };
 
 /**
- * Measures the server CPU per request of each variant, and of ebi at its merge base and with a
- * planted cost, in `processes` processes of each. `base` is a built checkout of the merge base.
+ * Measures the server CPU per request of each variant, ebi against its merge base in `processes`
+ * processes of each, and the planted control against the base in half as many. `base` is a built checkout of the merge base.
  *
  * Why the median of the processes: one process of the same build read from 0.81 to 1.19 of another,
  * by the heap and code layout that it got, and one such process moved the pooled ratio by 5%. Why
@@ -258,7 +259,6 @@ async function serverCpu(base: string | undefined, processes: number): Promise<S
 			vsBest,
 			vsBase: Number.NaN,
 			vsBaseRuns: [],
-			controlVsEbi: Number.NaN,
 			controlVsBase: Number.NaN,
 			plantedUs: Number.NaN,
 		};
@@ -289,20 +289,20 @@ async function serverCpu(base: string | undefined, processes: number): Promise<S
 			}
 		}
 	};
+	// Why two cycles: with the planted control in the same cycle, the server listed first read 1.5 to
+	// 4% low, ebi or its base alike. Two copies of ebi with no plant read 1.000 and 1.003 of the base.
 	const ebi = await loadInTurn(
-		// TEMPORARY A/A probe: `aa` serves ebi in place of the control; `ba` starts the base first.
-		process.env.EBI_CPU_PROBE === "aa"
-			? [
-					async () => serveFixture("app"),
-					async () => baseHarness.serveFixture("app"),
-					async () => serveFixture("app"),
-				]
-			: process.env.EBI_CPU_PROBE === "ba"
-				? [async () => baseHarness.serveFixture("app"), async () => serveFixture("app"), planted]
-				: [async () => serveFixture("app"), async () => baseHarness.serveFixture("app"), planted],
+		[async () => serveFixture("app"), async () => baseHarness.serveFixture("app")],
 		{ processes, turns: 2, windowMs: 1000 },
 	);
-	const [head = [], atBase = [], control = []] = ebi.costs;
+	// Why half the processes: the control's signal is 10%, and the check's noise is under 2%.
+	const controlRun = await loadInTurn([async () => baseHarness.serveFixture("app"), planted], {
+		processes: Math.ceil(processes / 2),
+		turns: 2,
+		windowMs: 1000,
+	});
+	const [head = [], atBase = []] = ebi.costs;
+	const [controlBase = [], control = []] = controlRun.costs;
 	const vsBaseRuns = head.map((cost, run) => cost / (atBase[run] ?? Number.NaN));
 	return {
 		rows,
@@ -310,8 +310,7 @@ async function serverCpu(base: string | undefined, processes: number): Promise<S
 		vsBest,
 		vsBase: median(vsBaseRuns),
 		vsBaseRuns,
-		controlVsEbi: median(control.map((cost, run) => cost / (head[run] ?? Number.NaN))),
-		controlVsBase: median(control.map((cost, run) => cost / (atBase[run] ?? Number.NaN))),
+		controlVsBase: median(control.map((cost, run) => cost / (controlBase[run] ?? Number.NaN))),
 		plantedUs,
 	};
 }
@@ -363,7 +362,7 @@ process.stdout.write(
 		"",
 		values.base == null
 			? "No merge base (`--base`), so the server CPU check did not run."
-			: `ebi uses ${cpu.vsBase.toFixed(3)}× the server CPU per request of its merge base, the median of ${values.processes} processes (each: ${cpu.vsBaseRuns.map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control with a planted cost of ${cpu.plantedUs.toFixed(0)} µs per request (${String(PLANTED_SHARE * 100)}%) reads ${cpu.controlVsBase.toFixed(3)}× of the merge base (${cpu.controlVsEbi.toFixed(3)}× of ebi); it must read over the budget${controlMiss ? " ❌" : ""}.`,
+			: `ebi uses ${cpu.vsBase.toFixed(3)}× the server CPU per request of its merge base, the median of ${values.processes} processes (each: ${cpu.vsBaseRuns.map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control with a planted cost of ${cpu.plantedUs.toFixed(0)} µs per request (${String(PLANTED_SHARE * 100)}%) reads ${cpu.controlVsBase.toFixed(3)}× of the merge base; it must read over the budget${controlMiss ? " ❌" : ""}.`,
 		"",
 	].join("\n"),
 );
