@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import { isbot } from "isbot";
-import type { ComponentType, ReactElement } from "react";
+import type { ComponentType, ReactElement, ReactNode } from "react";
 import type { PostponedState } from "react-dom/static";
 // Why a static import: the build writes the manifest before the server starts, so the server reads it
 // once, when it loads. In development, the module is empty.
@@ -648,11 +648,53 @@ function jsonLdElement({ index, text }: { index: number; text: string }): ReactE
 	);
 }
 
-type ServerComponent = ComponentType<{
-	params: Match["params"];
-	loaderData: unknown;
-	actionData: unknown;
-}>;
+type ServerProps = { params: Match["params"]; loaderData: unknown; actionData: unknown };
+type ServerComponent = ComponentType<ServerProps>;
+
+/**
+ * The component of a route, and for a `dynamic` route a report of a `Response` that it throws when it renders,
+ * such as with `notFound()`. Why: such a component refuses the visitor after the queries of the
+ * routes under it started. Flight gives its `onError` no component, so the report says which route
+ * refused, and the document ends those queries (#234). Why only a `Response`: each other thrown
+ * value passes through as it is, also the signal of a component that suspends with `use()`.
+ *
+ * In development, a `Response` from a layout becomes `EBI_DYNAMIC_RENDER_RESPONSE`. Why only a
+ * layout: the routes under it are behind its check. Why only in development: the page still works
+ * in production, and the error tells the developer to move the check into the loader.
+ */
+function watchRefusal(
+	Component: ServerComponent,
+	route: RouteDef,
+	report: ((refusal: Response) => void) | undefined,
+): ServerComponent {
+	// Why the check: with no reader of the report, only development has a use for the watch.
+	if (route.dynamic !== true || (report == null && !import.meta.env.DEV)) {
+		return Component;
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a server component is a function, also when its type says that a class can be one.
+	const render = Component as (props: ServerProps) => ReactNode | Promise<ReactNode>;
+	const thrown = (error: unknown): unknown => {
+		if (!(error instanceof Response)) {
+			return error;
+		}
+		report?.(error);
+		return import.meta.env.DEV && route.children != null
+			? new EbiError({ code: "EBI_DYNAMIC_RENDER_RESPONSE", detail: `route \`${route.id}\`` })
+			: error;
+	};
+	return function DynamicRoute(props): ReactNode | Promise<ReactNode> {
+		try {
+			const rendered = render(props);
+			return rendered instanceof Promise
+				? rendered.catch((error: unknown) => {
+						throw thrown(error);
+					})
+				: rendered;
+		} catch (error) {
+			throw thrown(error);
+		}
+	};
+}
 
 /** Whether a value is a `"use client"` export, which the browser can render. */
 function isClientReference(value: unknown): boolean {
@@ -769,6 +811,7 @@ async function routeSegment({
 	actionData,
 	actionError,
 	sample = false,
+	onRefusal,
 }: {
 	match: Match;
 	url: URL;
@@ -778,6 +821,8 @@ async function routeSegment({
 	actionError?: { thrown: unknown } | undefined;
 	/** Whether the params are stand-ins of the build. A loader that reads one fails the build. */
 	sample?: boolean;
+	/** Gets the `Response` that the component of a `dynamic` route throws when it renders (see `watchRefusal`). */
+	onRefusal?: ((refusal: Response) => void) | undefined;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -855,7 +900,8 @@ async function routeSegment({
 		throw new EbiError({ code: "EBI_NOT_A_COMPONENT", detail: `route \`${route.id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
-	const Component = module.default as ServerComponent;
+	const own = module.default as ServerComponent;
+	const Component = watchRefusal(own, route, onRefusal);
 	const jsonLd = jsonLdTexts(meta);
 	const segment: Segment = {
 		id: route.id,
@@ -1081,6 +1127,12 @@ async function documentPayload({
 }
 
 /**
+ * Why a gate's queries end: a route above them did not render. Why one value: the error report of a
+ * render must tell it from an error of the app (see `holeDocument`).
+ */
+const GATE_CLOSED = new DOMException("A route above the query did not render.", "AbortError");
+
+/**
  * The signal of a gate's queries: it aborts when `gate` aborts, and when the request ends. Why not
  * `AbortSignal.any`: in Node 26 one call takes about 5 µs, against 0.3 µs for a listener (200,000
  * calls of each in a loop), and its weak references add work for the garbage collector. Each
@@ -1133,7 +1185,7 @@ function gatedQueries(
 		closeFrom: (from) => {
 			for (const [index, gate] of gates ?? []) {
 				if (index >= from) {
-					gate.abort(new DOMException("A route above the query did not render.", "AbortError"));
+					gate.abort(GATE_CLOSED);
 				}
 			}
 			const open = queries.filter(
@@ -2106,11 +2158,14 @@ async function holeSegments({
 	matches,
 	url,
 	request,
+	onRefusal,
 }: {
 	holes: readonly number[];
 	matches: readonly Match[];
 	url: URL;
 	request: Request;
+	/** Gets the place in `matches` of a `dynamic` route whose component threw a `Response`. */
+	onRefusal: (index: number) => void;
 }): Promise<{ segments: Segment[]; closedAt: number | undefined }> {
 	const placed = holes.map((index) => {
 		const match = matches[index];
@@ -2120,7 +2175,16 @@ async function holeSegments({
 		return match;
 	});
 	const settled = await Promise.allSettled(
-		placed.map(async (match) => renderSegment({ match, url, request })),
+		placed.map(async (match, at) =>
+			renderSegment({
+				match,
+				url,
+				request,
+				onRefusal: () => {
+					onRefusal(holes[at] ?? 0);
+				},
+			}),
+		),
 	);
 	const redirectAt = settled.findIndex(
 		(result) => result.status === "rejected" && isRedirect(result.reason),
@@ -2174,6 +2238,11 @@ async function holeSegments({
  * Those routes then get an empty list, and the signal of their queries aborts, so a query that
  * misses its budget ends with the gate and not at its deadline. A route above each `dynamic` route
  * is not behind a gate, and its queries are those of each other document.
+ *
+ * `closeFrom` closes the gate of the `dynamic` route at a place in `matches`, and of each one under
+ * it, at once. A component that throws a `Response` when it renders calls it. Why that is late: the
+ * queries are in the stream of the segments, so data that left before the component threw is with
+ * the visitor. The data of a query that ends after it is not sent.
  */
 function holeQueries({
 	holes,
@@ -2188,7 +2257,7 @@ function holeQueries({
 	rendered: Promise<{ closedAt: number | undefined }>;
 	url: URL;
 	request: Request;
-}): RouteQueries[] | null {
+}): { queries: RouteQueries[] | null; closeFrom: (index: number) => void } {
 	// One for each `dynamic` route: it ends the queries from that route down to the next one.
 	const gates = holes.map(() => new AbortController());
 	const signals = gates.map((gate) => gateSignal(request, gate));
@@ -2197,36 +2266,47 @@ function holeQueries({
 		request,
 		signalAt: (index) => signals[holes.findLastIndex((hole) => hole <= index)],
 	});
-	const closing = rendered.then(
-		({ closedAt }) => closedAt,
-		// Why the outermost: with no segments, no `dynamic` route renders.
-		() => holes[0],
-	);
-	void closing.then((closedAt) => {
+	/** The place in `matches` of the outermost `dynamic` route that did not render its route. */
+	let closedAt = Infinity;
+	const closeFrom = (index: number): void => {
+		closedAt = Math.min(closedAt, index);
 		for (const [at, gate] of gates.entries()) {
-			if (closedAt != null && (holes[at] ?? 0) >= closedAt) {
-				gate.abort(
-					new DOMException("A `dynamic` route above the query did not render.", "AbortError"),
-				);
+			if ((holes[at] ?? 0) >= index) {
+				gate.abort(GATE_CLOSED);
 			}
 		}
-		return null;
-	});
-	const outer = holes[0] ?? 0;
-	return (
-		queries?.map((own) => {
-			const index = matches.findIndex((match) => match.route.id === own.id);
-			if (index < outer) {
-				return own;
+	};
+	const closing = rendered
+		.then(
+			(segments) => segments.closedAt,
+			// Why the outermost: with no segments, no `dynamic` route renders.
+			() => holes[0],
+		)
+		.then((loaderClosedAt) => {
+			if (loaderClosedAt != null) {
+				closeFrom(loaderClosedAt);
 			}
-			const entries = closing.then(async (closedAt) =>
-				closedAt != null && index >= closedAt ? [] : own.entries,
-			);
-			// Why: the render reads the promise later (see `serverQueries`).
-			entries.catch(ignoreRejection);
-			return { id: own.id, entries };
-		}) ?? null
-	);
+			return null;
+		});
+	const outer = holes[0] ?? 0;
+	return {
+		closeFrom,
+		queries:
+			queries?.map((own) => {
+				const index = matches.findIndex((match) => match.route.id === own.id);
+				if (index < outer) {
+					return own;
+				}
+				// Why the check two times: a loader closes the gate before the queries end, so the list
+				// must not wait for a query that never answers. A component can close it after that.
+				const entries = closing
+					.then(async () => (index >= closedAt ? [] : own.entries))
+					.then((list) => (index >= closedAt ? [] : list));
+				// Why: the render reads the promise later (see `serverQueries`).
+				entries.catch(ignoreRejection);
+				return { id: own.id, entries };
+			}) ?? null,
+	};
 }
 
 /** Whether a route among `matches` has an `ErrorBoundary` in its server module. */
@@ -2264,11 +2344,18 @@ async function holeDocument({
 	request: Request;
 	nonce: string | undefined;
 }): Promise<Response> {
-	const rendered = holeSegments({ holes, matches, url, request });
-	const data: HoleData = {
-		segments: rendered.then(({ segments }) => segments),
-		queries: holeQueries({ holes, matches, rendered, url, request }),
-	};
+	// Why a holder: the segments start first, and their components render after the queries exist.
+	const gate: { closeFrom?: (index: number) => void } = {};
+	const rendered = holeSegments({
+		holes,
+		matches,
+		url,
+		request,
+		onRefusal: (index) => gate.closeFrom?.(index),
+	});
+	const { queries, closeFrom } = holeQueries({ holes, matches, rendered, url, request });
+	gate.closeFrom = closeFrom;
+	const data: HoleData = { segments: rendered.then(({ segments }) => segments), queries };
 	data.segments.catch(ignoreRejection);
 	const page: BuiltPage = {
 		leaf: { id: leaf.route.id, params: leaf.params },
@@ -2278,6 +2365,7 @@ async function holeDocument({
 		...(leaf.route.client != null && { client: true }),
 	};
 	const html = await ssr();
+	const flight = flightOptions();
 	const body = html.resumeBuilt({
 		shell,
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
@@ -2289,8 +2377,12 @@ async function holeDocument({
 		built,
 		page,
 		queries: null,
-		// Why a prefix: the build's Flight render made its own `useId()` values, and the document holds both.
-		holes: renderToReadableStream(data, { ...flightOptions(), identifierPrefix: "h" }),
+		holes: renderToReadableStream(data, {
+			// Why not a report: a query that a closed gate ended is no error of the app.
+			onError: (error: unknown) => (error === GATE_CLOSED ? "" : flight.onError(error)),
+			// Why a prefix: the build's Flight render made its own `useId()` values, and the document holds both.
+			identifierPrefix: "h",
+		}),
 	});
 	// Why: the routes' `headers` apply, as to each PPR shell. A `dynamic` loader sets none.
 	markRendered(scope.getStore());

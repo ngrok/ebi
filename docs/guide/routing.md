@@ -251,6 +251,7 @@ export async function loader({ params }) {
 ```
 
 - `notFound()` sends a 404. A thrown `Response` sends its own status. A `search` schema that rejects the query sends a 400 with the issues in `error.data`. Each other error sends a 500, with the message hidden in production.
+- Refuse a visitor in a `loader`, not in a component. The component of a `dynamic` layout that throws a `Response`, such as `notFound()`, fails in development with `EBI_DYNAMIC_RENDER_RESPONSE`: the queries of the routes under it started before it rendered.
 - A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page.
 - The server renders the boundary and sends the status, so error pages work with no JavaScript.
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.

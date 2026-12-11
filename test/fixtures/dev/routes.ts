@@ -11,5 +11,8 @@ export default [
 		route("slow", "/slow", { server: () => import("./app/slow.tsx") }),
 		route("broken", "/broken", { server: () => import("./app/broken.tsx") }),
 		route("no-default", "/no-default", { server: () => import("./app/no-default.tsx") }),
+		layout("refuser", { server: () => import("./app/refuser.tsx"), dynamic: true }, [
+			route("refused", "/refused", { server: () => import("./app/home.tsx") }),
+		]),
 	]),
 ];
