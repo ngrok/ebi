@@ -14,9 +14,14 @@ export function meta(): MetaDescriptor[] {
 export async function loader({ request }: { request: Request }): Promise<unknown> {
 	const cookie = request.headers.get("cookie") ?? "";
 	// Why: a check needs a layout that lets a shared cache keep the page, as a public section does.
+	// Why `Vary`: this answer depends on the cookie, and a check needs a loader that sets one.
 	if (cookie.includes("shared=1")) {
 		return data(null, {
-			headers: { "Cache-Control": "public, max-age=60", "Content-Type": "text/plain" },
+			headers: {
+				"Cache-Control": "public, max-age=60",
+				"Content-Type": "text/plain",
+				Vary: "Cookie",
+			},
 		});
 	}
 	const session = /session=(\w+)/u.exec(cookie)?.[1];

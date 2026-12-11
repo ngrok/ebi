@@ -9,15 +9,11 @@ export const errors = {
 	},
 	EBI_ROUTE_NO_MODULE: {
 		cause: "A route has neither `server` nor `client`.",
-		fix: "Add `server: () => import(...)` for a server route or `client: () => import(...)` for a client route. A layout takes `server` only.",
+		fix: "Add `server: () => import(...)` for a server route or `client: () => import(...)` for a client route. A layout takes one of the two, as a page does.",
 	},
 	EBI_ROUTE_BOTH_MODULES: {
 		cause: "A route has both `server` and `client`.",
 		fix: 'Choose one. Put client components inside a server route with a `"use client"` module instead.',
-	},
-	EBI_LAYOUT_CLIENT: {
-		cause: "A layout has a `client` module.",
-		fix: "Make the layout a server route. A client layout would have to load before any child could render.",
 	},
 	EBI_PRERENDER_PARAMS_LOADER: {
 		cause:

@@ -44,6 +44,7 @@ import {
 	segmentFile,
 	walkRoutes,
 } from "../core/routes.js";
+import { PAYLOAD_ACCEPT } from "../core/transport.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -52,6 +53,7 @@ import {
 	toRouteError,
 } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
+import { readPayload } from "./transport.js";
 import type {
 	BuiltPage,
 	Match,
@@ -96,14 +98,14 @@ class NoPayloadError extends Error {
 	public readonly status: number;
 
 	public constructor(status: number) {
-		super(`ebi: expected an RSC payload, got status ${status}`);
+		super(`ebi: expected a payload, got status ${status}`);
 		this.name = "NoPayloadError";
 		this.status = status;
 	}
 }
 
 /**
- * Whether an action's answer that is not Flight goes to a document load of the form's target: a 401,
+ * Whether an action's answer that is not a payload goes to a document load of the form's target: a 401,
  * or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
  */
 function loadsDocument({ status }: NoPayloadError): boolean {
@@ -111,7 +113,7 @@ function loadsDocument({ status }: NoPayloadError): boolean {
 }
 
 /**
- * The route error for an action's answer that is not Flight, such as the 403 of the origin check, a
+ * The route error for an action's answer that is not a payload, such as the 403 of the origin check, a
  * 405, or a 500 page. A 2xx, such as a 201, has none: the action ran, and the page stays.
  */
 function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
@@ -120,7 +122,6 @@ function statusError({ status }: NoPayloadError): RouteErrorValue | undefined {
 	return status < 400 ? undefined : { kind: "response", status, statusText: "" };
 }
 
-/** The payload of a navigation or action request. */
 /** Whether an action's answer changed data: it asks for a reload, or it redirects. */
 function changedData(payload: NavPayload): boolean {
 	return payload.revalidate === true || payload.redirect != null;
@@ -134,19 +135,32 @@ let fetcherReloads:
 	  }
 	| undefined;
 
-async function fetchPayload(url: string | URL, init: RequestInit): Promise<NavPayload> {
+/** The payload of a navigation or action request. */
+async function fetchPayload(
+	url: string | URL,
+	init: Omit<RequestInit, "headers"> & { headers?: Record<string, string> },
+): Promise<NavPayload> {
 	// Why `manual`: fetch must not follow a redirect to a login page, maybe on another origin. The
 	// opaque answer (status 0) causes a document load, which follows it. Why `no-store`: the HTTP cache
 	// must not keep such a redirect for the next request.
-	const response = await fetch(url, { ...init, redirect: "manual", cache: "no-store" });
-	const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+	// Why `accept` on each request, a POST too: the server sends JSON text only to a browser that
+	// reads it, and a tab from before a deploy reads only Flight.
+	const response = await fetch(url, {
+		...init,
+		headers: { ...init.headers, accept: PAYLOAD_ACCEPT },
+		redirect: "manual",
+		cache: "no-store",
+	});
 	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
 	// 205, and 304: they have no body, whatever their type says.
-	if ([401, 204, 205, 304].includes(response.status) || type !== "text/x-component") {
+	const payload = [401, 204, 205, 304].includes(response.status)
+		? undefined
+		: readPayload(response, decoder.fetchPayload);
+	if (payload == null) {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
-	return decoder.fetchPayload(Promise.resolve(response));
+	return payload;
 }
 
 // ---------- route modules ----------
@@ -162,10 +176,15 @@ type ReadablePromise<T> = Promise<T> & {
 	value?: T;
 	reason?: unknown;
 };
-const clientModules = new Map<string, ReadablePromise<ClientModule>>();
+/**
+ * The load of a client route's module. `settled` is the same load with `null` for a module that
+ * failed to load, for a reader that must not throw.
+ */
+type ModuleLoad = ReadablePromise<ClientModule> & { settled: Promise<ClientModule | null> };
+const clientModules = new Map<string, ModuleLoad>();
 
 // oxlint-disable-next-line typescript/promise-function-async -- `use()` needs the same promise on each call, and an async function would wrap it in a new one.
-function loadClient(id: string): Promise<ClientModule> {
+function loadClient(id: string): Promise<ClientModule> & Pick<ModuleLoad, "settled"> {
 	const cached = clientModules.get(id);
 	if (cached != null) {
 		return cached;
@@ -175,8 +194,8 @@ function loadClient(id: string): Promise<ClientModule> {
 		throw new EbiError({ code: "EBI_CLIENT_MODULE_MISSING", detail: `route \`${id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the default export is the page component.
-	const loaded: ReadablePromise<ClientModule> = importModule() as Promise<ClientModule>;
-	void loaded.then(
+	const loaded = importModule() as ModuleLoad;
+	loaded.settled = loaded.then(
 		(module) => {
 			loaded.status = "fulfilled";
 			loaded.value = module;
@@ -346,26 +365,51 @@ function useViewOf(router: RouterApi | null): View | undefined {
 	);
 }
 
+/** The params of a layout: a layout has no path, so it has none. */
+const NO_PARAMS: Params = Object.freeze({});
+
+/**
+ * Asks for the module of each client route from `depth` down to the first server route. Why: a
+ * page's module else loads only after its layout's, one round trip for each level. Why not past a
+ * server route, and not from the router root: only the render of a server layout tells whether it
+ * has an outlet.
+ */
+function loadBelow(segments: readonly Segment[], depth: number): void {
+	const segment = segments[depth];
+	if (segment != null && typeof routesById.get(segment.id)?.client === "function") {
+		void loadClient(segment.id);
+		loadBelow(segments, depth + 1);
+	}
+}
+
 /** A client route: its code runs in the browser, so navigating to it needs no server payload. */
-export function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
-	const module = use(loadClient(id));
-	const resetKey = useView().url.href;
-	// Why: the root drops the head tags of a route that its boundary replaces. The outlet under the
-	// route's segment is one deeper.
-	const register = useContext(CatchContext);
-	const { depth } = useContext(OutletContext);
+function ClientRoute({ id, params }: { id: string; params: Params }): ReactNode {
 	const { segments } = useView();
+	// The outlet under the route's segment is one deeper.
+	const outlet = useContext(OutletContext);
+	// Why before the wait for this route's own module: the modules then load together.
+	loadBelow(segments, outlet.depth);
+	const module = use(loadClient(id));
+	// Why: the root drops the head tags of a route that its boundary replaces.
+	const register = useContext(CatchContext);
 	const page = <module.default params={params} />;
-	return module.ErrorBoundary == null ? (
-		page
-	) : (
-		<RouteErrorBoundary
-			fallback={module.ErrorBoundary}
-			resetKey={resetKey}
-			mark={<CatchMark register={register} segments={segments} depth={depth - 1} />}
-		>
-			{page}
-		</RouteErrorBoundary>
+	if (module.ErrorBoundary == null) {
+		return page;
+	}
+	return (
+		// Why past the last segment: the boundary's fallback has no child route, as the fallback of a
+		// server route's boundary has none (see the segment component).
+		<OutletContext value={outletAt(segments.length)}>
+			<RouteErrorBoundary
+				fallback={module.ErrorBoundary}
+				// Why the segments: each commit, such as a navigation or a revalidation, makes a new
+				// list, so a retry at the same URL renders the route again.
+				resetKey={segments}
+				mark={<CatchMark register={register} segments={segments} depth={outlet.depth - 1} />}
+			>
+				<OutletContext value={outlet}>{page}</OutletContext>
+			</RouteErrorBoundary>
+		</OutletContext>
 	);
 }
 
@@ -393,10 +437,7 @@ export function builtPayload({
 	}
 	return {
 		...built,
-		segments: [
-			...layouts,
-			{ id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> },
-		],
+		segments: [...layouts, { id: leaf.id, key, element: null }],
 		leaf,
 		url,
 		queries,
@@ -1018,10 +1059,7 @@ async function fetchDynamic(
 	const base = pathname === "/" ? "" : pathname;
 	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
-	const payload = await fetchPayload(url, {
-		headers: { accept: "text/x-component" },
-		signal: signal ?? null,
-	});
+	const payload = await fetchPayload(url, { signal: signal ?? null });
 	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
 	if (payload.redirect != null) {
 		return { to: payload.redirect, document: payload.reload === true };
@@ -1035,13 +1073,12 @@ async function fetchDynamic(
 	return payload.segments;
 }
 
-/** A client route's segment: the browser renders it from its module, with no payload. */
+/**
+ * A client route's segment: the browser renders it from its module, with no payload. It has no
+ * element: the segment component renders `ClientRoute` for it.
+ */
 function clientSegment(match: Match): Segment {
-	return {
-		id: match.route.id,
-		key: match.key,
-		element: <ClientRoute id={match.route.id} params={match.params} />,
-	};
+	return { id: match.route.id, key: match.key, element: null };
 }
 
 /**
@@ -1571,6 +1608,22 @@ function seed(client: QueryClient, queries: readonly QueryEntry[]): void {
 }
 
 /**
+ * What a segment renders: a server route's element from the payload, or a client route from its
+ * module. Why not an element in the payload for a client route: Flight decodes a document's element
+ * to another component type than the router's own, so a client layout would lose its state at the
+ * first navigation.
+ */
+function elementOf(segment: Segment, leaf: View["leaf"]): ReactNode {
+	// Why the payload's element first: a server of a newer build can render a route on the server
+	// that is a client route in this tab's table.
+	if (segment.element != null || routesById.get(segment.id)?.client == null) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
+		return segment.element as ReactNode;
+	}
+	return <ClientRoute id={segment.id} params={segment.id === leaf.id ? leaf.params : NO_PARAMS} />;
+}
+
+/**
  * The segment component. Why an object key: a minifier renames a function but keeps a property name,
  * and the function takes its name from the key. The server finds the name in a component stack.
  */
@@ -1636,10 +1689,7 @@ const segmentComponents = {
 						`${tagKind(descriptor)}:${segment.head?.indexOf(descriptor) ?? 0}`,
 					),
 				)}
-				{
-					// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Flight decodes the element; the core types it `unknown` because it imports no React.
-					segment.element as ReactNode
-				}
+				{elementOf(segment, view.leaf)}
 			</OutletContext>
 		);
 		// Why the top segment too: with no route boundary, an error in the browser shows ebi's error page.
@@ -1825,6 +1875,7 @@ function isPlainClick(event: MouseEvent): boolean {
 /**
  * A segment's `ErrorBoundary`. Why a client route loads its module: only the module knows its
  * boundary, so the server sends a client segment with none. It loads as `ClientRoute` loads it.
+ * Why also a segment with no error: a client layout's boundary renders the error of a page under it.
  */
 function boundaryOf(segment: Segment): unknown {
 	// Why: a request resumes only the holes, so an error with no route boundary in its hole renders
@@ -1832,12 +1883,29 @@ function boundaryOf(segment: Segment): unknown {
 	if (EBI_DYNAMIC_ROUTES && segment.error != null && segment.dynamic?.errorPage === true) {
 		return use(loadHole()).HoleError;
 	}
-	if (segment.error == null || routesById.get(segment.id)?.client == null) {
+	if (routesById.get(segment.id)?.client == null) {
 		return segment.boundary;
 	}
-	const loading = loadClient(segment.id);
-	// Why: a module that failed to load must not throw above every boundary. A parent boundary renders.
-	return Reflect.get(loading, "status") === "rejected" ? undefined : use(loading).ErrorBoundary;
+	// Why `settled`: a module that failed to load must not throw above every boundary, so a parent
+	// boundary renders. Why `use` for that module too: React keeps the promises of a render by the
+	// order of the calls. A call that a later try skips gives the next call its promise, so a
+	// parent's lookup would throw the error of the module that failed.
+	return use(loadClient(segment.id).settled)?.ErrorBoundary;
+}
+
+/**
+ * Asks for the module of each client route from the segment with a payload's error up to the root.
+ * Why: `boundaryOf` waits for one module at a time, so the modules of an error document would else
+ * load one after the other. Why each of them: the lookup reads each module up to the boundary, and
+ * each route above the boundary renders.
+ */
+function loadForError(segments: readonly Segment[]): void {
+	const index = segments.findIndex((segment) => segment.error != null);
+	for (const segment of segments.slice(0, index + 1)) {
+		if (typeof routesById.get(segment.id)?.client === "function") {
+			void loadClient(segment.id);
+		}
+	}
 }
 
 /**
@@ -2916,9 +2984,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	}, [navigate, prefetch, request, revalidate]);
 
 	useEffect(() => {
-		// Why the fallback: Safari has no `requestIdleCallback`.
+		// Why the fallback: Safari has no `requestIdleCallback`. Why the timeout: Chromium runs an idle
+		// callback after a frame, and a page that draws nothing more after hydration has no next frame.
 		if (typeof requestIdleCallback === "function") {
-			const id = requestIdleCallback(loadPrefetchChunks);
+			const id = requestIdleCallback(loadPrefetchChunks, { timeout: 200 });
 			return () => {
 				cancelIdleCallback(id);
 			};
@@ -3023,6 +3092,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		settleScroll();
 	}, [state]);
 
+	loadForError(state.segments);
 	const plan = errorPlan(state.segments, boundaryOf);
 	const routeError = plan?.error;
 	// Each boundary fallback on screen for an error in the browser. Why each: two outlets can each show
@@ -3293,6 +3363,8 @@ export type UIMatch = {
 /**
  * Each segment of the current page, outermost first, with its loader data and `handle`. A server
  * route's `handle` comes in the payload as a client reference; a client route's comes from its module.
+ * Why `settled`: a module that failed to load has no `handle`, and its error must not throw in a
+ * boundary's fallback that reads the matches.
  */
 export function useMatches(): UIMatch[] {
 	const { url, segments, leaf } = useView();
@@ -3304,7 +3376,7 @@ export function useMatches(): UIMatch[] {
 		loaderData: segment.data,
 		handle:
 			typeof routesById.get(segment.id)?.client === "function"
-				? use(loadClient(segment.id)).handle
+				? use(loadClient(segment.id).settled)?.handle
 				: segment.handle,
 	}));
 	// Why `use`: with no `dynamic` route, the build drops the read.
