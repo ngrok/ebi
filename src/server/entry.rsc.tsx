@@ -11,7 +11,7 @@ import type { PostponedState } from "react-dom/static";
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
@@ -68,6 +68,7 @@ import { isJson } from "./json.js";
 import { READS_NOINDEX } from "./sitemap.js";
 import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import type { Scope } from "./request.js";
+import { payloadResponse } from "./transport.js";
 import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
@@ -695,10 +696,13 @@ async function checkServerModules(): Promise<boolean> {
 	return readsNoindex;
 }
 
-/** The segment of a client route: the browser renders it, after the server checks its search params. */
+/**
+ * The segment of a client route: the router renders it from the route's module, after the server
+ * checks its search params. It has no element, so it is the same from the server and in the browser.
+ */
 function clientSegment(match: Match, url: URL): Segment {
 	const { route, params, key } = match;
-	const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+	const segment = { id: route.id, key, element: null };
 	// Why check here: the browser renders a client route, but the server must send the 400 for
 	// invalid search params before a PPR shell goes out with a 200.
 	try {
@@ -1098,12 +1102,6 @@ async function renderInOrder(
 	return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 }
 
-// Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
-// keeps its own cache in memory. A prerendered segment is a file under the assets directory instead.
-const flightHeaders = {
-	"content-type": "text/x-component;charset=utf-8",
-	"cache-control": "private, no-store",
-};
 const htmlHeaders = {
 	"content-type": "text/html;charset=utf-8",
 	"cache-control": "private, no-store",
@@ -1277,8 +1275,12 @@ async function queryData(
 	return renderToReadableStream(queries, flightOptions());
 }
 
-function flightResponse(payload: NavPayload): Response {
-	return new Response(renderToReadableStream(payload, flightOptions()), { headers: flightHeaders });
+/** The answer to a navigation or a submit, in the format that `payloadResponse` picks. */
+function answerResponse(payload: NavPayload, request: Request): Response {
+	return payloadResponse(payload, {
+		request,
+		flight: (answer) => renderToReadableStream(answer, flightOptions()),
+	});
 }
 
 /**
@@ -1301,13 +1303,14 @@ function withResponseInit(
 	const headers = new Headers(response.headers);
 	headers.delete("set-cookie");
 	for (const [name, value] of init.headers) {
-		// Why not the content type: the render sets it, and the client reads a Flight redirect by it.
+		// Why not the content type: the render sets it, and the client reads a payload by it.
 		if (
 			name !== "set-cookie" &&
 			name !== "content-type" &&
 			!(keepsOwn && response.headers.has(name))
 		) {
-			headers.set(name, value);
+			// Why `Vary` adds: a payload varies on `Accept`, and a loader's `Vary` must not end that.
+			headers[name === "vary" ? "append" : "set"](name, value);
 		}
 	}
 	// Why this order: the layouts' cookies first, so a leaf redirect that clears one wins.
@@ -1393,11 +1396,11 @@ function privateResponse(response: Response): Response {
 }
 
 /**
- * The Flight answer for a redirect that a loader or action returned or threw, or `null` for any
+ * The answer for a redirect that a loader or action returned or threw, or `null` for any
  * other value. Why the cookies: a redirect after a login or a logout sets the session, and the
  * client router follows only the location.
  */
-function redirectPayload(value: unknown): Response | null {
+function redirectPayload(value: unknown, request: Request): Response | null {
 	const location = value instanceof Response ? value.headers.get("location") : null;
 	// Why the status check: a 201 has a `Location` too, and it is not a redirect.
 	if (!isRedirect(value) || location == null) {
@@ -1405,7 +1408,10 @@ function redirectPayload(value: unknown): Response | null {
 	}
 	// A `redirectDocument` response asks the client for a document load.
 	const reload = value.headers.has(RELOAD_DOCUMENT_HEADER);
-	const response = flightResponse({ segments: [], redirect: location, ...(reload && { reload }) });
+	const response = answerResponse(
+		{ segments: [], redirect: location, ...(reload && { reload }) },
+		request,
+	);
 	for (const cookie of value.headers.getSetCookie()) {
 		response.headers.append("set-cookie", cookie);
 	}
@@ -1429,16 +1435,15 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	}
 	// A resource renders no segment. The client loads it as a document; a redirect to itself says so.
 	if (matches.at(-1)?.route.kind === "resource") {
-		return flightResponse({ segments: [], redirect: target.pathname + target.search });
+		return answerResponse({ segments: [], redirect: target.pathname + target.search }, request);
 	}
 	// Why a document load before the loaders: a cookie they set with no `Path` must get the page's
 	// path, and no `Path` attribute can hold this one.
 	if (documentCookiePath(target.pathname) == null) {
-		return flightResponse({
-			segments: [],
-			redirect: target.pathname + target.search,
-			reload: true,
-		});
+		return answerResponse(
+			{ segments: [], redirect: target.pathname + target.search, reload: true },
+			request,
+		);
 	}
 	// Why one param for each key: a key holds its path, and a path can hold a comma.
 	const keys = new Set(url.searchParams.getAll(PAYLOAD_KEY));
@@ -1453,9 +1458,9 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				request: new Request(target, { headers: request.headers }),
 			}),
 		);
-		return flightResponse({ segments });
+		return answerResponse({ segments }, request);
 	} catch (error) {
-		const redirect = redirectPayload(error);
+		const redirect = redirectPayload(error, request);
 		if (redirect != null) {
 			return redirect;
 		}
@@ -1733,7 +1738,10 @@ async function actionAnswer({
 	// needs no segment.
 	if (request.headers.has("x-ebi-fetcher") && actionError == null) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
-		return flightResponse({ segments: [], actionData, ...(changed && { revalidate: true }) });
+		return answerResponse(
+			{ segments: [], actionData, ...(changed && { revalidate: true }) },
+			request,
+		);
 	}
 	// A POST from another page asks for each segment, since it shows none of them.
 	const all = changed || request.headers.get("x-ebi-page") === "all";
@@ -1754,20 +1762,23 @@ async function actionAnswer({
 	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
 	// it streams, and must see the same request as the loaders.
 	const answer = async (): Promise<Response> =>
-		flightResponse({
-			segments: await render(),
-			...(actionError == null && { actionData }),
-			// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
-			...(changed && { revalidate: true }),
-		});
+		answerResponse(
+			{
+				segments: await render(),
+				...(actionError == null && { actionData }),
+				// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
+				...(changed && { revalidate: true }),
+			},
+			request,
+		);
 	const store = scope.getStore();
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
 
 /** The answer to a client submit: the redirect, the action's own `Response`, or the segments. */
 async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Promise<Response> {
-	const { leaf, actionData, actionInit } = args;
-	const redirect = redirectPayload(actionData);
+	const { leaf, actionData, actionInit, request } = args;
+	const redirect = redirectPayload(actionData, request);
 	if (redirect != null) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		return redirect;
@@ -2220,20 +2231,27 @@ function waitsForAll(request: Request | undefined): boolean {
  * status too. A streamed boundary that throws after the first byte keeps the status, and the browser
  * renders the route's error boundary in its place, as for a PPR hole.
  */
-async function renderDocument(payload: Payload): Promise<Response> {
+async function renderDocument(
+	payload: Payload,
+	retry?: { held: unknown[]; decided: boolean },
+): Promise<Response> {
 	const html = await ssr();
 	const store = scope.getStore();
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
+	// Why a flag apart from `thrown`: a component can throw `undefined` or `null`.
+	let threw = false;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
 	// Why held until the outcome is known: an error before the first byte can end in a rethrow, and
-	// the host reports that one itself.
+	// the host reports that one itself. Why one record for the retry too: its boundary can throw an
+	// error that the first render held.
 	const report = htmlErrorReporter();
-	const held: unknown[] = [];
-	let decided = false;
-	const release = (except?: unknown): void => {
-		decided = true;
-		for (const error of held.filter((candidate) => candidate !== except)) {
+	const outcome = retry ?? { held: [], decided: false };
+	const { held } = outcome;
+	// Why a rest parameter: an error can be `undefined`, so `release()` must not except it.
+	const release = (...except: unknown[]): void => {
+		outcome.decided = true;
+		for (const error of held.filter((candidate) => !except.includes(candidate))) {
 			report(error);
 		}
 	};
@@ -2242,20 +2260,21 @@ async function renderDocument(payload: Payload): Promise<Response> {
 			allReady: waitsForAll(store?.request),
 			nonce: store?.nonce,
 			onServerError: (error) => {
-				if (decided) {
+				if (outcome.decided) {
 					report(error);
 				} else {
 					held.push(error);
 				}
 			},
 			onRenderError: (error, depth) => {
-				if (thrown == null) {
+				if (!threw) {
+					threw = true;
 					thrown = error;
 					thrownAt = depth;
 				}
 			},
 		});
-		if (thrown == null) {
+		if (!threw) {
 			release();
 			markRendered(store);
 			return new Response(stream, {
@@ -2281,14 +2300,16 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		release(thrown);
 		throw thrown;
 	}
-	release();
 	// Why: the routes' `headers` then stop at the boundary that renders this error.
 	store?.routeHeaders?.failed.add(segment.id);
-	return renderDocument({
-		...payload,
-		segments: payload.segments.with(depth, { ...segment, element: null, error }),
-		queries: null,
-	});
+	return renderDocument(
+		{
+			...payload,
+			segments: payload.segments.with(depth, { ...segment, element: null, error }),
+			queries: null,
+		},
+		outcome,
+	);
 }
 
 /** The id of the segment that stands in for a page when no route matches the URL. */
@@ -2365,7 +2386,8 @@ async function handler(
 				if (!(error instanceof Response)) {
 					throw error;
 				}
-				const redirect = request.headers.get("x-ebi") === "action" ? redirectPayload(error) : null;
+				const redirect =
+					request.headers.get("x-ebi") === "action" ? redirectPayload(error, request) : null;
 				return redirect ?? privateResponse(error);
 			}
 		});
@@ -2643,7 +2665,7 @@ function hasOpenHoles(flight: { partial: boolean; holes: boolean }): boolean {
 
 /**
  * Whether a request can take its layouts from a document of the build (see `builtPage`). Why only a
- * client page: the request then makes one segment, `ClientRoute`, with no render. Why `partial`
+ * client page: the request then makes one segment, with no element and no render. Why `partial`
  * shows a hole of a layout: a client page renders nothing here, and the queries are not in this
  * render. Why not after a read of `isPrerendering()`: the app can render other output for a request
  * than for the build, such as a value that a layout gives to its `Outlet`.

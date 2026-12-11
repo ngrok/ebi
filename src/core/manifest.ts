@@ -31,20 +31,17 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 				throw new EbiError({ code: "EBI_ROUTE_DUPLICATE_ID", detail: `id \`${item.id}\`` });
 			}
 			ids.add(item.id);
-			if (item.children != null) {
-				if (item.client != null) {
-					throw new EbiError({ code: "EBI_LAYOUT_CLIENT", detail: `layout \`${item.id}\`` });
-				}
-				if (item.server == null) {
-					throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `layout \`${item.id}\`` });
-				}
-				visit(item.children);
-			} else if (item.server == null && item.client == null) {
-				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${item.id}\`` });
+			// A layout has `server` or `client`, as a page does.
+			const named = `${item.children == null ? "route" : "layout"} \`${item.id}\``;
+			if (item.server == null && item.client == null) {
+				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: named });
 			} else if (item.server != null && item.client != null) {
-				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: `route \`${item.id}\`` });
+				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: named });
 			} else if (item.kind === "resource" && item.client != null) {
-				throw new EbiError({ code: "EBI_RESOURCE_CLIENT", detail: `route \`${item.id}\`` });
+				throw new EbiError({ code: "EBI_RESOURCE_CLIENT", detail: named });
+			}
+			if (item.children != null) {
+				visit(item.children);
 			}
 			if (item.path?.split("/").includes(PAYLOAD_SEGMENT) === true) {
 				throw new EbiError({ code: "EBI_ROUTE_RESERVED", detail: `route \`${item.id}\`` });

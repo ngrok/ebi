@@ -327,7 +327,33 @@ describe("validateRoutes", () => {
 		expect(route("report", "/report", { ...off, server }).intent).toBe(false);
 	});
 
-	it("rejects a layout with no server module", () => {
+	it("takes a client layout, and a client layout under a server layout", () => {
+		const table = [
+			layout("root", { client }, [route("home", "/", { client })]),
+			layout("docs", { server }, [
+				layout("guide", { client }, [route("page", "/docs", { server })]),
+			]),
+		];
+
+		expect(() => {
+			validateRoutes(table);
+		}).not.toThrow();
+	});
+
+	it("rejects a layout with both modules", () => {
+		const bad = [layout("root", { server, client }, [route("home", "/", { server })])];
+
+		expect(() => {
+			validateRoutes(bad);
+		}).toThrow(
+			expect.objectContaining({
+				code: "EBI_ROUTE_BOTH_MODULES",
+				message: expect.stringContaining("layout `root`"),
+			}),
+		);
+	});
+
+	it("rejects a layout with no module", () => {
 		const bad = [layout("root", {}, [route("home", "/", { server })])];
 
 		expect(() => {

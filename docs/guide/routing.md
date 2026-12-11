@@ -35,7 +35,9 @@ Each route has `server` or `client`, never both.
 | Forms                     | An `action`, with or without JavaScript    | Your own mutation code                     |
 | Use it for                | Content, marketing pages, forms            | Dashboards and other interactive pages     |
 
-A layout is always a server route. A client component inside a server route is a module with `"use client"` at the top, as in any RSC app.
+A layout is a server route or a client route, as a page is. A client layout renders on the server for the document and in the browser after that, and it keeps its state while a navigation stays under it. An app whose layouts and pages are all client routes has no server component.
+
+A client component inside a server route is a module with `"use client"` at the top, as in any RSC app. A client route needs no directive.
 
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
@@ -157,7 +159,7 @@ const { region } = useSearch<"/endpoints">();
 
 ## Head tags
 
-A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`.
+A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`. A client route or layout has no `meta`: render a `<title>` or a `<meta>` in its component, and React moves it into the head. No deeper route replaces such a tag, so render the title in one route of a page.
 
 ```tsx
 // app/endpoint.tsx
@@ -180,7 +182,7 @@ export function meta({ loaderData }) {
 - A PPR shell holds no title, `<meta>`, or link of `meta` but a stylesheet link. Each request writes its own into the `<head>` of the shell, so a prerendered page can set a `robots` tag for one search param, and a prerendered route with params can put a param or the pathname in a tag, such as a canonical link.
 - A stylesheet link, a link with no `href`, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A tag whose value is an object, such as a `URLSearchParams`, also gives the request a whole render. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
 - A tag that React refuses to render, such as a `<meta>` with text as its `style`, renders the error page for a request. For a prerendered page with a PPR shell, it stops the build with `EBI_META_TAG`, which names the route and the keys of the tag.
-- Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
+- Do not put a `<title>` in a server root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Response headers
 
@@ -209,6 +211,7 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
+- The answer to a navigation or a submit is `text/x-component` when it holds a rendered segment, or a value that JSON does not hold, such as a `Date`. An answer with neither, such as a redirect, is `application/vnd.ebi+json` when the request's `accept` names that type, as the router's requests do. Both have `Vary: Accept`. A `Response` that an action returns keeps its own type. App-server middleware that reads the `content-type` of an answer must take both.
 - A static prerendered page gets its headers once, at build time, with empty `loaderHeaders`. On `@ngrok/app-server`, the build writes them to `.app-server.json`, and the server and the Vercel output serve the file with them. A `Set-Cookie` at build time stops the build with `EBI_PRERENDER_SET_COOKIE`, because each visitor gets the same file. A PPR page and a dynamic page run `headers` on each request.
 - A client route has no `headers`. Its document gets the headers of the nearest server route's `headers`, or set them in app-server middleware.
 
