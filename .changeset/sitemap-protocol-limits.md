@@ -14,7 +14,7 @@ Breaking: these cases built before and now throw. A throw stops the build of a p
 Fixes:
 
 - `exclude` reads `/caf%c3%a9` as `/caf%C3%A9`, and `/%7Eana` as `/~ana`, so it takes out each spelling of a URL. The list keeps each escape as the app spelled it, because the router matches a static path by its spelling.
-- A path keeps a space at its end (`/label%20`), a `%` that starts no escape becomes `%25`, and a character that RFC 3986 has no place for, such as the `[` of `?tag[]=a`, is percent-encoded. The sitemap schema refused the old output.
+- A path keeps a space at its end (`/label%20`), a `%` that starts no escape becomes `%25`, and a query or fragment character that RFC 3986 has no place for, such as the `[` of `?tag[]=a`, is percent-encoded. The sitemap schema refused the old output.
 - A date before the year 100, such as `0096-02-29`, is valid.
 - The read of `entries`, and of an index's `sitemaps`, stops at 50,001 URLs, so a later error does not replace `EBI_SITEMAP_LIMIT`.
 - The fix of `EBI_SITEMAP_LIMIT` says what to do with an index that is too large.

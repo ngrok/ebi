@@ -142,15 +142,21 @@ describe("sitemap", () => {
 		]);
 	});
 
-	it("escapes a character that the URL parser keeps and RFC 3986 has no place for, but not in the origin", async () => {
+	it("escapes a query or fragment character that RFC 3986 has no place for, and keeps the path and the origin", async () => {
 		const text = await body({
 			origin: "http://[::1]:3000",
-			entries: () => [{ path: "/guide?tag[]=local&set={a|b}" }, { path: "/a^b" }],
+			entries: () => [
+				{ path: "/guide?tag[]=local&set={a|b}" },
+				// Why the path stays: the router matches the static path `/series/[v2]` by its spelling.
+				{ path: "/series/[v2]?tag[]=a" },
+				{ path: "/a#b#c[d]" },
+			],
 		});
 
 		expect(text.match(/<loc>[^<]*<\/loc>/gu)).toStrictEqual([
 			"<loc>http://[::1]:3000/guide?tag%5B%5D=local&amp;set=%7Ba%7Cb%7D</loc>",
-			"<loc>http://[::1]:3000/a%5Eb</loc>",
+			"<loc>http://[::1]:3000/series/[v2]?tag%5B%5D=a</loc>",
+			"<loc>http://[::1]:3000/a#b%23c%5Bd%5D</loc>",
 		]);
 	});
 

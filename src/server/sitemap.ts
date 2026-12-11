@@ -82,15 +82,21 @@ function urlOf(origin: string, path: string): string {
 	// Why before the parser: it drops a space at the end with no error, and it keeps a `%` that
 	// starts no escape, which the schema refuses.
 	const spelled = path.replaceAll(" ", "%20").replaceAll(/%(?![\dA-Fa-f]{2})/gu, "%25");
-	// Why after the parser: it keeps a character that RFC 3986 has no place for, such as the `[` of
-	// `?tag[]=a`, and the schema's `anyURI` refuses it. Why not the origin: an IPv6 host has brackets.
-	const rest = new URL(spelled, origin).href.slice(origin.length);
-	return (
-		origin +
-		rest.replaceAll(
-			/[^\w\-.~!$&'()*+,;=:@/?%#]/gu,
-			(char) => `%${(char.codePointAt(0) ?? 0).toString(16).toUpperCase()}`,
-		)
+	const url = new URL(spelled, origin);
+	// Why not the path: the router matches a static path by its spelling, so `/series/[v2]` must stay.
+	const hash = url.hash === "" ? "" : `#${strict(url.hash.slice(1))}`;
+	return origin + url.pathname + strict(url.search) + hash;
+}
+
+/**
+ * A query or a fragment that the URL parser serialized, with each character that RFC 3986 has no
+ * place for as an escape. Why: the parser keeps one there, such as the `[` of `?tag[]=a` or a
+ * second `#`, and the schema's `anyURI` refuses it.
+ */
+function strict(text: string): string {
+	return text.replaceAll(
+		/[^\w\-.~!$&'()*+,;=:@/?%]/gu,
+		(char) => `%${(char.codePointAt(0) ?? 0).toString(16).toUpperCase()}`,
 	);
 }
 
