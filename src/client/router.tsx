@@ -686,7 +686,8 @@ let spokenPath = isBrowser ? location.pathname : "";
  * page first. Why after hydration: the server HTML and the first paint stay as they are.
  */
 function addAnnouncer(): HTMLElement {
-	if (announcer == null) {
+	// Why connected: a page that sets the body's HTML, as with `dangerouslySetInnerHTML`, drops it.
+	if (announcer?.isConnected !== true) {
 		announcer = document.createElement("div");
 		announcer.ariaLive = "assertive";
 		announcer.ariaAtomic = "true";
@@ -704,9 +705,10 @@ function addAnnouncer(): HTMLElement {
  * the scroll starts the next Tab at the top of the page, and a new pathname is read out. Why the
  * title: React writes the new page's `<title>` before this layout effect, as Next.js reads it.
  */
-function announce(path: string, mode: ScrollMode | undefined): void {
-	// Why read first: the focus below runs blur handlers, and one can start the next navigation.
-	const { pathname } = new URL(path, location.href);
+function announce(href: string, mode: ScrollMode | undefined): void {
+	// Why read first: the focus below runs blur handlers, and one can start the next navigation. Why
+	// the absolute URL: a path such as `//team/docs` reads as a host.
+	const { pathname } = new URL(href);
 	const { body } = document;
 	// Why a fragment keeps focus: the visitor goes to an element, not to the top. Why the tabindex:
 	// `<body>` takes focus only with one, and the next Tab then starts at the first stop, such as a
@@ -3251,9 +3253,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		// first.
 		if (spokenAt.current !== state.at) {
 			spokenAt.current = state.at;
-			announce(state.url, waiting?.mode);
+			announce(state.at.href, waiting?.mode);
 		}
-		if (waiting == null) {
+		// Why the check after `announce`: a blur handler that its focus runs can start the next
+		// navigation, which owns the scroll then.
+		if (waiting == null || waiting !== pendingScroll) {
 			return;
 		}
 		shownIndex = waiting.index;
