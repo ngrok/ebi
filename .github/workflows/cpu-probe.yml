@@ -30,14 +30,10 @@ jobs:
           cache-dependency-path: "pnpm-lock.yaml"
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
-      - name: Unlock perf
-        run: |
-          sudo sysctl -w kernel.perf_event_paranoid=-1
-          perf stat -e instructions:u,cycles:u node -e "let s=0;for(let i=0;i<1e8;i++)s+=i" || true
       - name: Probe
         env:
           NODE_ENV: production
-        run: PATH=$PWD/node_modules/.bin:$PATH node test/cpu-probe.ts --methods long,pinned --repeats 2 --json probe-${{ matrix.run }}.json
+        run: PATH=$PWD/node_modules/.bin:$PATH node test/cpu-probe.ts --methods pinned,long --processes 4 --rounds 3 --repeats 2 --json probe-${{ matrix.run }}.json
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ always() }}
         with:

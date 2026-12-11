@@ -1,12 +1,11 @@
 // TEMPORARY experiment: a planted CPU cost for each request, for the CPU gate's control.
+// Spins for EBI_CPU_PLANT_US microseconds on each request.
 import { subscribe } from "node:diagnostics_channel";
 
-const work = Number(process.env.EBI_CPU_PLANT ?? 60);
-const payload = { id: "ep_1", url: "https://example.ngrok.app", tags: ["a", "b", "c"], n: 42 };
-let sink = 0;
+const ns = BigInt(Math.round(Number(process.env.EBI_CPU_PLANT_US ?? 0) * 1000));
 subscribe("http.server.request.start", () => {
-	for (let i = 0; i < work; i += 1) {
-		sink += JSON.stringify({ ...payload, i }).length;
+	const end = process.hrtime.bigint() + ns;
+	while (process.hrtime.bigint() < end) {
+		// spin
 	}
-	if (sink < 0) process.stdout.write("");
 });

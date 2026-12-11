@@ -53,6 +53,7 @@ const variants = [
 	{ name: "ebi+plant", fixture: "app", plant: 1 },
 	{ name: "start", fixture: "app-start", plant: 0 },
 	{ name: "rr8", fixture: "app-rr8", plant: 0 },
+	{ name: "ebi-b", fixture: "app", plant: 0 },
 ];
 if (values.build) {
 	for (const fixture of new Set(variants.map((v) => v.fixture))) {
@@ -115,6 +116,7 @@ async function serve(variant: (typeof variants)[number]): Promise<Served> {
 	const before = process.env.NODE_OPTIONS;
 	if (variant.plant > 0) {
 		process.env.NODE_OPTIONS = `${before ?? ""} --import ${plantUrl}`;
+		process.env.EBI_CPU_PLANT_US = String(plantUs);
 	}
 	try {
 		return await serveFixture(variant.fixture);
@@ -142,6 +144,20 @@ async function withInstructions<T>(pid: number, body: () => Promise<T>): Promise
 	const line = err.split("\n").find((l) => l.includes("instructions"));
 	return [result, Number(line?.split(",")[0])];
 }
+/** 10% of ebi's CPU per request on this runner, from a calibration window. */
+let plantUs = 0;
+{
+	const s = await serveFixture("app");
+	try {
+		await hammer(s.url, 3000);
+		const a = sched(s.pid).run;
+		const n = await hammer(s.url, 3000);
+		plantUs = ((sched(s.pid).run - a) / n / 1000) * 0.1;
+	} finally {
+		s.close();
+	}
+	process.stderr.write(`plant ${plantUs.toFixed(1)} us\n`);
+}
 const cpus = info.nproc;
 // Keep cpu0's sibling idle, give the client the rest.
 const sib = readFileSync("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "utf8")
@@ -164,6 +180,7 @@ const configs: Record<string, { warm: number; round: number; rewarm: number }> =
 	cur: { warm: 1000, round: 1000, rewarm: 250 },
 	long: { warm: 4000, round: 2000, rewarm: 250 },
 	pinned: { warm: 4000, round: 2000, rewarm: 250 },
+	pinned1: { warm: 4000, round: 1000, rewarm: 250 },
 };
 async function measure(method: string): Promise<Result> {
 	const P = Number(values.processes);
@@ -175,13 +192,13 @@ async function measure(method: string): Promise<Result> {
 	const run = variants.map(() => [] as number[][]);
 	const wait = variants.map(() => [] as number[]);
 	const counts = variants.map(() => [] as number[][]);
-	if (method === "pinned") pin(process.pid, clientCpus);
+	if (method.startsWith("pinned")) pin(process.pid, clientCpus);
 	else pin(process.pid, Array.from({ length: cpus }, (_, i) => i).join(","));
 	for (let p = 0; p < P; p += 1) {
 		const servers: Served[] = [];
 		for (const v of variants) servers.push(await serve(v));
 		try {
-			if (method === "pinned") {
+			if (method.startsWith("pinned")) {
 				for (const s of servers) pin(s.pid, sib.join(","));
 			}
 			for (const s of servers) await hammer(s.url, cfg.warm);
@@ -213,7 +230,7 @@ async function measure(method: string): Promise<Result> {
 	const sum = (xs: number[]): number => xs.reduce((a, b) => a + b, 0);
 	const cost = (i: number, ps: number[]): number =>
 		sum(ps.flatMap((p) => run[i]?.[p] ?? [])) / sum(ps.flatMap((p) => counts[i]?.[p] ?? []));
-	const ref = 2;
+	const ref = 0;
 	const ratios: Record<string, number[]> = {};
 	const pooled: Record<string, number> = {};
 	const waitShare: Record<string, number> = {};
@@ -239,4 +256,4 @@ for (let k = 0; k < Number(values.repeats); k += 1) {
 		process.stdout.write(`${JSON.stringify(result)}\n`);
 	}
 }
-if (values.json != null) writeFileSync(values.json, JSON.stringify({ info, results }, null, 1));
+if (values.json != null) writeFileSync(values.json, JSON.stringify({ info, plantUs, results }, null, 1));
