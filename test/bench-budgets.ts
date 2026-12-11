@@ -72,7 +72,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// URL. A form submit sends after the writes on their way, so each action's reload lands and the
 		// newest answer shows. Why 97.7: the browser reads a PPR document's layouts from the build's
 		// Flight text and its queries from JSON text, 0.3 KB. A request then renders nothing to Flight
-		// (see `serverCpuVsBest`). Why 97.8: the tags that a request writes into a PPR shell add 0.1 KB.
+		// (see `serverCpuVsBase`). Why 97.8: the tags that a request writes into a PPR shell add 0.1 KB.
 		// The router leaves a link that React does not move to the head in its segment, and gives React
 		// a number `content` as text, so the shell hydrates with no new render and no second tag. Why
 		// 97.9: `fetcher.load` and the form submit that `useSubmit` shares add 0.1 KB to `useFetcher` and
@@ -176,15 +176,10 @@ export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: n
 export const botFirstByteBudgetMs = 25;
 
 /**
- * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
- * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
- * loads them in turn, and takes each server's CPU over its requests in each process, with no rounding.
- * The check uses the lowest of the 3 ratios, because one process can measure 0.3 higher than another. Why a ratio: the time per
- * request changes with the runner's CPU. Why 1.2: ebi measured 0.86 ms against TanStack Start's
- * 0.80 ms. The 3 ratios were 1.05, 1.07, and 1.12, and the budget is the lowest plus 0.15. It was
- * 1.6 while ebi rendered each document twice: the Flight payload, then the HTML from it.
+ * The most server CPU per `/endpoints` request that ebi may use, as a share of its merge base in the
+ * same desktop run on the same runner. TODO: the numbers.
  */
-export const serverCpuVsBest = 1.2;
+export const serverCpuVsBase = 1.05;
 
 /**
  * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of

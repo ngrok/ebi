@@ -7,6 +7,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { availableParallelism } from "node:os";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -184,6 +185,41 @@ export function cpuMs(pid: number): number {
 		return ms;
 	} catch {
 		return Number.NaN;
+	}
+}
+
+/**
+ * The CPUs of the core that has CPU 0, and the other CPUs. `undefined` when the machine has one core
+ * or no `/sys`. Why a whole core: the two threads of one core share it, so a server on one thread
+ * runs slower while the load generator runs on the other thread.
+ */
+export function splitCores(): { server: string; client: string } | undefined {
+	try {
+		const siblings = readFileSync(
+			"/sys/devices/system/cpu/cpu0/topology/thread_siblings_list",
+			"utf8",
+		).trim();
+		const server = new Set(
+			siblings.split(",").flatMap((range) => {
+				const [first = 0, last = first] = range.split("-").map(Number);
+				return Array.from({ length: last - first + 1 }, (_, index) => first + index);
+			}),
+		);
+		const client = Array.from({ length: availableParallelism() }, (_, cpu) => cpu).filter(
+			(cpu) => !server.has(cpu),
+		);
+		return client.length === 0 ? undefined : { server: siblings, client: client.join(",") };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Runs each thread of a process and its children on the given CPUs, such as `"0-1"`. */
+export function pinToCpus(pid: number, cpus: string): void {
+	for (const id of processTree(pid)) {
+		execFileSync("taskset", ["--all-tasks", "--cpu-list", "--pid", cpus, String(id)], {
+			stdio: "ignore",
+		});
 	}
 }
 

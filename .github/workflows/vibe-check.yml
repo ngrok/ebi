@@ -152,12 +152,14 @@ jobs:
   # summary and the samples to an artifact. Fails when ebi misses a budget in test/bench-budgets.ts.
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout 🛎️
         uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
+          # Why 2: the server CPU check compares ebi with its merge base, the first parent.
+          fetch-depth: 2
           persist-credentials: false
 
       # Use pnpm version from root package.json#packageManager
@@ -187,6 +189,16 @@ jobs:
         # libraries. The apt mirror stalled this step until the job timed out on #44 and #64.
         run: pnpm exec playwright install chromium
 
+      # Why: the server CPU check compares ebi's CPU per request with its merge base on the same
+      # runner. On a pull request the checkout is the merge commit, and on main the pushed commit, so
+      # the first parent is the base either way.
+      - name: Build the merge base 🏗️
+        run: |
+          git worktree add ../ebi-base HEAD^1
+          cd ../ebi-base
+          pnpm install --frozen-lockfile
+          pnpm run build
+
       - name: Benchmark 📊
         env:
           NODE_ENV: production
@@ -194,7 +206,7 @@ jobs:
         # a budget.
         run: |
           set +e
-          pnpm --silent run bench --rounds 5 --check --json bench-desktop.json >> "$GITHUB_STEP_SUMMARY"
+          pnpm --silent run bench --rounds 5 --check --base ../ebi-base --json bench-desktop.json >> "$GITHUB_STEP_SUMMARY"
           desktop=$?
           pnpm --silent run bench --rounds 5 --slow --check --json bench-mobile.json >> "$GITHUB_STEP_SUMMARY"
           mobile=$?
