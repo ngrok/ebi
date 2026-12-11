@@ -188,6 +188,31 @@ export function meta({ loaderData }) {
 - A title, `<meta>`, or link that React refuses to render, such as a `<meta>` with text as its `style`, is a server error for the request. For a prerendered page whose PPR shell has a place for the document's tags, it stops the build with `EBI_META_TAG`, which names the route and the keys of the tag. A tag that renders in the page, such as an `itemProp` tag, stops the build with React's error.
 - Do not put a `<title>` in a server root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
+### Tags of an error page
+
+`meta` also runs for a route whose `loader` or `action` failed, as in React Router. It gets `error`, which is what `useRouteError()` returns in the `ErrorBoundary`, and `loaderData` is `undefined`. Check `error` before you read `loaderData`.
+
+```tsx
+// app/endpoint.tsx
+import { isRouteErrorResponse } from "@ngrok/ebi/client";
+
+export function meta({ loaderData, error }) {
+	if (error != null) {
+		const missing = isRouteErrorResponse(error) && error.status === 404;
+		return [{ title: missing ? "Endpoint not found" : "Something went wrong" }];
+	}
+	return [{ title: `${loaderData.name} · Endpoints` }];
+}
+```
+
+- The tags of the failed route are the tags of the error page. They replace a layout's tags by key, as a page's tags do, so the error page has one title. Set the title here, not as a `<title>` in the `ErrorBoundary`.
+- When no route matches the URL, the outer layout's `meta` runs two times. The first run has no `error`, as for each page, and the layout keeps its tags. The second run has the 404 as `error` and the layout's own `loaderData`, and its tags are the tags of the 404 page.
+- The route whose `ErrorBoundary` renders, and each route under it, sets no other tags. The layouts above it keep theirs.
+- On an error page, `meta` sets only the tags of the document, such as the title, a `<meta>`, and the canonical link. A stylesheet link, an `itemProp` tag, and a JSON-LD entry do not render, because the route's component does not.
+- A `meta` that throws on an error page sets no tags. The layouts' tags stay, and `handleError` gets the error.
+- A component that throws does not run `meta` again, so its route sets no tags.
+- An error after the first byte cannot change the head. So a `dynamic` route, which sets no tags of the document, runs no `meta` for its error: when its loader fails after the PPR shell went out, the page keeps the tags of the shell.
+
 ## Response headers
 
 A server route or layout exports `headers`, as in React Router. It returns the headers of the page's document, such as a font preload or a cache policy.
@@ -251,7 +276,7 @@ export async function loader({ params }) {
 ```
 
 - `notFound()` sends a 404. A thrown `Response` sends its own status. A `search` schema that rejects the query sends a 400 with the issues in `error.data`. Each other error sends a 500, with the message hidden in production.
-- A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page.
+- A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page. The outer layout's `meta` gets the 404 as `error`: see [Tags of an error page](#tags-of-an-error-page).
 - The server renders the boundary and sends the status, so error pages work with no JavaScript.
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.
 - A prerendered page whose loader fails stops the build with `EBI_PRERENDER_ROUTE_ERROR`, so a CDN never serves an error page as a 200. A failure that is an `EbiError`, such as `EBI_SEARCH_INVALID` from the `search` schema of a server page with a loader, stops the build with its own code.

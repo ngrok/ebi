@@ -64,6 +64,16 @@ export default [
 				server: () => import("./app/fallback-render.tsx"),
 			}),
 		]),
+		// `meta` on an error page: the route whose loader or action failed gets the error.
+		layout("titled", { server: () => import("./app/titled.tsx") }, [
+			route("titled-home", "/titled", { server: () => import("./app/titled-page.tsx") }),
+			route("titled-bubble", "/titled/bubble", { server: () => import("./app/titled-page.tsx") }),
+			route("titled-render", "/titled/render", { server: () => import("./app/titled-page.tsx") }),
+			route("titled-missing", "/titled/missing", {
+				server: () => import("./app/titled-missing.tsx"),
+			}),
+			route("titled-unsafe", "/titled/unsafe", { server: () => import("./app/titled-unsafe.tsx") }),
+		]),
 		layout("legacy", { server: () => import("./app/legacy.tsx") }, [
 			route("legacy-page", "/legacy", { server: () => import("./app/index.tsx") }),
 		]),

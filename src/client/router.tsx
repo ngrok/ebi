@@ -35,6 +35,7 @@ import { EbiError } from "../core/errors.js";
 import { routeSearch, searchRecord } from "../core/href.js";
 import type { PathParams, RoutePath, SearchOutput } from "../core/href.js";
 import { isDocumentTag, relOf, segmentHead } from "../core/head.js";
+import { toRouteError } from "../core/route-error.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
 	compileRoutes,
@@ -45,13 +46,7 @@ import {
 	walkRoutes,
 } from "../core/routes.js";
 import { PAYLOAD_ACCEPT } from "../core/transport.js";
-import {
-	errorPlan,
-	RenderBoundary,
-	RenderDefault,
-	RouteErrorBoundary,
-	toRouteError,
-} from "./route-error.js";
+import { errorPlan, RenderBoundary, RenderDefault, RouteErrorBoundary } from "./route-error.js";
 import type { ErrorPlan } from "./route-error.js";
 import { readPayload } from "./transport.js";
 import type {
@@ -2910,7 +2905,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// An error status renders the leaf's boundary on screen, as an action's thrown error does.
 				target = undefined;
 				const leaf = shown.at(-1);
-				payload = { segments: leaf == null ? [] : [{ ...leaf, element: null, error: failed }] };
+				// Why no `head`: the tags are of the page on screen, and no `meta` ran for this error.
+				payload = {
+					segments:
+						leaf == null ? [] : [{ ...leaf, element: null, error: failed, head: undefined }],
+				};
 				// Why: this commit has no fresh layouts, so the reloads that it carried load after it.
 				if (!traversing && carrier?.id === sentAt) {
 					owed.unshift(...carrier.waiters);
@@ -3288,7 +3287,17 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		plan?.depth ?? state.segments.length,
 		...catches.filter((mark) => mark.segments === state.segments).map((mark) => mark.depth),
 	);
-	const documentHead = documentTags(state.segments.slice(0, Math.max(headDepth, 0)));
+	const headSegments = state.segments.slice(0, Math.max(headDepth, 0));
+	// Why the segment with the error too: the server ran its `meta` with the error, so its tags are
+	// those of the error page, and they replace a layout's as a page's tags do. Why not under a
+	// fallback of the browser or with no route boundary: that page is not the route's error page.
+	const failed =
+		plan != null && plan.depth >= 0 && headDepth === plan.depth
+			? state.segments.find((segment) => segment.error != null)
+			: undefined;
+	const documentHead = documentTags(
+		failed?.head == null ? headSegments : [...headSegments, failed],
+	);
 	// Why: in development, a route error also opens Vite's error overlay, with the code and fix of an
 	// `EbiError`. The boundary still renders under it, as it does in production.
 	useEffect(() => {

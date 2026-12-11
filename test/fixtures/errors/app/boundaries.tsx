@@ -15,7 +15,6 @@ export function RootBoundary(): ReactNode {
 		<html lang="en">
 			<head>
 				<meta charSet="utf-8" />
-				<title>Not here</title>
 			</head>
 			<body>
 				<h1 id="root-error">{describe(useRouteError())}</h1>
@@ -26,6 +25,10 @@ export function RootBoundary(): ReactNode {
 
 export function DocsBoundary(): ReactNode {
 	return <p id="docs-error">{describe(useRouteError())}</p>;
+}
+
+export function TitledBoundary(): ReactNode {
+	return <p id="titled-error">{describe(useRouteError())}</p>;
 }
 
 export function OwnBoundary(): ReactNode {

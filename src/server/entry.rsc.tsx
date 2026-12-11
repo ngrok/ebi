@@ -21,6 +21,7 @@ import {
 	routeErrorOf,
 	SERVER_ERROR_DIGEST,
 	statusOf,
+	toRouteError,
 } from "../core/route-error.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
@@ -761,6 +762,55 @@ function failedSegment(match: Match, thrown: unknown, boundary: unknown): Segmen
 	};
 }
 
+/**
+ * What a route's `meta` returns for a request. `error` is the route error that the page shows: what
+ * `useRouteError()` returns for it. Why one function: each kind of route module calls `meta` with
+ * the same arguments.
+ */
+function routeMeta(
+	module: ServerRouteModule,
+	{
+		match,
+		url,
+		loaderData,
+		error,
+	}: { match: Match; url: URL; loaderData?: unknown; error?: RouteErrorValue | undefined },
+): readonly MetaDescriptor[] | undefined {
+	return module.meta?.({
+		loaderData,
+		params: match.params,
+		url,
+		location: { pathname: url.pathname, search: url.search },
+		...(error != null && { error: toRouteError(error) }),
+	});
+}
+
+/**
+ * The tags of an error page, from the `meta` of a route with the error: the route whose loader or
+ * action failed, or the outer layout, with its loader's data, when no route matches the URL. Only
+ * the tags of the whole document: the route's element does not render, so a tag that stays in it,
+ * such as a stylesheet link or a JSON-LD entry, has no place. A `meta` that throws gives no tags,
+ * so the layouts' tags stay, and `handleError` gets the throw.
+ */
+function failedHead(
+	module: ServerRouteModule,
+	{
+		match,
+		url,
+		loaderData,
+		error: routeError,
+	}: { match: Match; url: URL; loaderData?: unknown; error: RouteErrorValue },
+): Segment["head"] {
+	try {
+		return routeMeta(module, { match, url, loaderData, error: routeError })
+			?.filter((descriptor) => !("script:ld+json" in descriptor) && isDocumentTag(descriptor))
+			.map((descriptor) => Object.fromEntries(Object.entries(descriptor)));
+	} catch (error) {
+		logServerError(error, { routeId: match.route.id, params: match.params });
+		return undefined;
+	}
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function routeSegment({
 	match,
@@ -800,7 +850,14 @@ async function routeSegment({
 			console.error(thrown);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
-		return failedSegment(match, thrown, boundary);
+		const segment = failedSegment(match, thrown, boundary);
+		// Why not a `dynamic` route: it sets no tags of the document, because the head of a PPR shell
+		// goes out before its loader runs.
+		const head =
+			route.dynamic === true || segment.error == null
+				? undefined
+				: failedHead(module, { match, url, error: segment.error });
+		return head == null ? segment : { ...segment, head };
 	};
 	if (actionError != null) {
 		const { thrown } = actionError;
@@ -845,12 +902,7 @@ async function routeSegment({
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw buildRedirect(loaderData, route);
 	}
-	const meta = module.meta?.({
-		loaderData,
-		params,
-		url,
-		location: { pathname: url.pathname, search: url.search },
-	});
+	const meta = routeMeta(module, { match, url, loaderData });
 	if (typeof module.default !== "function") {
 		throw new EbiError({ code: "EBI_NOT_A_COMPONENT", detail: `route \`${route.id}\`` });
 	}
@@ -2424,7 +2476,8 @@ async function renderDocument(
 	return renderDocument(
 		{
 			...payload,
-			segments: payload.segments.with(depth, { ...segment, element: null, error }),
+			// Why no `head`: the tags are of the route's page, from a `meta` that did not get this error.
+			segments: payload.segments.with(depth, { ...segment, element: null, error, head: undefined }),
 			queries: payload.queries?.filter((item) => above.has(item.id)) ?? null,
 		},
 		outcome,
@@ -2440,10 +2493,28 @@ async function notFoundPayload({ url, request }: { url: URL; request: Request })
 	const match = outer == null ? undefined : { route: outer, params: {}, key: outer.id };
 	// Why: the 404 page gets the outer layout's `headers`, such as its font preload.
 	collectRouteHeaders(match == null ? [] : [match]);
-	const layoutSegment = match == null ? [] : [await renderSegment({ match, url, request })];
 	const error: RouteErrorValue = { kind: "response", status: 404, statusText: "Not Found" };
+	const layout = match == null ? undefined : await renderSegment({ match, url, request });
+	// Why a second run of the layout's `meta`, with the 404: its tags are those of the error page, and
+	// the router renders the tags of the segment with the error. The layout keeps the tags of a page,
+	// because the router keeps the layout for the next page. A layout whose own loader failed has
+	// the tags of its own error.
+	let head: Segment["head"];
+	if (
+		outer != null &&
+		match != null &&
+		layout?.error == null &&
+		typeof outer.server === "function" &&
+		outer.dynamic !== true
+	) {
+		const module = await serverModule(outer.server);
+		head = failedHead(module, { match, url, loaderData: layout?.data, error });
+	}
 	return {
-		segments: [...layoutSegment, { id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error }],
+		segments: [
+			...(layout == null ? [] : [layout]),
+			{ id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error, ...(head != null && { head }) },
+		],
 		leaf: { id: NOT_FOUND_ID, params: {} },
 		url: url.pathname + url.search,
 		segmentDirectory,

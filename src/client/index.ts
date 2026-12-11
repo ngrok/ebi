@@ -24,8 +24,7 @@ export {
 	useSearchParams,
 } from "./router.js";
 export type { Revalidator } from "./router.js";
-export {
-	//,
-	isRouteErrorResponse,
-	useRouteError,
-} from "./route-error.js";
+export { useRouteError } from "./route-error.js";
+// Why from core: a server route's `meta` calls it, and an export of a `"use client"` module does
+// not run on the server.
+export { isRouteErrorResponse } from "../core/route-error.js";

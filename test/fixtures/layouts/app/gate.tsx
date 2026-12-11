@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { notFound, redirect } from "../../../../dist/server/index.js";
 
 export { ErrorBoundary, HydrateFallback } from "./gate-fallback.tsx";
@@ -30,6 +31,14 @@ export async function loader({ request, url }: { request: Request; url: URL }): 
 		throw redirect("/bare");
 	}
 	return user;
+}
+
+/**
+ * A title only for the gate's error page. No document gets it: a `dynamic` route runs no `meta` for
+ * its error, because it sets no tags of the document.
+ */
+export function meta({ error }: { error?: unknown }): MetaDescriptor[] {
+	return error == null ? [] : [{ title: "Gate gone" }];
 }
 
 export default function Gate({ loaderData }: { loaderData: string }): ReactNode {
