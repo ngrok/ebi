@@ -29,7 +29,7 @@ export default function Contact({ actionData }) {
 ```
 
 - The form is a plain `<form method="post">`. It posts to the current URL, so the page's own `action` handles it.
-- The action gets `params`, `request`, `url`, and `formData`. `formData` is the parsed body of a form post (`application/x-www-form-urlencoded` or `multipart/form-data`). For another body, such as JSON, it is empty, and the action reads the body from `request`.
+- The action gets `params`, `request`, `url`, and `formData`. `formData` is the parsed body of a form post (`application/x-www-form-urlencoded` or `multipart/form-data`). For another body, such as JSON, it is empty, and the action reads the body from `request`. A form body that does not parse, such as a `multipart/form-data` body with no boundary, answers 400 with the route's `ErrorBoundary`, and the action does not run.
 - Return data to render the page again with `actionData`. After a success, each loader of the page runs again, its layouts' too, so a header that shows the changed data is current. For a validation error, return `data({ error }, { status: 422 })`: a 4xx or 5xx changes nothing, so only the page renders again, as in React Router.
 - Return or throw `redirect(to, 303)` to go to another page after a success.
 - A form that posts to another page goes to that page, as in React Router: the answer holds its page and its layouts, and the address bar shows its URL.

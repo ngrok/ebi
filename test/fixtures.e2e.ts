@@ -5738,6 +5738,36 @@ describe("layouts", () => {
 		expect(html).toContain("<html");
 	});
 
+	it("a PPR page's tag that React refuses stops the build with its route and its keys", async () => {
+		const root = join(fixturesDirectory, ".meta-tag-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "layouts"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const file = join(root, "app", "tagged.tsx");
+		writeFileSync(
+			file,
+			readFileSync(file, "utf8").replace('url.searchParams.has("style")', "true"),
+		);
+		// Why: the page's `robots` tag replaces this one, so it does not render and is not the cause.
+		const layout = join(root, "app", "root.tsx");
+		writeFileSync(
+			layout,
+			readFileSync(layout, "utf8").replace(
+				'{ name: "robots", content: url.searchParams.has("hide") ? "noindex" : "index" }',
+				'{ name: "robots", content: "index", ...(url.pathname === "/tagged" && { style: "color: blue" }) }',
+			),
+		);
+		try {
+			await expect(buildFixture(".meta-tag-fail")).rejects.toThrow(
+				/EBI_META_TAG.*route `tagged`, the tag with `name`, `style`: /su,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("a page with no HTML before its first hole gets no shell, and each request renders it", async () => {
 		const response = await fetch(`${base("layouts")}/bare`);
 		const html = await response.text();
@@ -7708,6 +7738,54 @@ export default function Write({ params, loaderData }) {
 			void: { status: 500, framework: ["undefined"], thrown: [] },
 			voidSuspense: { status: 500, framework: ["undefined"], thrown: [] },
 		});
+	});
+
+	it("a form body that does not parse sends a 400 with the boundary, and reports no server error", async () => {
+		const response = await fetch(`${base("errors")}/docs/act?probe=form`, {
+			method: "POST",
+			// Why: a multipart body needs a boundary, so `Request.formData()` throws for this one.
+			headers: { origin: base("errors"), "content-type": "multipart/form-data" },
+			body: "kind=created",
+		});
+		const html = await response.text();
+		const handled: { url: string }[] = await (await fetch(`${base("errors")}/handled`)).json();
+
+		// Why not a 500: the action did not run. With no `kind`, it throws an `Error`.
+		expect(response.status).toBe(400);
+		expect(html).toMatch(/id="docs-error">400 Bad Request/u);
+		expect(handled.filter((entry) => entry.url.endsWith("probe=form"))).toStrictEqual([]);
+	});
+
+	it("a form body that the host read already is a server error, not a 400", async () => {
+		// Why the built handler: the fixture's server gives the handler a body that no one read.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const request = new globalThis.Request("http://app.example/docs/act", {
+			method: "POST",
+			headers: { origin: "http://app.example" },
+			body: new URLSearchParams({ kind: "created" }),
+		});
+		await request.text();
+		const reported: unknown[] = [];
+
+		const response = await build.default.fetch(request, {
+			onError: (error) => {
+				reported.push(error);
+			},
+		});
+		await response.text();
+
+		expect(response.status).toBe(500);
+		expect(reported).toHaveLength(1);
 	});
 
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
