@@ -1045,29 +1045,102 @@ async function documentPayload({
 	/** Whether the params of the leaf are stand-ins of the build. A layout has no params. */
 	sample?: boolean;
 }): Promise<Payload> {
-	const segments = await renderInOrder(matches, async (match) =>
-		renderSegment({
-			match,
-			url,
-			request,
-			...(match === leaf && { actionData, actionError }),
-			sample: sample && match === leaf,
-		}),
-	);
+	// Why before the loaders: the queries start with them, so a document loses no time. Why none in
+	// a prerender: the build has no data, and the ssr side puts the hole in their place. Why not the
+	// page's after an action's error: the error is on the page's segment, so the page does not render.
+	const gated = prerendering
+		? null
+		: gatedQueries(actionError == null ? matches : matches.slice(0, -1), { url, request });
+	let segments: Segment[];
+	try {
+		segments = await renderInOrder(matches, async (match) =>
+			renderSegment({
+				match,
+				url,
+				request,
+				...(match === leaf && { actionData, actionError }),
+				sample: sample && match === leaf,
+			}),
+		);
+	} catch (error) {
+		// Why: a redirect or a server error sends no document, so no query has a reader.
+		gated?.closeFrom(0);
+		throw error;
+	}
 	// Why only the routes above the first segment that failed: that route and each route under it do
-	// not render, so their queries must not run. A layout whose loader refuses the visitor, such as
-	// with a 403, must not send the data of the pages under it. The routes above render. An action's
-	// error is on the page's segment.
+	// not render. A layout whose loader refuses the visitor, such as with a 403, must not send the
+	// data of the pages under it. The routes above render.
 	const failedAt = segments.findIndex((segment) => segment.error != null);
 	return {
 		segments,
 		leaf: { id: leaf.route.id, params: leaf.params },
-		// Why none in a prerender: the build has no data, and the ssr side puts the hole in their place.
-		queries: prerendering
-			? null
-			: serverQueries(failedAt === -1 ? matches : matches.slice(0, failedAt), { url, request }),
+		queries: (failedAt === -1 ? gated?.queries : gated?.closeFrom(failedAt)) ?? null,
 		url: url.pathname + url.search,
 		segmentDirectory,
+	};
+}
+
+/**
+ * The signal of a gate's queries: it aborts when `gate` aborts, and when the request ends. Why not
+ * `AbortSignal.any`: in Node 26 one call takes about 5 µs, against 0.3 µs for a listener (200,000
+ * calls of each in a loop), and its weak references add work for the garbage collector. Each
+ * document with queries would pay that.
+ */
+function gateSignal(request: Request, gate: AbortController): AbortSignal {
+	const { signal } = request;
+	if (signal.aborted) {
+		gate.abort(signal.reason);
+	} else {
+		signal.addEventListener(
+			"abort",
+			() => {
+				gate.abort(signal.reason);
+			},
+			{ once: true },
+		);
+	}
+	return gate.signal;
+}
+
+/**
+ * The queries of a full render, with a way to end those behind a gate. They start before the
+ * loaders end. A route whose loader redirects or fails is a gate, as a `dynamic` route is in
+ * `holeQueries`: `closeFrom` aborts the queries of the route at that place in `matches` and of each
+ * route under it, and returns the queries of the routes above. So the visitor does not get the data
+ * of a route that did not render, and a query that misses its budget ends with the gate and not at
+ * its deadline. Returns `null` when no route declares queries.
+ */
+function gatedQueries(
+	matches: readonly Match[],
+	{ url, request }: { url: URL; request: Request },
+): { queries: RouteQueries[]; closeFrom: (index: number) => RouteQueries[] | null } | null {
+	// Why not made until a route declares queries: most documents have none.
+	let gates: Map<number, AbortController> | undefined;
+	const queries = serverQueries(matches, {
+		url,
+		request,
+		signalAt: (index) => {
+			const gate = new AbortController();
+			(gates ??= new Map()).set(index, gate);
+			return gateSignal(request, gate);
+		},
+	});
+	if (queries == null) {
+		return null;
+	}
+	return {
+		queries,
+		closeFrom: (from) => {
+			for (const [index, gate] of gates ?? []) {
+				if (index >= from) {
+					gate.abort(new DOMException("A route above the query did not render.", "AbortError"));
+				}
+			}
+			const open = queries.filter(
+				({ id }) => matches.findIndex((match) => match.route.id === id) < from,
+			);
+			return open.length === 0 ? null : open;
+		},
 	};
 }
 
@@ -2118,7 +2191,7 @@ function holeQueries({
 }): RouteQueries[] | null {
 	// One for each `dynamic` route: it ends the queries from that route down to the next one.
 	const gates = holes.map(() => new AbortController());
-	const signals = gates.map((gate) => AbortSignal.any([request.signal, gate.signal]));
+	const signals = gates.map((gate) => gateSignal(request, gate));
 	const queries = serverQueries(matches, {
 		url,
 		request,

@@ -6,5 +6,6 @@ export function loader(): Response {
 	return Response.json({
 		gateLoads: Number(Reflect.get(globalThis, "gateLoads") ?? 0),
 		heldQuery: Reflect.get(globalThis, "heldQuery") ?? null,
+		heldRuns: Number(Reflect.get(globalThis, "heldRuns") ?? 0),
 	});
 }
