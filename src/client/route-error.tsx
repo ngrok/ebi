@@ -5,8 +5,8 @@ import { Component, createContext, useContext } from "react";
 import type { ComponentType, ReactNode } from "react";
 
 import { overlayMessage } from "../core/errors.js";
-import { decodeErrorDigest, toRouteError } from "../core/route-error.js";
-import type { ErrorResponse, RouteErrorValue } from "../core/route-error.js";
+import { decodeErrorDigest, isRouteErrorResponse, toRouteError } from "../core/route-error.js";
+import type { RouteErrorValue } from "../core/route-error.js";
 import type { Segment } from "../core/routes.js";
 
 const RouteErrorContext = createContext<unknown>(null);
@@ -23,17 +23,6 @@ const RouteErrorContext = createContext<unknown>(null);
  */
 export function useRouteError(): unknown {
 	return useContext(RouteErrorContext);
-}
-
-/** Whether a route error is a response, such as the 404 of `notFound()`, and not a thrown error. */
-export function isRouteErrorResponse(error: unknown): error is ErrorResponse {
-	return (
-		typeof error === "object" &&
-		error != null &&
-		"status" in error &&
-		typeof error.status === "number" &&
-		"statusText" in error
-	);
 }
 
 /** The value that `useRouteError()` returns for an error that a component threw in the browser. */

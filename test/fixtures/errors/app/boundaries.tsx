@@ -15,7 +15,6 @@ export function RootBoundary(): ReactNode {
 		<html lang="en">
 			<head>
 				<meta charSet="utf-8" />
-				<title>Not here</title>
 			</head>
 			<body>
 				<h1 id="root-error">{describe(useRouteError())}</h1>

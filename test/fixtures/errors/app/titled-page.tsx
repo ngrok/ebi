@@ -35,6 +35,10 @@ export default function TitledPage({ loaderData }: { loaderData: { name: string 
 			<Link id="to-titled-missing" to="/titled/missing">
 				Missing
 			</Link>
+			{/* Why `/docs`: its route has no action, so the server answers a raw 405. */}
+			<form method="post" id="titled-no-action" action="/docs">
+				<button type="submit">Nowhere</button>
+			</form>
 		</>
 	);
 }

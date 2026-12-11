@@ -6,7 +6,8 @@ import { use, useEffect } from "react";
 import type { ReactNode } from "react";
 
 import type { BuiltPage, Payload, RouteQueries, Segment } from "../core/routes.js";
-import { isRouteErrorResponse, RouteErrorBoundary, useRouteError } from "./route-error.js";
+import { isRouteErrorResponse } from "../core/route-error.js";
+import { RouteErrorBoundary, useRouteError } from "./route-error.js";
 import { loadDocument, useNavigate } from "./router.js";
 
 /** Never settles: the server render of the build's segment of a `dynamic` route waits at it. */

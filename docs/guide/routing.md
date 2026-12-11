@@ -194,21 +194,24 @@ export function meta({ loaderData }) {
 
 ```tsx
 // app/endpoint.tsx
+import { isRouteErrorResponse } from "@ngrok/ebi/client";
+
 export function meta({ loaderData, error }) {
 	if (error != null) {
-		return [{ title: error.status === 404 ? "Endpoint not found" : "Something went wrong" }];
+		const missing = isRouteErrorResponse(error) && error.status === 404;
+		return [{ title: missing ? "Endpoint not found" : "Something went wrong" }];
 	}
 	return [{ title: `${loaderData.name} · Endpoints` }];
 }
 ```
 
 - The tags of the failed route are the tags of the error page. They replace a layout's tags by key, as a page's tags do, so the error page has one title. Set the title here, not as a `<title>` in the `ErrorBoundary`.
-- When no route matches the URL, the outer layout's `meta` gets the 404 as `error`, with the layout's own `loaderData`.
+- When no route matches the URL, the outer layout's `meta` runs a second time, with the 404 as `error` and the layout's own `loaderData`. The tags of that run are the tags of the 404 page.
 - The route whose `ErrorBoundary` renders, and each route under it, sets no other tags. The layouts above it keep theirs.
 - On an error page, `meta` sets only the tags of the document, such as the title, a `<meta>`, and the canonical link. A stylesheet link, an `itemProp` tag, and a JSON-LD entry do not render, because the route's component does not.
 - A `meta` that throws on an error page sets no tags. The layouts' tags stay, and `handleError` gets the error.
 - A component that throws does not run `meta` again, so its route sets no tags.
-- An error after the first byte cannot change the head. A `dynamic` route whose loader fails after the PPR shell went out keeps the tags of the shell, and its `meta` does not run. A crawler's document waits for the loader, so it gets the tags of the error page.
+- An error after the first byte cannot change the head. So a `dynamic` route, which sets no tags of the document, runs no `meta` for its error: when its loader fails after the PPR shell went out, the page keeps the tags of the shell.
 
 ## Response headers
 

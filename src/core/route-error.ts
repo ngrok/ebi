@@ -89,6 +89,24 @@ export function routeErrorOf(
 }
 
 /**
+ * Whether a route error is a response, such as the 404 of `notFound()`, and not a thrown error. Why
+ * here: a server route's `meta` calls it for its `error`, and a function of a `"use client"` module
+ * does not run on the server.
+ *
+ * @example
+ * isRouteErrorResponse({ status: 404, statusText: "Not Found", data: undefined }); // => true
+ */
+export function isRouteErrorResponse(error: unknown): error is ErrorResponse {
+	return (
+		typeof error === "object" &&
+		error != null &&
+		"status" in error &&
+		typeof error.status === "number" &&
+		"statusText" in error
+	);
+}
+
+/**
  * The value that `useRouteError()` returns for a route error of the payload. A route's `meta` gets
  * the same value as its `error`.
  */

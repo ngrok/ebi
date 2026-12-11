@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-import { Outlet } from "../../../../dist/client/index.js";
+import { isRouteErrorResponse, Outlet } from "../../../../dist/client/index.js";
 import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { redirect } from "../../../../dist/server/index.js";
 
@@ -14,11 +14,15 @@ export function loader({ url }: { url: URL }): Response | null {
 	return url.pathname.startsWith("/private") ? redirect("/docs") : null;
 }
 
-/** The title of the 404 page of a URL that matches no route: only then does the root get an `error`. */
-export function meta({ error }: { error?: unknown }): MetaDescriptor[] {
-	return typeof error === "object" && error != null && "status" in error
-		? [{ title: `Root ${String(error.status)}` }]
-		: [];
+/**
+ * The title of each page that sets none, and of the 404 page of a URL that matches no route: only
+ * then does the root get an `error`. With `?throw`, it throws on that page.
+ */
+export function meta({ error, url }: { error?: unknown; url: URL }): MetaDescriptor[] {
+	if (error != null && url.searchParams.has("throw")) {
+		throw new Error("the root meta failed");
+	}
+	return [{ title: isRouteErrorResponse(error) ? `Root ${error.status}` : "ebi errors fixture" }];
 }
 
 export default function Root(): ReactNode {
@@ -26,7 +30,6 @@ export default function Root(): ReactNode {
 		<html lang="en">
 			<head>
 				<meta charSet="utf-8" />
-				<title>ebi errors fixture</title>
 			</head>
 			<body>
 				<nav>

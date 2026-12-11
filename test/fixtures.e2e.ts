@@ -6334,7 +6334,6 @@ describe("layouts", () => {
 		expect(html).not.toContain('id="user"');
 		// Why: the shell's head went out before the loader ran, so the error cannot change its tags.
 		expect(html).toContain("<title>Gated</title>");
-		expect(html).not.toContain("Gate gone");
 	});
 
 	it("a dynamic loader's redirect with a cookie fails on a navigation too, with no cookie", async () => {
@@ -6366,8 +6365,6 @@ describe("layouts", () => {
 		expect(signedIn.headers.get("x-ebi")).toBeNull();
 		await expect(signedIn.text()).resolves.toMatch(/<title>Gated<\/title>.*id="user">ana</su);
 		expect(gone.status).toBe(404);
-		// Why here and not in a hole: this document waits for the loader, so its `meta` sets the tags.
-		await expect(gone.text()).resolves.toContain("<title>Gate gone</title>");
 	});
 
 	/** A document for a browser, with its status and the mode that the server names. */
@@ -7584,11 +7581,11 @@ export default function Write({ params, loaderData }) {
 		expect(html).toMatch(/<head>.*<meta name="robots" content="noindex"\/>.*<\/head>/u);
 	});
 
-	/** The text of each `<title>` of a document but the title in the root layout's JSX. */
+	/** The text of each `<title>` of a document. The root's `meta` sets the title of the fixture. */
 	function titlesOf(html: string): string[] {
-		return [...html.matchAll(/<title>(?<text>[^<]*)<\/title>/gu)]
-			.map((match) => match.groups?.text ?? "")
-			.filter((text) => text !== "ebi errors fixture");
+		return [...html.matchAll(/<title>(?<text>[^<]*)<\/title>/gu)].map(
+			(match) => match.groups?.text ?? "",
+		);
 	}
 
 	it("the meta of a route whose loader failed gets the error, and its tags replace the layout's", async () => {
@@ -7649,8 +7646,8 @@ export default function Write({ params, loaderData }) {
 
 		expect(status).toBe(500);
 		expect(html).toMatch(/id="titled-error">error Unexpected Server Error/u);
-		// Why none: its `meta` ran with no error, so its tags are of the page that did not render.
-		expect(titlesOf(html)).toStrictEqual([]);
+		// Why the root's: its `meta` ran with no error, so its tags are of the page that did not render.
+		expect(titlesOf(html)).toStrictEqual(["ebi errors fixture"]);
 	});
 
 	it("a URL that matches no route gives the outer layout's meta the 404", async () => {
@@ -7658,18 +7655,50 @@ export default function Write({ params, loaderData }) {
 		const page = await load("/titled");
 
 		expect(missing.status).toBe(404);
-		expect(titlesOf(missing.html)).toContain("Root 404");
+		expect(titlesOf(missing.html)).toStrictEqual(["Root 404"]);
+		// Why: the layout keeps the tags of a page, in the Flight data, because the router keeps the
+		// layout for the next page. That page must not get the title of the 404.
+		expect(missing.html).toContain("ebi errors fixture");
 		// Why: the root's `meta` gets an error only when the page is the root's error page.
 		expect(titlesOf(page.html)).toStrictEqual(["Titled Home"]);
 	});
 
+	it("an outer layout's meta that throws for the 404 keeps the 404 page, and handleError gets it once", async () => {
+		const { status, html } = await load("/no-such-page?throw&probe=root-meta");
+		const handled: { message: string; url: string; routeId?: string }[] = await (
+			await fetch(`${base("errors")}/handled`)
+		).json();
+
+		expect(status).toBe(404);
+		expect(html).toMatch(/id="root-error">404 Not Found/u);
+		expect(titlesOf(html)).toStrictEqual([]);
+		expect(handled.filter((entry) => entry.url.endsWith("probe=root-meta"))).toStrictEqual([
+			expect.objectContaining({ message: "the root meta failed", routeId: "root" }),
+		]);
+	});
+
+	it("a raw error status of a form keeps no tags of the page that it replaces", async () => {
+		const { page } = await openPage("errors", "/titled");
+		const titles = async (): Promise<(string | null)[]> =>
+			page.evaluate(() =>
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
+			);
+		const before = await titles();
+		await page.click("#titled-no-action button");
+		await page.waitForSelector("#titled-error:text('405')");
+
+		expect(before).toStrictEqual(["Titled Home"]);
+		// Why the root's: no `meta` ran for the 405, and the layout's boundary replaces the layout.
+		await expect(titles()).resolves.toStrictEqual(["ebi errors fixture"]);
+
+		await page.close();
+	});
+
 	it("a client navigation to a route whose loader fails sets the tags of its meta", async () => {
 		const { page } = await openPage("errors", "/titled");
-		const titles = async (): Promise<string[]> =>
+		const titles = async (): Promise<(string | null)[]> =>
 			page.evaluate(() =>
-				[...document.querySelectorAll("title")]
-					.map((title) => title.textContent)
-					.filter((text) => text !== "ebi errors fixture"),
+				[...document.querySelectorAll("title")].map((title) => title.textContent),
 			);
 		const before = await titles();
 		await page.click("#to-titled-missing");

@@ -50,11 +50,9 @@ export {
 	useSearchParams,
 	useSubmit,
 } from "../client/router.js";
-export {
-	//,
-	isRouteErrorResponse,
-	useRouteError,
-} from "../client/route-error.js";
+export { useRouteError } from "../client/route-error.js";
+// Why from core: a `meta` shared with a React Router app calls it on the server.
+export { isRouteErrorResponse } from "../core/route-error.js";
 export { useBlocker } from "../client/blocker.js";
 export type {
 	//,

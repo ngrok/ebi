@@ -786,17 +786,23 @@ function routeMeta(
 }
 
 /**
- * The tags of a route whose loader or action failed, from its `meta` with the error. Only the tags
- * of the whole document: the route's element does not render, so a tag that stays in it, such as a
- * stylesheet link or a JSON-LD entry, has no place. A `meta` that throws gives no tags, so the
- * layouts' tags stay, and `handleError` gets the throw.
+ * The tags of an error page, from the `meta` of a route with the error: the route whose loader or
+ * action failed, or the outer layout, with its loader's data, when no route matches the URL. Only
+ * the tags of the whole document: the route's element does not render, so a tag that stays in it,
+ * such as a stylesheet link or a JSON-LD entry, has no place. A `meta` that throws gives no tags,
+ * so the layouts' tags stay, and `handleError` gets the throw.
  */
 function failedHead(
 	module: ServerRouteModule,
-	{ match, url, error: routeError }: { match: Match; url: URL; error: RouteErrorValue },
+	{
+		match,
+		url,
+		loaderData,
+		error: routeError,
+	}: { match: Match; url: URL; loaderData?: unknown; error: RouteErrorValue },
 ): Segment["head"] {
 	try {
-		return routeMeta(module, { match, url, error: routeError })
+		return routeMeta(module, { match, url, loaderData, error: routeError })
 			?.filter((descriptor) => !("script:ld+json" in descriptor) && isDocumentTag(descriptor))
 			.map((descriptor) => Object.fromEntries(Object.entries(descriptor)));
 	} catch (error) {
@@ -813,8 +819,6 @@ async function routeSegment({
 	actionData,
 	actionError,
 	sample = false,
-	metaError,
-	hole = false,
 }: {
 	match: Match;
 	url: URL;
@@ -824,10 +828,6 @@ async function routeSegment({
 	actionError?: { thrown: unknown } | undefined;
 	/** Whether the params are stand-ins of the build. A loader that reads one fails the build. */
 	sample?: boolean;
-	/** The error of the page, for the `meta` of a route whose own loader did not fail: no route matches the URL. */
-	metaError?: RouteErrorValue;
-	/** Whether the segment streams into a PPR shell. Its error then sets no tags: the head went out. */
-	hole?: boolean;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -851,8 +851,10 @@ async function routeSegment({
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
 		const segment = failedSegment(match, thrown, boundary);
+		// Why not a `dynamic` route: it sets no tags of the document, because the head of a PPR shell
+		// goes out before its loader runs.
 		const head =
-			hole || segment.error == null
+			route.dynamic === true || segment.error == null
 				? undefined
 				: failedHead(module, { match, url, error: segment.error });
 		return head == null ? segment : { ...segment, head };
@@ -900,7 +902,7 @@ async function routeSegment({
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw buildRedirect(loaderData, route);
 	}
-	const meta = routeMeta(module, { match, url, loaderData, error: metaError });
+	const meta = routeMeta(module, { match, url, loaderData });
 	if (typeof module.default !== "function") {
 		throw new EbiError({ code: "EBI_NOT_A_COMPONENT", detail: `route \`${route.id}\`` });
 	}
@@ -2097,7 +2099,7 @@ async function holeSegments({
 		return match;
 	});
 	const settled = await Promise.allSettled(
-		placed.map(async (match) => renderSegment({ match, url, request, hole: true })),
+		placed.map(async (match) => renderSegment({ match, url, request })),
 	);
 	const redirectAt = settled.findIndex(
 		(result) => result.status === "rejected" && isRedirect(result.reason),
@@ -2492,13 +2494,22 @@ async function notFoundPayload({ url, request }: { url: URL; request: Request })
 	// Why: the 404 page gets the outer layout's `headers`, such as its font preload.
 	collectRouteHeaders(match == null ? [] : [match]);
 	const error: RouteErrorValue = { kind: "response", status: 404, statusText: "Not Found" };
-	const layout =
-		match == null ? undefined : await renderSegment({ match, url, request, metaError: error });
-	// Why the 404 segment gets the layout's tags: the layout's `meta` got the 404, so they are the tags
-	// of the error page, and the router renders those of the segment with the error. The layout's
-	// boundary replaces the layout, so its own list does not render. A layout whose own loader
-	// failed keeps the tags of its own error.
-	const head = layout?.error == null ? layout?.head?.filter(isDocumentTag) : undefined;
+	const layout = match == null ? undefined : await renderSegment({ match, url, request });
+	// Why a second run of the layout's `meta`, with the 404: its tags are those of the error page, and
+	// the router renders the tags of the segment with the error. The layout keeps the tags of a page,
+	// because the router keeps the layout for the next page. A layout whose own loader failed has
+	// the tags of its own error.
+	let head: Segment["head"];
+	if (
+		outer != null &&
+		match != null &&
+		layout?.error == null &&
+		typeof outer.server === "function" &&
+		outer.dynamic !== true
+	) {
+		const module = await serverModule(outer.server);
+		head = failedHead(module, { match, url, loaderData: layout?.data, error });
+	}
 	return {
 		segments: [
 			...(layout == null ? [] : [layout]),

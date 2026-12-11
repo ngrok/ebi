@@ -2905,7 +2905,11 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				// An error status renders the leaf's boundary on screen, as an action's thrown error does.
 				target = undefined;
 				const leaf = shown.at(-1);
-				payload = { segments: leaf == null ? [] : [{ ...leaf, element: null, error: failed }] };
+				// Why no `head`: the tags are of the page on screen, and no `meta` ran for this error.
+				payload = {
+					segments:
+						leaf == null ? [] : [{ ...leaf, element: null, error: failed, head: undefined }],
+				};
 				// Why: this commit has no fresh layouts, so the reloads that it carried load after it.
 				if (!traversing && carrier?.id === sentAt) {
 					owed.unshift(...carrier.waiters);
