@@ -3,7 +3,7 @@
 // gets a planted cost of 10% of ebi's CPU per request, and the check fails when the bench does not
 // see it. Linux only: the CPU time comes from `/proc`. Run `pnpm run build` first.
 //
-//   node ./test/bench-cpu.ts [--base <checkout>] [--processes 12] [--json <file>] [--check]
+//   node ./test/bench-cpu.ts [--base <checkout>] [--processes 24] [--json <file>] [--check]
 //
 // `--base` is a checkout of the merge base with `pnpm run build` done. Without it, the bench shows
 // the framework table and does not run the check.
@@ -20,7 +20,7 @@ import type { Served } from "./harness.ts";
 const { values } = parseArgs({
 	options: {
 		base: { type: "string" },
-		processes: { type: "string", default: "12" },
+		processes: { type: "string", default: "24" },
 		json: { type: "string" },
 		check: { type: "boolean", default: false },
 	},
@@ -225,8 +225,9 @@ type ServerCpu = {
  *
  * Why the median of the processes: one process of the same build read from 0.81 to 1.19 of another,
  * by the heap and code layout that it got, and one such process moved the pooled ratio by 5%. Why
- * 12 processes: with 4, the ratio of two runs of one build went from 0.90 to 1.05, and the 10%
- * control read as low as 1.02.
+ * 24 processes: with 12, unchanged code read 0.933 to 1.017 of its base in 13 CI runs, and a
+ * planted 10% read 1.036 to 1.113, so the two came within 2%. Twice the processes halve the
+ * variance of the median.
  */
 async function serverCpu(base: string | undefined, processes: number): Promise<ServerCpu> {
 	const frameworks = await loadInTurn(

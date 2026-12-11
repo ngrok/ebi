@@ -263,10 +263,10 @@ jobs:
   # Measures each server's CPU per request, and checks ebi against its merge base on the same
   # runner, with a planted cost as the control. Fails when ebi misses `serverCpuVsBase` in
   # test/bench-budgets.ts, or when the bench does not see the planted cost. Why its own job: it
-  # takes about 8 minutes, and a runner of its own shares no CPU with the browser benches.
+  # takes about 11 minutes, and a runner of its own shares no CPU with the browser benches.
   bench-cpu:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout 🛎️
         uses: actions/checkout@v7.0.1

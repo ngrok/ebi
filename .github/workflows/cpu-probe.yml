@@ -5,13 +5,14 @@ on:
     paths:
       - test/bench-cpu.ts
       - test/planted-cpu.ts
+      - test/bench-budgets.ts
       - .github/workflows/cpu-probe.yml
 permissions:
   contents: read
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
