@@ -559,7 +559,7 @@ const rows: Row[] = variants.map((variant) => {
 		median(own.map((sample) => sample[key]));
 	return {
 		variant: variant.name,
-		jsGzipKB: Math.round(pick("jsGzipBytes") / 102.4) / 10,
+		jsGzipBytes: pick("jsGzipBytes"),
 		ttfbMs: Math.round(pick("ttfbMs")),
 		fcpMs: Math.round(pick("fcpMs")),
 		lcpMs: Math.round(pick("lcpMs")),
@@ -602,7 +602,7 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "cls", label: "CLS", unit: "" },
 	{ metric: "tbtMs", label: "TBT", unit: " ms" },
 	{ metric: "inpMs", label: "INP", unit: " ms" },
-	{ metric: "jsGzipKB", label: "JS (gzip)", unit: " KB" },
+	{ metric: "jsGzipBytes", label: "JS (gzip)", unit: " B" },
 	{ metric: "coldMs", label: "Cold nav", unit: " ms" },
 	{ metric: "coldRequests", label: "Requests", unit: "" },
 	{ metric: "prefetchedMs", label: "Prefetched nav", unit: " ms" },

@@ -1,18 +1,40 @@
+/** The state of one `isJson` call: the objects that hold the value, and with `exact`, each object so far. */
+type Walk = { parents: Set<object>; seen: Set<object> | undefined };
+
 /**
- * Whether `JSON.parse(JSON.stringify(value))` gives the value back: a string, a boolean, a finite
- * number but `-0`, `null`, an array with no hole, or a plain object, with no cycle. Not a `bigint`,
- * a `Date`, a `Map`, `undefined`, a class instance, or an object with a symbol key, such as an
- * iterable, which JSON changes or does not hold.
- *
- * @example
- * isJson({ id: "ep_1", tags: ["a"] }); // => true
- * isJson({ at: new Date() }); // => false
+ * Whether an array has no hole and no property that is not an index, or an object is plain. Why
+ * each key of an array: JSON writes a hole as `null`, and it drops a property that is not an index.
  */
-export function isJson(
-	value: unknown,
-	/** The objects that hold `value`. One of them inside itself is a cycle. */
-	parents = new Set<object>(),
-): boolean {
+function hasJsonShape(value: object, { exact }: { exact: boolean }): boolean {
+	if (Array.isArray(value)) {
+		const keys = Object.keys(value);
+		return keys.length === value.length && keys.every((key, index) => key === String(index));
+	}
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || (prototype == null && !exact);
+}
+
+/**
+ * The value of each own property, or `undefined` when one is an accessor, is not enumerable, or has
+ * the key `__proto__`. Why the descriptors: the check then runs no getter.
+ */
+function ownData(value: object): unknown[] | undefined {
+	// Why: the `length` of an array is its own property, and it is not enumerable.
+	const names = Object.getOwnPropertyNames(value).filter(
+		(name) => !(name === "length" && Array.isArray(value)),
+	);
+	const items: unknown[] = [];
+	for (const name of names) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, name);
+		if (name === "__proto__" || descriptor?.enumerable !== true || !("value" in descriptor)) {
+			return undefined;
+		}
+		items.push(descriptor.value);
+	}
+	return items;
+}
+
+function holds(value: unknown, walk: Walk): boolean {
 	if (typeof value === "string" || typeof value === "boolean") {
 		return true;
 	}
@@ -26,30 +48,46 @@ export function isJson(
 	if (value == null) {
 		return true;
 	}
-	if (parents.has(value)) {
+	const exact = walk.seen != null;
+	if (
+		walk.parents.has(value) ||
+		walk.seen?.has(value) === true ||
+		!hasJsonShape(value, { exact })
+	) {
 		return false;
 	}
-	let items: unknown[];
-	if (Array.isArray(value)) {
-		// Why each key: JSON writes a hole as `null`, and it drops a property that is not an index.
-		const keys = Object.keys(value);
-		if (keys.length !== value.length || keys.some((key, index) => key !== String(index))) {
-			return false;
-		}
-		items = value;
-	} else {
-		const prototype: unknown = Object.getPrototypeOf(value);
-		if (prototype != null && prototype !== Object.prototype) {
-			return false;
-		}
-		items = Object.values(value);
-	}
+	walk.seen?.add(value);
 	// Why: JSON drops a symbol key, and Flight sends an object with `Symbol.iterator` as an array.
 	if (Object.getOwnPropertySymbols(value).length > 0) {
 		return false;
 	}
-	parents.add(value);
-	const plain = items.every((item) => isJson(item, parents));
-	parents.delete(value);
+	const items = exact ? ownData(value) : Object.values(value);
+	if (items == null) {
+		return false;
+	}
+	walk.parents.add(value);
+	const plain = items.every((item) => holds(item, walk));
+	walk.parents.delete(value);
 	return plain;
+}
+
+/**
+ * Whether `JSON.parse(JSON.stringify(value))` gives the value back: a string, a boolean, a finite
+ * number but `-0`, `null`, an array with no hole, or a plain object, with no cycle. Not a `bigint`,
+ * a `Date`, a `Map`, `undefined`, a class instance, or an object with a symbol key, such as an
+ * iterable, which JSON changes or does not hold.
+ *
+ * With `exact`, the browser also gets from the JSON text what it gets from Flight, and the check
+ * runs no code of the value. It then refuses one object in two places, which Flight sends as one
+ * object; an object with no prototype, which Flight refuses; an own `__proto__` key, which Flight
+ * drops; and an accessor or a property that is not enumerable, such as a hidden `toJSON` or `then`,
+ * which JSON and Flight read in different ways.
+ *
+ * @example
+ * isJson({ id: "ep_1", tags: ["a"] }); // => true
+ * isJson({ at: new Date() }); // => false
+ * isJson(((row) => [row, row])({ id: 1 }), { exact: true }); // => false
+ */
+export function isJson(value: unknown, { exact = false }: { exact?: boolean } = {}): boolean {
+	return holds(value, { parents: new Set(), seen: exact ? new Set() : undefined });
 }

@@ -12,11 +12,19 @@ export type Metric =
 	| "cls"
 	| "tbtMs"
 	| "inpMs"
-	| "jsGzipKB"
+	| "jsGzipBytes"
 	| "coldMs"
 	| "coldRequests"
 	| "prefetchedMs"
 	| "prefetchedRequests";
+
+/**
+ * The room over the measured bytes of the first-load JS, for all changes together and not for each
+ * one: the change that goes past it measures again and names its bytes. Why not 0: a change with no
+ * feature, such as a rename, moves the gzip size by a few bytes. Why 50 B: the smallest change that
+ * the history below names is 56 B, so each such change must raise the budget.
+ */
+const JS_ALLOWANCE_BYTES = 50;
 
 export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 	// CI medians: TTFB 3, FCP 32, LCP 316 (before the PPR reveal fix), TBT 0, INP 16, cold 36, prefetched 17.
@@ -71,10 +79,14 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// the router, so a fetcher reads a resource route and code submits as a form does. Why 98: a
 		// click with no hover starts its data request and its module request in its own task, 73 B
 		// (100,267 → 100,340 bytes). Before, each started after the frame of the click, about 10 ms
-		// later.
-		jsGzipKB: 98,
+		// later. Why 100,441 B: the browser reads an answer with no segment, such as a redirect, as
+		// JSON text, 54 B (100,387 → 100,441 bytes). The Flight client can leave a page with no
+		// server component only after each such answer has another format (#121). Why bytes from here:
+		// each machine reads the same count for a build, and a budget rounded to 0.1 KB fails a change
+		// of 3 B when the count is near the next step.
+		jsGzipBytes: 100_441 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
-		// `jsGzipKB`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
+		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
 		coldMs: 45,
 		coldRequests: 2,
@@ -116,8 +128,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, 97.9, and 98: see desktop.
-		jsGzipKB: 98,
+		// 97.5, 97.7, 97.8, 97.9, 98, and 100,441 B: see desktop.
+		jsGzipBytes: 100_441 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.

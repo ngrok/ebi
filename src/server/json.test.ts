@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { isJson } from "./json.ts";
 
+const shared = { id: 1 };
+
 describe("isJson", () => {
 	it.each([
 		["a tree of JSON values", { id: "ep_1", ok: true, count: 2, none: null, list: [1, [2]] }],
@@ -37,6 +39,39 @@ describe("isJson", () => {
 		["a symbol", [Symbol("x")]],
 	])("refuses %s", (_name, value) => {
 		expect(isJson(value)).toBe(false);
+	});
+
+	it.each([
+		["a tree of JSON values", { id: "ep_1", ok: true, none: null, list: [1, [{ deep: "x" }]] }],
+		["two objects with the same fields", [{ id: 1 }, { id: 1 }]],
+	])("with `exact`, takes %s", (_name, value) => {
+		expect(isJson(value, { exact: true })).toBe(true);
+	});
+
+	it.each([
+		["one object in two places", { rows: [shared], selected: shared }],
+		["an object with no prototype", Object.assign(Object.create(null) as object, { id: 1 })],
+		["an own `__proto__` key", JSON.parse('{"__proto__":1}') as unknown],
+		["a hidden `toJSON`", Object.defineProperty({ id: 1 }, "toJSON", { value: () => 12n })],
+		// oxlint-disable-next-line unicorn/no-thenable -- the check must refuse such an object, which Flight reads as a promise.
+		["a hidden `then`", Object.defineProperty({ id: 1 }, "then", { value: () => 42 })],
+		["a hidden property on an array", Object.defineProperty([1], "extra", { value: 1 })],
+		["a cycle", ((row: { self?: unknown }) => Object.assign(row, { self: [row] }))({})],
+	])("with `exact`, refuses %s", (_name, value) => {
+		expect(isJson(value, { exact: true })).toBe(false);
+	});
+
+	it("with `exact`, refuses a getter and does not run it", () => {
+		let reads = 0;
+		const value = {
+			get count(): number {
+				reads += 1;
+				return reads;
+			},
+		};
+
+		expect(isJson({ nested: [value] }, { exact: true })).toBe(false);
+		expect(reads).toBe(0);
 	});
 
 	it("refuses a cycle, and does not overflow the stack", () => {
