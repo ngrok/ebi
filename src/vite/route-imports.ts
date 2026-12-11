@@ -1,6 +1,7 @@
 // Drops the route modules of the other side from the routes file, so they never reach a bundle.
 // The rsc build keeps `server` imports and drops `client` imports; the ssr and client builds do the
-// opposite. `true` keeps the fact that the route has that module.
+// opposite. `true` keeps the fact that the route has that module. In the rsc build, a client module
+// whose exports the plugin can read gets `{ exports }` instead, from a function at the end of the file.
 //
 // Why a syntax tree and not a regex: an import path can hold `)`, as in `routes/_void(0)/x.tsx`,
 // and a regex that stops at the first `)` cuts the call in half.
@@ -101,6 +102,13 @@ function lazyImportSource(node: unknown): string | undefined {
 		body.type === "ImportExpression"
 		? staticString(unwrap(body.source))
 		: undefined;
+}
+
+/** The path of a lazy import, such as `./page.tsx` in `() => import("./page.tsx")`. */
+function importSource(node: unknown): string | undefined {
+	const arrow = unwrap(node);
+	const body = isNode(arrow) ? unwrap(arrow.body) : undefined;
+	return isNode(body) ? (staticString(unwrap(body.source)) ?? undefined) : undefined;
 }
 
 /** The key of a property, or `null` for a computed key that the source does not spell out. */
@@ -415,6 +423,163 @@ function references(node: unknown, found: Node[], at?: { parent: Node; field: st
 	return found;
 }
 
+/** The function node types. */
+const FUNCTION_TYPES = new Set([
+	"FunctionDeclaration",
+	"FunctionExpression",
+	"ArrowFunctionExpression",
+]);
+
+/** The nodes that end the reach of a `var`: functions, and class static blocks and bodies. */
+const VAR_SCOPES = new Set([
+	"FunctionDeclaration",
+	"FunctionExpression",
+	"ArrowFunctionExpression",
+	"StaticBlock",
+	"ClassBody",
+]);
+
+/** The names that `var` declares in a function body or static block, also in its inner blocks. */
+function varNames(node: unknown, found: string[]): string[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			varNames(child, found);
+		}
+	} else if (isNode(node) && !VAR_SCOPES.has(node.type)) {
+		if (node.type === "VariableDeclaration" && node.kind === "var") {
+			found.push(...(declaredNames(node) ?? []));
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				varNames(child, found);
+			}
+		}
+	}
+	return found;
+}
+
+/** The names that the statements of a block declare for that block only. */
+function blockNames(statements: unknown): string[] {
+	return (Array.isArray(statements) ? statements : []).flatMap((statement: unknown) =>
+		isNode(statement) &&
+		(statement.type === "ClassDeclaration" ||
+			statement.type === "FunctionDeclaration" ||
+			(statement.type === "VariableDeclaration" && statement.kind !== "var"))
+			? (declaredNames(statement) ?? [])
+			: [],
+	);
+}
+
+/** The names of a function's own name and parameters, which its whole node can read. */
+function functionNames(node: Node): string[] {
+	const params: unknown[] = Array.isArray(node.params) ? node.params : [];
+	return [
+		// Why not a declaration's name: it binds in the scope around the declaration.
+		...(node.type !== "FunctionDeclaration" && isNode(node.id) && typeof node.id.name === "string"
+			? [node.id.name]
+			: []),
+		...params.flatMap(
+			(param) =>
+				bindingNames(isNode(param) && param.type === "AssignmentPattern" ? param.left : param) ??
+				[],
+		),
+	];
+}
+
+/**
+ * The parts of a function in which `name` is its own: all of it for its name or a parameter, its
+ * body for a `var`. Why not all of it for a `var`: a parameter's default reads the outer binding.
+ */
+function functionParts(node: Node, name: string): unknown[] {
+	if (functionNames(node).includes(name)) {
+		return [node];
+	}
+	return varNames(node.body, []).includes(name) ? [node.body] : [];
+}
+
+/**
+ * The parts of `node` in which a binding of its own named `name` hides the hook. Why parts: a
+ * body's `var` does not reach a parameter's default, and a switch's `let` does not reach its
+ * discriminant.
+ */
+function localParts(node: Node, name: string): unknown[] {
+	if (FUNCTION_TYPES.has(node.type)) {
+		return functionParts(node, name);
+	}
+	const [names, parts] = ownBindings(node);
+	return names.includes(name) ? parts : [];
+}
+
+/** The names that a scope node other than a function declares, with the parts that they reach. */
+function ownBindings(node: Node): [string[], unknown[]] {
+	switch (node.type) {
+		case "ClassExpression": {
+			return [isNode(node.id) && typeof node.id.name === "string" ? [node.id.name] : [], [node]];
+		}
+		case "BlockStatement": {
+			return [blockNames(node.body), [node]];
+		}
+		case "StaticBlock": {
+			return [[...blockNames(node.body), ...varNames(node.body, [])], [node]];
+		}
+		case "SwitchStatement": {
+			const cases: unknown[] = Array.isArray(node.cases) ? node.cases : [];
+			return [cases.flatMap((item) => (isNode(item) ? blockNames(item.consequent) : [])), cases];
+		}
+		case "CatchClause": {
+			return [bindingNames(node.param) ?? [], [node]];
+		}
+		case "ForStatement":
+		case "ForInStatement":
+		case "ForOfStatement": {
+			return [blockNames([node.init ?? node.left]), [node]];
+		}
+		default: {
+			return [[], []];
+		}
+	}
+}
+
+/**
+ * The parts of the file in which `name` is a local binding: a function's own name, parameter, or
+ * `var`, a block's `let`, `const`, `class`, or `function`, or a `catch` parameter. Why: a parameter
+ * named `handleError` in another function is not the hook.
+ */
+function shadowingScopes(node: unknown, name: string, found: Node[]): Node[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			shadowingScopes(child, name, found);
+		}
+	} else if (isNode(node)) {
+		found.push(...localParts(node, name).filter((part) => isNode(part)));
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				shadowingScopes(child, name, found);
+			}
+		}
+	}
+	return found;
+}
+
+/** Each decorator in a tree, such as `@dec(x)` on a class or a parameter. */
+function decoratorNodes(node: unknown, found: Node[]): Node[] {
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			decoratorNodes(child, found);
+		}
+	} else if (isNode(node)) {
+		if (node.type === "Decorator") {
+			found.push(node);
+		}
+		for (const [field, child] of Object.entries(node)) {
+			if (field !== "type" && typeof child === "object") {
+				decoratorNodes(child, found);
+			}
+		}
+	}
+	return found;
+}
+
 /**
  * The server-only statements of the routes file: the `handleError` export, and each import or
  * private declaration that only the dropped statements read. Why: an error tracker's server SDK
@@ -478,7 +643,14 @@ function serverOnlyStatements(program: Node, filename: string): Node[] {
 	const reads = references(program, []);
 	/** The reads of a name. Those inside the statement that declares it include its own name. */
 	const readsOf = (name: string): Node[] => reads.filter((node) => node.name === name);
-	if (readsOf("handleError").some((node) => !inside(node, hook))) {
+	const scopes = shadowingScopes(program, "handleError", []);
+	const decorators = decoratorNodes(program, []);
+	// Why each read in a decorator: a legacy decorator's argument runs outside its class, where a
+	// parameter of the same name does not reach, and a class's own decorators run before its name.
+	const isRead = (node: Node): boolean =>
+		decorators.some((decorator) => inside(node, decorator)) ||
+		!scopes.some((scope) => inside(node, scope));
+	if (readsOf("handleError").some((node) => !inside(node, hook) && isRead(node))) {
 		refuse();
 	}
 	const dropped = [hook];
@@ -526,6 +698,98 @@ function marker(original: string): string {
 }
 
 /**
+ * The name of the function that the rsc build appends to give each client route its exports: one
+ * that the file does not use yet, so it cannot clash with the app's own names.
+ */
+function factsName(code: string): string {
+	let name = "__ebiClient";
+	while (code.includes(name)) {
+		name += "_";
+	}
+	return name;
+}
+
+/**
+ * The code that replaces a client import in the rsc build: `call`, padded as `marker` pads `true`,
+ * or `undefined` when the call does not fit on one line of the import.
+ */
+function factsMarker(original: string, call: string): string | undefined {
+	const spaces = blank(original);
+	const at = spaces.search(new RegExp(` {${call.length}}`, "u"));
+	return at === -1 ? undefined : `${spaces.slice(0, at)}${call}${spaces.slice(at + call.length)}`;
+}
+
+/**
+ * The names that a module exports, or `undefined` when its code does not list them all, as with
+ * `export *`. `default` names the default export.
+ *
+ * @example
+ * moduleExports('export default function Page() {}\nexport { Boundary as ErrorBoundary };', "page.tsx"); // => ["default", "ErrorBoundary"]
+ */
+export function moduleExports(code: string, filename: string): string[] | undefined {
+	const parsed = parseSync(filename, code, {
+		lang: LANGS[path.extname(filename).slice(1)] ?? "jsx",
+	});
+	if (parsed.errors.length > 0 || !Array.isArray(parsed.program.body)) {
+		return undefined;
+	}
+	const lists = parsed.program.body.map((statement: unknown) => statementExports(statement));
+	return lists.every((list) => list != null) ? lists.flat() : undefined;
+}
+
+/** The name an export gives, also a quoted one: `export { x as "y" }`. */
+function exportedName(node: Node): string {
+	return String(node.type === "Literal" ? node.value : node.name);
+}
+
+/** The names that one statement exports, or `undefined` when the code does not list them. */
+function statementExports(statement: unknown): string[] | undefined {
+	if (!isNode(statement)) {
+		return [];
+	}
+	if (statement.type === "ExportDefaultDeclaration") {
+		return ["default"];
+	}
+	if (statement.type === "ExportAllDeclaration") {
+		return isNode(statement.exported) ? [exportedName(statement.exported)] : undefined;
+	}
+	if (statement.type !== "ExportNamedDeclaration") {
+		return [];
+	}
+	// Why: a type is gone at run time, so the browser's module does not have it.
+	if (statement.exportKind === "type") {
+		return [];
+	}
+	const declared = isNode(statement.declaration) ? declarationExports(statement.declaration) : [];
+	const specifiers: unknown[] = Array.isArray(statement.specifiers) ? statement.specifiers : [];
+	const named = specifiers.flatMap((specifier) =>
+		isNode(specifier) && specifier.exportKind !== "type" && isNode(specifier.exported)
+			? [exportedName(specifier.exported)]
+			: [],
+	);
+	return declared == null ? undefined : [...declared, ...named];
+}
+
+/** The TypeScript declarations that leave nothing at run time. */
+const TYPE_DECLARATIONS = new Set([
+	"TSTypeAliasDeclaration",
+	"TSInterfaceDeclaration",
+	"TSDeclareFunction",
+]);
+
+/** The run-time names that an exported declaration gives, or `undefined` when unknown. */
+function declarationExports(declaration: Node): string[] | undefined {
+	if (TYPE_DECLARATIONS.has(declaration.type) || declaration.declare === true) {
+		return [];
+	}
+	if (declaration.type === "TSEnumDeclaration" || declaration.type === "TSModuleDeclaration") {
+		const { id } = declaration;
+		return isNode(id) && typeof id.name === "string" ? [id.name] : undefined;
+	}
+	return declaredNames(declaration);
+}
+
+/**
  * The routes file with each `drop: () => import(...)` property replaced by `drop: true`. With
  * `drop: "server"`, the `handleError` export and each import that only it reads become spaces too. Throws
  * `EBI_ROUTE_IMPORT_FORM` for a `server` or `client` of another form in the options of a route
@@ -543,12 +807,21 @@ export function dropRouteImports(
 		filename,
 		isEbi,
 		moduleType,
+		clientExports,
+		unplaced,
 	}: {
 		drop: "server" | "client";
 		filename: string;
 		isEbi: (source: string) => boolean;
 		/** The module type that the bundler gives, such as `ts` for a virtual module. */
 		moduleType?: string | undefined;
+		/**
+		 * With `drop: "client"`, the exports of a client module by its import path, or `null`
+		 * when unknown. A known list replaces `true` with `{ exports }`.
+		 */
+		clientExports?: ((source: string) => readonly string[] | null) | undefined;
+		/** Gets each client import whose exports are known but whose call does not fit its line. */
+		unplaced?: ((source: string) => void) | undefined;
 	},
 ): string {
 	const file = filename.replace(/\?.*$/su, "");
@@ -572,8 +845,24 @@ export function dropRouteImports(
 	}
 	const parts: string[] = [];
 	let at = 0;
+	const facts: (readonly string[])[] = [];
+	const name = factsName(code);
+	const replaceImport = (node: Node): ((original: string) => string) => {
+		const source = importSource(node);
+		const exports = drop === "client" && source != null ? clientExports?.(source) : undefined;
+		if (exports == null || source == null) {
+			return marker;
+		}
+		const placed = factsMarker(code.slice(node.start, node.end), `${name}(${facts.length})`);
+		if (placed == null) {
+			unplaced?.(source);
+			return marker;
+		}
+		facts.push(exports);
+		return () => placed;
+	};
 	const all = [
-		...ranges.map((node) => ({ node, replace: marker })),
+		...ranges.map((node) => ({ node, replace: replaceImport(node) })),
 		// Why the `;`: a file with no semicolons must not join the statements around the dropped one.
 		...statements.map((node) => ({
 			node,
@@ -591,6 +880,12 @@ export function dropRouteImports(
 		}
 	}
 	parts.push(code.slice(at));
+	// Why a function declaration at the end: it is hoisted, so the route table can call it, and the
+	// code above keeps its positions.
+	if (facts.length > 0) {
+		const list = facts.map((exports) => `{ exports: ${JSON.stringify(exports)} }`).join(", ");
+		parts.push(`\nfunction ${name}(i) {\n\treturn [${list}][i];\n}\n`);
+	}
 	return parts.join("");
 }
 

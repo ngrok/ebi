@@ -21,6 +21,11 @@ export type Scope = {
 		loader: Map<string, Headers>;
 		action: Headers;
 		error: Map<string, Headers>;
+		/**
+		 * The server routes whose loader or action failed, or whose component threw in the HTML render,
+		 * so their nearest `ErrorBoundary` renders.
+		 */
+		failed: Set<string>;
 		/** Set when ebi rendered the document, so the routes' `headers` apply to it. */
 		rendered?: boolean;
 	};
@@ -35,9 +40,13 @@ export type Scope = {
 		nonceRead?: boolean;
 		/** The app read `isPrerendering()`, so its output can be for the build only. */
 		prerenderingRead?: boolean;
+		/** A `dynamic` route left its hole. Apart from `dynamicReached`: a request renders that hole itself. */
+		holeReached?: boolean;
 		nonce: string;
 		failure?: EbiError | undefined;
 		onDynamic: () => void;
+		/** Each prerendered page that came out with `noindex`. Only a resource's prerender has it. */
+		noindex?: ReadonlySet<string>;
 	};
 };
 

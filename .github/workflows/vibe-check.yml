@@ -82,7 +82,7 @@ jobs:
         with:
           run_install: false
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version-file: ".nvmrc"
           cache: "pnpm"
@@ -127,7 +127,7 @@ jobs:
         with:
           run_install: false
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version-file: ".nvmrc"
           cache: "pnpm"
@@ -166,7 +166,7 @@ jobs:
         with:
           run_install: false
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version-file: ".nvmrc"
           cache: "pnpm"
@@ -211,6 +211,55 @@ jobs:
       - name: Dev benchmark 📊
         run: pnpm --silent run bench:dev --rounds 5 >> "$GITHUB_STEP_SUMMARY"
 
+  # Measures the memory of the app fixture and its three twins: the server's heap and its growth
+  # under load, with a planted leak as the control, and the page's heap, DOM nodes, and listeners
+  # over client navigations. Fails when ebi misses a budget in test/bench-memory.ts, or when the
+  # bench does not show the planted leak. Why its own job: it takes about as long as the bench job.
+  bench-memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout 🛎️
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # Use pnpm version from root package.json#packageManager
+      - name: Install pnpm 📦
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Install Dependencies 📥
+        run: pnpm install --frozen-lockfile
+
+      - name: Build 🏗️
+        run: pnpm run build
+
+      - name: Install Chromium 🌐
+        # Why no `--with-deps`: see the bench job.
+        run: pnpm exec playwright install chromium
+
+      - name: Memory benchmark 🧠
+        env:
+          NODE_ENV: production
+        run: pnpm --silent run bench:memory --check --json bench-memory.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload memory samples 📤
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bench-memory
+          path: bench-memory.json
+          if-no-files-found: ignore
+
   vibe-check:
     name: vibe-check
     runs-on: ubuntu-latest
@@ -220,6 +269,7 @@ jobs:
       - checks
       - fixtures
       - bench
+      - bench-memory
     if: ${{ always() && !cancelled() }}
     steps:
       - name: Verify all vibe check jobs passed
@@ -228,13 +278,15 @@ jobs:
           CHECKS_RESULT: ${{ needs.checks.result }}
           FIXTURES_RESULT: ${{ needs.fixtures.result }}
           BENCH_RESULT: ${{ needs.bench.result }}
+          BENCH_MEMORY_RESULT: ${{ needs.bench-memory.result }}
         run: |
           echo "mise-lock-check: $MISE_LOCK_CHECK_RESULT"
           echo "checks: $CHECKS_RESULT"
           echo "fixtures: $FIXTURES_RESULT"
           echo "bench: $BENCH_RESULT"
+          echo "bench-memory: $BENCH_MEMORY_RESULT"
 
-          if [[ "$MISE_LOCK_CHECK_RESULT" != "success" || "$CHECKS_RESULT" != "success" || "$FIXTURES_RESULT" != "success" || "$BENCH_RESULT" != "success" ]]; then
+          if [[ "$MISE_LOCK_CHECK_RESULT" != "success" || "$CHECKS_RESULT" != "success" || "$FIXTURES_RESULT" != "success" || "$BENCH_RESULT" != "success" || "$BENCH_MEMORY_RESULT" != "success" ]]; then
             echo "One or more vibe check jobs did not succeed."
             exit 1
           fi

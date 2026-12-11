@@ -3,7 +3,7 @@
   "type": "module",
   "sideEffects": true,
   "engines": {
-    "node": "^26.0.0"
+    "node": "^26.15.0"
   },
   "//": "A stand-in for an error tracker's SDK. Why `sideEffects`: ebi's own package.json sets it to false, and an SDK starts when it loads."
 }

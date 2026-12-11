@@ -98,6 +98,17 @@ export default [
 				prerender: true,
 			}),
 		]),
+		// A `dynamic` session gate: the shell goes out before its loader runs.
+		layout("gate", { server: () => import("./app/gate.tsx"), dynamic: true }, [
+			route("gated", "/gated", { server: () => import("./app/gated.tsx"), prerender: true }),
+			route("gated-client", "/gated/client", {
+				client: () => import("./app/gated-client.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(plainQuery);
+				},
+				prerender: true,
+			}),
+		]),
 		// This layout reads `isPrerendering()`, so no request takes it from the build.
 		layout("stage", { server: () => import("./app/stage.tsx") }, [
 			route("staged", "/staged", {

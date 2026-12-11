@@ -1,5 +1,5 @@
 import { EbiError } from "./errors.js";
-import { PAYLOAD_SEGMENT } from "./routes.js";
+import { isModuleFacts, PAYLOAD_SEGMENT } from "./routes.js";
 import type { RouteDef } from "./routes.js";
 
 /** One route as JSON: what `ebi routes --json` prints and what an agent reads. */
@@ -74,7 +74,7 @@ export function assertDropped(routes: readonly RouteDef[], side: "server" | "cli
 	const kept = side === "server" ? "client" : "server";
 	for (const item of routes) {
 		// Why not only a function: an eager `import()` promise also loads the module.
-		if (item[side] != null && item[side] !== true) {
+		if (item[side] != null && item[side] !== true && !isModuleFacts(item[side])) {
 			throw new EbiError({
 				code: "EBI_ROUTE_IMPORT_FORM",
 				detail: `route \`${item.id}\`: its \`${side}\` module reached a build that must not load it`,

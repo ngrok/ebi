@@ -22,7 +22,8 @@ import { errors, setErrorCatalog } from "../core/errors.js";
 import { isDocumentTag } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
+import type { BuiltPage, HoleData, Payload, QueryEntry, Segment } from "../core/routes.js";
+import { holePayload } from "../client/hole.js";
 import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
 import { queriesHole } from "./queries-hole.js";
 import { shellStream } from "./shell-stream.js";
@@ -554,9 +555,10 @@ export function resumeBuilt({
 	nonce,
 	tags,
 	onServerError,
-	built,
+	built: built_,
 	page,
 	queries,
+	holes,
 }: {
 	shell: ShellPrelude;
 	postponed: PostponedState;
@@ -568,6 +570,8 @@ export function resumeBuilt({
 	built: { flight: string; at: number };
 	page: BuiltPage;
 	queries: Promise<string | ReadableStream<Uint8Array>> | null;
+	/** The Flight data of a `HoleData`, when the request renders segments (see `BuiltPage.holes`). */
+	holes?: ReadableStream<Uint8Array> | undefined;
 }): ReadableStream<Uint8Array> {
 	const pageText = JSON.stringify(page);
 	const head = encoder.encode(
@@ -575,7 +579,7 @@ export function resumeBuilt({
 			nonce,
 			tags,
 			page: {
-				at: built.at,
+				at: built_.at,
 				script: inlineScript(`self.${BUILT_PAGE}=JSON.parse(${JSON.stringify(pageText)})`, nonce),
 			},
 		}),
@@ -587,7 +591,23 @@ export function resumeBuilt({
 		const [forHtml, forBrowser] = data.tee();
 		return { forHtml, forBrowser };
 	});
+	const [holesForHtml, holesForBrowser] = holes?.tee() ?? [];
 	const read = async (): Promise<Payload> => {
+		const built = await createFromReadableStream<Payload>(
+			bytesStream(encoder.encode(built_.flight)),
+		);
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the text is of a `BuiltPage`.
+		const parsed = JSON.parse(pageText) as BuiltPage;
+		if (holesForHtml != null) {
+			// Why the render waits for the segments: the router nests them, and the shell is out already.
+			const data = await createFromReadableStream<HoleData>(holesForHtml);
+			return holePayload({
+				built,
+				page: parsed,
+				queries: data.queries,
+				holes: await data.segments,
+			});
+		}
 		// Why here, in the render: the Flight client gives each preload of the data that it decodes
 		// to the render that is current, and a callback runs in the context that made it.
 		const entries = sent?.then(async (data) =>
@@ -599,12 +619,7 @@ export function resumeBuilt({
 		// Why: the page reads the queries only after the layouts decode, and a rejection with no
 		// handler until then stops Node.
 		entries?.catch(ignore);
-		return builtPayload({
-			built: await createFromReadableStream<Payload>(bytesStream(encoder.encode(built.flight))),
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the text is of a `BuiltPage`.
-			page: JSON.parse(pageText) as BuiltPage,
-			queries: entries ?? null,
-		});
+		return builtPayload({ built, page: parsed, queries: entries ?? null });
 	};
 	const html = resume(root(read, nonce), postponed, {
 		nonce,
@@ -615,6 +630,10 @@ export function resumeBuilt({
 	html.catch((error: unknown) => onServerError?.(error));
 	// Why no wait for the render or for the queries: the prelude leaves before the layouts decode,
 	// and a boundary that needs no query leaves before the queries settle.
+	// Why the hole data alone: it holds the page's queries too.
+	if (holesForBrowser != null) {
+		return shellStream(head, html, flightScripts(holesForBrowser, nonce));
+	}
 	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
 }
 
