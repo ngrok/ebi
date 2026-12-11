@@ -19,7 +19,10 @@ export async function action({ formData }: { formData: FormData }): Promise<Resp
 	throw kind === "forbidden"
 		? new Response("no", { status: 403 })
 		: kind === "unauthorized"
-			? new Response("who", { status: 401 })
+			? new Response("who", {
+					status: 401,
+					headers: { "www-authenticate": 'Bearer realm="ebi"' },
+				})
 			: kind === "busy"
 				? new Response("later", {
 						status: 429,

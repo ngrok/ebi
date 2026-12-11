@@ -7723,6 +7723,9 @@ export default function Write({ params, loaderData }) {
 		const busy = await post("busy");
 		const created = await post("created", { "x-ebi": "action" });
 		const busyHtml = await busy.text();
+		// Why: a 401 keeps the action's challenge, on a client submit too.
+		const challenge = await post("unauthorized", { "x-ebi": "action" });
+		await challenge.body?.cancel();
 		// Why: a log or a monitor reads the status of a client submit too, as in React Router.
 		const client = await Promise.all(
 			[
@@ -7756,6 +7759,7 @@ export default function Write({ params, loaderData }) {
 			read: (await post("read")).status,
 			created: [created.status, created.headers.get("location")],
 			client,
+			challenge: [challenge.status, challenge.headers.get("www-authenticate")],
 		}).toStrictEqual({
 			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
 			busyPage: true,
@@ -7763,6 +7767,7 @@ export default function Write({ params, loaderData }) {
 			read: 422,
 			created: [201, "/docs/act/1"],
 			client: [500, 403, 401, 403],
+			challenge: [401, 'Bearer realm="ebi"'],
 		});
 	});
 
