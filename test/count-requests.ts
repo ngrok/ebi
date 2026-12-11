@@ -6,8 +6,43 @@
 //   node ./test/count-requests.ts <checkout> <requests> [extraEvery]
 import { pathToFileURL } from "node:url";
 
-/** Unmeasured requests first. Why: V8 compiles the hot functions in these, and the counts differ until it does. */
-const WARM = 50;
+/**
+ * Unmeasured requests first. Why: V8 compiles the hot functions in these, and a count that includes
+ * them moves with when V8 does it.
+ */
+const WARM = 200;
+
+/**
+ * Timers of up to this many ms run as immediates. Why: the fixture API waits 50 ms, and a 0 ms timer
+ * fires after 1 ms of wall time. Under Valgrind on a busy runner, those timers fired at other points
+ * between the render's steps, so the event loop took other turns and 4 counts of one build were up
+ * to 4% apart. Immediates run in the order that the code makes them, with no clock. The render's
+ * cutoffs, 250 ms and more, keep their clock.
+ */
+const IMMEDIATE_MS = 100;
+const clockTimeout = globalThis.setTimeout;
+const clockClear = globalThis.clearTimeout;
+const immediates = new WeakSet<object>();
+globalThis.setTimeout = ((
+	callback: (...args: unknown[]) => void,
+	ms?: number,
+	...args: unknown[]
+) => {
+	if ((ms ?? 0) > IMMEDIATE_MS) {
+		return clockTimeout(callback, ms, ...args);
+	}
+	const immediate = setImmediate(callback, ...args);
+	immediates.add(immediate);
+	return immediate;
+}) as typeof setTimeout;
+globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+	if (handle != null && typeof handle === "object" && immediates.has(handle)) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the handle came from setImmediate.
+		clearImmediate(handle as unknown as NodeJS.Immediate);
+	} else {
+		clockClear(handle);
+	}
+}) as typeof clearTimeout;
 
 const [root = ".", requests = "0", extraEvery = "0"] = process.argv.slice(2);
 const entry = `${root}/test/fixtures/app/build/server/rsc/index.js`;

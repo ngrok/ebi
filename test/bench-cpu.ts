@@ -13,6 +13,7 @@ import { writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import { serverCpuVsBase } from "./bench-budgets.ts";
@@ -198,15 +199,15 @@ async function loadInTurn(
 }
 
 /**
- * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It reads
- * 1.067 to 1.078 of the base, because a render just after another costs less.
+ * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It read
+ * 1.084 to 1.087 of ebi, because a render just after another costs a little less.
  */
 const EXTRA_EVERY = 10;
 /**
  * The request counts of the two counted runs of each build. The difference of the two counts over
  * the difference of the requests gives one request's instructions, with no start-up or warm-up.
  */
-const REQUESTS = [100, 300] as const;
+const REQUESTS = [200, 1200] as const;
 /** How many times to count each build. */
 const REPEATS = 2;
 
@@ -226,8 +227,7 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				"--smc-check=all-non-file",
 				process.execPath,
 				// Why: V8 then runs its compilers and its garbage collector on the main thread, at points
-				// that do not depend on time. Without it, 4 counts of one build were 3.6% apart, and with
-				// it 0.26%.
+				// that do not depend on time. Without it, 4 counts of one build were 3.6% apart.
 				"--predictable",
 				countScript,
 				root,
@@ -281,6 +281,12 @@ type Counts = {
  */
 async function countInstructions(base: string): Promise<Counts> {
 	const head = join(import.meta.dirname, "..");
+	// Why the base's own harness: it builds the base's fixture with the base's package and config.
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the merge base's own harness.
+	const baseHarness = (await import(pathToFileURL(join(base, "test", "harness.ts")).href)) as {
+		buildFixture: typeof buildFixture;
+	};
+	await baseHarness.buildFixture("app");
 	const runs = [
 		{ root: head, extraEvery: 0 },
 		{ root: base, extraEvery: 0 },
