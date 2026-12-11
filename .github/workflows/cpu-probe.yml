@@ -6,6 +6,7 @@ on:
       - test/bench-cpu.ts
       - test/planted-cpu.ts
       - test/bench-budgets.ts
+      - test/count-requests.ts
       - .github/workflows/cpu-probe.yml
 permissions:
   contents: read
@@ -32,6 +33,7 @@ jobs:
           cache-dependency-path: "pnpm-lock.yaml"
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
       - run: |
           git worktree add ../ebi-base HEAD^1
           cd ../ebi-base

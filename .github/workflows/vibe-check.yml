@@ -260,10 +260,10 @@ jobs:
           path: bench-memory.json
           if-no-files-found: ignore
 
-  # Measures each server's CPU per request, and checks ebi against its merge base on the same
-  # runner, with a planted cost as the control. Fails when ebi misses `serverCpuVsBase` in
-  # test/bench-budgets.ts, or when the bench does not see the planted cost. Why its own job: it
-  # takes about 11 minutes, and a runner of its own shares no CPU with the browser benches.
+  # Measures each server's CPU per request, and counts ebi's instructions per request against its
+  # merge base on the same runner, with a control that renders 10% more. Fails when ebi misses
+  # `serverCpuVsBase` in test/bench-budgets.ts, or when the bench does not see the control. Why its
+  # own job: it takes about as long as the bench job, and it shares no CPU with the browser benches.
   bench-cpu:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -293,6 +293,11 @@ jobs:
 
       - name: Build 🏗️
         run: pnpm run build
+
+      # Why: the server CPU check counts instructions with Valgrind's callgrind.
+      - name: Install Valgrind 🔍
+        timeout-minutes: 5
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
 
       # Why the first parent: on a pull request the checkout is the merge commit, and on main the
       # pushed commit, so the first parent is the merge base either way.

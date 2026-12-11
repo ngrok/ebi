@@ -176,14 +176,14 @@ export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: n
 export const botFirstByteBudgetMs = 25;
 
 /**
- * The most server CPU per `/endpoints` request that ebi may use, as a share of its merge base on the
- * same runner, in `test/bench-cpu.ts`. Why a ratio to the base, not to another framework: the ratio
- * of two frameworks changes with the runner's CPU model. ebi read 1.08 to 1.12 of TanStack Start
- * on an AMD EPYC 7763 and 1.13 to 1.25 on an EPYC 9V45, with the same code. Why 1.04: in 6 CI
- * runs of 24 processes, ebi read 0.972 to 1.023 of its unchanged base, and a planted cost of 10%
- * read 1.050 to 1.128. The check fails when the planted cost reads under this budget.
+ * The most instructions per `/endpoints` request that ebi may run, as a share of its merge base on
+ * the same runner, counted by Valgrind in `test/bench-cpu.ts`. Why instructions, not CPU time: CPU
+ * time moves with the runner. With the same code, ebi read 1.08 to 1.12 of TanStack Start's CPU time
+ * on an AMD EPYC 7763 and 1.13 to 1.25 on an EPYC 9V45, and 0.942 to 1.038 of its own merge base.
+ * Why 1.02: 4 counts of one build were 0.26% apart, and the control, which renders 10% more
+ * requests, read 1.067 to 1.078. The check fails when the control reads under this budget.
  */
-export const serverCpuVsBase = 1.04;
+export const serverCpuVsBase = 1.02;
 
 /**
  * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of
