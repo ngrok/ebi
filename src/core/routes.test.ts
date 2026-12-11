@@ -98,15 +98,43 @@ describe("matchRoutes", () => {
 	it("matches a static path in the spelling of a request, with one segment key", () => {
 		const match = compileRoutes([
 			route("cafe", "/café", { server }),
+			route("list", "/a list/{x}", { server }),
 			route("series", "/series/[v2]", { server }),
+			route("pipe", "/a|b", { server }),
 		]);
 
 		// Why: a browser and `new URL().pathname` never give `/café`.
 		expect(match("/caf%C3%A9")?.at(-1)?.key).toBe("cafe@/café");
 		expect(match("/caf%C3%A9")).toBe(match("/café"));
-		// Why both: the URL parser keeps `[`, and RFC 3986 asks for `%5B`.
-		expect(match("/series/[v2]")?.at(-1)?.route.id).toBe("series");
-		expect(match("/series/%5Bv2%5D")?.at(-1)?.route.id).toBe("series");
+		expect(match(new URL("http://ebi.test/a list/{x}").pathname)?.at(-1)?.route.id).toBe("list");
+		// Why not `%5B`: a browser keeps `[` in a path, so a request has the spelling of the table.
+		expect(match(new URL("http://ebi.test/series/[v2]").pathname)?.at(-1)?.route.id).toBe("series");
+		// Why both: Chromium escapes `|` in a path, and Firefox and Node.js keep it.
+		expect([match("/a%7Cb"), match("/a|b")].map((found) => found?.at(-1)?.route.id)).toStrictEqual([
+			"pipe",
+			"pipe",
+		]);
+	});
+
+	it("gives one segment key for a static path in each spelling, with or without a query", () => {
+		const match = compileRoutes([route("cafe", "/café", { server })]);
+		const keyOf = (path: string): string | undefined => match(path)?.at(-1)?.key;
+
+		// Why `?&`: the server leaves out an empty query, so it asks for the key of the path alone.
+		expect(keyOf("/caf%C3%A9?&")).toBe(keyOf("/caf%C3%A9"));
+		expect(keyOf("/caf%C3%A9?b=2&a=1")).toBe("cafe@/café?a=1&b=2");
+		expect(keyOf("/café?b=2&a=1")).toBe("cafe@/café?a=1&b=2");
+	});
+
+	it("compiles a path with half of a surrogate pair and a param with a non-ASCII name", () => {
+		const match = compileRoutes([
+			route("half", "/a\uD83D", { server }),
+			route("year", "/:año/report", { server }),
+		]);
+
+		// Why: no request has half of a pair, so the path keeps its spelling and nothing throws.
+		expect(match("/a\uD83D")?.at(-1)?.route.id).toBe("half");
+		expect(match("/2026/report")?.at(-1)?.params).toStrictEqual({ año: "2026" });
 	});
 
 	it("matches a static part of a pattern with params in the spelling of a request", () => {
@@ -432,6 +460,8 @@ describe("validateRoutes", () => {
 				layout("root", { server }, [resource("feed", "/feed.xml", { server: feed })]),
 				route("page", "/feed.xml", { server }),
 			],
+			// Why: a request spells both paths as `/caf%C3%A9`, so the page takes each request.
+			[route("page", "/café", { server }), resource("feed", "/caf%C3%A9", { server: feed })],
 		]) {
 			expect(() => {
 				validateRoutes(bad);

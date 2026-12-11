@@ -455,20 +455,22 @@ function compilePage(item: RouteDef & { path: string }, parents: readonly Match[
 	return page;
 }
 
-/** Each character that the URL parser writes as an escape in a path, such as the `é` of `/café`. */
-const PARSER_ESCAPES = /[^!-~]|["#<>?^`{}]/gu;
+/**
+ * Each character that a browser writes as an escape in a path, such as the `é` of `/café`: the set
+ * of the URL parser, and `|`, which Chromium also escapes. Why not half of a surrogate pair
+ * (`\p{Cs}`): `encodeURIComponent` throws on it, and no request has it.
+ */
+const REQUEST_ESCAPES = /[^!-~\p{Cs}]|["#<>?^`{|}]/gu;
 
 /**
- * The spellings of a pattern that a request can have. A browser and the URL parser give
- * `/caf%C3%A9` for `/café`, and a strict encoder also gives `/series/%5Bv2%5D` for `/series/[v2]`.
- * It keeps an escape that the pattern has, so `/%7Eana` and `/~ana` stay two patterns. Why at
- * compile time: a lookup then does no more work for these pages.
+ * A route path in the spelling of a request: a browser and `new URL().pathname` give `/caf%C3%A9`
+ * for `/café`. It keeps an escape that the path has, so `/%7Eana` and `/~ana` stay two paths.
+ *
+ * @example
+ * requestSpelling("/café/:dish"); // => "/caf%C3%A9/:dish"
  */
-function spellingsOf(path: string): Set<string> {
-	// Why `toWellFormed`: `encodeURIComponent` throws on half of a surrogate pair.
-	const parsed = path.toWellFormed().replaceAll(PARSER_ESCAPES, encodeURIComponent);
-	// Why `%25`: `encodeURI` gives the RFC 3986 spelling, but it also escapes the `%` of an escape.
-	return new Set([parsed, encodeURI(parsed).replaceAll("%25", "%")]);
+export function requestSpelling(path: string): string {
+	return path.replaceAll(REQUEST_ESCAPES, encodeURIComponent);
 }
 
 /** Whether a page's pattern can match a path with `count` segments. */
@@ -621,16 +623,14 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 			} else if (item.path != null) {
 				const page = compilePage({ ...item, path: item.path }, parents);
 				pages.push(page);
-				// Why a copy for each spelling: the lookup matches a static part by its characters. A copy
-				// keeps the chain of its page, so each spelling of a static page gives one segment key.
-				for (const spelling of spellingsOf(item.path)) {
-					const parts = segmentsOf(spelling);
-					// Why the check: the name of a param is in no request, so its spelling makes no new pattern.
-					if (
-						parts.some((part, index) => page.names[index] == null && part !== page.parts[index])
-					) {
-						pages.push({ ...page, parts });
-					}
+				// Why a copy: the lookup matches a static part by its characters, and a request spells
+				// `/café` as `/caf%C3%A9`. The copy is beside its page, so the order of the table still
+				// decides, and it keeps the page's chain, so both spellings give one segment key. Why at
+				// compile time: a lookup then does no more work.
+				const parts = segmentsOf(requestSpelling(item.path));
+				// Why the check: the name of a param is in no request, so its spelling makes no new pattern.
+				if (parts.some((part, index) => page.names[index] == null && part !== page.parts[index])) {
+					pages.push({ ...page, parts });
 				}
 			}
 		}
@@ -692,10 +692,10 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 		}
 		const { page, params } = found;
 		const search = page.keysQuery && query !== "" ? sortedSearch(query) : "";
-		return [
-			...page.parents,
-			{ route: page.route, params, key: `${page.route.id}@${pathname}${search}` },
-		];
+		// Why the key of the chain for an exact static path: a request can spell the path another way,
+		// and the server leaves out an empty query, so both sides must name one segment.
+		const key = exact?.chain?.at(-1)?.key ?? `${page.route.id}@${pathname}`;
+		return [...page.parents, { route: page.route, params, key: key + search }];
 	};
 }
 
