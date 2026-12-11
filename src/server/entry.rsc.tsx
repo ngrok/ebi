@@ -1,4 +1,6 @@
 // The rsc environment entry: documents, segment payloads, actions, and the build-time prerender.
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import { isbot } from "isbot";
@@ -29,6 +31,7 @@ import {
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
+	routeExports,
 	segmentFile,
 	staticPaths,
 	walkRoutes,
@@ -105,6 +108,12 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map keys each promise by the function that made it.
 	return module as Promise<Module>;
 }
+
+/**
+ * The route that the build's prerender works on now: the route whose module, loader, or segment it
+ * runs, or else the page's leaf route.
+ */
+const prerenderRoute = new AsyncLocalStorage<string>();
 
 /**
  * The server exports of a route, such as `loader`, `action`, and `headers`, or `undefined` for a
@@ -206,7 +215,12 @@ async function routeHeaders(
 async function boundaryIndex(matches: readonly Match[], failing: number): Promise<number> {
 	for (let index = failing; index > 0; index--) {
 		const route = matches[index]?.route;
-		if (route != null && (await routeServerExports(route))?.ErrorBoundary != null) {
+		// Why the client route's facts: the rsc build has no client module to load.
+		if (
+			route != null &&
+			(routeExports(route, "client")?.includes("ErrorBoundary") === true ||
+				(await routeServerExports(route))?.ErrorBoundary != null)
+		) {
 			return index;
 		}
 	}
@@ -388,7 +402,12 @@ async function pprRobotsHeader(
 	matches: readonly Match[],
 	request: Request,
 ): Promise<string | undefined> {
-	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const empty = {
+		loader: new Map(),
+		action: new Headers(),
+		error: new Map(),
+		failed: new Set<string>(),
+	};
 	const prerender: NonNullable<Scope["prerender"]> = {
 		dynamicReached: false,
 		nonce: "",
@@ -660,7 +679,9 @@ async function checkServerModules(): Promise<boolean> {
 	let readsNoindex = false;
 	for (const route of walkRoutes(routes)) {
 		if (typeof route.server === "function") {
-			const module = await route.server();
+			// Why in the route's name: a module-level read of `process.env` runs here, once.
+			const load = route.server;
+			const module = await prerenderRoute.run(route.id, async () => load());
 			checkServerModule(route, module);
 			// oxlint-disable-next-line typescript/unbound-method -- the check reads a mark, and calls nothing.
 			const { loader } = module;
@@ -696,6 +717,8 @@ function clientSegment(match: Match, url: URL): Segment {
 			console.error(error);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
+		// Why: the routes' `headers` then stop at the boundary that renders this error.
+		scope.getStore()?.routeHeaders?.failed.add(route.id);
 		// Why: a `search` schema that rejects the query is a 400, but one that throws is a server error.
 		return {
 			...segment,
@@ -782,12 +805,17 @@ async function routeSegment({
 	}
 	let loaderData: unknown;
 	try {
-		loaderData = await module.loader?.({
-			params: sample ? loaderParams(params, route.id) : params,
-			search: routeSearch(route, url.search),
-			request,
-			url,
-		});
+		const load = async (): Promise<unknown> =>
+			module.loader?.({
+				params: sample ? loaderParams(params, route.id) : params,
+				search: routeSearch(route, url.search),
+				request,
+				url,
+			});
+		// Why only in a prerender: the build notes which `.env` values each loader reads.
+		loaderData = await (scope.getStore()?.prerender == null
+			? load()
+			: prerenderRoute.run(route.id, load));
 	} catch (error) {
 		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
 		if (isRedirect(error)) {
@@ -2475,7 +2503,9 @@ async function resourceFiles(
 		const leaf = findMatches(path)?.at(-1);
 		if (leaf?.route.kind === "resource") {
 			const url = new URL(path, origin);
-			const file = await resourceFile({ path, url, request: new Request(url), leaf, noindex });
+			const file = await prerenderRoute.run(leaf.route.id, async () =>
+				resourceFile({ path, url, request: new Request(url), leaf, noindex }),
+			);
 			check(file.data, leaf.route);
 			out.push(file);
 		}
@@ -2706,9 +2736,47 @@ function shellOf({
  * - a static HTML file for each fully static page (CDN),
  * - one `.rsc` file per server segment, prefixed `F` (full) or `P` (partial, holes still open),
  * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
+ *
+ * `prefetch` is whether a route declares one, so the plugin can check that Query is on.
+ * `dotenvKeys` are the names that came from the app's `.env` files: `envReads` lists those that each
+ * route read while it prerendered, since its output keeps the build's value.
  */
-/** `prefetch` is whether a route declares one, so the plugin can check that Query is on. */
-export async function build(): Promise<{
+export async function build({ dotenvKeys = [] }: { dotenvKeys?: readonly string[] } = {}): Promise<
+	Awaited<ReturnType<typeof prerenderPages>> & { envReads: Record<string, string[]> }
+> {
+	const watched = new Set(dotenvKeys);
+	const reads = new Map<string, Set<string>>();
+	const note = (key: string | symbol): void => {
+		const routeId = prerenderRoute.getStore();
+		if (typeof key === "string" && routeId != null && watched.has(key)) {
+			reads.set(routeId, (reads.get(routeId) ?? new Set()).add(key));
+		}
+	};
+	const env = process.env;
+	// Why a proxy for the build only: an app reads `process.env` directly, and a request at run time
+	// must not pay for it.
+	process.env = new Proxy(env, {
+		get: (target, key) => {
+			note(key);
+			const value: unknown = Reflect.get(target, key);
+			return value;
+		},
+		has: (target, key) => {
+			note(key);
+			return Reflect.has(target, key);
+		},
+		set: (target, key, value) => Reflect.set(target, key, value),
+	});
+	try {
+		const result = await prerenderPages();
+		const envReads = Object.fromEntries([...reads].map(([id, keys]) => [id, [...keys].toSorted()]));
+		return { ...result, envReads };
+	} finally {
+		process.env = env;
+	}
+}
+
+async function prerenderPages(): Promise<{
 	files: BuildFile[];
 	ppr: PprManifest;
 	prefetch: boolean;
@@ -2759,99 +2827,107 @@ export async function build(): Promise<{
 		if (matches == null || leaf == null) {
 			throw new EbiError({ code: "EBI_NOT_FOUND", detail: path });
 		}
-		const url = new URL(path, origin);
-		const request = new Request(url);
-		const isParam = sampleOf != null;
-		const oneUrl = isOneUrl(leaf, sampleOf);
-		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
-		// each request's nonce. The build makes it after the content exists.
-		const placeholder = crypto.randomUUID();
-		const flight = await prerenderPayload({
-			render: async () =>
-				documentPayload({ url, request, matches, leaf, prerendering: true, sample: isParam }),
-			request,
-			nonce: placeholder,
-		});
-		const page = await html.prerenderHtml({
-			flight: flight.bytes,
-			partial: hasOpenHoles(flight),
-			queries: leaf.route.prefetch != null,
-			reusable: isReusable(leaf, flight),
-			placeholder,
-		});
-		if (
-			readsNoindex &&
-			!isParam &&
-			(await pageNoindex({
-				payload: flight.value,
-				matches,
-				request,
-				partial: page?.postponed != null,
-			}))
-		) {
-			noindex.add(path);
-		}
-		if (page == null) {
-			ppr[leaf.route.id] = null;
-			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
-			console.warn(
-				`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
-			);
-		} else if (rendersPerRequest({ postponed: page.postponed, oneUrl, flight, isParam })) {
-			ppr[leaf.route.id] = null;
-		} else if (page.postponed != null) {
-			checkStatic(page.prelude, leaf.route);
-			ppr[leaf.route.id] = shellOf({
-				path,
-				prelude: page.prelude,
-				postponed: page.postponed,
-				placeholder,
-				payload: flight.value,
-				built: page.built,
-				tags: page.tags,
-			});
-		} else if (!isParam) {
-			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
-			// UTF-8 is base64 there.
-			checkStatic(flight.bytes, leaf.route);
-			checkStatic(page.prelude, leaf.route);
-			const own = await staticHeaders(path, matches, request);
-			Object.assign(headers, own);
-			if (readsNoindex && Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))) {
-				noindex.add(path);
-			}
-			files.push({
-				path: path === "/" ? "/index.html" : `${path}/index.html`,
-				data: page.prelude,
-				log: `static html ${path}`,
-			});
-		}
-		// Segment files for client navigation from a CDN. Client routes need none.
-		// A `dynamic` segment renders for each request, so it gets no file.
-		const segments = matches.filter(
-			(match) =>
-				match.route.client == null &&
-				match.route.dynamic !== true &&
-				!segmentsDone.has(match.key) &&
-				!(isParam && match === leaf),
-		);
-		for (const match of segments) {
-			segmentsDone.add(match.key);
-			const out = await prerenderPayload({
-				render: async () => renderSegment({ match, url, request }),
+		// Why the leaf's name: a component, `meta`, or `headers` read counts for the page.
+		await prerenderRoute.run(leaf.route.id, async () => {
+			const url = new URL(path, origin);
+			const request = new Request(url);
+			const isParam = sampleOf != null;
+			const oneUrl = isOneUrl(leaf, sampleOf);
+			// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
+			// each request's nonce. The build makes it after the content exists.
+			const placeholder = crypto.randomUUID();
+			const flight = await prerenderPayload({
+				render: async () =>
+					documentPayload({ url, request, matches, leaf, prerendering: true, sample: isParam }),
 				request,
 				nonce: placeholder,
 			});
-			checkStatic(out.bytes, match.route);
-			const data = new Uint8Array(out.bytes.length + 1);
-			data[0] = hasOpenHoles(out) ? SEGMENT_PARTIAL : SEGMENT_FULL;
-			data.set(out.bytes, 1);
-			files.push({
-				path: segmentFile(match.key, { directory: segmentDirectory }),
-				data,
-				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
+			const page = await html.prerenderHtml({
+				flight: flight.bytes,
+				partial: hasOpenHoles(flight),
+				queries: leaf.route.prefetch != null,
+				reusable: isReusable(leaf, flight),
+				placeholder,
 			});
-		}
+			if (
+				readsNoindex &&
+				!isParam &&
+				(await pageNoindex({
+					payload: flight.value,
+					matches,
+					request,
+					partial: page?.postponed != null,
+				}))
+			) {
+				noindex.add(path);
+			}
+			if (page == null) {
+				ppr[leaf.route.id] = null;
+				// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+				console.warn(
+					`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
+				);
+			} else if (rendersPerRequest({ postponed: page.postponed, oneUrl, flight, isParam })) {
+				ppr[leaf.route.id] = null;
+			} else if (page.postponed != null) {
+				checkStatic(page.prelude, leaf.route);
+				ppr[leaf.route.id] = shellOf({
+					path,
+					prelude: page.prelude,
+					postponed: page.postponed,
+					placeholder,
+					payload: flight.value,
+					built: page.built,
+					tags: page.tags,
+				});
+			} else if (!isParam) {
+				// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
+				// UTF-8 is base64 there.
+				checkStatic(flight.bytes, leaf.route);
+				checkStatic(page.prelude, leaf.route);
+				const own = await staticHeaders(path, matches, request);
+				Object.assign(headers, own);
+				if (
+					readsNoindex &&
+					Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))
+				) {
+					noindex.add(path);
+				}
+				files.push({
+					path: path === "/" ? "/index.html" : `${path}/index.html`,
+					data: page.prelude,
+					log: `static html ${path}`,
+				});
+			}
+			// Segment files for client navigation from a CDN. Client routes need none.
+			// A `dynamic` segment renders for each request, so it gets no file.
+			const segments = matches.filter(
+				(match) =>
+					match.route.client == null &&
+					match.route.dynamic !== true &&
+					!segmentsDone.has(match.key) &&
+					!(isParam && match === leaf),
+			);
+			for (const match of segments) {
+				segmentsDone.add(match.key);
+				const out = await prerenderRoute.run(match.route.id, async () =>
+					prerenderPayload({
+						render: async () => renderSegment({ match, url, request }),
+						request,
+						nonce: placeholder,
+					}),
+				);
+				checkStatic(out.bytes, match.route);
+				const data = new Uint8Array(out.bytes.length + 1);
+				data[0] = hasOpenHoles(out) ? SEGMENT_PARTIAL : SEGMENT_FULL;
+				data.set(out.bytes, 1);
+				files.push({
+					path: segmentFile(match.key, { directory: segmentDirectory }),
+					data,
+					log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
+				});
+			}
+		});
 	}
 	// Why the loaders after the pages: `sitemap()` leaves out each page that came out with `noindex`.
 	// Why their files first: the host writes the list in order, so a page's file wins over a

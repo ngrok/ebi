@@ -206,7 +206,7 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 ```
 
 - `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (the headers of a `Response` that a loader or the action threw, for the route whose `ErrorBoundary` renders it). Each is empty when it does not apply.
-- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply. A client page's error, such as invalid search params, does not stop the walk yet ([#190](https://github.com/ngrok/ebi/issues/190)).
+- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply. A client page's error, such as invalid search params, stops it too. The build reads which names the client module exports; when it cannot, such as for an alias path, it prints a notice, and the walk goes past that page.
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
@@ -366,6 +366,11 @@ A component that throws in a streamed boundary after the first byte cannot chang
 A prerendered route with params, or with a splat, cannot read its params in a `loader`, or put one into the static part of its shell, because one shell serves each URL. Each stops the build with `EBI_PRERENDER_PARAMS_LOADER`. Read them only in a dynamic hole: after `await dynamic()` in a server component, or in a client route that declares `prefetch`, which the build leaves open.
 
 The URL of a prerender has a made-up origin, because the build has no visitor. A prerendered route that puts the origin of its `url` or its `request` into static output, such as a canonical link from `url.href`, stops the build with `EBI_PRERENDER_ORIGIN`. Make an absolute URL from the site's origin in the app's configuration, such as an environment value.
+
+A prerender runs loaders at build time, with the values of the app's `.env` files in `process.env`, as React Router loads them. A value that the build's environment sets wins. The page keeps the build's values, so a shell that you build once and promote from stage to production carries stage's values. When a prerender reads a `.env` value, in a route module, a loader, a component, `meta`, `headers`, or a resource, the build prints a notice that names the route and the keys. It is not an error, because a site can mean it, such as for its canonical origin. Otherwise:
+
+- Read public config, such as an analytics key, from `import.meta.env`. Vite puts it into the build on purpose.
+- Read per-deploy or per-request config in a [dynamic hole](./data-and-queries.md#dynamic-holes), or in a route or layout with `dynamic: true`. Both render on each request.
 
 ## Inspect the table
 

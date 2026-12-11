@@ -269,6 +269,20 @@ describe("assertDropped", () => {
 		}).not.toThrow();
 	});
 
+	it("passes a client route whose module facts the rsc build wrote", () => {
+		const table: RouteDef[] = [
+			{
+				id: "root",
+				server: load,
+				children: [{ id: "page", path: "/", client: { exports: ["default"] } }],
+			},
+		];
+
+		expect(() => {
+			assertDropped(table, "client");
+		}).not.toThrow();
+	});
+
 	it("throws for an eager import promise on the dropped side", () => {
 		const table: RouteDef[] = [
 			{ id: "page", path: "/", client: load, server: Promise.resolve() as never },

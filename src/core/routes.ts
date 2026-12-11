@@ -198,6 +198,26 @@ export type ResourceModule<RouteParams = Params> = {
 
 export type ClientRouteModule = { default: unknown; ErrorBoundary?: unknown; handle?: unknown };
 
+/**
+ * What a build knows about a route module that it dropped, such as the names that it exports. The
+ * rsc build writes it in place of a client module's import when it can read the module.
+ */
+export type ModuleFacts = { exports: readonly string[] };
+
+/** Whether a route option is the facts of a dropped module. */
+export function isModuleFacts(value: unknown): value is ModuleFacts {
+	return typeof value === "object" && value != null && Array.isArray(Reflect.get(value, "exports"));
+}
+
+/**
+ * The names that a route's `side` module exports, when the build wrote them, or `undefined`. Why one
+ * function: a `module` route (#121) keeps the client half's facts in another place.
+ */
+export function routeExports(item: RouteDef, side: "client"): readonly string[] | undefined {
+	const value = item[side];
+	return isModuleFacts(value) ? value.exports : undefined;
+}
+
 export type RouteDef = {
 	id: string;
 	/** The absolute pattern of a page, such as `/endpoints/:id`. A layout has none. */
@@ -206,8 +226,11 @@ export type RouteDef = {
 	kind?: "resource";
 	/** A server route or layout. `true` in the ssr and client builds. */
 	server?: (() => Promise<ServerRouteModule>) | true;
-	/** A client route: the browser renders it, so a navigation to it needs no server payload. */
-	client?: (() => Promise<ClientRouteModule>) | true;
+	/**
+	 * A client route: the browser renders it, so a navigation to it needs no server payload. In the
+	 * rsc build, the module's `ModuleFacts` when the build can read them, or `true`.
+	 */
+	client?: (() => Promise<ClientRouteModule>) | true | ModuleFacts;
 	/**
 	 * The queries to warm on intent and to stream into the document on the first load.
 	 * Why a method: each route types its own params, and a method's parameter is bivariant, so a

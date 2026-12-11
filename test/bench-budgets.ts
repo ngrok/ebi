@@ -133,6 +133,28 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 };
 
 /**
+ * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
+ * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
+ * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
+ * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
+ * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
+ * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
+ */
+export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
+	desktop: { ttfbMs: 10, lcpMs: 80 },
+	mobile: { ttfbMs: 166, lcpMs: 242 },
+};
+
+/**
+ * The most time to the first byte of `/endpoints` for the profile's Googlebot, from Node with no
+ * throttle. Why apart from `botBudgets`: the mobile profile's 150 ms latency hid a 50 ms wait of the
+ * server, with TTFB 152 ms either way, and this probe sees it. Why 25 ms: the server answers in 3 to
+ * 5 ms, so a loader that the bot path waits for, such as the fixture API's 50 ms list, fails it.
+ * Why one budget for both profiles: the server sends it, and only the user agent differs.
+ */
+export const botFirstByteBudgetMs = 25;
+
+/**
  * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
  * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
  * loads them in turn, and takes each server's CPU over its requests in each process, with no rounding.
@@ -161,13 +183,14 @@ export const noShellFirstByteBudgetMs = 100;
 /**
  * The most memory that ebi may measure in `test/bench-memory.ts`. Each is the highest of 3 runs plus
  * 10%, but for the kinds of growth, which have their own reason below.
- * - `serverHeapMB`: the server's heap after the warm-up, read after a forced collection. The runs
- *   measured 31.3, 31.4, and 31.4 MB.
- * - `serverRssMB`: the server's resident memory after the last set. The runs measured 193.7, 195.5,
- *   and 196.6 MB.
- * - `serverGrowthBytes`: the slope of the heap for each request. The runs measured 10, 1, and 8 B.
- *   Why 100 and not 11: one read that is 0.3 MB off, which a server with no leak shows, moves the
- *   slope by 21 B. So a leak of about 100 B for each request is the smallest that fails.
+ * - `serverHeapMB`: the server's heap after the warm-up, read when collections free no more. The
+ *   runs measured 30.7, 30.6, and 30.7 MB.
+ * - `serverRssMB`: the server's resident memory after the last set, when V8 gave its free pages
+ *   back. The runs measured 131.8, 135.4, and 134.4 MB.
+ * - `serverGrowthBytes`: the slope of the heap for each request. The runs measured 19, 22, and 25 B.
+ *   Why 100 and not 28: that growth is warm-up, which changes with the code that a request runs.
+ *   Over 44,000 requests the heap holds still after 24,000. So a leak of about 80 B for each
+ *   request is the smallest that fails.
  * - `pageHeapMB`: the page's heap after the warm-up. Each run measured 3.3 MB.
  * - `pageGrowthKB`: the slope of the page's heap for each navigation. Each run measured 1.6 KB,
  *   and the three twins measured 2.1 to 5.1 KB.
@@ -175,8 +198,8 @@ export const noShellFirstByteBudgetMs = 100;
  *   navigation adds. Why 0: the two pages have the same count on each visit, and each run measured 0.
  */
 export const memoryBudgets = {
-	serverHeapMB: 34.5,
-	serverRssMB: 216,
+	serverHeapMB: 33.8,
+	serverRssMB: 149,
 	serverGrowthBytes: 100,
 	pageHeapMB: 3.7,
 	pageGrowthKB: 1.8,
