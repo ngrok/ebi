@@ -4137,6 +4137,9 @@ describe("site", () => {
 		});
 		await coldClick(page, "/contact?again");
 		await page.waitForFunction(() => location.search === "?again");
+		// Why the wait: a page that did not hold commits here, with no action data.
+		await page.waitForTimeout(300);
+		const heldError = await page.locator("#error").count();
 		await page.goBack();
 		await page.waitForFunction(() => location.search === "");
 		await page.evaluate(() => {
@@ -4149,6 +4152,8 @@ describe("site", () => {
 		await page.waitForSelector("#subscribed");
 		await page.waitForLoadState("networkidle");
 
+		// Why the first count: the action's page stayed on screen while the next page waited.
+		expect(heldError).toBe(1);
 		await expect(page.locator("#error").count()).resolves.toBe(0);
 
 		await page.close();

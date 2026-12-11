@@ -3204,6 +3204,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			handoff = null;
 			shown = [];
 			shownIsCurrent = false;
+			// Why the page too: a cancel of the reload must not make the old code's page current again.
+			onScreen = { ...onScreen, current: false };
 			saveScroll();
 			void (pendingNavigation == null
 				? navigate(location.href, { pop: true })
