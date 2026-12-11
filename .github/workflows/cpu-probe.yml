@@ -3,7 +3,7 @@ name: CPU probe
 on:
   pull_request:
     paths:
-      - test/bench.ts
+      - test/bench-cpu.ts
       - test/planted-cpu.ts
       - .github/workflows/cpu-probe.yml
 permissions:
@@ -31,7 +31,6 @@ jobs:
           cache-dependency-path: "pnpm-lock.yaml"
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
-      - run: pnpm exec playwright install chromium
       - run: |
           git worktree add ../ebi-base HEAD^1
           cd ../ebi-base
@@ -44,9 +43,9 @@ jobs:
           set +e
           grep -m1 "model name" /proc/cpuinfo
           for i in 1 2; do
-            pnpm --silent run bench --rounds 1 --check --base ../ebi-base --json bench-${{ matrix.run }}-$i.json > summary-$i.md
+            pnpm --silent run bench:cpu --check --base ../ebi-base --json bench-${{ matrix.run }}-$i.json > summary-$i.md
             echo "exit $?"
-            grep -E "merge base|uses .*× the server" summary-$i.md
+            grep -E "merge base" summary-$i.md
           done
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ always() }}

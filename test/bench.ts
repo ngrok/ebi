@@ -1,8 +1,8 @@
 // Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
 // a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
-// requests that each navigation makes. The desktop run also measures each server's throughput for
-// the `/endpoints` document. Each page sends a Chrome user agent, and a row loads the page with a
-// Googlebot user agent. Run `pnpm run build` first.
+// requests that each navigation makes. Each page sends a Chrome user agent, and a row loads the page
+// with a Googlebot user agent. `test/bench-cpu.ts` measures each server's CPU. Run `pnpm run build`
+// first.
 //
 //   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
 //
@@ -10,9 +10,6 @@
 // 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
 // `test/bench-budgets.ts`.
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
@@ -25,11 +22,9 @@ import {
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
-	serverCpuVsBase,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
-import { buildFixture, cpuMs, pinToCpus, serveFixture, splitCores } from "./harness.ts";
-import type { Served } from "./harness.ts";
+import { buildFixture, serveFixture } from "./harness.ts";
 import { installVitals, readVitals } from "./vitals.ts";
 import type { Vitals } from "./vitals.ts";
 
@@ -39,7 +34,6 @@ const { values } = parseArgs({
 		slow: { type: "boolean", default: false },
 		json: { type: "string" },
 		check: { type: "boolean", default: false },
-		base: { type: "string" },
 	},
 });
 const rounds = Number(values.rounds);
@@ -313,264 +307,6 @@ async function measure(
 	};
 }
 
-/** The clients that send requests at the same time in the throughput run. */
-const CONCURRENCY = 50;
-
-type Throughput = {
-	variant: string;
-	rps: number;
-	p50Ms: number;
-	p99Ms: number;
-	/** CPU time that the server's processes spend on one request. */
-	cpuMsPerRequest: number;
-};
-
-/** The user agent of the throughput run: desktop Chrome, as a browser sends. */
-const SERVER_USER_AGENT =
-	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-
-/** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
-async function hammer(url: string, ms: number): Promise<number[]> {
-	const end = performance.now() + ms;
-	const latencies: number[] = [];
-	await Promise.all(
-		Array.from({ length: CONCURRENCY }, async () => {
-			while (performance.now() < end) {
-				const start = performance.now();
-				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
-				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
-				const response = await fetch(`${url}/endpoints`, {
-					headers: { "user-agent": SERVER_USER_AGENT },
-				});
-				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
-				await response.arrayBuffer();
-				if (response.status !== 200) {
-					throw new Error(`${url}/endpoints sent ${String(response.status)}`);
-				}
-				latencies.push(performance.now() - start);
-			}
-		}),
-	);
-	return latencies;
-}
-
-/** The unmeasured load of each server just after it starts. Why 3 s: TanStack Start's CPU per request still fell 25% in its second second. */
-const WARM_MS = 3000;
-/** The unmeasured load just before each measured window, so the server is in its loaded state again. */
-const REWARM_MS = 1000;
-/** A server is quiet when it uses less than this CPU time in `QUIET_STEP_MS`. */
-const QUIET_CPU_MS = 2;
-const QUIET_STEP_MS = 100;
-/** The longest wait for a server to get quiet after its window. */
-const QUIET_MAX_MS = 3000;
-
-/** Resolves when the server uses almost no CPU, so its work after the load is done. */
-async function quiet(pid: number): Promise<void> {
-	const end = performance.now() + QUIET_MAX_MS;
-	let last = cpuMs(pid);
-	while (performance.now() < end) {
-		// oxlint-disable-next-line no-await-in-loop -- one read for each step.
-		await sleep(QUIET_STEP_MS);
-		const now = cpuMs(pid);
-		if (now - last < QUIET_CPU_MS) {
-			return;
-		}
-		last = now;
-	}
-}
-
-type Load = {
-	/** The CPU time over the requests of each server, in all processes. `NaN` when a read failed. */
-	cost: number[];
-	/** The same for each process, to show the spread. */
-	costs: number[][];
-	latencies: number[][];
-	/** The time of each server's measured windows. */
-	elapsed: number[];
-};
-
-/**
- * Starts a new process of each server `processes` times, warms each, and loads each in turn for
- * `windowMs`, `turns` times. Why each choice, each measured on GitHub's runners, where two
- * processes of one ebi build read 0.93 of each other before:
- *
- * - The servers run on the two threads of one core, and this process on the other cores. Without it,
- *   a server sometimes ran beside the load on one core and read up to 0.3 higher.
- * - A window counts the server's CPU until it is quiet. Its garbage collection runs after the load
- *   stops, and it went into the next server's window on the same core.
- * - The order is a cycle, forward in one process and back in the next, so no server follows its own
- *   window. A server that followed itself read 7% lower than one that followed another server.
- */
-async function loadInTurn(
-	serve: (() => Promise<Served>)[],
-	{ processes, turns, windowMs }: { processes: number; turns: number; windowMs: number },
-): Promise<Load> {
-	const cores = splitCores();
-	if (cores != null) {
-		pinToCpus(process.pid, cores.client);
-	}
-	const cpu = serve.map((): number[][] => []);
-	const counts = serve.map((): number[][] => []);
-	const latencies = serve.map((): number[] => []);
-	const elapsed = serve.map(() => 0);
-	for (let run = 0; run < processes; run += 1) {
-		const servers: Served[] = [];
-		try {
-			for (const start of serve) {
-				// oxlint-disable-next-line no-await-in-loop -- each server starts alone.
-				servers.push(await start());
-			}
-			for (const server of servers) {
-				if (cores != null) {
-					pinToCpus(server.pid, cores.server);
-				}
-				// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-				await hammer(server.url, WARM_MS);
-				// oxlint-disable-next-line no-await-in-loop -- one server at a time.
-				await quiet(server.pid);
-			}
-			const order = run % 2 === 0 ? [...serve.keys()] : [...serve.keys()].toReversed();
-			for (const index of serve.keys()) {
-				cpu[index]?.push([]);
-				counts[index]?.push([]);
-			}
-			for (let turn = 0; turn < turns; turn += 1) {
-				for (const index of order) {
-					const { url, pid } = servers[index] ?? { url: "", pid: 0 };
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-					await hammer(url, REWARM_MS);
-					const before = cpuMs(pid);
-					const started = performance.now();
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time.
-					const times = await hammer(url, windowMs);
-					// Why the time of the call: `hammer` waits for the requests in flight at its deadline.
-					elapsed[index] = (elapsed[index] ?? 0) + performance.now() - started;
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time.
-					await quiet(pid);
-					latencies[index]?.push(...times);
-					cpu[index]?.at(-1)?.push(cpuMs(pid) - before);
-					counts[index]?.at(-1)?.push(times.length);
-				}
-			}
-		} finally {
-			for (const server of servers) {
-				server.close();
-			}
-		}
-	}
-	const sum = (numbers: number[]): number => numbers.reduce((total, number) => total + number, 0);
-	// CPU per request. `NaN` when a `/proc` read failed or a window had no request.
-	const costOf = (used: number[], done: number[]): number =>
-		done.length === 0 || done.includes(0) ? Number.NaN : sum(used) / sum(done);
-	return {
-		cost: serve.map((_, index) => costOf((cpu[index] ?? []).flat(), (counts[index] ?? []).flat())),
-		costs: serve.map((_, index) =>
-			(cpu[index] ?? []).map((used, run) => costOf(used, counts[index]?.[run] ?? [])),
-		),
-		latencies,
-		elapsed,
-	};
-}
-
-/** Preloaded into the control's server: it spends `EBI_PLANTED_CPU_US` of CPU on each request. */
-const plantUrl = new URL("planted-cpu.ts", import.meta.url).href;
-
-/** The planted cost of the control: this share of ebi's CPU per request in the framework run. */
-const PLANTED_SHARE = 0.1;
-
-type ServerCpu = {
-	rows: Throughput[];
-	/** The other variant with the least CPU per request, or `undefined` when a sample failed. */
-	reference: string | undefined;
-	/** ebi's CPU per request over the reference's. `NaN` when a sample failed. */
-	vsBest: number;
-	/** ebi's CPU per request over its merge base's, and the same for each process. `NaN` with no base. */
-	vsBase: number;
-	vsBaseRuns: number[];
-	/** The planted control's CPU per request over ebi's. */
-	controlVsEbi: number;
-	plantedUs: number;
-};
-
-/**
- * Measures the server CPU per request of each variant, and of ebi at its merge base and with a
- * planted cost. `base` is a built checkout of the merge base.
- */
-async function serverCpu(base: string | undefined): Promise<ServerCpu> {
-	const frameworks = await loadInTurn(
-		variants.map((variant) => async () => serveFixture(variant.fixture)),
-		{ processes: 2, turns: 2, windowMs: 1000 },
-	);
-	const rows = variants.map((variant, index) => {
-		const sorted = (frameworks.latencies[index] ?? []).toSorted((a, b) => a - b);
-		const at = (share: number): number =>
-			Math.round(sorted[Math.floor((sorted.length - 1) * share)] ?? Number.NaN);
-		return {
-			variant: variant.name,
-			rps: Math.round(sorted.length / ((frameworks.elapsed[index] ?? Number.NaN) / 1000)),
-			p50Ms: at(0.5),
-			p99Ms: at(0.99),
-			cpuMsPerRequest: Math.round((frameworks.cost[index] ?? Number.NaN) * 100) / 100,
-		};
-	});
-	const others = frameworks.cost.slice(1);
-	const reference = others.every((cost) => Number.isFinite(cost))
-		? 1 + others.indexOf(Math.min(...others))
-		: -1;
-	const vsBest = (frameworks.cost[0] ?? Number.NaN) / (frameworks.cost[reference] ?? Number.NaN);
-	if (base == null) {
-		return {
-			rows,
-			reference: variants[reference]?.name,
-			vsBest,
-			vsBase: Number.NaN,
-			vsBaseRuns: [],
-			controlVsEbi: Number.NaN,
-			plantedUs: Number.NaN,
-		};
-	}
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the merge base's own harness.
-	const baseHarness = (await import(pathToFileURL(join(base, "test", "harness.ts")).href)) as {
-		buildFixture: typeof buildFixture;
-		serveFixture: typeof serveFixture;
-	};
-	await baseHarness.buildFixture("app");
-	const plantedUs = (frameworks.cost[0] ?? Number.NaN) * 1000 * PLANTED_SHARE;
-	const planted = async (): Promise<Served> => {
-		const before = { ...process.env };
-		// Why the environment: `serveFixture` gives it to the server.
-		Object.assign(process.env, {
-			NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${plantUrl}`,
-			EBI_PLANTED_CPU_US: String(plantedUs),
-		});
-		try {
-			return await serveFixture("app");
-		} finally {
-			for (const name of ["NODE_OPTIONS", "EBI_PLANTED_CPU_US"]) {
-				if (before[name] == null) {
-					Reflect.deleteProperty(process.env, name);
-				} else {
-					process.env[name] = before[name];
-				}
-			}
-		}
-	};
-	const ebi = await loadInTurn(
-		[async () => serveFixture("app"), async () => baseHarness.serveFixture("app"), planted],
-		{ processes: 4, turns: 3, windowMs: 1500 },
-	);
-	const [head = Number.NaN, atBase = Number.NaN, control = Number.NaN] = ebi.cost;
-	return {
-		rows,
-		reference: variants[reference]?.name,
-		vsBest,
-		vsBase: head / atBase,
-		vsBaseRuns: (ebi.costs[0] ?? []).map((cost, run) => cost / (ebi.costs[1]?.[run] ?? Number.NaN)),
-		controlVsEbi: control / head,
-		plantedUs,
-	};
-}
-
 function median(numbers: number[]): number {
 	const sorted = numbers.toSorted((a, b) => a - b);
 	return sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
@@ -633,8 +369,6 @@ const browser = await chromium.launch(
 );
 const samples: Sample[] = [];
 const botFirstByteSamples: number[] = [];
-let servers: Throughput[] = [];
-let cpu: ServerCpu | undefined;
 try {
 	for (let round = 0; round < rounds; round += 1) {
 		for (const [index, variant] of variants.entries()) {
@@ -650,11 +384,6 @@ try {
 	for (let round = 0; round < rounds; round += 1) {
 		// oxlint-disable-next-line no-await-in-loop -- one request at a time, so each time is its own.
 		botFirstByteSamples.push(await firstByteMs(`${served[0]?.url ?? ""}/endpoints`, botUserAgent));
-	}
-	// Why desktop only: the mobile profile throttles the browser, not the server.
-	if (!values.slow) {
-		cpu = await serverCpu(values.base);
-		servers = cpu.rows;
 	}
 } finally {
 	await browser.close();
@@ -723,12 +452,6 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
-// Why `!(… <= …)`: on Linux, a ratio that is not a number comes from a failed sample, and it must
-// not pass. Other systems have no `/proc`, so the CPU time is not known there.
-const measuresCpu = cpu != null && process.platform === "linux" && values.base != null;
-const cpuMiss = measuresCpu && !((cpu?.vsBase ?? Number.NaN) <= serverCpuVsBase);
-/** The control fails the check when the bench sees less than half of its planted cost. */
-const controlMiss = measuresCpu && !((cpu?.controlVsEbi ?? Number.NaN) >= 1 + PLANTED_SHARE / 2);
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
@@ -804,32 +527,6 @@ process.stdout.write(
 		"",
 		`ebi: a document with no PPR shell and a boundary of 1 s (the site fixture's \`/pricing?__noppr\`) sends its first byte in ${String(noShellMs)} ms; the budget is ${String(noShellFirstByteBudgetMs)} ms${noShellMiss ? " ❌" : ""}.`,
 		"",
-		...(servers.length === 0
-			? []
-			: [
-					`### Server throughput, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}`,
-					"",
-					"Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks.",
-					"",
-					tableRow(["Variant", "Requests/s", "p50", "p99", "Server CPU per request"]),
-					tableRow(["---", "---:", "---:", "---:", "---:"]),
-					...servers.map((row) =>
-						tableRow([
-							row.variant,
-							String(row.rps),
-							`${String(row.p50Ms)} ms`,
-							`${String(row.p99Ms)} ms`,
-							`${String(row.cpuMsPerRequest)} ms`,
-						]),
-					),
-					"",
-					`ebi uses ${(cpu?.vsBest ?? Number.NaN).toFixed(2)}× the server CPU per request of ${cpu?.reference ?? "the best other variant (a sample failed)"}.`,
-					"",
-					values.base == null
-						? "No merge base (`--base`), so the server CPU check did not run."
-						: `ebi uses ${(cpu?.vsBase ?? Number.NaN).toFixed(3)}× the server CPU per request of its merge base (each process: ${(cpu?.vsBaseRuns ?? []).map((ratio) => ratio.toFixed(3)).join(", ")}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control with a planted cost of ${(cpu?.plantedUs ?? Number.NaN).toFixed(0)} µs per request (${String(PLANTED_SHARE * 100)}%) reads ${(cpu?.controlVsEbi ?? Number.NaN).toFixed(3)}×; it must read at least ${String(1 + PLANTED_SHARE / 2)}×${controlMiss ? " ❌" : ""}.`,
-					"",
-				]),
 	].join("\n"),
 );
 if (values.json != null) {
@@ -842,18 +539,6 @@ if (values.json != null) {
 				rows,
 				botRows,
 				botFirstByteSamples,
-				servers,
-				cpu:
-					cpu == null
-						? null
-						: {
-								reference: cpu.reference,
-								vsBest: cpu.vsBest,
-								vsBase: cpu.vsBase,
-								vsBaseRuns: cpu.vsBaseRuns,
-								controlVsEbi: cpu.controlVsEbi,
-								plantedUs: cpu.plantedUs,
-							},
 				samples,
 				noShellSamples,
 			},
@@ -864,13 +549,7 @@ if (values.json != null) {
 }
 if (
 	values.check &&
-	(misses.length > 0 ||
-		botMisses.length > 0 ||
-		botFirstByteMiss ||
-		cpuMiss ||
-		controlMiss ||
-		chainMiss ||
-		noShellMiss)
+	(misses.length > 0 || botMisses.length > 0 || botFirstByteMiss || chainMiss || noShellMiss)
 ) {
 	process.exitCode = 1;
 }
