@@ -74,11 +74,19 @@ export type ServerRouteModule = {
 	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance of `loader`.
 	action?(args: { params: Params; request: Request; url: URL; formData: FormData }): unknown;
 	meta?: (args: {
+		/** What the loader returned. `undefined` when `error` is set for the route's own loader or action. */
 		loaderData: unknown;
 		params: Params;
 		url: URL;
 		/** The React Router-shaped location, for meta functions shared with React Router apps. */
 		location: { pathname: string; search: string };
+		/**
+		 * What `useRouteError()` returns in the `ErrorBoundary`, as in React Router: set when the
+		 * route's loader or action failed, and for the outer layout when no route matches the URL. The
+		 * tags are then those of the error page. A thrown `Response` or `notFound()` gives
+		 * `{ status, statusText, data }`.
+		 */
+		error?: unknown;
 	}) => readonly MetaDescriptor[];
 	/** Renders in place of the route when its loader or component throws. A `"use client"` component. */
 	ErrorBoundary?: unknown;

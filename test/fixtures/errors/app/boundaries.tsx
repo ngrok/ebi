@@ -28,6 +28,10 @@ export function DocsBoundary(): ReactNode {
 	return <p id="docs-error">{describe(useRouteError())}</p>;
 }
 
+export function TitledBoundary(): ReactNode {
+	return <p id="titled-error">{describe(useRouteError())}</p>;
+}
+
 export function OwnBoundary(): ReactNode {
 	return <p id="own-error">{describe(useRouteError())}</p>;
 }

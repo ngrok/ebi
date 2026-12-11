@@ -5,7 +5,7 @@ import { Component, createContext, useContext } from "react";
 import type { ComponentType, ReactNode } from "react";
 
 import { overlayMessage } from "../core/errors.js";
-import { decodeErrorDigest } from "../core/route-error.js";
+import { decodeErrorDigest, toRouteError } from "../core/route-error.js";
 import type { ErrorResponse, RouteErrorValue } from "../core/route-error.js";
 import type { Segment } from "../core/routes.js";
 
@@ -34,17 +34,6 @@ export function isRouteErrorResponse(error: unknown): error is ErrorResponse {
 		typeof error.status === "number" &&
 		"statusText" in error
 	);
-}
-
-/** The value that `useRouteError()` returns for a route error of the payload. */
-export function toRouteError(value: RouteErrorValue): unknown {
-	if (value.kind === "response") {
-		return { status: value.status, statusText: value.statusText, data: value.data };
-	}
-	const error = new Error(value.message);
-	// Why a stack in each case: the stack of a new `Error` differs between the server and the browser.
-	error.stack = value.stack ?? "";
-	return Object.assign(error, value.digest == null ? {} : { digest: value.digest });
 }
 
 /** The value that `useRouteError()` returns for an error that a component threw in the browser. */

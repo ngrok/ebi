@@ -88,6 +88,20 @@ export function routeErrorOf(
 		: { kind: "error", message: messageOf(error) };
 }
 
+/**
+ * The value that `useRouteError()` returns for a route error of the payload. A route's `meta` gets
+ * the same value as its `error`.
+ */
+export function toRouteError(value: RouteErrorValue): unknown {
+	if (value.kind === "response") {
+		return { status: value.status, statusText: value.statusText, data: value.data };
+	}
+	const error = new Error(value.message);
+	// Why a stack in each case: the stack of a new `Error` differs between the server and the browser.
+	error.stack = value.stack ?? "";
+	return Object.assign(error, value.digest == null ? {} : { digest: value.digest });
+}
+
 /** A thrown value as text. Why the fallback: `String()` throws for an object with no prototype. */
 function messageOf(error: unknown): string {
 	try {

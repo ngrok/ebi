@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
+import type { MetaDescriptor } from "../../../../dist/core/index.js";
 import { redirect } from "../../../../dist/server/index.js";
 
 export { RootBoundary as ErrorBoundary } from "./boundaries.tsx";
@@ -11,6 +12,13 @@ export const headers = { "x-layout": "root" };
 /** Sends each URL under `/private` to the docs, as a sign-in check would. */
 export function loader({ url }: { url: URL }): Response | null {
 	return url.pathname.startsWith("/private") ? redirect("/docs") : null;
+}
+
+/** The title of the 404 page of a URL that matches no route: only then does the root get an `error`. */
+export function meta({ error }: { error?: unknown }): MetaDescriptor[] {
+	return typeof error === "object" && error != null && "status" in error
+		? [{ title: `Root ${String(error.status)}` }]
+		: [];
 }
 
 export default function Root(): ReactNode {

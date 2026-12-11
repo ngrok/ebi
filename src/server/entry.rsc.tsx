@@ -21,6 +21,7 @@ import {
 	routeErrorOf,
 	SERVER_ERROR_DIGEST,
 	statusOf,
+	toRouteError,
 } from "../core/route-error.js";
 import type { RouteErrorValue } from "../core/route-error.js";
 import {
@@ -761,6 +762,49 @@ function failedSegment(match: Match, thrown: unknown, boundary: unknown): Segmen
 	};
 }
 
+/**
+ * What a route's `meta` returns for a request. `error` is the route error that the page shows: what
+ * `useRouteError()` returns for it. Why one function: each kind of route module calls `meta` with
+ * the same arguments.
+ */
+function routeMeta(
+	module: ServerRouteModule,
+	{
+		match,
+		url,
+		loaderData,
+		error,
+	}: { match: Match; url: URL; loaderData?: unknown; error?: RouteErrorValue | undefined },
+): readonly MetaDescriptor[] | undefined {
+	return module.meta?.({
+		loaderData,
+		params: match.params,
+		url,
+		location: { pathname: url.pathname, search: url.search },
+		...(error != null && { error: toRouteError(error) }),
+	});
+}
+
+/**
+ * The tags of a route whose loader or action failed, from its `meta` with the error. Only the tags
+ * of the whole document: the route's element does not render, so a tag that stays in it, such as a
+ * stylesheet link or a JSON-LD entry, has no place. A `meta` that throws gives no tags, so the
+ * layouts' tags stay, and `handleError` gets the throw.
+ */
+function failedHead(
+	module: ServerRouteModule,
+	{ match, url, error: routeError }: { match: Match; url: URL; error: RouteErrorValue },
+): Segment["head"] {
+	try {
+		return routeMeta(module, { match, url, error: routeError })
+			?.filter((descriptor) => !("script:ld+json" in descriptor) && isDocumentTag(descriptor))
+			.map((descriptor) => Object.fromEntries(Object.entries(descriptor)));
+	} catch (error) {
+		logServerError(error, { routeId: match.route.id, params: match.params });
+		return undefined;
+	}
+}
+
 /** Renders one segment. Server routes run their loader; client routes render a reference the browser can build itself. */
 async function routeSegment({
 	match,
@@ -769,6 +813,8 @@ async function routeSegment({
 	actionData,
 	actionError,
 	sample = false,
+	metaError,
+	hole = false,
 }: {
 	match: Match;
 	url: URL;
@@ -778,6 +824,10 @@ async function routeSegment({
 	actionError?: { thrown: unknown } | undefined;
 	/** Whether the params are stand-ins of the build. A loader that reads one fails the build. */
 	sample?: boolean;
+	/** The error of the page, for the `meta` of a route whose own loader did not fail: no route matches the URL. */
+	metaError?: RouteErrorValue;
+	/** Whether the segment streams into a PPR shell. Its error then sets no tags: the head went out. */
+	hole?: boolean;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -800,7 +850,12 @@ async function routeSegment({
 			console.error(thrown);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
-		return failedSegment(match, thrown, boundary);
+		const segment = failedSegment(match, thrown, boundary);
+		const head =
+			hole || segment.error == null
+				? undefined
+				: failedHead(module, { match, url, error: segment.error });
+		return head == null ? segment : { ...segment, head };
 	};
 	if (actionError != null) {
 		const { thrown } = actionError;
@@ -845,12 +900,7 @@ async function routeSegment({
 		// oxlint-disable-next-line typescript/only-throw-error -- a returned `Response` is a redirect; the handler catches it and sends it.
 		throw buildRedirect(loaderData, route);
 	}
-	const meta = module.meta?.({
-		loaderData,
-		params,
-		url,
-		location: { pathname: url.pathname, search: url.search },
-	});
+	const meta = routeMeta(module, { match, url, loaderData, error: metaError });
 	if (typeof module.default !== "function") {
 		throw new EbiError({ code: "EBI_NOT_A_COMPONENT", detail: `route \`${route.id}\`` });
 	}
@@ -2047,7 +2097,7 @@ async function holeSegments({
 		return match;
 	});
 	const settled = await Promise.allSettled(
-		placed.map(async (match) => renderSegment({ match, url, request })),
+		placed.map(async (match) => renderSegment({ match, url, request, hole: true })),
 	);
 	const redirectAt = settled.findIndex(
 		(result) => result.status === "rejected" && isRedirect(result.reason),
@@ -2424,7 +2474,8 @@ async function renderDocument(
 	return renderDocument(
 		{
 			...payload,
-			segments: payload.segments.with(depth, { ...segment, element: null, error }),
+			// Why no `head`: the tags are of the route's page, from a `meta` that did not get this error.
+			segments: payload.segments.with(depth, { ...segment, element: null, error, head: undefined }),
 			queries: payload.queries?.filter((item) => above.has(item.id)) ?? null,
 		},
 		outcome,
@@ -2440,10 +2491,19 @@ async function notFoundPayload({ url, request }: { url: URL; request: Request })
 	const match = outer == null ? undefined : { route: outer, params: {}, key: outer.id };
 	// Why: the 404 page gets the outer layout's `headers`, such as its font preload.
 	collectRouteHeaders(match == null ? [] : [match]);
-	const layoutSegment = match == null ? [] : [await renderSegment({ match, url, request })];
 	const error: RouteErrorValue = { kind: "response", status: 404, statusText: "Not Found" };
+	const layout =
+		match == null ? undefined : await renderSegment({ match, url, request, metaError: error });
+	// Why the 404 segment gets the layout's tags: the layout's `meta` got the 404, so they are the tags
+	// of the error page, and the router renders those of the segment with the error. The layout's
+	// boundary replaces the layout, so its own list does not render. A layout whose own loader
+	// failed keeps the tags of its own error.
+	const head = layout?.error == null ? layout?.head?.filter(isDocumentTag) : undefined;
 	return {
-		segments: [...layoutSegment, { id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error }],
+		segments: [
+			...(layout == null ? [] : [layout]),
+			{ id: NOT_FOUND_ID, key: NOT_FOUND_ID, element: null, error, ...(head != null && { head }) },
+		],
 		leaf: { id: NOT_FOUND_ID, params: {} },
 		url: url.pathname + url.search,
 		segmentDirectory,
