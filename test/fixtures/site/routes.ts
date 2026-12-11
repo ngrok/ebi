@@ -57,6 +57,7 @@ export default [
 		route("files", "/files/*", { server: () => import("./app/files.tsx") }),
 		route("again", "/again", { server: () => import("./app/again.tsx") }),
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
+		route("search", "/search", { server: () => import("./app/search.tsx"), prerender: true }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
 		route("quiet", "/quiet", { server: () => import("./app/quiet.tsx"), intent: false }),
 		// Outlet context: a client frame passes it; a nested layout's `Outlet` passes none.
