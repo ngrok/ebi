@@ -6274,6 +6274,65 @@ export default function Write({ params, loaderData }) {
 		]);
 	});
 
+	it("the host gets an HTML render error once, as a framework error or as the handler's", async () => {
+		// Why the built handler: `onError` is the host's `frameworkErrors`, and this fixture has no host.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const serve = async (
+			path: string,
+			userAgent = "Mozilla/5.0",
+		): Promise<{ status?: number; framework: unknown[]; thrown: unknown[] }> => {
+			const framework: unknown[] = [];
+			const thrown: unknown[] = [];
+			let status: number | undefined;
+			try {
+				const response = await build.default.fetch(
+					new globalThis.Request(`http://app.example${path}`, {
+						headers: { "user-agent": userAgent },
+					}),
+					{
+						onError: (error) => {
+							framework.push(error);
+						},
+					},
+				);
+				status = response.status;
+				await response.text();
+			} catch (error) {
+				thrown.push(error);
+			}
+			const message = (error: unknown): string =>
+				error instanceof Error ? error.message : String(error);
+			return {
+				...(status != null && { status }),
+				framework: framework.map((error) => message(error)),
+				thrown: thrown.map((error) => message(error)),
+			};
+		};
+
+		expect({
+			rethrow: await serve("/rethrow"),
+			void: await serve("/void-throw"),
+			// A bot waits for the whole page, so an error under `Suspense` comes before the first byte.
+			voidSuspense: await serve("/void-suspense", "Googlebot/2.1"),
+		}).toStrictEqual({
+			// The boundary throws the widget's error again, so it goes to the host only as the handler's.
+			rethrow: { framework: [], thrown: ["the widget and its fallback failed"] },
+			// A thrown `undefined` is an error too, and the boundary renders in its place.
+			void: { status: 500, framework: ["undefined"], thrown: [] },
+			voidSuspense: { status: 500, framework: ["undefined"], thrown: [] },
+		});
+	});
+
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
 		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
 			fetch(`${base("errors")}/docs/act`, {

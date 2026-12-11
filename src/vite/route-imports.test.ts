@@ -160,6 +160,67 @@ describe("dropRouteImports", () => {
 		expect(out).not.toContain("handleError");
 	});
 
+	it.each([
+		["a parameter", "function log(handleError) { handleError(); }"],
+		["a destructured parameter", "const log = ({ handleError }) => handleError();"],
+		["a default parameter", "const log = (handleError = () => {}) => handleError();"],
+		[
+			"a `var` in a nested block",
+			"function log() { if (true) { var handleError = 1; } return handleError; }",
+		],
+		["a `let` in a block", "{ let handleError = 1; handleError++; }"],
+		["a `const` in a block", "if (true) { const handleError = 1; console.log(handleError); }"],
+		["a `class` in a block", "{ class handleError {} new handleError(); }"],
+		["a `catch` parameter", "try {} catch (handleError) { console.log(handleError); }"],
+		["a loop variable", "for (const handleError of []) { console.log(handleError); }"],
+		["a static block's `var`", "class D { static { var handleError = 1; handleError++; } }"],
+		["a `let` in a switch case", "switch (1) { case 1: let handleError = 1; handleError++; }"],
+		["a named function expression", "const log = function handleError() { return handleError; };"],
+	])("drops `handleError` when %s in another scope shadows it", async (_, statement) => {
+		const code = `${head}import { capture } from "tracker";\n${statement}\nexport const handleError = capture;\nexport default [];\n`;
+		const out = await drop(code, "server");
+
+		expect(out).not.toMatch(/tracker|export const handleError/u);
+		expect(out).toContain(statement);
+	});
+
+	it.each([
+		["next to a block that shadows it", "{ let handleError = 1; }\nconsole.log(handleError);"],
+		[
+			"in a parameter default beside a body `var`",
+			"export function log(a = handleError) { var handleError = 1; return a; }",
+		],
+		[
+			"in an arrow's parameter default beside a body `var`",
+			"export const log = (a = handleError) => { var handleError = 1; return a; };",
+		],
+		["in a switch discriminant", "switch (handleError) { case 0: let handleError = 1; }"],
+		[
+			"in a class field beside a static block's `var`",
+			"export const C = class { x = handleError; static { var handleError = 1; } };",
+		],
+		[
+			"in a class heritage beside a static block's `var`",
+			"export const C = class extends handleError { static { var handleError = 1; } };",
+		],
+		[
+			"in a function beside a class's static block `var`",
+			"export function f() { class D { static { var handleError = 1; } } return handleError; }",
+		],
+		[
+			"in a parameter decorator beside a parameter of that name",
+			"const dec = (x) => () => {};\nexport class A { m(@dec(handleError) a, handleError) {} }",
+		],
+		[
+			"in a class expression's decorator beside its name",
+			"const dec = (x) => (c) => c;\nexport const C = (@dec(handleError) class handleError {});",
+		],
+	])("still refuses a read of the hook %s", async (_, statement) => {
+		const code = `${head}export const handleError = () => {};\n${statement}\nexport default [];\n`;
+
+		await expect(drop(code, "server")).rejects.toThrow("EBI_HANDLE_ERROR_FORM");
+	});
+
 	it("keeps the statements around a dropped `handleError` apart in a file with no semicolons", async () => {
 		const code = `${head}const routes = []\nexport function handleError() {}\n(() => {})()\nexport default routes\n`;
 		const out = await drop(code, "server");
