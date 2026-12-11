@@ -300,6 +300,19 @@ describe("site", () => {
 		await expect(response.text()).resolves.toMatch(/<h1>Home<\/h1>/u);
 	});
 
+	it("a link to a page with a non-ASCII path opens it with no document load", async () => {
+		const { page, requests } = await openPage("site", "/caf%C3%A9");
+		requests.length = 0;
+		await page.click("#dish-link");
+		await page.waitForSelector("h1:text('Dish té')");
+
+		expect(new URL(page.url()).pathname).toBe("/caf%C3%A9/t%C3%A9");
+		// Why: a path that the client does not match loads a document.
+		expect(requests).not.toContain("/caf%C3%A9/t%C3%A9");
+
+		await page.close();
+	});
+
 	it("a prerender reads the values in the app's .env files", async () => {
 		const response = await fetch(`${base("site")}/thanks`);
 
@@ -426,6 +439,7 @@ describe("site", () => {
 				"<url><loc>https://example.com/clash</loc></url>",
 				"<url><loc>https://example.com/search</loc></url>",
 				"<url><loc>https://example.com/thanks</loc></url>",
+				"<url><loc>https://example.com/caf%C3%A9</loc></url>",
 				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
 				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
 				"</urlset>",
@@ -8100,6 +8114,17 @@ describe("site on app-server", () => {
 		expect(response.headers.get("content-encoding")).toBe("br");
 		expect(response.headers.get("cache-control")).toContain("public");
 		await expect(response.text()).resolves.toMatch(/<h1>About<\/h1>/u);
+	});
+
+	it("a page with a non-ASCII path answers the spelling of a request, as a file and from the server", async () => {
+		const prerendered = await fetch(`${base("site-app-server")}/caf%C3%A9`);
+		const rendered = await fetch(`${base("site-app-server")}/caf%C3%A9/t%C3%A9`);
+
+		// Why the header: the host sends it for a file of the client build.
+		expect(prerendered.headers.get("cache-control")).toContain("public");
+		await expect(prerendered.text()).resolves.toMatch(/<h1>Café<\/h1>/u);
+		expect(rendered.status).toBe(200);
+		await expect(rendered.text()).resolves.toMatch(/<h1>Dish <!-- -->té<\/h1>/u);
 	});
 
 	it("streams a partial prerender through the pipeline", async () => {

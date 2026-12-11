@@ -1,5 +1,5 @@
 import { EbiError } from "./errors.js";
-import { isModuleFacts, PAYLOAD_SEGMENT } from "./routes.js";
+import { isModuleFacts, PAYLOAD_SEGMENT, requestSpelling } from "./routes.js";
 import type { RouteDef } from "./routes.js";
 
 /** One route as JSON: what `ebi routes --json` prints and what an agent reads. */
@@ -47,14 +47,16 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 				throw new EbiError({ code: "EBI_ROUTE_RESERVED", detail: `route \`${item.id}\`` });
 			}
 			if (item.path != null && item.children == null) {
-				const other = paths.get(item.path);
+				// Why the spelling of a request: `/café` and `/caf%C3%A9` are one URL.
+				const path = requestSpelling(item.path);
+				const other = paths.get(path);
 				if (other != null && (other.kind === "resource") !== (item.kind === "resource")) {
 					throw new EbiError({
 						code: "EBI_RESOURCE_PAGE_CONFLICT",
 						detail: `\`${other.id}\` and \`${item.id}\` at \`${item.path}\``,
 					});
 				}
-				paths.set(item.path, item);
+				paths.set(path, item);
 			}
 		}
 	};
