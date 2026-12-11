@@ -11,7 +11,7 @@ import type { PostponedState } from "react-dom/static";
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
+import { CLIENT_RENDER_DIGEST, RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
@@ -696,10 +696,13 @@ async function checkServerModules(): Promise<boolean> {
 	return readsNoindex;
 }
 
-/** The segment of a client route: the browser renders it, after the server checks its search params. */
+/**
+ * The segment of a client route: the router renders it from the route's module, after the server
+ * checks its search params. It has no element, so it is the same from the server and in the browser.
+ */
 function clientSegment(match: Match, url: URL): Segment {
 	const { route, params, key } = match;
-	const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+	const segment = { id: route.id, key, element: null };
 	// Why check here: the browser renders a client route, but the server must send the 400 for
 	// invalid search params before a PPR shell goes out with a 200.
 	try {
@@ -2653,7 +2656,7 @@ function hasOpenHoles(flight: { partial: boolean; holes: boolean }): boolean {
 
 /**
  * Whether a request can take its layouts from a document of the build (see `builtPage`). Why only a
- * client page: the request then makes one segment, `ClientRoute`, with no render. Why `partial`
+ * client page: the request then makes one segment, with no element and no render. Why `partial`
  * shows a hole of a layout: a client page renders nothing here, and the queries are not in this
  * render. Why not after a read of `isPrerendering()`: the app can render other output for a request
  * than for the build, such as a value that a layout gives to its `Outlet`.
