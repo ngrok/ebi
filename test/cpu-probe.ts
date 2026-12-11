@@ -112,10 +112,13 @@ async function hammer(url: string, ms: number, concurrency = 50): Promise<number
 }
 
 const plantUrl = new URL("cpu-plant.ts", import.meta.url).href;
+const noMrUrl = new URL("cpu-nomr.ts", import.meta.url).href;
+let noMr = false;
 async function serve(variant: (typeof variants)[number]): Promise<Served> {
 	const before = process.env.NODE_OPTIONS;
+	if (noMr) process.env.NODE_OPTIONS = `${before ?? ""} --import ${noMrUrl}`;
 	if (variant.plant > 0) {
-		process.env.NODE_OPTIONS = `${before ?? ""} --import ${plantUrl}`;
+		process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ""} --import ${plantUrl}`;
 		process.env.EBI_CPU_PLANT_US = String(plantUs);
 	}
 	try {
@@ -174,6 +177,19 @@ function pin(pid: number, list: string): void {
 	}
 }
 
+/** Waits until the server's CPU stops: under 2 ms of CPU in 100 ms, up to 5 s. Returns the wait. */
+async function settle(pid: number): Promise<number> {
+	const start = performance.now();
+	let last = sched(pid).run;
+	while (performance.now() - start < 5000) {
+		await new Promise((r) => setTimeout(r, 100));
+		const now = sched(pid).run;
+		if (now - last < 2e6) break;
+		last = now;
+	}
+	return Math.round(performance.now() - start);
+}
+
 type Result = { method: string; ratios: Record<string, number[]>; pooled: Record<string, number>; waitShare: Record<string, number> };
 
 const configs: Record<string, { warm: number; round: number; rewarm: number }> = {
@@ -181,6 +197,8 @@ const configs: Record<string, { warm: number; round: number; rewarm: number }> =
 	long: { warm: 4000, round: 2000, rewarm: 250 },
 	pinned: { warm: 4000, round: 2000, rewarm: 250 },
 	pinned1: { warm: 4000, round: 1000, rewarm: 250 },
+	quiet: { warm: 4000, round: 2000, rewarm: 250 },
+	quietnomr: { warm: 4000, round: 2000, rewarm: 250 },
 };
 async function measure(method: string): Promise<Result> {
 	const P = Number(values.processes);
@@ -189,16 +207,20 @@ async function measure(method: string): Promise<Result> {
 	const ROUND = cfg.round;
 	const mainRun = variants.map(() => [] as number[]);
 	const insRun = variants.map(() => [] as number[]);
+	const settleMs: number[] = [];
 	const run = variants.map(() => [] as number[][]);
 	const wait = variants.map(() => [] as number[]);
 	const counts = variants.map(() => [] as number[][]);
-	if (method.startsWith("pinned")) pin(process.pid, clientCpus);
+	const pinned = method.startsWith("pinned") || method.startsWith("quiet");
+	const quiet = method.startsWith("quiet");
+	noMr = method === "quietnomr";
+	if (pinned) pin(process.pid, clientCpus);
 	else pin(process.pid, Array.from({ length: cpus }, (_, i) => i).join(","));
 	for (let p = 0; p < P; p += 1) {
 		const servers: Served[] = [];
 		for (const v of variants) servers.push(await serve(v));
 		try {
-			if (method.startsWith("pinned")) {
+			if (pinned) {
 				for (const s of servers) pin(s.pid, sib.join(","));
 			}
 			for (const s of servers) await hammer(s.url, cfg.warm);
@@ -214,6 +236,7 @@ async function measure(method: string): Promise<Result> {
 					await hammer(s.url, cfg.rewarm);
 					const a = sched(s.pid);
 					const [n, ins] = await withInstructions(s.pid, async () => hammer(s.url, ROUND));
+					if (quiet) settleMs.push(await settle(s.pid));
 					const b = sched(s.pid);
 					insRun[i]?.push(ins);
 					run[i]?.at(-1)?.push(b.run - a.run);
@@ -245,6 +268,8 @@ async function measure(method: string): Promise<Result> {
 		pooled[`${v.name}_kins`] = Math.round(sum(insRun[i] ?? []) / reqs(i) / 1000);
 		waitShare[v.name] = Math.round(sum(wait[i] ?? []) / (wait[i]?.length ?? 1) * 1000) / 1000;
 	}
+	pooled.settleMsMax = Math.max(0, ...settleMs);
+	pooled.settleMsMedian = settleMs.toSorted((a, b) => a - b)[Math.floor(settleMs.length / 2)] ?? 0;
 	return { method, ratios, pooled, waitShare };
 }
 

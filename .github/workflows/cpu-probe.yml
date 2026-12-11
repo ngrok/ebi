@@ -5,6 +5,7 @@ on:
     paths:
       - test/cpu-probe.ts
       - test/cpu-plant.ts
+      - test/cpu-nomr.ts
       - .github/workflows/cpu-probe.yml
 permissions:
   contents: read
@@ -33,7 +34,7 @@ jobs:
       - name: Probe
         env:
           NODE_ENV: production
-        run: PATH=$PWD/node_modules/.bin:$PATH node test/cpu-probe.ts --methods pinned,long --processes 4 --rounds 3 --repeats 2 --json probe-${{ matrix.run }}.json
+        run: PATH=$PWD/node_modules/.bin:$PATH node test/cpu-probe.ts --methods quiet,quietnomr,pinned --processes 4 --rounds 3 --repeats 2 --json probe-${{ matrix.run }}.json
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ always() }}
         with:
