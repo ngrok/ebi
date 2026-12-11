@@ -10,3 +10,10 @@ Security fix: a document no longer sends the query data of a route that a layout
 - A request that the `dynamic` route accepts gets the same data as before, with no added wait: its queries still start with the loader.
 
 A `queryFn` that reads the visitor's own credentials from the request, and an API that refuses a request with no session, did not leak. A `queryFn` that reads data with the server's own credentials did.
+
+Which versions have the defect: no version of `@ngrok/ebi` is on npm yet, so no release has it. An app that installed ebi from a commit of `main` has it from these commits on:
+
+- A document that renders in full: from 21fef5c (#20, 2 December 2026), which added the error boundary for a loader's error. Such a document is each one for a bot and each one of a page with no PPR shell. It sent the data of the page's `prefetch` when the loader of a layout or of the page failed. From 2f79293 (#214, 11 December 2026) it also sent the data of each layout under the route that failed.
+- A PPR page with a `dynamic` route: from 19a4a5f (#179, 9 December 2026), for the page's `prefetch`, and from 2f79293 (#214) for each layout at and under the `dynamic` route.
+
+An app that refuses a visitor in a layout's loader and declares `prefetch` on a route under that layout must check what each such `queryFn` reads.
