@@ -675,45 +675,58 @@ function applyScroll({ mode, index }: { mode: ScrollMode; index: number }): bool
 	return true;
 }
 
-/**
- * The live region that names each new page. Why made on the first navigation: a page that never
- * navigates pays nothing.
- */
+/** The live region that names each new page. */
 let announcer: HTMLElement | undefined;
 /** The pathname that the visitor heard last. */
 let spokenPath = isBrowser ? location.pathname : "";
 
 /**
- * Does for a committed navigation what a document load does for a screen reader: a navigation that
- * resets the scroll starts the next Tab at the top of the page, and a new pathname is read out. Why
- * the title: React writes the new page's `<title>` before this layout effect, as Next.js reads it.
+ * Adds the empty live region. Why before the first navigation: Chrome with NVDA and Safari with
+ * VoiceOver skip the text of a region that comes into the page with its text, so it must be in the
+ * page first. Why after hydration: the server HTML and the first paint stay as they are.
  */
-function announce(mode: ScrollMode): void {
-	const { body } = document;
-	// Why a fragment keeps focus: the visitor goes to an element, not to the top. Why the tabindex:
-	// `<body>` takes focus only with one, and the next Tab then starts at the first stop, such as a skip link.
-	if (mode === "reset" && !location.hash) {
-		body.tabIndex = -1;
-		body.focus({ preventScroll: true });
-		body.removeAttribute("tabindex");
-	}
-	// Why `location`: the entry moved before the commit, so it holds the committed URL.
-	const { pathname } = location;
-	if (pathname === spokenPath) {
-		return;
-	}
-	spokenPath = pathname;
+function addAnnouncer(): HTMLElement {
 	if (announcer == null) {
 		announcer = document.createElement("div");
-		body.append(announcer);
 		announcer.ariaLive = "assertive";
 		announcer.ariaAtomic = "true";
 		// Why the CSSOM: a CSP with no `unsafe-inline` blocks a style attribute, not this. Why fixed
 		// and clipped to nothing: the region takes no space, no scroll, and no pointer, and it keeps its
 		// full width, so a screen reader reads its words together.
 		announcer.style.cssText = "position:fixed;clip-path:inset(50%)";
+		document.body.append(announcer);
 	}
-	announcer.textContent = document.title || document.querySelector("h1")?.textContent || pathname;
+	return announcer;
+}
+
+/**
+ * Does for a committed page what a document load does for a screen reader: a navigation that resets
+ * the scroll starts the next Tab at the top of the page, and a new pathname is read out. Why the
+ * title: React writes the new page's `<title>` before this layout effect, as Next.js reads it.
+ */
+function announce(path: string, mode: ScrollMode | undefined): void {
+	// Why read first: the focus below runs blur handlers, and one can start the next navigation.
+	const { pathname } = new URL(path, location.href);
+	const { body } = document;
+	// Why a fragment keeps focus: the visitor goes to an element, not to the top. Why the tabindex:
+	// `<body>` takes focus only with one, and the next Tab then starts at the first stop, such as a
+	// skip link. The app's own tabindex comes back after.
+	if (mode === "reset" && !location.hash) {
+		const own = body.getAttribute("tabindex");
+		body.tabIndex = -1;
+		body.focus({ preventScroll: true });
+		if (own == null) {
+			body.removeAttribute("tabindex");
+		} else {
+			body.setAttribute("tabindex", own);
+		}
+	}
+	if (pathname === spokenPath) {
+		return;
+	}
+	spokenPath = pathname;
+	addAnnouncer().textContent =
+		document.title || document.querySelector("h1")?.textContent || pathname;
 }
 
 /** The element of a fragment: by id, then an `<a>` by `name`, first as written, then decoded. */
@@ -3224,20 +3237,26 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		};
 	}, []);
 
+	useEffect(() => {
+		addAnnouncer();
+	}, []);
 	const spokenAt = useRef(state.at);
 	// Why a layout effect: the scroll moves before the browser paints the committed page.
 	// Why the path: a child's layout effect can start the next navigation before this effect runs.
 	useLayoutEffect(() => {
 		guard?.commit();
-		if (pendingScroll?.path !== state.url) {
-			return;
-		}
-		shownIndex = pendingScroll.index;
-		// Why once for each entry: a hole that fills renders the same entry again.
+		const waiting = pendingScroll?.path === state.url ? pendingScroll : null;
+		// Why once for each entry: a hole that fills renders the same entry again. Why apart from the
+		// scroll: a child's layout effect can go to a fragment of the new page, and settle its scroll,
+		// first.
 		if (spokenAt.current !== state.at) {
 			spokenAt.current = state.at;
-			announce(pendingScroll.mode);
+			announce(state.url, waiting?.mode);
 		}
+		if (waiting == null) {
+			return;
+		}
+		shownIndex = waiting.index;
 		settleScroll();
 	}, [state]);
 

@@ -1306,7 +1306,8 @@ describe("site", () => {
 	it("a navigation reads out the new page's title and starts the next Tab at the top; back does too", async () => {
 		const { page } = await openPage("site", "/");
 
-		await expect(announced(page)).resolves.toBeNull();
+		// Why empty and there: a screen reader skips the text of a region that comes in with its text.
+		await expect(announced(page)).resolves.toBe("");
 
 		await page.click('a[href="/about"]');
 		await page.waitForSelector("h1:text('About')");
@@ -1330,7 +1331,7 @@ describe("site", () => {
 
 		await expect(focused(page)).resolves.toBe("search");
 		await expect(page.inputValue("#search")).resolves.toBe("ab");
-		await expect(announced(page)).resolves.toBeNull();
+		await expect(announced(page)).resolves.toBe("");
 
 		await page.close();
 	});
@@ -1343,7 +1344,8 @@ describe("site", () => {
 				?.setAttribute("href", "/moved");
 		});
 		await coldClick(page, "/moved");
-		await page.waitForFunction(() => location.pathname === "/pricing");
+		// Why the page's own element: the address bar moves before the page renders.
+		await page.waitForSelector("#region");
 
 		await expect(announced(page)).resolves.toBe("ebi site fixture");
 		await expect(focused(page)).resolves.toBe("BODY");
@@ -1353,7 +1355,7 @@ describe("site", () => {
 		await coldClick(page, "/about");
 		await page.waitForSelector("#blocked");
 
-		await expect(announced(page)).resolves.toBeNull();
+		await expect(announced(page)).resolves.toBe("");
 		await expect(focused(page)).resolves.toBe("draft");
 
 		await page.close();
