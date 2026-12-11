@@ -1040,6 +1040,78 @@ describe("site", () => {
 		}).toStrictEqual({ comma: true, two: true });
 	});
 
+	it("an answer with no segment is JSON text for a request that accepts it, and each other answer is Flight", async () => {
+		const accept = "application/vnd.ebi+json, text/x-component";
+		const post = async (
+			fields: Record<string, string>,
+			headers: Record<string, string> = {},
+		): Promise<Response> =>
+			fetch(`${base("site")}/tally`, {
+				method: "POST",
+				headers: { origin: base("site"), "x-ebi": "action", accept, ...headers },
+				body: new URLSearchParams(fields),
+				redirect: "manual",
+			});
+		const redirect = await post({ next: "1" });
+		const fetcher = await post({}, { "x-ebi-fetcher": "1" });
+		const form = await post({});
+		// A tab that loaded before a deploy: its requests name no payload type, and it reads only Flight.
+		const oldRedirect = await post({ next: "1" }, { accept: "*/*" });
+		const oldFetcher = await post({}, { "x-ebi-fetcher": "1", accept: "*/*" });
+		const type = (response: Response): string | undefined =>
+			response.headers.get("content-type")?.split(";")[0];
+
+		expect(
+			[redirect, fetcher, form, oldRedirect, oldFetcher].map((response) => type(response)),
+		).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+			"text/x-component",
+			"text/x-component",
+			"text/x-component",
+		]);
+		await expect(redirect.json()).resolves.toStrictEqual({ segments: [], redirect: "/tally?next" });
+		await expect(fetcher.json()).resolves.toStrictEqual({
+			segments: [],
+			actionData: { added: expect.any(Number) as number },
+			revalidate: true,
+		});
+
+		await Promise.all([form, oldRedirect, oldFetcher].map(async (old) => old.body?.cancel()));
+	});
+
+	it("the router's navigation, form submit, and fetcher submit each ask for the JSON payload type", async () => {
+		const { page } = await openPage("site", "/tally");
+		const asked: string[] = [];
+		const answered: string[] = [];
+		page.on("response", (response) => {
+			const request = response.request();
+			const { pathname } = new URL(request.url());
+			if (request.method() === "POST" || pathname.endsWith("/_ebi")) {
+				asked.push(`${request.method()} ${request.headers().accept ?? ""}`);
+				answered.push(response.headers()["content-type"]?.split(";")[0] ?? "");
+			}
+		});
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+		await page.click("#tally-next");
+		await page.waitForFunction(() => location.search === "?next");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+
+		const accept = "application/vnd.ebi+json, text/x-component";
+
+		expect(new Set(asked)).toStrictEqual(new Set([`POST ${accept}`, `GET ${accept}`]));
+		// The fetcher's data and the form's redirect are JSON text; each page read holds segments.
+		expect(answered.filter((type) => type !== "text/x-component")).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+		]);
+
+		await page.close();
+	});
+
 	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
 		const answer = async (fixture: Fixture, path: string): Promise<string> => {
 			const response = await fetch(`${base(fixture)}${path}`);
@@ -4407,6 +4479,28 @@ describe("app", () => {
 		});
 
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
+	});
+
+	it("a payload varies on Accept, also when a layout sets its own cache policy and Vary", async () => {
+		const headers = async (path: string, accept: string): Promise<(string | null)[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "shared=1", accept },
+			});
+			await response.body?.cancel();
+			return ["content-type", "cache-control", "vary"].map((name) => response.headers.get(name));
+		};
+
+		// The layout lets a shared cache keep the redirect, so the cache must keep one for each format.
+		// The page sets a cookie, so its segments are private.
+		expect({
+			json: await headers("/usage/_ebi?leave=plain", "application/vnd.ebi+json, text/x-component"),
+			flight: await headers("/usage/_ebi?leave=plain", "*/*"),
+			segments: await headers("/usage/_ebi", "application/vnd.ebi+json, text/x-component"),
+		}).toStrictEqual({
+			json: ["application/vnd.ebi+json;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			flight: ["text/x-component;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			segments: ["text/x-component;charset=utf-8", "private, no-store", "Accept, Cookie"],
+		});
 	});
 
 	it("a prerendered route's loader that sets headers stops the build", async () => {
