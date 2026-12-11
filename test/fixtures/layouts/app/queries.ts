@@ -99,6 +99,34 @@ export const stuckQuery = {
 };
 
 /**
+ * Says how many loaders of the session gate ended in the process before the query started. Why: a
+ * check must tell a query that started with the gate's loader from one that waited for it, and the
+ * server's data from the browser's.
+ */
+export const wardQuery = {
+	queryKey: ["ward"],
+	queryFn: async (): Promise<string> =>
+		Promise.resolve(
+			typeof document === "undefined"
+				? `ward-data:${String(Reflect.get(globalThis, "gateLoads") ?? 0)}`
+				: "browser",
+		),
+};
+
+/** Never answers. It ends when its signal aborts, and a global says which of the two it did. */
+export const heldQuery = {
+	queryKey: ["held"],
+	queryFn: async ({ signal }: { signal: AbortSignal }): Promise<string> =>
+		new Promise((_resolve, reject) => {
+			Reflect.set(globalThis, "heldQuery", "running");
+			signal.addEventListener("abort", () => {
+				Reflect.set(globalThis, "heldQuery", "aborted");
+				reject(new Error("the held query ended"));
+			});
+		}),
+};
+
+/**
  * A `prefetch` that a route table imports and that has no value, such as one that a flag turns
  * off. Why: the browser's route table has a function in its place.
  */

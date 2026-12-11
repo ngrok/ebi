@@ -2,6 +2,7 @@ import { layout, resource, route } from "../../../dist/core/index.js";
 import type { HandleError } from "../../../dist/core/index.js";
 import {
 	brokenQuery,
+	heldQuery,
 	hintQuery,
 	lateQuery,
 	lazyQuery,
@@ -11,6 +12,7 @@ import {
 	slowQuery,
 	stuckQuery,
 	tardyQuery,
+	wardQuery,
 	whereQuery,
 } from "./app/queries.ts";
 import { tabSearch } from "./app/search.ts";
@@ -20,6 +22,7 @@ export const handleError: HandleError = capture;
 
 export default [
 	resource("handled", "/handled", { server: () => import("./app/handled.ts") }),
+	resource("gate-state", "/gate-state", { server: () => import("./app/gate-state.ts") }),
 	// A root layout declares a query that misses its budget. One reader is under a boundary, and one
 	// has no wait of its own.
 	layout(
@@ -288,7 +291,7 @@ export default [
 							throw new Error("declaring queries failed");
 						},
 					}),
-					// The page's loader throws a 404, and its `prefetch` throws too.
+					// The page's loader throws a 404, and its `prefetch` throws if it runs.
 					route("gone", "/gone", {
 						server: () => import("./app/gone.tsx"),
 						prefetch: () => {
@@ -343,6 +346,35 @@ export default [
 				},
 				prerender: true,
 			}),
+			// A layout under the gate declares a query, and so does each of its pages. The gate must
+			// not send their data to a visitor that it refuses.
+			layout(
+				"ward",
+				{
+					client: () => import("./app/ward.tsx"),
+					prefetch: ({ prefetch }) => {
+						prefetch(wardQuery);
+					},
+				},
+				[
+					route("warded", "/gated/ward", {
+						client: () => import("./app/gated-client.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(plainQuery);
+						},
+						prerender: true,
+					}),
+					// The page's query never answers, and it is late when the gate's loader ends.
+					route("ward-held", "/gated/ward/held", {
+						client: () => import("./app/held.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(heldQuery);
+						},
+						queryTimeoutMs: 1,
+						prerender: true,
+					}),
+				],
+			),
 		]),
 		// A `dynamic` layout declares a query. One page under it declares the same query, and one
 		// declares a query that misses its budget.
