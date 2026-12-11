@@ -152,9 +152,7 @@ function blockPop(state: unknown): boolean {
 		restoring = false;
 		// Why: a replace that did not commit wrote its URL into this entry, so the address must show
 		// the page on screen again.
-		if (location.href !== shown.href) {
-			history.replaceState({ ebi: shown.entry, idx: shown.index }, "", shown.href);
-		}
+		blockerHost.restoreUrl();
 		allowed = replay;
 		replay = null;
 		if (allowed != null) {
