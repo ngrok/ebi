@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EbiError } from "./errors.js";
-import { assertDropped, routeManifest, validateRoutes } from "./manifest.js";
+import { assertDropped, rootPrefetchWarnings, routeManifest, validateRoutes } from "./manifest.js";
 import {
 	compileRoutes,
 	layout,
@@ -416,6 +416,22 @@ describe("validateRoutes", () => {
 		expect(() => {
 			validateRoutes(routes);
 		}).not.toThrow();
+	});
+});
+
+describe("rootPrefetchWarnings", () => {
+	it("warns for a root layout that declares `prefetch`, and for no layout under a root or page", () => {
+		const prefetch = (): void => undefined;
+		const warnings = rootPrefetchWarnings([
+			route("top", "/top", { server, prefetch }),
+			layout("plain", { server }, [
+				layout("inner", { server, prefetch }, [route("page", "/page", { server, prefetch })]),
+			]),
+			layout("shell", { server, prefetch }, []),
+		]);
+
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("The root layout `shell` declares `prefetch`");
 	});
 });
 

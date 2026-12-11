@@ -2,24 +2,27 @@
 import { createFromReadableStream, getClientEntryUrl } from "@vitejs/plugin-rsc/ssr";
 import { Suspense, use } from "react";
 import type { ReactNode } from "react";
+import { preload, preloadModule } from "react-dom";
 import { renderToReadableStream, renderToStaticMarkup, resume } from "react-dom/server.edge";
 import type { PostponedState } from "react-dom/static";
 import { prerender } from "react-dom/static.edge";
+import preloads from "virtual:ebi/preloads";
 
 import {
 	builtPayload,
-	CLIENT_RENDER_DIGEST,
 	DOCUMENT_NONCE,
 	documentTags,
 	NonceContext,
+	PreloadContext,
 	Router,
 	SEGMENT_FRAME,
 } from "../client/router.js";
+import type { SentLists } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { isDocumentTag, segmentHead } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, HoleData, Payload, QueryEntry, Segment } from "../core/routes.js";
+import type { BuiltPage, HoleData, Payload, Segment } from "../core/routes.js";
 import { holePayload } from "../client/hole.js";
 import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
 import { queriesHole } from "./queries-hole.js";
@@ -37,6 +40,58 @@ function bootstrapScriptContent(): string {
 }
 
 /**
+ * Asks the browser for scripts of the client build with the document's HTML. Why: the browser else
+ * finds each script only when the script before it runs, one round trip for each step. Why in the
+ * render: React writes each one into the head, so a PPR shell holds those of its path.
+ */
+function preloadScripts(hrefs: readonly string[], nonce: string | undefined): void {
+	for (const href of hrefs) {
+		// Why `crossOrigin`: the browser loads a module in that mode, and it reuses only a preload of
+		// the same mode.
+		preloadModule(href, { as: "script", crossOrigin: "", nonce });
+	}
+}
+
+/**
+ * The precedence that plugin-rsc gives the stylesheets of a server component. Why the same one for
+ * a client route: React keeps the stylesheets of one precedence together, in the order of the
+ * render. With a precedence of its own, a client page's styles would come before those of a server
+ * layout above it, and after a navigation they come after.
+ */
+const STYLE_PRECEDENCE = "vite-rsc/importer-resources";
+
+/**
+ * Asks the browser for the module and the `prefetch` chunk of a client route that renders, and
+ * returns the route's stylesheets. The segment calls it in its render, and renders the stylesheets
+ * with its route. Why the styles: a client route's module loads them only when it runs, after the
+ * first paint. Why elements and not React's `preinit`: React gives an element its nonce, and it holds a
+ * boundary that shows the route until the route's styles load. Why not a function of each render:
+ * React keeps the last value of a context, so that function would keep its request in memory.
+ */
+function useRouteFiles(routeId: string): ReactNode {
+	const nonce = use(NonceContext);
+	// Why `Object.hasOwn`: a route id can be the name of an `Object.prototype` member, such as
+	// `constructor`, and a read of that name from the list gives the member.
+	const files = Object.hasOwn(preloads.routes, routeId) ? preloads.routes[routeId] : undefined;
+	preloadScripts(files?.js ?? [], nonce);
+	return files?.css.map((href) => {
+		// Why: a route that waits, such as for its queries, renders its stylesheets only after the
+		// wait, and the browser can load them during it.
+		preload(href, { as: "style", crossOrigin: "", nonce });
+		return (
+			<link
+				key={href}
+				rel="stylesheet"
+				href={href}
+				precedence={STYLE_PRECEDENCE}
+				crossOrigin=""
+				nonce={nonce}
+			/>
+		);
+	});
+}
+
+/**
  * The router on a document's payload. Why `read` runs in the render: the Flight client gives the
  * assets of each client module that it decodes to the render that is current, as preloads. `nonce`
  * is what `useNonce()` returns: a request's, or the build's placeholder.
@@ -45,9 +100,17 @@ function root(read: () => PromiseLike<Payload>, nonce: string | undefined): Reac
 	let payload: PromiseLike<Payload> | undefined;
 	function SsrRoot(): ReactNode {
 		payload ??= read();
+		preloadScripts(preloads.entry, nonce);
 		return (
 			<NonceContext value={nonce}>
-				<Router initial={use(payload)} />
+				{/* Why: Vite's loader of a dynamic import adds a route's stylesheet when no stylesheet of
+				    that URL is on the page yet, such as for a route that waits for its queries. It gives the
+				    stylesheet the nonce of this tag. With no nonce, a policy with a nonce in `style-src`
+				    blocks the stylesheet, and the import of the route fails. React puts the tag in the head. */}
+				{nonce == null ? null : <meta property="csp-nonce" nonce={nonce} />}
+				<PreloadContext value={useRouteFiles}>
+					<Router initial={use(payload)} />
+				</PreloadContext>
 			</NonceContext>
 		);
 	}
@@ -60,8 +123,8 @@ function flightRoot(flight: ReadableStream<Uint8Array>, nonce: string | undefine
 }
 
 /**
- * Gives the client-render handoff its digest, and reports each other error to `report`, or to the
- * log when it is `undefined`.
+ * Gives an error that ebi wrote its digest, and reports each other error to `report`, or to the log
+ * when it is `undefined`.
  */
 function onError(error: unknown, report?: (error: unknown) => void): string | undefined {
 	const digest =
@@ -71,13 +134,11 @@ function onError(error: unknown, report?: (error: unknown) => void): string | un
 		typeof error.digest === "string"
 			? error.digest
 			: undefined;
-	// The handoff, and a route error response such as `notFound()`: the browser reads the digest. A
-	// server error that the Flight render logged keeps its id.
+	// A route error response such as `notFound()`: the browser reads the digest. A server error that
+	// the Flight render logged keeps its id.
 	if (
 		digest != null &&
-		(digest === CLIENT_RENDER_DIGEST ||
-			digest.startsWith(SERVER_ERROR_DIGEST) ||
-			decodeErrorDigest(digest) != null)
+		(digest.startsWith(SERVER_ERROR_DIGEST) || decodeErrorDigest(digest) != null)
 	) {
 		return digest;
 	}
@@ -123,8 +184,8 @@ function segmentDepth(componentStack: string | null | undefined): number | undef
 }
 
 /**
- * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw, other
- * than the planned client-render handoff, with the depth of the segment that threw it.
+ * Renders the HTML of a Flight payload. `onRenderError` gets each error that a component threw,
+ * with the depth of the segment that threw it.
  * `onServerError` reports each such error that the Flight render did not report.
  */
 export async function renderHtml(
@@ -149,9 +210,7 @@ export async function renderHtml(
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
 		onError(error, info) {
 			const digest = onError(error, onServerError);
-			if (digest !== CLIENT_RENDER_DIGEST) {
-				onRenderError?.(error, segmentDepth(info.componentStack));
-			}
+			onRenderError?.(error, segmentDepth(info.componentStack));
 			return digest;
 		},
 	});
@@ -371,8 +430,8 @@ export async function prerenderHtml({
 	flight: Uint8Array<ArrayBuffer>;
 	/** The Flight render reached `dynamic()`, so its data has open holes. */
 	partial: boolean;
-	/** The page declares queries. */
-	queries: boolean;
+	/** The id of each route of the page that declares queries. */
+	queries: readonly string[];
 	/** A request can take its layouts from this document (see `BuiltPage`). */
 	reusable: boolean;
 	/** What `nonce()` returned in the prerender. */
@@ -391,7 +450,7 @@ export async function prerenderHtml({
 } | null> {
 	const controller = new AbortController();
 	/** The page can get a shell, which holds no document tag. */
-	const shell = partial || queries;
+	const shell = partial || queries.length > 0;
 	let segments: Segment[] = [];
 	const read = async (): Promise<Payload> => {
 		const stream = bytesStream(flight);
@@ -402,7 +461,7 @@ export async function prerenderHtml({
 		({ segments } = payload);
 		return {
 			...payload,
-			...(queries && { queries: queriesHole() }),
+			...(queries.length > 0 && { queries: queries.map((id) => ({ id, entries: queriesHole() })) }),
 			segments: withTagsMark(segments, placeholder),
 		};
 	};
@@ -416,7 +475,7 @@ export async function prerenderHtml({
 			}
 		},
 	});
-	if (partial || queries) {
+	if (shell) {
 		setTimeout(() => {
 			controller.abort(new Error("ebi: html cutoff"));
 		}, HTML_CUTOFF_MS);
@@ -477,10 +536,6 @@ export async function resumeHtml(
 
 const encoder = new TextEncoder();
 
-function ignore(): void {
-	// The render reads the promise, and gets its error then.
-}
-
 /** The queries of a `BuiltPage` for the two readers: their JSON text, or one Flight stream for each. */
 type SentQueries =
 	| { text: string }
@@ -515,7 +570,7 @@ async function* queryScripts(
  * `built` is the Flight text of the build's document, and the place of the page's script in the
  * prelude: before the script that starts the app, which reads it. Why a decode of the text for each
  * request: a decoded value can hold state, such as an iterator that one render uses up. `queries`
- * settles to the JSON text of the page's queries, or to their Flight data when JSON cannot hold
+ * settles to the JSON text of the document's queries, or to their Flight data when JSON cannot hold
  * them. Why the render parses the text of the page and of the queries: it then reads the values
  * that the browser reads.
  */
@@ -580,16 +635,13 @@ export function resumeBuilt({
 		}
 		// Why here, in the render: the Flight client gives each preload of the data that it decodes
 		// to the render that is current, and a callback runs in the context that made it.
-		const entries = sent?.then(async (data) =>
+		const lists = sent?.then(async (data) =>
 			"text" in data
 				? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
-					(JSON.parse(data.text) as QueryEntry[])
-				: createFromReadableStream<QueryEntry[]>(data.forHtml),
+					(JSON.parse(data.text) as SentLists)
+				: createFromReadableStream<SentLists>(data.forHtml),
 		);
-		// Why: the page reads the queries only after the layouts decode, and a rejection with no
-		// handler until then stops Node.
-		entries?.catch(ignore);
-		return builtPayload({ built, page: parsed, queries: entries ?? null });
+		return builtPayload({ built, page: parsed, lists: lists ?? null });
 	};
 	const html = resume(root(read, nonce), postponed, {
 		nonce,
@@ -600,19 +652,27 @@ export function resumeBuilt({
 	html.catch((error: unknown) => onServerError?.(error));
 	// Why no wait for the render or for the queries: the prelude leaves before the layouts decode,
 	// and a boundary that needs no query leaves before the queries settle.
-	// Why the hole data alone: it holds the page's queries too.
+	// Why the hole data alone: it holds the queries of each route too.
 	if (holesForBrowser != null) {
 		return shellStream(head, html, flightScripts(holesForBrowser, nonce));
 	}
 	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
 }
 
-/** Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the attribute. */
+/**
+ * Puts the request's nonce in place of the placeholder in a prelude. With no nonce, it removes the
+ * attribute, and the tag that gives the nonce to Vite's loader (see `SsrRoot`), which then says nothing.
+ */
 function withNonce(
 	prelude: string,
 	{ placeholder, nonce }: { placeholder: string; nonce: string | undefined },
 ): string {
-	return prelude.replaceAll(` nonce="${placeholder}"`, nonce == null ? "" : ` nonce="${nonce}"`);
+	if (nonce == null) {
+		return prelude
+			.replace(`<meta property="csp-nonce" nonce="${placeholder}"/>`, "")
+			.replaceAll(` nonce="${placeholder}"`, "");
+	}
+	return prelude.replaceAll(` nonce="${placeholder}"`, ` nonce="${nonce}"`);
 }
 
 /** The prelude of a shell, and where its document tags go, if it has a head. */

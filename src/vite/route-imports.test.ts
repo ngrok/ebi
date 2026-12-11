@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { dropRouteImports, moduleExports } from "./route-imports.js";
+import { clientRouteModules, dropRouteImports, moduleExports } from "./route-imports.js";
 
 const head = 'import { layout, route as page } from "@ngrok/ebi";\n';
 
@@ -415,5 +415,51 @@ describe("dropRouteImports", () => {
 				"server",
 			),
 		).resolves.toMatch(/server: true +\}\) \?\? \{ server: true +\}/u);
+	});
+});
+
+describe("clientRouteModules", () => {
+	const modules = (code: string): [string, string][] => [
+		...clientRouteModules(code, { filename: "routes.ts", isEbi: (from) => from === "@ngrok/ebi" }),
+	];
+
+	it("gives the module of each client page and client layout, by route id", () => {
+		const found = modules(`${head}export default [
+	layout("shell", { client: () => import("./shell.tsx") }, [
+		page("app", "/app", { client: () => (import(\`./pages/app).tsx\`)), prerender: true }),
+		page("docs", "/docs", { server: () => import("./docs.tsx") }),
+	]),
+];
+`);
+
+		expect(found).toStrictEqual([
+			["shell", "./shell.tsx"],
+			["app", "./pages/app).tsx"],
+		]);
+	});
+
+	it("gives no module for a route whose id or options the file does not spell out, or of another package", () => {
+		const found = modules(`${head}import { route } from "other";
+const id = "computed";
+export default [
+	page(id, "/a", { client: () => import("./a.tsx") }),
+	page("either", "/b", flag ? { client: () => import("./b.tsx") } : { client: () => import("./c.tsx") }),
+	page("spread", "/d", { ...options }),
+	route("other", "/e", { client: () => import("./e.tsx") }),
+];
+`);
+
+		expect(found).toStrictEqual([]);
+	});
+
+	it("gives no module for an id that two route calls have", () => {
+		// Why: the file exports one of the two lists, and only a run of the file tells which.
+		const found =
+			modules(`${head}const a = page("variant", "/v", { client: () => import("./a.tsx") });
+const b = page("variant", "/v", { server: () => import("./b.tsx") });
+export default [a, page("one", "/one", { client: () => import("./one.tsx") })];
+`);
+
+		expect(found).toStrictEqual([["one", "./one.tsx"]]);
 	});
 });

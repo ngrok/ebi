@@ -5,7 +5,7 @@
 import { use, useEffect } from "react";
 import type { ReactNode } from "react";
 
-import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
+import type { BuiltPage, Payload, RouteQueries, Segment } from "../core/routes.js";
 import { isRouteErrorResponse, RouteErrorBoundary, useRouteError } from "./route-error.js";
 import { loadDocument, useNavigate } from "./router.js";
 
@@ -92,7 +92,7 @@ export function holePayload({
 }: {
 	built: Payload;
 	page: BuiltPage;
-	queries: Promise<QueryEntry[]> | null;
+	queries: RouteQueries[] | null;
 	holes: readonly Segment[];
 }): Payload {
 	const { leaf, key, url, heads } = page;

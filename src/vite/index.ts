@@ -15,8 +15,11 @@ import { EbiError, errors, overlayMessage, setErrorCatalog } from "../core/error
 import { assertAllowedOrigins } from "../core/origin.js";
 import { clientPackageOptimizeDeps } from "./client-packages.js";
 import type { build } from "../server/entry.rsc.js";
+import type { Preloads } from "../core/routes.js";
 import { splitPrefetch } from "./prefetch-chunk.js";
-import { dropRouteImports, moduleExports } from "./route-imports.js";
+import { assetUrls, preloadsOf } from "./preloads.js";
+import type { RouteModules } from "./preloads.js";
+import { clientRouteModules, dropRouteImports, moduleExports } from "./route-imports.js";
 
 // Why: the plugin throws `EBI_QUERY_OFF` in the Vite process, and its message carries the fix.
 setErrorCatalog(errors);
@@ -68,6 +71,15 @@ const PPR = "virtual:ebi/ppr-manifest";
  */
 const PREFETCH_CHUNK = /\?ebi-prefetch=(?<hash>[\da-f]{16})$/u;
 const PPR_FILE = "__ebi_ppr.js";
+/** The client build's files that a document preloads. The ssr entry imports it. */
+const PRELOADS = "virtual:ebi/preloads";
+const PRELOADS_FILE = "__ebi_preloads.js";
+const NO_PRELOADS: Preloads = { entry: [], routes: {} };
+/** Each module that the build writes after the bundles, with its file beside the server entry. */
+const SIDECARS = [
+	[PPR, PPR_FILE],
+	[PRELOADS, PRELOADS_FILE],
+] as const;
 const QUERY = "virtual:ebi/query";
 const TANSTACK_QUERY = "@tanstack/react-query";
 /** The dev warning for an app's Query client whose default `staleTime` is 0. */
@@ -456,6 +468,14 @@ export function ebi({
 	const chunkOwners = new Map<string, string[]>();
 	/** The app's client module from `query.client`, resolved in `configResolved`. */
 	let clientModule: string | undefined;
+	/**
+	 * What each client route of the client build's routes file loads, by route id: the module that
+	 * it imports, as the file names it, and the hash of its `prefetch` chunk.
+	 */
+	let clientRoutes: { importer: string; routes: Map<string, RouteModules> } | undefined;
+	/** The preloads of the client build, which `buildApp` writes for the ssr entry. */
+	let preloads = `export default ${JSON.stringify(NO_PRELOADS)}\n`;
+	let urls = assetUrls({ base: "/" });
 	return [
 		{
 			name: "ebi",
@@ -512,6 +532,10 @@ export function ebi({
 			},
 			configResolved(config) {
 				appRoot = config.root;
+				urls = assetUrls({
+					base: config.base,
+					renderBuiltUrl: config.experimental.renderBuiltUrl,
+				});
 				routesFile = path.resolve(config.root, routes);
 				// Why the exact path: Vite gives a configured query back as it is.
 				configuredIds = new Set([normalizePath(routesFile)]);
@@ -666,9 +690,9 @@ export function ebi({
 				if (id === ROUTES || id === APP_SERVER || id === QUERY) {
 					return `\0${id}`;
 				}
-				if (id === PPR) {
-					// The build writes the manifest after the bundle, so the bundle imports it as a sidecar file.
-					return this.environment.mode === "build" ? { id, external: true } : `\0${PPR}`;
+				if (id === PPR || id === PRELOADS) {
+					// The build writes the module after the bundle, so the bundle imports it as a sidecar file.
+					return this.environment.mode === "build" ? { id, external: true } : `\0${id}`;
 				}
 				return null;
 			},
@@ -794,6 +818,10 @@ export function ebi({
 								].join("\n"),
 					].join("\n");
 				}
+				if (id === `\0${PRELOADS}`) {
+					// Why none in development: Vite serves each module by itself, with no bundle.
+					return `export default ${JSON.stringify(NO_PRELOADS)}`;
+				}
 				return id === `\0${PPR}` ? "export default {}" : null;
 			},
 			// Why the normal order: a plugin listed before ebi can generate route options, and Vite's
@@ -854,6 +882,22 @@ export function ebi({
 								},
 							})
 						: undefined;
+				if (this.environment.name === "client" && this.environment.mode === "build") {
+					const found = new Map<string, RouteModules>(
+						[
+							...clientRouteModules(out, { filename: id, moduleType: options?.moduleType, isEbi }),
+						].map(([routeId, module]) => [routeId, { module }]),
+					);
+					// Why only a client route with an entry: a document of a server route hydrates with no
+					// `prefetch` chunk, and the router loads each of them when the browser is idle.
+					for (const [index, routeId] of (split?.routeIds ?? []).entries()) {
+						const route = found.get(routeId);
+						if (route != null) {
+							route.prefetch = hashes[index];
+						}
+					}
+					clientRoutes = { importer: id, routes: found };
+				}
 				// Why: each edit makes new hashes, so the dev server forgets the ones of the last version.
 				for (const hash of chunkOwners.get(id) ?? []) {
 					if (!hashes.includes(hash)) {
@@ -867,13 +911,33 @@ export function ebi({
 				return result === code ? null : { code: result, map: null };
 			},
 			renderChunk(code, chunk) {
-				if (!code.includes(PPR)) {
-					return null;
+				let out = code;
+				for (const [module, file] of SIDECARS) {
+					const relative = path.posix.relative(path.posix.dirname(chunk.fileName), file);
+					out = out.replaceAll(module, relative.startsWith(".") ? relative : `./${relative}`);
 				}
-				const relative = path.posix.relative(path.posix.dirname(chunk.fileName), PPR_FILE);
-				return {
-					code: code.replaceAll(PPR, relative.startsWith(".") ? relative : `./${relative}`),
-				};
+				return out === code ? null : { code: out };
+			},
+			// Why after the client bundle: only then does each module have its file. Why `isWrite`:
+			// plugin-rsc builds once with no output first.
+			async generateBundle(_options, bundle, isWrite) {
+				if (this.environment.name !== "client" || !isWrite || clientRoutes == null) {
+					return;
+				}
+				const { importer, routes: found } = clientRoutes;
+				const resolved = await Promise.all(
+					[...found].map(async ([routeId, { module, prefetch }]) => {
+						const id = module == null ? undefined : (await this.resolve(module, importer))?.id;
+						return [routeId, { module: id, prefetch }] as const;
+					}),
+				);
+				preloads = urls.code(
+					preloadsOf({
+						chunks: Object.values(bundle).filter((item) => item.type === "chunk"),
+						url: urls.url,
+						routes: new Map(resolved),
+					}),
+				);
 			},
 			buildApp: {
 				order: "post",
@@ -881,6 +945,8 @@ export function ebi({
 					const root = path.resolve(builder.config.root, outDir);
 					const sidecar = path.join(root, "server", "rsc", PPR_FILE);
 					fs.writeFileSync(sidecar, "export default {}\n");
+					// Why before the prerender: a shell holds the preloads of its path.
+					fs.writeFileSync(path.join(root, "server", PRELOADS_FILE), preloads);
 					const { files, ppr, prefetch, dynamic, headers, envReads } = await prerenderInWorker(
 						pathToFileURL(path.join(root, "server", "rsc", "index.js")).href,
 						dotenvKeys,
