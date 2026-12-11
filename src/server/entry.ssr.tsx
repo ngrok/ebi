@@ -16,7 +16,7 @@ import {
 	SEGMENT_FRAME,
 } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
-import { isDocumentTag } from "../core/head.js";
+import { isDocumentTag, segmentHead } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
 import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
 import type { BuiltPage, HoleData, Payload, QueryEntry, Segment } from "../core/routes.js";
@@ -296,8 +296,10 @@ function builtDocument(
  * route nor the tag, and a build that stops must say which `meta` to fix.
  */
 function refusedTag(segments: readonly Pick<Segment, "id" | "head">[]): string | undefined {
-	for (const { id, head } of segments) {
-		for (const descriptor of head ?? []) {
+	const lists = segments.map((segment) => segment.head);
+	for (const [depth, { id }] of segments.entries()) {
+		// Why `segmentHead`: a tag that a deeper route replaces does not render, so it is not the cause.
+		for (const descriptor of segmentHead(lists, depth)) {
 			try {
 				renderToStaticMarkup(documentTags([{ id, head: [descriptor] }]));
 			} catch (error) {

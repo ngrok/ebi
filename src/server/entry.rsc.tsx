@@ -1484,8 +1484,11 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	// body: a JSON or binary body is not form data, and the action reads it from `request`.
 	let formData = new FormData();
 	if (FORM_BODY.test(request.headers.get("content-type") ?? "")) {
+		// Why outside the `try`: a clone throws for a body that the host read already. That is a
+		// server error, which goes to `handleError`.
+		const copy = request.clone();
 		try {
-			formData = await request.clone().formData();
+			formData = await copy.formData();
 		} catch {
 			// Why a 400: a body that does not parse as its `Content-Type` says, such as a multipart body
 			// with no boundary, is the sender's mistake. The action does not run, and no server error

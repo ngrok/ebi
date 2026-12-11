@@ -181,7 +181,7 @@ export function meta({ loaderData }) {
 - A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
 - A PPR shell holds no title, `<meta>`, or link of `meta` but a stylesheet link. Each request writes its own into the `<head>` of the shell, so a prerendered page can set a `robots` tag for one search param, and a prerendered route with params can put a param or the pathname in a tag, such as a canonical link.
 - A stylesheet link, a link with no `href`, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A tag whose value is an object, such as a `URLSearchParams`, also gives the request a whole render. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
-- A tag that React refuses to render, such as a `<meta>` with text as its `style`, renders the error page for a request. For a prerendered page with a PPR shell, it stops the build with `EBI_META_TAG`, which names the route and the keys of the tag.
+- A title, `<meta>`, or link that React refuses to render, such as a `<meta>` with text as its `style`, is a server error for the request. For a prerendered page whose PPR shell has a place for the document's tags, it stops the build with `EBI_META_TAG`, which names the route and the keys of the tag. A tag that renders in the page, such as an `itemProp` tag, stops the build with React's error.
 - Do not put a `<title>` in a server root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Response headers
