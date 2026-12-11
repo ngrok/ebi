@@ -7801,6 +7801,22 @@ export default function Write({ params, loaderData }) {
 		const busy = await post("busy");
 		const created = await post("created", { "x-ebi": "action" });
 		const busyHtml = await busy.text();
+		// Why: a 401 keeps the action's challenge, on a client submit too.
+		const challenge = await post("unauthorized", { "x-ebi": "action" });
+		await challenge.body?.cancel();
+		// Why: a log or a monitor reads the status of a client submit too, as in React Router.
+		const client = await Promise.all(
+			[
+				["error", {}],
+				["forbidden", {}],
+				["unauthorized", {}],
+				["forbidden", { "x-ebi-fetcher": "1" }],
+			].map(async ([kind, extra]) => {
+				const answer = await post(kind as string, { "x-ebi": "action", ...(extra as object) });
+				await answer.body?.cancel();
+				return answer.status;
+			}),
+		);
 
 		expect(failed.status).toBe(500);
 		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
@@ -7820,12 +7836,16 @@ export default function Write({ params, loaderData }) {
 			reset: (await post("reset")).status,
 			read: (await post("read")).status,
 			created: [created.status, created.headers.get("location")],
+			client,
+			challenge: [challenge.status, challenge.headers.get("www-authenticate")],
 		}).toStrictEqual({
 			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
 			busyPage: true,
 			reset: 205,
 			read: 422,
 			created: [201, "/docs/act/1"],
+			client: [500, 403, 401, 403],
+			challenge: [401, 'Bearer realm="ebi"'],
 		});
 	});
 
@@ -7834,8 +7854,11 @@ export default function Write({ params, loaderData }) {
 			["#error", "error Unexpected Server Error"],
 			["#forbidden", "403 Forbidden"],
 			["#fetcher", "403 Forbidden"],
+			["#unauthorized", "401 Unauthorized"],
 		] as const) {
 			const { page } = await openPage("errors", "/docs/act");
+			// Why: a document load, as for a session that ended, would clear it.
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
 			const posted = page.waitForRequest((request) => request.method() === "POST");
 			await page.click(`${form} button`);
 			await page.waitForSelector(`#docs-error:text('${text}')`);
@@ -7843,9 +7866,51 @@ export default function Write({ params, loaderData }) {
 			// The router sent the form, not the browser.
 			expect((await posted).headers()["x-ebi"]).toBe("action");
 			await expect(page.content()).resolves.not.toContain("the mail server is down");
+			await expect(page.evaluate(() => "kept" in globalThis)).resolves.toBe(true);
 
 			await page.close();
 		}
+	});
+
+	it("a loader's 401 renders on a client navigation, thrown to the boundary or returned as data", async () => {
+		const visit = async (
+			mode: string,
+			shown: string,
+		): Promise<{ kept: boolean; documents: string[] }> => {
+			const { page } = await openPage("errors", "/docs");
+			const documents: string[] = [];
+			page.on("request", (request) => {
+				if (request.resourceType() === "document") {
+					documents.push(new URL(request.url()).pathname);
+				}
+			});
+			const href = `/docs/signed-out?mode=${mode}`;
+			// Why: a document load clears it.
+			await page.evaluate((target) => {
+				Object.assign(globalThis, { kept: true });
+				const link = document.createElement("a");
+				link.href = target;
+				link.textContent = "Signed out";
+				document.body.append(link);
+			}, href);
+			await coldClick(page, href);
+			await page.waitForSelector(shown);
+			const result = { kept: await page.evaluate(() => "kept" in globalThis), documents };
+			await page.close();
+			return result;
+		};
+
+		// As in React Router: a thrown `Response` is the route's error, not a session that ended. An app
+		// that must leave the page throws `redirect()`, or answers the 401 from middleware.
+		await expect(visit("throw", "#docs-error:text('401 Unauthorized')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
+		// A 401 with ebi's payload type renders its page, as on a document load and in React Router.
+		await expect(visit("data", "#signed-out:text('Signed out as nobody')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
 	});
 
 	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {

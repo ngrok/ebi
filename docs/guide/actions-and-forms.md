@@ -34,6 +34,7 @@ export default function Contact({ actionData }) {
 - Return or throw `redirect(to, 303)` to go to another page after a success.
 - A form that posts to another page goes to that page, as in React Router: the answer holds its page and its layouts, and the address bar shows its URL.
 - After a success, the loaders read the cookies that the action set. The action's status, headers, and cookies win over its layouts'.
+- An action that throws, such as `new Response("no", { status: 403 })` or an `Error`, renders the nearest boundary. The answer has the error's status, such as 403 or 500, for a document POST, a router submit, and a fetcher submit, as in React Router, so an access log and a monitor count it as a failure. An action's own 401 renders its boundary too. A 401 that is not ebi's answer, such as one from auth middleware, still loads the form's target as a document (see [Auth and caches](../../README.md#auth-and-caches)).
 - The query string of the page stays on the POST, so tracking params such as `utm_source` reach the action.
 
 A POST to a route with no `action` fails with `EBI_ACTION_MISSING`.
