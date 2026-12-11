@@ -12,6 +12,8 @@ export { ErrorBoundary, HydrateFallback } from "./gate-fallback.tsx";
  */
 export async function loader({ request, url }: { request: Request; url: URL }): Promise<string> {
 	await new Promise((resolve) => setTimeout(resolve, 400));
+	// Why: a check must tell whether a query under the gate started before this loader ended.
+	Reflect.set(globalThis, "gateLoads", Number(Reflect.get(globalThis, "gateLoads") ?? 0) + 1);
 	if (url.searchParams.has("gone")) {
 		throw notFound();
 	}

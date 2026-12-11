@@ -163,6 +163,8 @@ export default function Pricing() {
 
 Call `request()` only after `await dynamic()`. `isPrerendering()` is `true` while the build renders a page.
 
+A hole guards its own output only. To keep the pages under a layout from a visitor, check the session in the layout's `loader`: a check in a component, such as one around `<Outlet />`, refuses after the server started the queries of those pages, and the document can hold their data.
+
 ## An API next to the app
 
 Serve an API from a resource route. See [Resource routes](./routing.md#resource-routes).
