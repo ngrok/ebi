@@ -204,9 +204,9 @@ export const noShellFirstByteBudgetMs = 100;
  * The most memory that ebi may measure in `test/bench-memory.ts`. Each is the highest of 3 runs plus
  * 10%, but for the kinds of growth, which have their own reason below.
  * - `serverHeapMB`: the server's heap after the warm-up, read when collections free no more. The
- *   runs measured 30.7, 30.6, and 30.7 MB.
+ *   3 runs each measured 24.8 MB.
  * - `serverRssMB`: the server's resident memory after the last set, when V8 gave its free pages
- *   back. The runs measured 131.8, 135.4, and 134.4 MB.
+ *   back. The runs measured 118.7, 125.9, and 123.8 MB.
  * - `serverGrowthBytes`: the slope of the heap for each request. The runs measured 19, 22, and 25 B.
  *   Why 100 and not 28: that growth is warm-up, which changes with the code that a request runs.
  *   Over 44,000 requests the heap holds still after 24,000. So a leak of about 80 B for each
@@ -218,8 +218,8 @@ export const noShellFirstByteBudgetMs = 100;
  *   navigation adds. Why 0: the two pages have the same count on each visit, and each run measured 0.
  */
 export const memoryBudgets = {
-	serverHeapMB: 33.8,
-	serverRssMB: 149,
+	serverHeapMB: 27.3,
+	serverRssMB: 138.5,
 	serverGrowthBytes: 100,
 	pageHeapMB: 3.7,
 	pageGrowthKB: 1.8,
