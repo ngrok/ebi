@@ -264,7 +264,8 @@ export function startCommand(pid: number): string {
 			.find((variable) => variable.startsWith("NODE_OPTIONS="))
 			?.slice("NODE_OPTIONS=".length)
 			.trim();
-		// Why the length check: Next.js writes its process title over its arguments, so its one argument is that title.
+		// Why the length check: Next.js writes its process title over its arguments, so its one argument
+		// is that title. Its flags on the command line do not show; its `NODE_OPTIONS` do.
 		const argv = read("cmdline").map((argument) => argument.trim());
 		return [
 			...(argv.length > 1 ? argv.slice(1) : argv).map((argument) =>

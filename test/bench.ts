@@ -500,7 +500,7 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
-		`Servers on Node ${process.version}: ${servers.map(({ variant, command }) => `${variant} \`${command}\``).join(", ")}.`,
+		`Servers on Node ${process.version}: ${servers.map(({ variant, command }) => (command === "" ? variant : `${variant} \`${command}\``)).join(", ")}.`,
 		"",
 		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
