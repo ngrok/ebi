@@ -35,6 +35,10 @@ function withoutTrailer(chunk: Uint8Array): Uint8Array {
  * regular expression), and that escape would change it.
  */
 export function escapeScript(code: string): string {
+	// Why: most script text is JSON with no `<`, and one scan for it costs less than the two below.
+	if (!code.includes("<")) {
+		return code;
+	}
 	return code
 		.replaceAll("<!--", String.raw`<\!--`)
 		.replaceAll(/<\/(?<tag>script)/giu, String.raw`</\$<tag>`);

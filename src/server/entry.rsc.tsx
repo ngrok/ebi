@@ -66,7 +66,7 @@ import type {
 	stitch,
 	tagsHtml,
 } from "./entry.ssr.js";
-import { isJson } from "./json.js";
+import { cloneJson, isJson } from "./json.js";
 import { READS_NOINDEX } from "./sitemap.js";
 import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import type { Scope } from "./request.js";
@@ -308,7 +308,8 @@ export type PprManifest = Record<
 	string,
 	{
 		prelude: string;
-		postponed: string;
+		/** React's state of the prerender. A request resumes a copy of it (see `cloneJson`). */
+		postponed: PostponedState;
 		placeholder: string;
 		/**
 		 * Where the document tags go in `prelude`, and the tags of the build: their `metaText` and
@@ -2207,8 +2208,8 @@ async function holeDocument({
 	const html = await ssr();
 	const body = html.resumeBuilt({
 		shell,
-		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
-		postponed: JSON.parse(shell.postponed) as PostponedState,
+		// Why a copy for each request: React writes to the state while it resumes.
+		postponed: cloneJson(shell.postponed),
 		nonce,
 		// Why the build's tags: the request renders only the `dynamic` segments, after the shell.
 		tags: shell.tags?.html,
@@ -2301,9 +2302,8 @@ async function shellDocument({
 			return renderDocument(payload);
 		}
 	}
-	// Why a parse for each request: React writes to the state while it resumes.
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
-	const postponed = JSON.parse(shell.postponed) as PostponedState;
+	// Why a copy for each request: React writes to the state while it resumes.
+	const postponed = cloneJson(shell.postponed);
 	const page = builtPage({ shell, payload, sameTags });
 	const report = htmlErrorReporter();
 	if (page == null || shell.built == null) {
@@ -2859,7 +2859,7 @@ function shellOf({
 	}
 	const shell = {
 		prelude,
-		postponed: JSON.stringify(postponed),
+		postponed,
 		placeholder,
 		placed,
 		...(keyed && { keyed }),
