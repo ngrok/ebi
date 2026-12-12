@@ -8,19 +8,20 @@ export const endpoints: Endpoint[] = Array.from({ length: 20 }, (_, index) => ({
 }));
 
 /**
- * With `EBI_FIXTURE_NO_LATENCY`, the API answers in the next turn of the event loop, not after `ms`.
- * Why: `test/bench-cpu.ts` counts instructions, and a clock in the request path made each count
- * differ by when the timer fired. The query still settles after the page suspends.
+ * The key of a `wait` that a caller can put on `globalThis` in place of the clock. Why:
+ * `test/count-requests.ts` counts instructions, and a timer that fires by the clock made each count
+ * differ by when it fired. Its `wait` counts turns of the event loop.
  */
-const noLatency = process.env.EBI_FIXTURE_NO_LATENCY === "1";
+export const WAIT_KEY = Symbol.for("ebi.fixture.wait");
 
 async function wait(ms: number): Promise<void> {
+	const injected = (globalThis as { [WAIT_KEY]?: (ms: number) => Promise<void> })[WAIT_KEY];
+	if (injected != null) {
+		await injected(ms);
+		return;
+	}
 	await new Promise((resolve) => {
-		if (noLatency) {
-			setImmediate(resolve);
-		} else {
-			setTimeout(resolve, ms);
-		}
+		setTimeout(resolve, ms);
 	});
 }
 
