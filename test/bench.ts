@@ -506,7 +506,7 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
-		"The rows on app-server run each framework behind `@ngrok/app-server`, as production does. app-server compresses each answer with brotli and adds security headers (such as `x-content-type-options` and `referrer-policy`), `server-timing`, and a request id. Their times differ from the rows above by that work, not by a change in the framework. They have no budget yet.",
+		"The rows on app-server run each framework behind `@ngrok/app-server`, as production does. app-server compresses each answer with brotli and adds security headers (such as `x-content-type-options` and `referrer-policy`), `server-timing`, and a request id, and writes a log line for each request. Their times differ from the rows above by that work, not by a change in the framework. They have no budget yet.",
 		"",
 		`Servers on Node ${process.version}: ${servers.map(({ variant, command }) => (command === "" ? variant : `${variant} \`${command}\``)).join(", ")}.`,
 		"",

@@ -387,7 +387,7 @@ async function serverCpu(): Promise<ServerCpu> {
 		};
 	});
 	// Why in groups: app-server's own work, such as compression, is in each request of its rows.
-	const [node, appServer] = [false, true].map((onAppServer) => {
+	const group = (onAppServer: boolean): { reference: string | undefined; vsBest: number } => {
 		const members = variants.flatMap((variant, index) =>
 			(variant.appServer ?? false) === onAppServer ? [index] : [],
 		);
@@ -400,9 +400,8 @@ async function serverCpu(): Promise<ServerCpu> {
 			reference: variants[reference]?.name,
 			vsBest: (frameworks.cost[ebi] ?? Number.NaN) / (frameworks.cost[reference] ?? Number.NaN),
 		};
-	});
-	const missing = { reference: undefined, vsBest: Number.NaN };
-	return { rows, ...(node ?? missing), appServer: appServer ?? missing };
+	};
+	return { rows, ...group(false), appServer: group(true) };
 }
 
 function tableRow(cells: string[]): string {
