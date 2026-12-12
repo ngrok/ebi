@@ -3,7 +3,7 @@ function ignore(): void {
 }
 
 /**
- * A document that sends `head` at once, then the HTML of `html` as it comes, with each item of
+ * A document that sends `head` at once, then the HTML of `render` as it comes, with each item of
  * `scripts` between two writes of the HTML render. Each item is one or more whole script elements.
  *
  * Where a script goes:
@@ -14,18 +14,44 @@ function ignore(): void {
  * - After the HTML ended, at once.
  *
  * Why the HTML does not wait for a script: a boundary that needs no script must not arrive late.
- * Why a read only after a pull: a client that stops reading stops the render's output. Why `html`
- * is a promise and not a stream that this function locks: a cancel before the first read must reach
- * the HTML.
+ * Why a read only after a pull: a client that stops reading stops the render's output. Why `render`
+ * gives a promise and not a stream that this function locks: a cancel before the first read must
+ * reach the HTML.
  *
  * @example
- * shellStream(prelude, resume(app, postponed), queryScripts());
+ * shellStream(prelude, { render: async () => resume(app, postponed), scripts, after: queries });
  */
 export function shellStream(
 	head: Uint8Array,
-	html: Promise<ReadableStream<Uint8Array>>,
-	scripts?: AsyncIterable<Uint8Array>,
+	{
+		render,
+		scripts,
+		after,
+	}: {
+		/** Starts the HTML render. */
+		render: () => Promise<ReadableStream<Uint8Array>>;
+		scripts?: AsyncIterable<Uint8Array> | undefined;
+		/**
+		 * The render starts when this settles, with or without an error. The head does not wait for
+		 * it. A document that stops before then starts no render. With no `after`, the render starts
+		 * at once.
+		 */
+		after?: Promise<unknown> | undefined;
+	},
 ): ReadableStream<Uint8Array> {
+	let stopped = false;
+	const start = async (): Promise<ReadableStream<Uint8Array>> => {
+		if (!stopped) {
+			return render();
+		}
+		// Why an empty stream: a document that stopped in the wait has no reader for a render.
+		return new ReadableStream<Uint8Array>({
+			start(ended) {
+				ended.close();
+			},
+		});
+	};
+	const html = after == null ? render() : after.then(start, start);
 	// Why: a render that fails before the first read must not reject with no handler.
 	html.catch(ignore);
 	const source = scripts?.[Symbol.asyncIterator]();
@@ -37,7 +63,6 @@ export function shellStream(
 	let sentHtml = false;
 	let htmlDone = false;
 	let scriptsDone = source == null;
-	let stopped = false;
 
 	/** Takes the script that waits, and lets the next one come. */
 	function take(): Uint8Array | undefined {

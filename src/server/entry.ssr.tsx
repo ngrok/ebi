@@ -643,20 +643,30 @@ export function resumeBuilt({
 		);
 		return builtPayload({ built, page: parsed, lists: lists ?? null });
 	};
-	const html = resume(root(read, nonce), postponed, {
-		nonce,
-		onError: (error) => onError(error, onServerError),
-	});
-	// Why: React can reject the resume before it calls `onError`, and the body then ends after the
-	// shell.
-	html.catch((error: unknown) => onServerError?.(error));
-	// Why no wait for the render or for the queries: the prelude leaves before the layouts decode,
-	// and a boundary that needs no query leaves before the queries settle.
+	const render = async (): Promise<ReadableStream<Uint8Array>> => {
+		const html = resume(root(read, nonce), postponed, {
+			nonce,
+			onError: (error) => onError(error, onServerError),
+		});
+		// Why: React can reject the resume before it calls `onError`, and the body then ends after
+		// the shell.
+		html.catch((error: unknown) => onServerError?.(error));
+		return html;
+	};
+	// Why no wait for the render: the prelude leaves before the layouts decode.
 	// Why the hole data alone: it holds the queries of each route too.
 	if (holesForBrowser != null) {
-		return shellStream(head, html, flightScripts(holesForBrowser, nonce));
+		return shellStream(head, { render, scripts: flightScripts(holesForBrowser, nonce) });
 	}
-	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
+	// Why the render starts after the queries: each segment that reads a query waits for all the
+	// queries of the document (see `queryData`), and V8 moves what an earlier render holds across
+	// that wait to the old space, which cost 15% of the CPU of each document (#250).
+	// The cost: a boundary outside those segments that waits for other data starts after the queries.
+	return shellStream(head, {
+		render,
+		scripts: sent == null ? undefined : queryScripts(sent, nonce),
+		after: sent,
+	});
 }
 
 /**
