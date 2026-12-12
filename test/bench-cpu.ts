@@ -464,8 +464,11 @@ const controlVsBase = counts == null ? Number.NaN : mean(counts.control) / mean(
 const cpuMiss = counts != null && !(vsBase <= serverCpuVsBase);
 /** The control fails the check when its planted cost would pass the budget against the base. */
 const controlMiss = counts != null && !(controlVsBase > serverCpuVsBase);
-for (const error of [...(counts?.errors ?? []), ...(loaded?.errors ?? [])]) {
+for (const error of counts?.errors ?? []) {
 	process.stderr.write(`A count failed: ${error}\n`);
+}
+for (const error of loaded?.errors ?? []) {
+	process.stderr.write(`A count under load failed (it only reports): ${error}\n`);
 }
 /** The line of the report about the check. */
 function checkLine(): string {

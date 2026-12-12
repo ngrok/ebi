@@ -11,7 +11,8 @@
 // so the difference of two counts drops the first and most of the last. The scavenges and each
 // major collection inside the window stay in the count.
 //
-// The fixture's API waits through a `wait` that this script injects, so no count reads the clock.
+// The fixture's API waits through a `wait` that this script injects, so its answer does not depend
+// on the clock.
 // With `inFlight` 1, the API answers in the next turn of the event loop, and one request runs at a
 // time. With more, `inFlight` requests run at once, and the API answers after one turn for each
 // millisecond of its latency. Then the objects of a request that waits live while the other
@@ -109,7 +110,8 @@ async function send(total: number, extra = 0): Promise<void> {
 	);
 }
 
-await send(WARM);
+// Why `WARM - 1`: the check request is the last unmeasured one.
+await send(WARM - 1);
 await render(true);
 gc();
 await send(Number(requests), Number(extraEvery));

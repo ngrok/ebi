@@ -1,14 +1,15 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
-import { WAIT_KEY } from "./app/data.ts";
 import { endpointQueries, whoQueries } from "./app/queries.ts";
 import { regionSearch } from "./app/search.ts";
 
 /**
- * Why: under an injected `wait` (see `WAIT_KEY`), the API answers after turns of the event loop, and
- * Valgrind can make those turns take longer than the default budget. The budget's timer still
- * starts and stops for each request, so its cost stays in the count.
+ * Why: under an injected `wait` (see `WAIT_KEY` in `app/data.ts`), the API answers after turns of
+ * the event loop, and Valgrind can make those turns take longer than the default budget. The
+ * budget's timer still starts and stops for each request, so its cost stays in the count. Why
+ * `import.meta.env?.SSR` and no import of `data.ts`: the browser build then drops this check and the
+ * data module. Plain Node, as in `ebi routes`, has no `import.meta.env`.
  */
-const counted = WAIT_KEY in globalThis;
+const counted = import.meta.env?.SSR === true && Symbol.for("ebi.fixture.wait") in globalThis;
 
 export default [
 	// The fixture's API. The browser fetches it; the server calls the same data module directly.
