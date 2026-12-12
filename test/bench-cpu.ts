@@ -231,6 +231,12 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				// Why: V8 then runs its compilers and its garbage collector on the main thread, at points
 				// that do not depend on time. Without it, 4 counts of one build were 3.6% apart.
 				"--predictable",
+				// Why: V8 sizes its incremental marking steps by the time since the last step, and its
+				// memory reducer starts on a timer. Under Valgrind, the time moves with the load on the
+				// runner, so 6 counts of one build were up to 12.3M instructions apart. With these
+				// flags, they were 0.8M apart. Each collection still counts: marking runs in one pass.
+				"--predictable-gc-schedule",
+				"--no-incremental-marking",
 				// Why: `test/count-requests.ts` starts and ends its window with a full collection.
 				"--expose-gc",
 				countScript,

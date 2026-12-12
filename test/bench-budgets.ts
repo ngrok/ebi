@@ -182,8 +182,8 @@ export const botFirstByteBudgetMs = 25;
  * the same runner, counted by Valgrind in `test/bench-cpu.ts`. Why instructions, not CPU time: CPU
  * time moves with the runner. With the same code, ebi read 1.08 to 1.12 of TanStack Start's CPU time
  * on an AMD EPYC 7763 and 1.13 to 1.25 on an EPYC 9V45, and 0.942 to 1.038 of its own merge base.
- * Why 1.02: 3 counts of one build were 0.16% apart, and the control, the base with 10% more
- * requests, read 1.07. The check fails when the control reads under this budget.
+ * Why 1.02: 3 counts of one build were 0.13% apart, two checkouts of the same code read 1.003,
+ * and the control, the base with 10% more requests, read 1.07. The check fails when the control reads under this budget.
  */
 export const serverCpuVsBase = 1.02;
 
