@@ -95,8 +95,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// goes in after hydration, as a screen reader skips the text of a region that comes in with it.
 		// Why 100,968 B: a static part of a route also matches in the spelling of a request, 89 B
 		// (100,879 → 100,968 bytes). So `/café` matches the `/caf%C3%A9` that a browser sends, and a
-		// link to it does not load a document (#229).
-		jsGzipBytes: 100_968 + JS_ALLOWANCE_BYTES,
+		// link to it does not load a document (#229). Why 101,192 B: view transitions, 224 B (100,968 →
+		// 101,192 bytes), so `<Link viewTransition>` and `navigate(to, { viewTransition: true })`
+		// animate as in React Router. Not `flushSync`: it brings `react-dom`'s index into the router, 459 B.
+		jsGzipBytes: 101_192 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
 		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
@@ -141,7 +143,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
 		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, and 100,968 B: see desktop.
-		jsGzipBytes: 100_968 + JS_ALLOWANCE_BYTES,
+		jsGzipBytes: 101_192 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
