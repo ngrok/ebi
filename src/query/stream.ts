@@ -16,26 +16,32 @@ function controllerOf(run: Run): AbortController {
 
 /**
  * Starts a query function. Why a getter for `signal`: a function that reads no signal then costs
- * no controller, as with the Query client in the browser.
+ * no controller, as with the Query client in the browser. `request` is the signal of the request:
+ * the run fails with its reason, and calls no function, when the request ended already.
  */
 function start({
 	key,
 	queryFn,
+	request,
 }: {
 	key: readonly unknown[];
 	queryFn: NonNullable<QueryOptionsLike["queryFn"]>;
+	request: AbortSignal | undefined;
 }): Run {
 	const run: Run = {
 		controller: undefined,
 		armed: false,
-		full: Promise.resolve().then(() =>
-			queryFn({
+		full: Promise.resolve().then(() => {
+			// Why here: the function runs one step after its route declares the query, and the request
+			// can end in that step. A request that ended has no reader.
+			request?.throwIfAborted();
+			return queryFn({
 				queryKey: key,
 				get signal() {
 					return controllerOf(run).signal;
 				},
-			}),
-		),
+			});
+		}),
 	};
 	return run;
 }
@@ -140,7 +146,7 @@ export async function runWithBudget({
 	const text = running == null ? "" : keyText(key);
 	let run = running?.get(text);
 	if (run == null) {
-		run = start({ key, queryFn });
+		run = start({ key, queryFn, request: signal });
 		running?.set(text, run);
 	}
 	const { full } = run;
