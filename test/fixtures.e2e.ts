@@ -156,6 +156,20 @@ async function coldClick(page: Page, href: string): Promise<void> {
 	}, href);
 }
 
+/**
+ * The prelude of each PPR shell of a build, from the build's manifest. Why a read of the file and not
+ * an `import()`: Node keeps the first module that it loads from a path, and a test can build again.
+ */
+function readShells(build: string): Record<string, { prelude: string } | null> {
+	const file = readFileSync(join(build, "server", "rsc", "__ebi_ppr.js"), "utf8");
+	const text = /^export default JSON\.parse\((?<text>".*")\)\n$/su.exec(file)?.groups?.text;
+	if (text == null) {
+		throw new Error(`the manifest of ${build} is not \`export default JSON.parse("…")\``);
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
+	return JSON.parse(JSON.parse(text) as string) as Record<string, { prelude: string } | null>;
+}
+
 /** The files of the app fixture's `prefetch` chunks, from the route table of its build. */
 function prefetchChunkFiles(): string[] {
 	const assets = join(fixturesDirectory, "app", "build", "client", "assets");
@@ -755,14 +769,11 @@ describe("site", () => {
 		const html = await response.text();
 		const fallback = html.indexOf("Loading item");
 		const hole = html.search(/Item (?:<!-- -->)?7/u);
-		const shells = readFileSync(
-			join(fixturesDirectory, "site", "build", "server", "rsc", "__ebi_ppr.js"),
-			"utf8",
-		);
+		const shells = readShells(join(fixturesDirectory, "site", "build"));
 
 		// Why the shell of the build: a request can render the fallback too, and then the request uses
 		// no key of the build.
-		expect(shells).toContain(String.raw`<p id=\"item\">Loading item</p>`);
+		expect(shells.item?.prelude).toContain('<p id="item">Loading item</p>');
 		// The shell comes first, with the fallback, then the server sends the hole. `$RX` is React's
 		// script for a boundary that the browser must render.
 		expect({ fallback: fallback !== -1, holeAfterFallback: hole > fallback }).toStrictEqual({
@@ -7462,12 +7473,7 @@ export default function Write({ params, loaderData }) {
 			expect(outcome).toBe(BUILT);
 
 			const built = join(root, "build");
-			const shells = readFileSync(join(built, "server", "rsc", "__ebi_ppr.js"), "utf8");
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
-			const manifest = JSON.parse(shells.slice("export default ".length)) as Record<
-				string,
-				{ prelude: string } | null
-			>;
+			const manifest = readShells(built);
 
 			expect(readFileSync(join(built, "client", "pick", "b", "index.html"), "utf8")).toMatch(
 				/Pick (?:<!-- -->)?b/u,

@@ -998,7 +998,12 @@ export function ebi({
 							plugin.name.startsWith("@ngrok/app-server"),
 						),
 					});
-					fs.writeFileSync(sidecar, `export default ${JSON.stringify(ppr)}\n`);
+					// Why `JSON.parse` of a text and not an object literal: a literal with the key
+					// `__proto__`, such as a resource of that name in React's state, sets a prototype.
+					fs.writeFileSync(
+						sidecar,
+						`export default JSON.parse(${JSON.stringify(JSON.stringify(ppr))})\n`,
+					);
 					builder.config.logger.info(`[ebi] ppr shells: ${Object.keys(ppr).join(", ") || "none"}`);
 				},
 			},

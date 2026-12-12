@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isJson } from "./json.ts";
+import { cloneJson, isJson } from "./json.ts";
 
 const shared = { id: 1 };
 
@@ -79,5 +79,38 @@ describe("isJson", () => {
 		row.self = [row];
 
 		expect(isJson(row)).toBe(false);
+	});
+});
+
+describe("cloneJson", () => {
+	it("gives the value that `JSON.parse` gives for the same text", () => {
+		const text =
+			'{"id":"ep_1","ok":true,"count":2,"none":null,"list":[1,[2,{"deep":[]}]],"map":{}}';
+
+		expect(cloneJson<unknown>(JSON.parse(text))).toStrictEqual(JSON.parse(text));
+	});
+
+	it("shares no array and no object with the value", () => {
+		const value: { nodes: string[][]; resources: Record<string, string[]> } = {
+			nodes: [["a"], ["b"]],
+			resources: { "/a.js": [""] },
+		};
+		const copy = cloneJson(value);
+		// React removes a node from a list, and adds a resource, while it resumes.
+		copy.nodes[1]?.pop();
+		copy.nodes.shift();
+		copy.resources["/a.js"]?.push("late");
+		copy.resources["/b.js"] = [""];
+
+		expect(value).toStrictEqual({ nodes: [["a"], ["b"]], resources: { "/a.js": [""] } });
+	});
+
+	it("keeps a `__proto__` key as an own property", () => {
+		const resources: unknown = JSON.parse('{"__proto__":{"polluted":true}}');
+		const copy = cloneJson({ resources });
+
+		expect(copy).toStrictEqual({ resources });
+		expect(Object.getPrototypeOf(copy.resources)).toBe(Object.prototype);
+		expect(Reflect.get({}, "polluted")).toBeUndefined();
 	});
 });
