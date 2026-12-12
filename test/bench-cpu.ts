@@ -1,7 +1,7 @@
-// Measures the server CPU per `GET /endpoints` request of the app fixture and its twins, and checks
-// ebi's instructions per request against its own merge base, which the caller builds in another
-// checkout. A control, the base with one more request for each 10, fails the check when the bench
-// does not see it. Linux only: the CPU time comes from `/proc`, and the instructions from Valgrind.
+// Measures the server CPU per `GET /endpoints` request of the app fixture and its twins, and per
+// request of one page with a PPR shell. It checks ebi's instructions per request against its own
+// merge base, which the caller builds in another checkout. A control, the base with one more
+// request for each 10, fails the check when the bench does not see it. Linux only: the CPU time comes from `/proc`, and the instructions from Valgrind.
 // Run `pnpm run build` first.
 //
 //   node ./test/bench-cpu.ts [--base <checkout>] [--json <file>] [--check]
@@ -37,6 +37,14 @@ const variants = [
 	{ name: "ebi on app-server", fixture: "app-app-server", appServer: true },
 	{ name: "react-router 8 on app-server", fixture: "app-rr8-app-server", appServer: true },
 	{ name: "tanstack start on app-server", fixture: "app-start-app-server", appServer: true },
+	// A server page with a PPR shell: each request resumes the built shell's HTML (#260). It is not
+	// in a comparison, because no other variant renders this page.
+	{
+		name: "ebi PPR shell on app-server (`/tagged`)",
+		fixture: "layouts-app-server",
+		path: "/tagged",
+		appServer: true,
+	},
 ];
 
 /** The clients that send requests at the same time in the throughput run. */
@@ -55,7 +63,7 @@ type Throughput = {
 const SERVER_USER_AGENT =
 	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
-/** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
+/** Sends `GET url` with `CONCURRENCY` clients for `ms`, and returns each latency. */
 async function hammer(url: string, ms: number): Promise<number[]> {
 	const end = performance.now() + ms;
 	const latencies: number[] = [];
@@ -65,13 +73,13 @@ async function hammer(url: string, ms: number): Promise<number[]> {
 				const start = performance.now();
 				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
 				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
-				const response = await fetch(`${url}/endpoints`, {
+				const response = await fetch(url, {
 					headers: { "user-agent": SERVER_USER_AGENT },
 				});
 				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
 				await response.arrayBuffer();
 				if (response.status !== 200) {
-					throw new Error(`${url}/endpoints sent ${String(response.status)}`);
+					throw new Error(`${url} sent ${String(response.status)}`);
 				}
 				latencies.push(performance.now() - start);
 			}
@@ -394,7 +402,10 @@ type ServerCpu = {
 /** Measures the server CPU time per request of each variant, for the table. */
 async function serverCpu(): Promise<ServerCpu> {
 	const frameworks = await loadInTurn(
-		variants.map((variant) => async () => serveFixture(variant.fixture)),
+		variants.map((variant) => async () => {
+			const served = await serveFixture(variant.fixture);
+			return { ...served, url: `${served.url}${variant.path ?? "/endpoints"}` };
+		}),
 		{ processes: 2, turns: 2, windowMs: 1000 },
 	);
 	const rows = variants.map((variant, index) => {
@@ -412,7 +423,7 @@ async function serverCpu(): Promise<ServerCpu> {
 	// Why in groups: app-server's own work, such as compression, is in each request of its rows.
 	const group = (onAppServer: boolean): { reference: string | undefined; vsBest: number } => {
 		const members = variants.flatMap((variant, index) =>
-			(variant.appServer ?? false) === onAppServer ? [index] : [],
+			(variant.appServer ?? false) === onAppServer && variant.path == null ? [index] : [],
 		);
 		const [ebi = -1, ...others] = members;
 		const costs = others.map((index) => frameworks.cost[index] ?? Number.NaN);
@@ -493,9 +504,9 @@ function millions(numbers: number[]): string {
 }
 process.stdout.write(
 	[
-		`### Server CPU, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}`,
+		`### Server CPU per request at concurrency ${String(CONCURRENCY)}`,
 		"",
-		"Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks.",
+		"Each row loads `GET /endpoints` of the app fixture, unless its name gives another path. Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks. Node's `fetch` asks for gzip, so app-server compresses these answers with gzip, not with the brotli that a browser gets. The PPR shell row loads `/tagged` of the layouts fixture: a prerendered server page whose query misses its budget, so each request resumes the shell's HTML. It has no budget yet.",
 		"",
 		tableRow(["Variant", "Requests/s", "p50", "p99", "Server CPU per request"]),
 		tableRow(["---", "---:", "---:", "---:", "---:"]),
