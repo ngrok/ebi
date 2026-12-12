@@ -14,16 +14,16 @@ pnpm add -DE @ngrok/mantle-vite-plugins @tailwindcss/vite tailwindcss
 ```ts
 // vite.config.ts
 import { ebi } from "@ngrok/ebi/vite";
-import { mantleThemePrunePlugin } from "@ngrok/mantle-vite-plugins";
+import { mantleSourcesPlugin } from "@ngrok/mantle-vite-plugins";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-	plugins: [ebi({ routes: "./app/routes.ts" }), tailwindcss(), mantleThemePrunePlugin()],
+	plugins: [ebi({ routes: "./app/routes.ts" }), tailwindcss(), mantleSourcesPlugin()],
 });
 ```
 
-Do not add `mantleSourcesPlugin`. It changes only the CSS that the client environment transforms. The root layout is a server component, so the rsc environment transforms its CSS, and the plugin only writes a warning. Import `source-all.css` in its place.
+In `vite build`, `mantleSourcesPlugin` replaces the `source-all.css` import with the mantle files that the server and client components reach, so the CSS holds only the classes the app uses. It needs `@ngrok/mantle-vite-plugins` 1.4.0 or later in an RSC app, and it also prunes the theme, as `mantleThemePrunePlugin` does. In `vite dev`, `source-all.css` scans every mantle file.
 
 ## Add the CSS
 
@@ -100,36 +100,6 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 - A root layout that is a client component, such as one ported from React Router, gives the script `useNonce()` from `@ngrok/ebi/client` in place of `nonce()`.
 
 To pin a layout to one theme, such as a dark brand page, pass `forceTheme="dark"` to `getInitialHtmlThemeProps`, `PreventWrongThemeFlashScript`, and `ThemeProvider`. That layout reads no cookie, so its pages can stay static HTML.
-
-### Before mantle releases `getInitialHtmlThemeProps`
-
-`@ngrok/mantle` 0.100.4 has only the hook `useInitialHtmlThemeProps`, and a server component cannot call a hook. Until the next release, render `<html>` in a small client component, and use it in the root layout in place of `<html>`:
-
-```tsx
-// app/document.tsx
-"use client";
-
-import { useInitialHtmlThemeProps } from "@ngrok/mantle/theme";
-import type { ReactNode } from "react";
-
-export function Document({
-	ssrCookie,
-	children,
-}: {
-	ssrCookie: string | undefined;
-	children: ReactNode;
-}) {
-	return (
-		<html
-			lang="en"
-			{...useInitialHtmlThemeProps({ className: "h-full", ssrCookie })}
-			suppressHydrationWarning
-		>
-			{children}
-		</html>
-	);
-}
-```
 
 ## Use icons
 

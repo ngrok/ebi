@@ -59,6 +59,9 @@ export default [
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
 		route("search", "/search", { server: () => import("./app/search.tsx"), prerender: true }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
+		// Why these paths: a request has the spelling of the URL parser, `/caf%C3%A9`, not the table's.
+		route("cafe", "/café", { server: () => import("./app/cafe.tsx"), prerender: true }),
+		route("cafe-dish", "/café/:dish", { server: () => import("./app/cafe-dish.tsx") }),
 		route("quiet", "/quiet", { server: () => import("./app/quiet.tsx"), intent: false }),
 		// Outlet context: a client frame passes it; a nested layout's `Outlet` passes none.
 		layout("ctx", { server: () => import("./app/ctx.tsx") }, [

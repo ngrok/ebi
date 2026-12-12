@@ -7,9 +7,20 @@ export const endpoints: Endpoint[] = Array.from({ length: 20 }, (_, index) => ({
 	region: regions[index % regions.length] ?? "us",
 }));
 
+/**
+ * With `EBI_FIXTURE_NO_LATENCY`, the API answers in the next turn of the event loop, not after `ms`.
+ * Why: `test/bench-cpu.ts` counts instructions, and a clock in the request path made each count
+ * differ by when the timer fired. The query still settles after the page suspends.
+ */
+const noLatency = process.env.EBI_FIXTURE_NO_LATENCY === "1";
+
 async function wait(ms: number): Promise<void> {
 	await new Promise((resolve) => {
-		setTimeout(resolve, ms);
+		if (noLatency) {
+			setImmediate(resolve);
+		} else {
+			setTimeout(resolve, ms);
+		}
 	});
 }
 

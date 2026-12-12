@@ -300,6 +300,19 @@ describe("site", () => {
 		await expect(response.text()).resolves.toMatch(/<h1>Home<\/h1>/u);
 	});
 
+	it("a link to a page with a non-ASCII path opens it with no document load", async () => {
+		const { page, requests } = await openPage("site", "/caf%C3%A9");
+		requests.length = 0;
+		await page.click("#dish-link");
+		await page.waitForSelector("h1:text('Dish té')");
+
+		expect(new URL(page.url()).pathname).toBe("/caf%C3%A9/t%C3%A9");
+		// Why: a path that the client does not match loads a document.
+		expect(requests).not.toContain("/caf%C3%A9/t%C3%A9");
+
+		await page.close();
+	});
+
 	it("a prerender reads the values in the app's .env files", async () => {
 		const response = await fetch(`${base("site")}/thanks`);
 
@@ -426,6 +439,7 @@ describe("site", () => {
 				"<url><loc>https://example.com/clash</loc></url>",
 				"<url><loc>https://example.com/search</loc></url>",
 				"<url><loc>https://example.com/thanks</loc></url>",
+				"<url><loc>https://example.com/caf%C3%A9</loc></url>",
 				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
 				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
 				"</urlset>",
@@ -1291,6 +1305,109 @@ describe("site", () => {
 			await page.close();
 		},
 	);
+
+	it.each(["#vt-link", "#vt-compat", "#vt-navigate"])(
+		"%s shows the page in a view transition, and useViewTransitionState names it in both snapshots",
+		async (selector) => {
+			const page = await browser.newPage();
+			// Why a wrapper: the test reads the DOM that each snapshot of the transition takes.
+			await page.addInitScript(() => {
+				const start = document.startViewTransition.bind(document);
+				const seen: { before: unknown[]; after: unknown[] } = { before: [], after: [] };
+				Object.assign(globalThis, { seen });
+				const read = (): unknown => [
+					document.querySelector("h1")?.textContent,
+					document.querySelector<HTMLElement>("#vt-pricing")?.dataset.moving != null,
+				];
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) =>
+					start(async () => {
+						seen.before.push(read());
+						await (update as ViewTransitionUpdateCallback)();
+						seen.after.push(read());
+					});
+			});
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			await page.evaluate((target) => {
+				document.querySelector<HTMLElement>(target)?.click();
+			}, selector);
+			await page.waitForSelector("h1:text('Pricing')");
+			// Why attached: the span is empty, so it is never visible.
+			await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+
+			await expect(
+				page.evaluate(() => (globalThis as unknown as { seen: unknown }).seen),
+			).resolves.toStrictEqual({
+				before: [["About", true]],
+				after: [["Pricing", true]],
+			});
+
+			await page.close();
+		},
+	);
+
+	it("a view transition that a newer one skips shows the page, with no unhandled rejection", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			const rejections: unknown[] = [];
+			Object.assign(globalThis, { rejections });
+			addEventListener("unhandledrejection", (event) => {
+				rejections.push(String(event.reason));
+			});
+			// Why a second transition at once: it skips the router's, as a fast second click does.
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				const transition = start(update);
+				start(() => {});
+				return transition;
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+		// Why a frame: the browser reports an unhandled rejection after the microtasks.
+		await page.evaluate(
+			async () =>
+				new Promise<void>((resolve) => {
+					requestAnimationFrame(() => {
+						resolve();
+					});
+				}),
+		);
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { rejections: unknown[] }).rejections),
+		).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
+		const page = await browser.newPage({ reducedMotion: "reduce" });
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			Object.assign(globalThis, { started: 0 });
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				(globalThis as unknown as { started: number }).started += 1;
+				return start(update);
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { started: number }).started),
+		).resolves.toBe(0);
+
+		await page.close();
+	});
 
 	/** The text of the router's live region, or null when the page has none. */
 	async function announced(page: Page): Promise<string | null> {
@@ -8142,6 +8259,17 @@ describe("site on app-server", () => {
 		await expect(response.text()).resolves.toMatch(/<h1>About<\/h1>/u);
 	});
 
+	it("a page with a non-ASCII path answers the spelling of a request, as a file and from the server", async () => {
+		const prerendered = await fetch(`${base("site-app-server")}/caf%C3%A9`);
+		const rendered = await fetch(`${base("site-app-server")}/caf%C3%A9/t%C3%A9`);
+
+		// Why the header: the host sends it for a file of the client build.
+		expect(prerendered.headers.get("cache-control")).toContain("public");
+		await expect(prerendered.text()).resolves.toMatch(/<h1>Café<\/h1>/u);
+		expect(rendered.status).toBe(200);
+		await expect(rendered.text()).resolves.toMatch(/<h1>Dish <!-- -->té<\/h1>/u);
+	});
+
 	it("streams a partial prerender through the pipeline", async () => {
 		const response = await fetch(`${base("site-app-server")}/pricing`, {
 			headers: { "x-region": "eu" },
@@ -8721,6 +8849,24 @@ describe("mantle", () => {
 		expect(logged).toStrictEqual([]);
 
 		await page.context().close();
+	});
+
+	it("a server page renders a mantle Label that works before React runs", async () => {
+		const { page, logged } = await openDark("/account");
+
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+
+		// Why no JavaScript: the server HTML alone must hold the label and tie it to its input.
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const noScript = await context.newPage();
+		await noScript.goto(`${base("mantle")}/account`);
+		await noScript.click("label[for=email]");
+
+		await expect(noScript.evaluate(() => document.activeElement?.id)).resolves.toBe("email");
+
+		await context.close();
 	});
 
 	it("a prerendered page paints the cookie's theme before first paint", async () => {
