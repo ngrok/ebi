@@ -1,4 +1,5 @@
 import { Button } from "@ngrok/mantle/button";
+import { Label } from "@ngrok/mantle/label";
 import { User } from "@phosphor-icons/react/dist/ssr";
 import type { ReactNode } from "react";
 
@@ -20,6 +21,8 @@ export default function Account(): ReactNode {
 			>
 				Save
 			</Button>
+			<Label htmlFor="email">Email</Label>
+			<input id="email" type="email" />
 			<ThemeIsland />
 		</>
 	);

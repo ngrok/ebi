@@ -4,6 +4,7 @@ import { Main } from "@ngrok/mantle/main";
 import { SkipToMainLink } from "@ngrok/mantle/skip-to-main-link";
 import {
 	extractThemeCookie,
+	getInitialHtmlThemeProps,
 	PreventWrongThemeFlashScript,
 	ThemeProvider,
 } from "@ngrok/mantle/theme";
@@ -12,7 +13,6 @@ import { Toaster } from "@ngrok/mantle/toast";
 import { TooltipProvider } from "@ngrok/mantle/tooltip";
 import type { ReactNode } from "react";
 
-import { Document } from "./document.tsx";
 import "./app.css";
 
 /** Only the theme cookie goes to the browser, never the whole header with its session cookies. */
@@ -27,7 +27,11 @@ export function meta() {
 export default function Root({ loaderData }: { loaderData: ReturnType<typeof loader> }): ReactNode {
 	const { ssrCookie } = loaderData;
 	return (
-		<Document ssrCookie={ssrCookie}>
+		<html
+			lang="en"
+			{...getInitialHtmlThemeProps({ className: "h-full", ssrCookie })}
+			suppressHydrationWarning
+		>
 			<head>
 				<meta charSet="utf-8" />
 				<meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -55,6 +59,6 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 					</TooltipProvider>
 				</ThemeProvider>
 			</body>
-		</Document>
+		</html>
 	);
 }

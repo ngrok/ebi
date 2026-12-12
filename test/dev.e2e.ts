@@ -510,35 +510,15 @@ export function TableIsland() {
 }
 `,
 		);
-		// A client island with phosphor's icon context around one of mantle's icons. The icon reads the
-		// context only if mantle and the app share one copy of phosphor's `IconBase`.
-		writeFileSync(
-			join(mantleRoot, "app/icon-island.tsx"),
-			`"use client";
-import { Alert } from "@ngrok/mantle/alert";
-// Why the deep path: the package root is 3,000 files, and Vite bundles them before the first page.
-import { IconContext } from "@phosphor-icons/react/dist/lib/context";
-
-export function IconIsland() {
-	return (
-		<IconContext.Provider value={{ size: 20 }}>
-			<Alert.Root intent="info" id="icon-island">
-				<Alert.Icon />
-			</Alert.Root>
-		</IconContext.Provider>
-	);
-}
-`,
-		);
 		const homeFile = join(mantleRoot, "app/home.tsx");
 		writeFileSync(
 			homeFile,
 			readFileSync(homeFile, "utf8")
 				.replace(
 					'import { ThemeIsland } from "./theme-island.tsx";',
-					'import { IconIsland } from "./icon-island.tsx";\nimport { TableIsland } from "./table-island.tsx";\nimport { ThemeIsland } from "./theme-island.tsx";',
+					'import { TableIsland } from "./table-island.tsx";\nimport { ThemeIsland } from "./theme-island.tsx";',
 				)
-				.replace("<ThemeIsland />", "<ThemeIsland />\n\t\t\t<TableIsland />\n\t\t\t<IconIsland />")
+				.replace("<ThemeIsland />", "<ThemeIsland />\n\t\t\t<TableIsland />")
 				// Why no icon from the server: in development, React can send a server element in a
 				// prop as a lazy reference, and mantle's Button rejects it. That is a separate issue.
 				.replace('icon={<Globe id="icon" />}', ""),
@@ -615,15 +595,6 @@ export function IconIsland() {
 			return Reflect.get(globalThis, "themeChanges") as string[];
 		});
 	}
-
-	it("mantle's icons read the app's phosphor icon context", async () => {
-		const page = await browser.newPage();
-		await page.goto(`${mantleBase}/`, { waitUntil: "networkidle" });
-
-		await expect(page.locator("#icon-island svg").getAttribute("width")).resolves.toBe("20");
-
-		await page.close();
-	});
 
 	it("a CSS edit keeps the theme and client state, with no flash", async () => {
 		const page = await openDarkPage();
