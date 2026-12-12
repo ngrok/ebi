@@ -1386,6 +1386,88 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it.each(["before", "after"] as const)(
+		"back %s the browser calls the update of a view transition keeps the page on screen and ends the transition",
+		async (order) => {
+			type Counts = { started: number; updating: number; ended: number };
+			const page = await browser.newPage();
+			await page.addInitScript((untilBack) => {
+				const start = document.startViewTransition.bind(document);
+				const transitions = { started: 0, updating: 0, ended: 0 };
+				Object.assign(globalThis, { transitions });
+				// Why the timer: the router's own listener for the event runs first.
+				const back = new Promise<void>((resolve) => {
+					addEventListener("popstate", () => {
+						setTimeout(resolve, 0);
+					});
+				});
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) => {
+					transitions.started += 1;
+					const transition = start(async () => {
+						// Why the wait: the browser calls the update in a later frame, which can come after back.
+						if (untilBack) {
+							await back;
+						}
+						transitions.updating += 1;
+						await (update as ViewTransitionUpdateCallback)();
+					});
+					const end = (): void => {
+						transitions.ended += 1;
+					};
+					transition.finished.then(end, end);
+					return transition;
+				};
+			}, order === "before");
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			// Why the hold: the next page's render suspends, so the view transition waits for its commit.
+			await page.evaluate(() => {
+				const { promise, resolve } = Promise.withResolvers<null>();
+				Reflect.set(globalThis, "ebiHold", promise);
+				Reflect.set(globalThis, "ebiRelease", () => {
+					Reflect.deleteProperty(globalThis, "ebiHold");
+					resolve(null);
+				});
+				document.querySelector("#vt-link")?.setAttribute("href", "/contact");
+			});
+			const counts = async (): Promise<Counts> =>
+				page.evaluate(() => (globalThis as unknown as { transitions: Counts }).transitions);
+			// Why a timer and not a frame: the browser draws no frame while a view transition updates.
+			const until = async (check: () => boolean): Promise<unknown> =>
+				page.waitForFunction(check, undefined, { polling: 50, timeout: 2000 });
+			await page.evaluate(() => {
+				document.querySelector<HTMLElement>("#vt-link")?.click();
+			});
+			await until(() => location.pathname === "/contact");
+			if (order === "after") {
+				await until(
+					() => (globalThis as unknown as { transitions: Counts }).transitions.updating === 1,
+				);
+			}
+			const waiting = await counts();
+			await page.goBack();
+			await until(() => location.pathname === "/about");
+			// Why before the release, in 2 s: an update that still waits for the page ends only when the
+			// browser's own limit of 4 s cuts it off, and the page is frozen until then.
+			await until(() => (globalThis as unknown as { transitions: Counts }).transitions.ended === 1);
+			const title = await page.textContent("h1");
+			await page.evaluate(() => {
+				(Reflect.get(globalThis, "ebiRelease") as () => void)();
+			});
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("h1:text('Pricing')");
+
+			expect(waiting).toStrictEqual({ started: 1, updating: order === "after" ? 1 : 0, ended: 0 });
+			expect(title).toBe("About");
+			// The page that waited did not commit after its release, and no other transition started.
+			await expect(counts()).resolves.toStrictEqual({ started: 1, updating: 1, ended: 1 });
+			await expect(page.locator("h1").allTextContents()).resolves.toStrictEqual(["Pricing"]);
+
+			await page.close();
+		},
+	);
+
 	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
 		const page = await browser.newPage({ reducedMotion: "reduce" });
 		await page.addInitScript(() => {

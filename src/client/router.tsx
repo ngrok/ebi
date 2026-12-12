@@ -622,42 +622,6 @@ const transitionPaths = createStore<Moving | null>(null);
 /** The view transitions that wait for navigation `id`, or a newer one, to commit or end. */
 const transitionWaiters: { id: number; resolve: () => void }[] = [];
 
-/**
- * Runs `update`, which commits the page of navigation `id`, in a React transition. When the browser
- * has view transitions and the visitor does not prefer reduced motion, it runs in one.
- *
- * Why the callback waits for the commit: the browser takes the new snapshot when the callback's
- * promise ends, so the page must be in the DOM then. A page that suspends keeps the old snapshot on
- * screen until it commits, as with no view transition. Why not `flushSync`: it shows a fallback for
- * a page that suspends, and it brings `react-dom`'s index into the router chunk, 1.3 KB gzip. The
- * store's render is sync, so React runs it in a microtask, before the browser takes the old snapshot.
- */
-function commitIn(id: number, next: Moving | null, update: () => void): void {
-	if (
-		next == null ||
-		typeof document.startViewTransition !== "function" ||
-		matchMedia("(prefers-reduced-motion: reduce)").matches
-	) {
-		startTransition(update);
-		return;
-	}
-	setStore(transitionPaths, next);
-	const transition = document.startViewTransition(async () => {
-		const committed = new Promise<void>((resolve) => {
-			transitionWaiters.push({ id, resolve });
-		});
-		startTransition(update);
-		await committed;
-	});
-	const clear = (): void => {
-		setStore(transitionPaths, (current) => (current === next ? null : current));
-	};
-	// Why the handlers: a newer view transition, a hidden tab, or a repeated name skips this one.
-	// Then `ready` and `finished` reject, and the page still shows, with no animation.
-	transition.ready.catch(() => {});
-	transition.finished.then(clear, clear);
-}
-
 function settleScroll(): void {
 	const waiting = owedScroll();
 	if (waiting != null && applyScroll(waiting)) {
@@ -1010,6 +974,46 @@ function settleNavigation(id: number): void {
 		queueMicrotask(drainOwed);
 	}
 	syncRevalidation();
+}
+
+/**
+ * Runs `update`, which commits the page of navigation `id`, in a React transition. When the browser
+ * has view transitions and the visitor does not prefer reduced motion, it runs in one.
+ *
+ * Why the callback waits for the commit: the browser takes the new snapshot when the callback's
+ * promise ends, so the page must be in the DOM then. A page that suspends keeps the old snapshot on
+ * screen until it commits, as with no view transition. Why not `flushSync`: it shows a fallback for
+ * a page that suspends, and it brings `react-dom`'s index into the router chunk, 1.3 KB gzip. The
+ * store's render is sync, so React runs it in a microtask, before the browser takes the old snapshot.
+ */
+function commitIn(id: number, next: Moving | null, update: () => void): void {
+	if (
+		next == null ||
+		typeof document.startViewTransition !== "function" ||
+		matchMedia("(prefers-reduced-motion: reduce)").matches
+	) {
+		startTransition(update);
+		return;
+	}
+	setStore(transitionPaths, next);
+	const transition = document.startViewTransition(async () => {
+		startTransition(update);
+		// Why the check: the browser calls this in a later frame, and the navigation can end before
+		// then, such as on back. Nothing resolves a waiter of a navigation that ended already, so the
+		// page would draw no frame until the browser's own limit of 4 s.
+		if (id > committedNavigation) {
+			await new Promise<void>((resolve) => {
+				transitionWaiters.push({ id, resolve });
+			});
+		}
+	});
+	const clear = (): void => {
+		setStore(transitionPaths, (current) => (current === next ? null : current));
+	};
+	// Why the handlers: a newer view transition, a hidden tab, or a repeated name skips this one.
+	// Then `ready` and `finished` reject, and the page still shows, with no animation.
+	transition.ready.catch(() => {});
+	transition.finished.then(clear, clear);
 }
 
 /** Sets `useRevalidator()`'s state from the reloads that wait. */
