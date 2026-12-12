@@ -2,7 +2,6 @@
 // The client router: segment owners, intent prefetch, TanStack Query seeding, and form submits.
 // It also renders on the server (ssr environment) for the first HTML.
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
-import { flushSync } from "react-dom";
 import type { QueryClient } from "virtual:ebi/query";
 import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
@@ -602,17 +601,20 @@ function endScroll(): void {
 /** The paths of the view transition on its way: the page it leaves and the page it shows. */
 type Moving = { from: string; to: string };
 const transitionPaths = createStore<Moving | null>(null);
+/** The view transitions that wait for navigation `id`, or a newer one, to commit or end. */
+const transitionWaiters: { id: number; resolve: () => void }[] = [];
 
 /**
- * Runs `update`, which commits a page, in a view transition of the document when the browser has
- * one and the visitor does not prefer reduced motion. Else in a React transition.
+ * Runs `update`, which commits the page of navigation `id`, in a React transition. When the browser
+ * has view transitions and the visitor does not prefer reduced motion, it runs in one.
  *
- * Why `flushSync` in the callback: the browser takes the new snapshot when the callback ends, so the
- * page must be in the DOM then. Why no `flushSync` for the store: a component can call
- * `navigate()` in an effect, where React does not allow it. The store's render is sync, so React
- * runs it in a microtask, before the browser takes the old snapshot.
+ * Why the callback waits for the commit: the browser takes the new snapshot when the callback's
+ * promise ends, so the page must be in the DOM then. A page that suspends keeps the old snapshot on
+ * screen until it commits, as with no view transition. Why not `flushSync`: it shows a fallback for
+ * a page that suspends, and it brings `react-dom`'s index into the router chunk, 1.3 KB gzip. The
+ * store's render is sync, so React runs it in a microtask, before the browser takes the old snapshot.
  */
-function commitIn(next: Moving | null, update: () => void): void {
+function commitIn(id: number, next: Moving | null, update: () => void): void {
 	if (
 		next == null ||
 		typeof document.startViewTransition !== "function" ||
@@ -622,8 +624,12 @@ function commitIn(next: Moving | null, update: () => void): void {
 		return;
 	}
 	setStore(transitionPaths, next);
-	const transition = document.startViewTransition(() => {
-		flushSync(update);
+	const transition = document.startViewTransition(async () => {
+		const committed = new Promise<void>((resolve) => {
+			transitionWaiters.push({ id, resolve });
+		});
+		startTransition(update);
+		await committed;
 	});
 	const clear = (): void => {
 		setStore(transitionPaths, (current) => (current === next ? null : current));
@@ -967,6 +973,10 @@ function drainOwed(): void {
  */
 function settleNavigation(id: number): void {
 	committedNavigation = Math.max(committedNavigation, id);
+	for (const waiter of transitionWaiters.filter((each) => each.id <= committedNavigation)) {
+		transitionWaiters.splice(transitionWaiters.indexOf(waiter), 1);
+		waiter.resolve();
+	}
 	const done = revalidations.filter((waiter) => waiter.id <= committedNavigation);
 	for (const waiter of done) {
 		revalidations.splice(revalidations.indexOf(waiter), 1);
@@ -2615,7 +2625,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				shownIsCurrent = true;
 				const at = entryNow();
 				const from = shownState?.url ?? location.pathname + location.search;
-				commitIn(animate === true && !quiet && !pop ? { from, to: path } : null, () => {
+				commitIn(id, animate === true && !quiet && !pop ? { from, to: path } : null, () => {
 					// Why the check: a newer navigation replaces this one. Its page must not commit while the
 					// newer one loads, as it would when its render reads the newer `loading` state (#98).
 					setState((current) =>
