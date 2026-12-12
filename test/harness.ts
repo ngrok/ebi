@@ -11,8 +11,6 @@ import { extname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { createBuilder } from "vite";
-
 export const fixturesDirectory = join(import.meta.dirname, "fixtures");
 
 function isNext(name: string): boolean {
@@ -31,6 +29,9 @@ export async function buildFixture(name: string): Promise<void> {
 		});
 		return;
 	}
+	// Why not at the top: `test/serve.ts` loads this file in each server that it starts. Vite and its
+	// native bundler add 23 MB and 6 threads to a process that only serves.
+	const { createBuilder } = await import("vite");
 	const builder = await createBuilder({ root: join(fixturesDirectory, name), logLevel: "warn" });
 	await builder.buildApp();
 }

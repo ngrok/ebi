@@ -6,8 +6,8 @@
 //
 // `--check` exits with 1 when ebi misses a budget in `test/bench-budgets.ts`, or when the control does not show its
 // planted leak. `--built` skips the fixture builds, for a run just after `test/bench.ts`.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism, cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -109,12 +109,39 @@ async function readProbes(directory: string, read: "" | "settled" = ""): Promise
 	};
 }
 
+/**
+ * The anonymous part and the file part of a server's RSS, in bytes, added up over its processes.
+ * `NaN` where there is no `/proc`. The anonymous part is the memory that the process allocated. The
+ * file part is the pages of the Node.js binary and its libraries. Why: when the RSS is off, the two
+ * parts show which kind of memory moved.
+ */
+function rssParts(directory: string): { anon: number; file: number } {
+	if (!existsSync("/proc/self/status")) {
+		return { anon: Number.NaN, file: Number.NaN };
+	}
+	const parts = { anon: 0, file: 0 };
+	// Why the names: the probe of each process writes a file with its process id as the name.
+	for (const pid of readdirSync(directory)) {
+		try {
+			const status = readFileSync(`/proc/${pid}/status`, "utf8");
+			parts.anon += Number(/^RssAnon:\s+(?<kB>\d+) kB$/mu.exec(status)?.groups?.kB) * 1024;
+			parts.file += Number(/^RssFile:\s+(?<kB>\d+) kB$/mu.exec(status)?.groups?.kB) * 1024;
+		} catch {
+			// A process that is gone counts as nothing, as in `readProbes`.
+		}
+	}
+	return parts;
+}
+
 type ServerRow = {
 	variant: string;
 	/** The heap in use after the warm-up. */
 	heapMB: number;
 	/** The resident set size after the last request, when V8 gave its free pages back. */
 	rssMB: number;
+	/** The anonymous part and the file part of that RSS, for the samples file. */
+	rssAnonMB: number;
+	rssFileMB: number;
 	/** How much the heap in use grows for each request after the warm-up. */
 	growthBytes: number;
 	/** The heap in use at each read, for the samples file. */
@@ -155,10 +182,13 @@ async function serverMemory(variant: Variant, plantedBytes = 0): Promise<ServerR
 		const last = reads.at(-1);
 		// Why after the last heap read: the settled read drops compiled code, which moves the heap.
 		const settled = await readProbes(directory, "settled");
+		const parts = rssParts(directory);
 		return {
 			variant: variant.name,
 			heapMB: Math.round(((reads[0]?.heap ?? Number.NaN) / MB) * 10) / 10,
 			rssMB: Math.round((settled.rss / MB) * 10) / 10,
+			rssAnonMB: Math.round((parts.anon / MB) * 10) / 10,
+			rssFileMB: Math.round((parts.file / MB) * 10) / 10,
 			growthBytes: Math.round(slope(reads.map((read, at) => [at * SERVER_WINDOW, read.heap]))),
 			heapBytes: reads.map((read) => read.heap),
 			leaked: last?.leaked ?? 0,
@@ -397,7 +427,12 @@ process.stdout.write(
 	].join("\n"),
 );
 if (values.json != null) {
-	writeFileSync(values.json, JSON.stringify({ servers, control, controlShown, pages }, null, 2));
+	// Why the runner: when a read is off, the samples file says which CPU the job ran on.
+	const runner = { cpu: cpus()[0]?.model, cores: availableParallelism() };
+	writeFileSync(
+		values.json,
+		JSON.stringify({ runner, servers, control, controlShown, pages }, null, 2),
+	);
 }
 if (values.check && (misses.length > 0 || !controlShown)) {
 	process.exitCode = 1;
