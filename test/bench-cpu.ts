@@ -200,7 +200,7 @@ async function loadInTurn(
 
 /**
  * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It read
- * 1.084 to 1.087 of ebi, because a render just after another costs a little less.
+ * 1.072 to 1.084 of the base in 13 CI runs, because a render just after another costs less.
  */
 const EXTRA_EVERY = 10;
 /**
