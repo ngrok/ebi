@@ -1,6 +1,14 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
+import { WAIT_KEY } from "./app/data.ts";
 import { endpointQueries, whoQueries } from "./app/queries.ts";
 import { regionSearch } from "./app/search.ts";
+
+/**
+ * Why: under an injected `wait` (see `WAIT_KEY`), the API answers after turns of the event loop, and
+ * Valgrind can make those turns take longer than the default budget. The budget's timer still
+ * starts and stops for each request, so its cost stays in the count.
+ */
+const counted = WAIT_KEY in globalThis;
 
 export default [
 	// The fixture's API. The browser fetches it; the server calls the same data module directly.
@@ -19,6 +27,7 @@ export default [
 					prefetch(endpointQueries.list());
 				},
 				prerender: true,
+				...(counted && { queryTimeoutMs: 3_600_000 }),
 			}),
 			route("endpoint", "/endpoints/:endpointId", {
 				client: () => import("./app/endpoint.tsx"),
