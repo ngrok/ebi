@@ -74,6 +74,7 @@
     "test:watch": "vitest watch",
     "typecheck": "tsc --noEmit",
     "bench": "node ./test/bench.ts",
+    "bench:cpu": "node ./test/bench-cpu.ts",
     "bench:dev": "node ./test/bench-dev.ts",
     "bench:load": "node ./test/bench-load.ts",
     "bench:memory": "node ./test/bench-memory.ts",

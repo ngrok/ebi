@@ -187,6 +187,53 @@ export function cpuMs(pid: number): number {
 	}
 }
 
+/** The CPU ids of a list such as `"0-3,6"`. */
+function cpuList(list: string): number[] {
+	return list.split(",").flatMap((range) => {
+		const [first = 0, last = first] = range.split("-").map(Number);
+		return Array.from({ length: last - first + 1 }, (_, index) => first + index);
+	});
+}
+
+/**
+ * Of the CPUs that this process may use, the threads of the first one's core, and the other CPUs.
+ * `undefined` when only one core is allowed, or with no `/proc` or `/sys`. Why a whole core: the two
+ * threads of one core share it, so a server on one thread runs slower while the load generator runs
+ * on the other thread. Why the allowed list: under `taskset` or a cpuset, CPU 0 can be outside it.
+ */
+export function splitCores(): { server: string; client: string } | undefined {
+	try {
+		const allowed = cpuList(
+			/^Cpus_allowed_list:\s+(?<list>\S+)$/mu.exec(readFileSync("/proc/self/status", "utf8"))
+				?.groups?.list ?? "",
+		);
+		const first = allowed[0];
+		if (first == null) {
+			return undefined;
+		}
+		const siblings = cpuList(
+			readFileSync(
+				`/sys/devices/system/cpu/cpu${String(first)}/topology/thread_siblings_list`,
+				"utf8",
+			).trim(),
+		);
+		const server = allowed.filter((cpu) => siblings.includes(cpu));
+		const client = allowed.filter((cpu) => !siblings.includes(cpu));
+		return client.length === 0 ? undefined : { server: server.join(","), client: client.join(",") };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Runs each thread of a process and its children on the given CPUs, such as `"0-1"`. */
+export function pinToCpus(pid: number, cpus: string): void {
+	for (const id of processTree(pid)) {
+		execFileSync("taskset", ["--all-tasks", "--cpu-list", "--pid", cpus, String(id)], {
+			stdio: "ignore",
+		});
+	}
+}
+
 /** The resident memory, in MB, of a process and its children, read from `/proc`. `NaN` where there is no `/proc`. */
 export function rssMB(pid: number): number {
 	try {

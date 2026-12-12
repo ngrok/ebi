@@ -1,8 +1,8 @@
 // Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
 // a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
-// requests that each navigation makes. The desktop run also measures each server's throughput for
-// the `/endpoints` document. Each page sends a Chrome user agent, and a row loads the page with a
-// Googlebot user agent. Run `pnpm run build` first.
+// requests that each navigation makes. Each page sends a Chrome user agent, and a row loads the page
+// with a Googlebot user agent. `test/bench-cpu.ts` measures each server's CPU. Run `pnpm run build`
+// first.
 //
 //   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
 //
@@ -22,10 +22,9 @@ import {
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
-	serverCpuVsBest,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
-import { buildFixture, cpuMs, serveFixture } from "./harness.ts";
+import { buildFixture, serveFixture } from "./harness.ts";
 import { installVitals, readVitals } from "./vitals.ts";
 import type { Vitals } from "./vitals.ts";
 
@@ -308,154 +307,6 @@ async function measure(
 	};
 }
 
-/** The clients that send requests at the same time in the throughput run. */
-const CONCURRENCY = 50;
-
-type Throughput = {
-	variant: string;
-	rps: number;
-	p50Ms: number;
-	p99Ms: number;
-	/** CPU time that the server's processes spend on one request. */
-	cpuMsPerRequest: number;
-};
-
-/** The user agent of the throughput run: desktop Chrome, as a browser sends. */
-const SERVER_USER_AGENT =
-	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-
-/** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
-async function hammer(url: string, ms: number): Promise<number[]> {
-	const end = performance.now() + ms;
-	const latencies: number[] = [];
-	await Promise.all(
-		Array.from({ length: CONCURRENCY }, async () => {
-			while (performance.now() < end) {
-				const start = performance.now();
-				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
-				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
-				const response = await fetch(`${url}/endpoints`, {
-					headers: { "user-agent": SERVER_USER_AGENT },
-				});
-				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
-				await response.arrayBuffer();
-				if (response.status !== 200) {
-					throw new Error(`${url}/endpoints sent ${String(response.status)}`);
-				}
-				latencies.push(performance.now() - start);
-			}
-		}),
-	);
-	return latencies;
-}
-
-/**
- * The throughput run starts a new process of each server `PROCESSES` times. Each process gets a
- * warm-up and `ROUNDS` rounds, and each round loads each server for `ROUND_MS`, one at a time.
- */
-const PROCESSES = 3;
-const ROUNDS = 3;
-const ROUND_MS = 1000;
-/** The unmeasured load just before each measured window, so each server starts with warm connections. */
-const REWARM_MS = 250;
-
-type Rounds = {
-	rows: Throughput[];
-	/** The other variant with the least CPU per request, or `undefined` when a sample failed. */
-	reference: string | undefined;
-	/** ebi's CPU per request over the reference's, in all processes. `NaN` when a sample failed. */
-	cpuRatio: number;
-	/** The same ratio for each process, to show the spread. */
-	cpuRatios: number[];
-};
-
-/**
- * Loads each server in turn, in order and then in reverse, so ebi and each other server load within
- * seconds of each other, and no server always follows the same one. A server's CPU per request is
- * its CPU over its requests in all rounds of all its processes.
- *
- * Why new processes: the ratio moved from 1.16 to 1.60 between runs of the same code, while the
- * rounds of one process stayed close (1.28 to 1.43 in one run, 1.45 to 2.0 in another). So most of
- * the spread comes with a process, such as from its heap or the CPU core that it gets, and only more
- * processes average it. Why pooled, not a median of rounds: a 10 ms CPU tick is about 0.012 ms of a
- * request in one round, and it moved a median near the budget across it.
- */
-async function throughput(names: string[], fixtures: string[]): Promise<Rounds> {
-	const latencies = names.map((): number[] => []);
-	const cpu = names.map((): number[][] => []);
-	const counts = names.map((): number[][] => []);
-	const elapsed = names.map(() => 0);
-	for (let process = 0; process < PROCESSES; process += 1) {
-		// oxlint-disable-next-line no-await-in-loop -- each set of processes runs alone.
-		const servers = await Promise.all(fixtures.map(async (fixture) => serveFixture(fixture)));
-		try {
-			for (const { url } of servers) {
-				// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-				await hammer(url, 1000);
-			}
-			for (const index of names.keys()) {
-				cpu[index]?.push([]);
-				counts[index]?.push([]);
-			}
-			for (let round = 0; round < ROUNDS; round += 1) {
-				const order = [...names.keys()];
-				if ((process * ROUNDS + round) % 2 === 1) {
-					order.reverse();
-				}
-				for (const index of order) {
-					const { url, pid } = servers[index] ?? { url: "", pid: 0 };
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-					await hammer(url, REWARM_MS);
-					const before = cpuMs(pid);
-					const started = performance.now();
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-					const times = await hammer(url, ROUND_MS);
-					// Why the time of the call: `hammer` waits for the requests in flight at its deadline.
-					elapsed[index] = (elapsed[index] ?? 0) + performance.now() - started;
-					latencies[index]?.push(...times);
-					cpu[index]?.at(-1)?.push(cpuMs(pid) - before);
-					counts[index]?.at(-1)?.push(times.length);
-				}
-			}
-		} finally {
-			for (const server of servers) {
-				server.close();
-			}
-		}
-	}
-	const sum = (numbers: number[]): number => numbers.reduce((total, number) => total + number, 0);
-	// CPU per request in the given processes. `NaN` when a `/proc` read failed or a round had no request.
-	const costOf = (index: number, processes: number[]): number => {
-		const used = processes.flatMap((process) => cpu[index]?.[process] ?? []);
-		const done = processes.flatMap((process) => counts[index]?.[process] ?? []);
-		return done.length === 0 || done.includes(0) ? Number.NaN : sum(used) / sum(done);
-	};
-	const all = Array.from({ length: PROCESSES }, (_, process) => process);
-	const perRequest = names.map((_, index) => costOf(index, all));
-	const others = perRequest.slice(1);
-	const reference = others.every((cost) => Number.isFinite(cost))
-		? 1 + others.indexOf(Math.min(...others))
-		: -1;
-	const rows = names.map((variant, index) => {
-		const sorted = (latencies[index] ?? []).toSorted((a, b) => a - b);
-		const at = (share: number): number =>
-			Math.round(sorted[Math.floor((sorted.length - 1) * share)] ?? Number.NaN);
-		return {
-			variant,
-			rps: Math.round(sorted.length / ((elapsed[index] ?? Number.NaN) / 1000)),
-			p50Ms: at(0.5),
-			p99Ms: at(0.99),
-			cpuMsPerRequest: Math.round((perRequest[index] ?? Number.NaN) * 100) / 100,
-		};
-	});
-	return {
-		rows,
-		reference: names[reference],
-		cpuRatio: (perRequest[0] ?? Number.NaN) / (perRequest[reference] ?? Number.NaN),
-		cpuRatios: all.map((process) => costOf(0, [process]) / costOf(reference, [process])),
-	};
-}
-
 function median(numbers: number[]): number {
 	const sorted = numbers.toSorted((a, b) => a - b);
 	return sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
@@ -518,8 +369,6 @@ const browser = await chromium.launch(
 );
 const samples: Sample[] = [];
 const botFirstByteSamples: number[] = [];
-let servers: Throughput[] = [];
-let cpu: Rounds | undefined;
 try {
 	for (let round = 0; round < rounds; round += 1) {
 		for (const [index, variant] of variants.entries()) {
@@ -535,14 +384,6 @@ try {
 	for (let round = 0; round < rounds; round += 1) {
 		// oxlint-disable-next-line no-await-in-loop -- one request at a time, so each time is its own.
 		botFirstByteSamples.push(await firstByteMs(`${served[0]?.url ?? ""}/endpoints`, botUserAgent));
-	}
-	// Why desktop only: the mobile profile throttles the browser, not the server.
-	if (!values.slow) {
-		cpu = await throughput(
-			variants.map((variant) => variant.name),
-			variants.map((variant) => variant.fixture),
-		);
-		servers = cpu.rows;
 	}
 } finally {
 	await browser.close();
@@ -611,17 +452,6 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
-const cpuRatio = cpu?.cpuRatio ?? Number.NaN;
-/**
- * The check uses the lowest ratio of the processes. Why: a change in ebi's code moves the ratio of
- * each process, while one process of the same code can measure up to 0.3 higher than another, such
- * as 1.51, 1.81, and 1.63 in one CI run. The pooled ratio of 3 processes still went from 1.35 to
- * 1.64 between two runs of the same code.
- */
-const cpuGateRatio = Math.min(...(cpu?.cpuRatios ?? [Number.NaN]));
-// Why `!(… <= …)`: on Linux, a ratio that is not a number comes from a failed sample, and it must
-// not pass. Other systems have no `/proc`, so the CPU time is not known there.
-const cpuMiss = cpu != null && process.platform === "linux" && !(cpuGateRatio <= serverCpuVsBest);
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
@@ -697,28 +527,6 @@ process.stdout.write(
 		"",
 		`ebi: a document with no PPR shell and a boundary of 1 s (the site fixture's \`/pricing?__noppr\`) sends its first byte in ${String(noShellMs)} ms; the budget is ${String(noShellFirstByteBudgetMs)} ms${noShellMiss ? " ❌" : ""}.`,
 		"",
-		...(servers.length === 0
-			? []
-			: [
-					`### Server throughput, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}, ${String(PROCESSES)} processes of each server, ${String(ROUNDS)} rounds of ${String(ROUND_MS / 1000)} s each`,
-					"",
-					"Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render.",
-					"",
-					tableRow(["Variant", "Requests/s", "p50", "p99", "Server CPU per request"]),
-					tableRow(["---", "---:", "---:", "---:", "---:"]),
-					...servers.map((row) =>
-						tableRow([
-							row.variant,
-							String(row.rps),
-							`${String(row.p50Ms)} ms`,
-							`${String(row.p99Ms)} ms`,
-							`${String(row.cpuMsPerRequest)} ms`,
-						]),
-					),
-					"",
-					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpu?.reference ?? "the best other variant (a sample failed)"}, over all processes (each process: ${(cpu?.cpuRatios ?? []).map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBest)}× for the lowest process, ${cpuGateRatio.toFixed(2)}×${cpuMiss ? " ❌" : ""}.`,
-					"",
-				]),
 	].join("\n"),
 );
 if (values.json != null) {
@@ -731,11 +539,6 @@ if (values.json != null) {
 				rows,
 				botRows,
 				botFirstByteSamples,
-				servers,
-				cpu:
-					cpu == null
-						? null
-						: { reference: cpu.reference, ratio: cpu.cpuRatio, rounds: cpu.cpuRatios },
 				samples,
 				noShellSamples,
 			},
@@ -746,12 +549,7 @@ if (values.json != null) {
 }
 if (
 	values.check &&
-	(misses.length > 0 ||
-		botMisses.length > 0 ||
-		botFirstByteMiss ||
-		cpuMiss ||
-		chainMiss ||
-		noShellMiss)
+	(misses.length > 0 || botMisses.length > 0 || botFirstByteMiss || chainMiss || noShellMiss)
 ) {
 	process.exitCode = 1;
 }

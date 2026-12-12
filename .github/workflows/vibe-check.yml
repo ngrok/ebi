@@ -260,6 +260,75 @@ jobs:
           path: bench-memory.json
           if-no-files-found: ignore
 
+  # Measures each server's CPU per request, and counts ebi's instructions per request against its
+  # merge base on the same runner, with a control that renders 10% more. Fails when ebi misses
+  # `serverCpuVsBase` in test/bench-budgets.ts, or when the bench does not see the control. Why its
+  # own job: it takes about as long as the bench job, and it shares no CPU with the browser benches.
+  bench-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout 🛎️
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          # Why 2: on a pull request, the check compares ebi with the merge commit's first parent.
+          fetch-depth: 2
+          persist-credentials: false
+
+      # Use pnpm version from root package.json#packageManager
+      - name: Install pnpm 📦
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Install Dependencies 📥
+        run: pnpm install --frozen-lockfile
+
+      - name: Build 🏗️
+        run: pnpm run build
+
+      # Why: the server CPU check counts instructions with Valgrind's callgrind.
+      - name: Install Valgrind 🔍
+        timeout-minutes: 5
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
+      # Why the base: on a pull request the checkout is the merge commit, and its first parent is
+      # the target branch. On a push, the base is the branch before the push, so a push of several
+      # commits counts them all. A new branch has no such commit, so it falls back to the parent.
+      - name: Build the merge base 🏗️
+        env:
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: |
+          base=HEAD^1
+          if [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]] && git fetch -q --depth=1 origin "$BEFORE"; then
+            base=$BEFORE
+          fi
+          echo "Merge base: $(git rev-parse "$base")"
+          git worktree add ../ebi-base "$base"
+          cd ../ebi-base
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Server CPU benchmark 🔥
+        env:
+          NODE_ENV: production
+        run: pnpm --silent run bench:cpu --check --base ../ebi-base --json bench-cpu.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload server CPU samples 📤
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bench-cpu
+          path: bench-cpu.json
+          if-no-files-found: ignore
+
   vibe-check:
     name: vibe-check
     runs-on: ubuntu-latest
@@ -269,6 +338,7 @@ jobs:
       - checks
       - fixtures
       - bench
+      - bench-cpu
       - bench-memory
     if: ${{ always() && !cancelled() }}
     steps:
@@ -278,15 +348,17 @@ jobs:
           CHECKS_RESULT: ${{ needs.checks.result }}
           FIXTURES_RESULT: ${{ needs.fixtures.result }}
           BENCH_RESULT: ${{ needs.bench.result }}
+          BENCH_CPU_RESULT: ${{ needs.bench-cpu.result }}
           BENCH_MEMORY_RESULT: ${{ needs.bench-memory.result }}
         run: |
           echo "mise-lock-check: $MISE_LOCK_CHECK_RESULT"
           echo "checks: $CHECKS_RESULT"
           echo "fixtures: $FIXTURES_RESULT"
           echo "bench: $BENCH_RESULT"
+          echo "bench-cpu: $BENCH_CPU_RESULT"
           echo "bench-memory: $BENCH_MEMORY_RESULT"
 
-          if [[ "$MISE_LOCK_CHECK_RESULT" != "success" || "$CHECKS_RESULT" != "success" || "$FIXTURES_RESULT" != "success" || "$BENCH_RESULT" != "success" || "$BENCH_MEMORY_RESULT" != "success" ]]; then
+          if [[ "$MISE_LOCK_CHECK_RESULT" != "success" || "$CHECKS_RESULT" != "success" || "$FIXTURES_RESULT" != "success" || "$BENCH_RESULT" != "success" || "$BENCH_CPU_RESULT" != "success" || "$BENCH_MEMORY_RESULT" != "success" ]]; then
             echo "One or more vibe check jobs did not succeed."
             exit 1
           fi
