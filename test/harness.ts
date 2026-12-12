@@ -248,6 +248,36 @@ export function rssMB(pid: number): number {
 	}
 }
 
+/**
+ * How a server process started: its arguments after the Node binary, with paths relative to the
+ * repository, then its `NODE_OPTIONS`. Why: one V8 flag moves ebi's server CPU by about 10%, so a
+ * report must show the entry and the flags of each server. Empty where there is no `/proc`.
+ */
+export function startCommand(pid: number): string {
+	try {
+		const read = (file: string): string[] =>
+			readFileSync(`/proc/${String(pid)}/${file}`, "utf8")
+				.split("\0")
+				.filter(Boolean);
+		const repository = `${join(import.meta.dirname, "..")}/`;
+		const options = read("environ")
+			.find((variable) => variable.startsWith("NODE_OPTIONS="))
+			?.slice("NODE_OPTIONS=".length)
+			.trim();
+		// Why the length check: Next.js writes its process title over its arguments, so its one argument
+		// is that title. Its flags on the command line do not show; its `NODE_OPTIONS` do.
+		const argv = read("cmdline").map((argument) => argument.trim());
+		return [
+			...(argv.length > 1 ? argv.slice(1) : argv).map((argument) =>
+				argument.replaceAll(repository, ""),
+			),
+			...(options == null || options === "" ? [] : [`NODE_OPTIONS="${options}"`]),
+		].join(" ");
+	} catch {
+		return "";
+	}
+}
+
 /** A fixture server: its URL, its process id, and a function that stops it. */
 export type Served = { url: string; pid: number; close: () => void };
 
@@ -261,13 +291,19 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	const url = await new Promise<string>((resolve, reject) => {
 		let buffered = "";
 		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => {
+		const onData = (chunk: string): void => {
 			buffered += chunk;
 			const listening = /"app_server\.urls":\["(?<url>[^"]+)"/u.exec(buffered)?.groups?.url;
 			if (listening != null) {
+				// Why: app-server writes a log line for each request. A string that grows with each line,
+				// and a match on all of it, cost the bench CPU and memory. With no `data` listener, the
+				// stream stays in flowing mode, and Node discards each chunk.
+				child.stdout.off("data", onData);
+				buffered = "";
 				resolve(listening.replace(/\/$/u, "").replace("localhost", "127.0.0.1"));
 			}
-		});
+		};
+		child.stdout.on("data", onData);
 		child.once("exit", (code) => {
 			reject(new Error(`the ${name} app-server exited with ${String(code)}`));
 		});

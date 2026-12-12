@@ -4,7 +4,10 @@
 import { useMemo } from "react";
 import type { ComponentProps, ReactNode } from "react";
 
-import { useLocation } from "../client/router.js";
+import {
+	useLocation,
+	useViewTransitionState as useEbiViewTransitionState,
+} from "../client/router.js";
 import { decodePath, matchPath } from "./match.js";
 import type { ParamParseKey, PathMatch, PathPattern } from "./match.js";
 
@@ -79,6 +82,11 @@ function withPrefix(value: string | undefined, prefix: string): string {
 	return value.startsWith(prefix) ? value : `${prefix}${value}`;
 }
 
+/** React Router's `useViewTransitionState`, which takes a path or a path object. */
+export function useViewTransitionState(to: To): boolean {
+	return useEbiViewTransitionState(createPath(to));
+}
+
 export function createPath(to: To): string {
 	if (typeof to === "string") {
 		return to;
@@ -109,9 +117,9 @@ type LinkProps = Omit<ComponentProps<"a">, "href"> & {
 	to: To;
 	reloadDocument?: boolean;
 	preventScrollReset?: boolean;
+	viewTransition?: boolean;
 	// React Router props that ebi accepts and ignores: the router prefetches on intent.
 	prefetch?: string;
-	viewTransition?: boolean;
 	replace?: boolean;
 	discover?: string;
 	state?: unknown;
@@ -121,7 +129,7 @@ export function Link({
 	to,
 	reloadDocument = false,
 	prefetch: _prefetch,
-	viewTransition: _viewTransition,
+	viewTransition = false,
 	replace: _replace,
 	preventScrollReset = false,
 	discover: _discover,
@@ -133,6 +141,7 @@ export function Link({
 			href={createPath(to)}
 			data-reload={reloadDocument ? "" : undefined}
 			data-keep-scroll={preventScrollReset ? "" : undefined}
+			data-view-transition={viewTransition ? "" : undefined}
 			{...rest}
 		/>
 	);

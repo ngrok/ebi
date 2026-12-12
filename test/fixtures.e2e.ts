@@ -1306,6 +1306,109 @@ describe("site", () => {
 		},
 	);
 
+	it.each(["#vt-link", "#vt-compat", "#vt-navigate"])(
+		"%s shows the page in a view transition, and useViewTransitionState names it in both snapshots",
+		async (selector) => {
+			const page = await browser.newPage();
+			// Why a wrapper: the test reads the DOM that each snapshot of the transition takes.
+			await page.addInitScript(() => {
+				const start = document.startViewTransition.bind(document);
+				const seen: { before: unknown[]; after: unknown[] } = { before: [], after: [] };
+				Object.assign(globalThis, { seen });
+				const read = (): unknown => [
+					document.querySelector("h1")?.textContent,
+					document.querySelector<HTMLElement>("#vt-pricing")?.dataset.moving != null,
+				];
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) =>
+					start(async () => {
+						seen.before.push(read());
+						await (update as ViewTransitionUpdateCallback)();
+						seen.after.push(read());
+					});
+			});
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			await page.evaluate((target) => {
+				document.querySelector<HTMLElement>(target)?.click();
+			}, selector);
+			await page.waitForSelector("h1:text('Pricing')");
+			// Why attached: the span is empty, so it is never visible.
+			await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+
+			await expect(
+				page.evaluate(() => (globalThis as unknown as { seen: unknown }).seen),
+			).resolves.toStrictEqual({
+				before: [["About", true]],
+				after: [["Pricing", true]],
+			});
+
+			await page.close();
+		},
+	);
+
+	it("a view transition that a newer one skips shows the page, with no unhandled rejection", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			const rejections: unknown[] = [];
+			Object.assign(globalThis, { rejections });
+			addEventListener("unhandledrejection", (event) => {
+				rejections.push(String(event.reason));
+			});
+			// Why a second transition at once: it skips the router's, as a fast second click does.
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				const transition = start(update);
+				start(() => {});
+				return transition;
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+		// Why a frame: the browser reports an unhandled rejection after the microtasks.
+		await page.evaluate(
+			async () =>
+				new Promise<void>((resolve) => {
+					requestAnimationFrame(() => {
+						resolve();
+					});
+				}),
+		);
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { rejections: unknown[] }).rejections),
+		).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
+		const page = await browser.newPage({ reducedMotion: "reduce" });
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			Object.assign(globalThis, { started: 0 });
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				(globalThis as unknown as { started: number }).started += 1;
+				return start(update);
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { started: number }).started),
+		).resolves.toBe(0);
+
+		await page.close();
+	});
+
 	/** The text of the router's live region, or null when the page has none. */
 	async function announced(page: Page): Promise<string | null> {
 		return page.evaluate(

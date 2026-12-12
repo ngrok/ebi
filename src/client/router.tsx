@@ -598,6 +598,48 @@ function endScroll(): void {
 	pendingScroll = null;
 }
 
+/** The paths of the view transition on its way: the page it leaves and the page it shows. */
+type Moving = { from: string; to: string };
+const transitionPaths = createStore<Moving | null>(null);
+/** The view transitions that wait for navigation `id`, or a newer one, to commit or end. */
+const transitionWaiters: { id: number; resolve: () => void }[] = [];
+
+/**
+ * Runs `update`, which commits the page of navigation `id`, in a React transition. When the browser
+ * has view transitions and the visitor does not prefer reduced motion, it runs in one.
+ *
+ * Why the callback waits for the commit: the browser takes the new snapshot when the callback's
+ * promise ends, so the page must be in the DOM then. A page that suspends keeps the old snapshot on
+ * screen until it commits, as with no view transition. Why not `flushSync`: it shows a fallback for
+ * a page that suspends, and it brings `react-dom`'s index into the router chunk, 1.3 KB gzip. The
+ * store's render is sync, so React runs it in a microtask, before the browser takes the old snapshot.
+ */
+function commitIn(id: number, next: Moving | null, update: () => void): void {
+	if (
+		next == null ||
+		typeof document.startViewTransition !== "function" ||
+		matchMedia("(prefers-reduced-motion: reduce)").matches
+	) {
+		startTransition(update);
+		return;
+	}
+	setStore(transitionPaths, next);
+	const transition = document.startViewTransition(async () => {
+		const committed = new Promise<void>((resolve) => {
+			transitionWaiters.push({ id, resolve });
+		});
+		startTransition(update);
+		await committed;
+	});
+	const clear = (): void => {
+		setStore(transitionPaths, (current) => (current === next ? null : current));
+	};
+	// Why the handlers: a newer view transition, a hidden tab, or a repeated name skips this one.
+	// Then `ready` and `finished` reject, and the page still shows, with no animation.
+	transition.ready.catch(() => {});
+	transition.finished.then(clear, clear);
+}
+
 function settleScroll(): void {
 	const waiting = pendingScroll?.index === shownIndex ? pendingScroll : null;
 	if (waiting != null && applyScroll(waiting)) {
@@ -931,6 +973,10 @@ function drainOwed(): void {
  */
 function settleNavigation(id: number): void {
 	committedNavigation = Math.max(committedNavigation, id);
+	for (const waiter of transitionWaiters.filter((each) => each.id <= committedNavigation)) {
+		transitionWaiters.splice(transitionWaiters.indexOf(waiter), 1);
+		waiter.resolve();
+	}
 	const done = revalidations.filter((waiter) => waiter.id <= committedNavigation);
 	for (const waiter of done) {
 		revalidations.splice(revalidations.indexOf(waiter), 1);
@@ -1558,6 +1604,11 @@ type NavigateOptions = {
 	replace?: boolean;
 	/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
 	preventScrollReset?: boolean | undefined;
+	/**
+	 * Show the new page in a view transition of the document. With no `document.startViewTransition`,
+	 * or when the visitor prefers reduced motion, the page shows with no animation.
+	 */
+	viewTransition?: boolean | undefined;
 };
 type State = {
 	url: string;
@@ -2484,7 +2535,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				quiet?: boolean;
 			} = {},
 		): Promise<void> => {
-			const { preventScrollReset } = options;
+			const { preventScrollReset, viewTransition: animate } = options;
 			const replace = options.replace === true;
 			const pop = options.pop === true;
 			const quiet = options.quiet === true;
@@ -2501,7 +2552,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			navigationAbort?.abort();
 			const fresh = startNavigation(id, { quiet, fresh: options.fresh === true });
 			pendingNavigation =
-				pop || quiet ? null : { href: target.href, options: { replace, preventScrollReset } };
+				pop || quiet
+					? null
+					: {
+							href: target.href,
+							options: { replace, preventScrollReset, viewTransition: animate },
+						};
 			if (!prefetchQueries(path, client)) {
 				return;
 			}
@@ -2568,7 +2624,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				shown = committed;
 				shownIsCurrent = true;
 				const at = entryNow();
-				startTransition(() => {
+				const from = shownState?.url ?? location.pathname + location.search;
+				commitIn(id, animate === true && !quiet && !pop ? { from, to: path } : null, () => {
 					// Why the check: a newer navigation replaces this one. Its page must not commit while the
 					// newer one loads, as it would when its render reads the newer `loading` state (#98).
 					setState((current) =>
@@ -2766,7 +2823,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			if (pending?.anchor === anchor) {
 				clearTimeout(pending.timer);
 			}
-			request(anchor.href, { preventScrollReset: anchor.dataset.keepScroll != null });
+			request(anchor.href, {
+				preventScrollReset: anchor.dataset.keepScroll != null,
+				viewTransition: anchor.dataset.viewTransition != null,
+			});
 		};
 		/**
 		 * Commits the page of a POST to another page at its URL, as a navigation. Each segment is the
@@ -3495,6 +3555,23 @@ export function useNavigate(): (to: string | number, options?: NavigateOptions) 
 	};
 }
 
+/**
+ * Whether a view transition runs from or to `to`, a path that starts with `/`, such as to give the image of a list item and the
+ * image of its page one `view-transition-name`. Only a navigation with `viewTransition` runs one.
+ *
+ * @example
+ * const moving = useViewTransitionState(href);
+ * <img style={{ viewTransitionName: moving ? "photo" : undefined }} />
+ */
+export function useViewTransitionState(to: string): boolean {
+	const paths = useStore(transitionPaths);
+	if (paths == null) {
+		return false;
+	}
+	const { pathname } = new URL(to, location.href);
+	return [paths.from, paths.to].some((path) => new URL(path, location.href).pathname === pathname);
+}
+
 /** Prefetches a path's segments and queries, as hover intent does. */
 export function usePrefetch(): (to: string) => void {
 	return useRouter().prefetch;
@@ -3502,19 +3579,34 @@ export function usePrefetch(): (to: string) => void {
 
 type NavLinkProps = Omit<ComponentProps<"a">, "href" | "className"> & {
 	to: string;
-	className?: string | ((state: { isActive: boolean; isPending: boolean }) => string);
+	className?: string | ((state: NavLinkState) => string);
 	end?: boolean;
+	/** Show the target in a view transition of the document. See `useViewTransitionState`. */
+	viewTransition?: boolean;
 };
 
-export function NavLink({ to, className, end = false, ...rest }: NavLinkProps): ReactNode {
+/** What `NavLink`'s `className` function gets. */
+type NavLinkState = { isActive: boolean; isPending: boolean; isTransitioning: boolean };
+
+export function NavLink({
+	to,
+	className,
+	end = false,
+	viewTransition = false,
+	...rest
+}: NavLinkProps): ReactNode {
 	const { pathname } = useLocation();
 	const isActive = end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`);
+	const isTransitioning = useViewTransitionState(to) && viewTransition;
 	return (
 		<a
 			href={to}
 			aria-current={isActive ? "page" : undefined}
+			data-view-transition={viewTransition ? "" : undefined}
 			className={
-				typeof className === "function" ? className({ isActive, isPending: false }) : className
+				typeof className === "function"
+					? className({ isActive, isPending: false, isTransitioning })
+					: className
 			}
 			{...rest}
 		/>

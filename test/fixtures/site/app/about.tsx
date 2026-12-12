@@ -30,6 +30,13 @@ export default function About(): ReactNode {
 			<CompatLink id="keep-scroll-compat" to="/pricing" preventScrollReset>
 				Pricing, same offset, React Router's link
 			</CompatLink>
+			{/* The `viewTransition` checks of links. The nav has the one of `navigate()`. */}
+			<Link id="vt-link" to="/pricing" viewTransition>
+				Pricing, in a view transition
+			</Link>
+			<CompatLink id="vt-compat" to="/pricing" viewTransition>
+				Pricing, in a view transition, React Router's link
+			</CompatLink>
 			{/* Why: a redirect keeps the offset too. */}
 			<CompatLink id="keep-scroll-moved" to="/moved" preventScrollReset>
 				Moved, same offset

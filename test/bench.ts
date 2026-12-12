@@ -24,7 +24,7 @@ import {
 	noShellFirstByteBudgetMs,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
-import { buildFixture, serveFixture } from "./harness.ts";
+import { buildFixture, serveFixture, startCommand } from "./harness.ts";
 import { installVitals, readVitals } from "./vitals.ts";
 import type { Vitals } from "./vitals.ts";
 
@@ -45,6 +45,12 @@ const variants: Variant[] = [
 	{ name: "react-router 8", fixture: "app-rr8" },
 	{ name: "tanstack start", fixture: "app-start" },
 	{ name: "next.js 16", fixture: "app-next" },
+	// The same three apps behind `@ngrok/app-server`, as production serves them. Why next to the rows
+	// above, not in place of them: those rows keep their budgets and their history. These rows have
+	// no budget yet.
+	{ name: "ebi on app-server", fixture: "app-app-server" },
+	{ name: "react-router 8 on app-server", fixture: "app-rr8-app-server" },
+	{ name: "tanstack start on app-server", fixture: "app-start-app-server" },
 ];
 
 type Sample = Vitals & {
@@ -319,6 +325,10 @@ for (const variant of variants) {
 await buildFixture("held");
 const served = await Promise.all(variants.map(async (variant) => serveFixture(variant.fixture)));
 const heldServer = await serveFixture("held");
+const servers = variants.map((variant, index) => ({
+	variant: variant.name,
+	command: startCommand(served[index]?.pid ?? 0),
+}));
 await buildFixture("site");
 
 /** The time to the first byte of `url` for `userAgent`, from this process, with no throttle. */
@@ -496,6 +506,10 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
+		"The rows on app-server run each framework behind `@ngrok/app-server`, as production does. app-server compresses each answer with brotli and adds security headers (such as `x-content-type-options` and `referrer-policy`), `server-timing`, and a request id, and writes a log line for each request. Their times differ from the rows above by that work, not by a change in the framework. They have no budget yet.",
+		"",
+		`Servers on Node ${process.version}: ${servers.map(({ variant, command }) => (command === "" ? variant : `${variant} \`${command}\``)).join(", ")}.`,
+		"",
 		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
 		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
@@ -536,6 +550,8 @@ if (values.json != null) {
 			{
 				profile,
 				rounds,
+				node: process.version,
+				servers,
 				rows,
 				botRows,
 				botFirstByteSamples,

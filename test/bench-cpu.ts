@@ -33,6 +33,10 @@ const variants = [
 	{ name: "react-router 8", fixture: "app-rr8" },
 	{ name: "tanstack start", fixture: "app-start" },
 	{ name: "next.js 16", fixture: "app-next" },
+	// The same apps behind `@ngrok/app-server`, as production serves them. See `test/bench.ts`.
+	{ name: "ebi on app-server", fixture: "app-app-server", appServer: true },
+	{ name: "react-router 8 on app-server", fixture: "app-rr8-app-server", appServer: true },
+	{ name: "tanstack start on app-server", fixture: "app-start-app-server", appServer: true },
 ];
 
 /** The clients that send requests at the same time in the throughput run. */
@@ -195,7 +199,7 @@ async function loadInTurn(
 
 /**
  * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It
- * read 1.11 to 1.13 of the base.
+ * reads about 1.07 of the base.
  */
 const EXTRA_EVERY = 10;
 /**
@@ -227,6 +231,14 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				// Why: V8 then runs its compilers and its garbage collector on the main thread, at points
 				// that do not depend on time. Without it, 4 counts of one build were 3.6% apart.
 				"--predictable",
+				// Why: V8 sizes its incremental marking steps by the time since the last step, and its
+				// memory reducer starts on a timer. Under Valgrind, the time moves with the load on the
+				// runner, so 6 counts of one build were up to 12.3M instructions apart. With these
+				// flags, they were 0.8M apart. Each collection still counts: marking runs in one pass.
+				"--predictable-gc-schedule",
+				"--no-incremental-marking",
+				// Why: `test/count-requests.ts` starts and ends its window with a full collection.
+				"--expose-gc",
 				countScript,
 				root,
 				String(requests),
@@ -360,6 +372,8 @@ type ServerCpu = {
 	reference: string | undefined;
 	/** ebi's CPU per request over the reference's. `NaN` when a sample failed. */
 	vsBest: number;
+	/** The same for the variants on app-server. */
+	appServer: { reference: string | undefined; vsBest: number };
 };
 
 /** Measures the server CPU time per request of each variant, for the table. */
@@ -380,15 +394,22 @@ async function serverCpu(): Promise<ServerCpu> {
 			cpuMsPerRequest: Math.round((frameworks.cost[index] ?? Number.NaN) * 100) / 100,
 		};
 	});
-	const others = frameworks.cost.slice(1);
-	const reference = others.every((cost) => Number.isFinite(cost))
-		? 1 + others.indexOf(Math.min(...others))
-		: -1;
-	return {
-		rows,
-		reference: variants[reference]?.name,
-		vsBest: (frameworks.cost[0] ?? Number.NaN) / (frameworks.cost[reference] ?? Number.NaN),
+	// Why in groups: app-server's own work, such as compression, is in each request of its rows.
+	const group = (onAppServer: boolean): { reference: string | undefined; vsBest: number } => {
+		const members = variants.flatMap((variant, index) =>
+			(variant.appServer ?? false) === onAppServer ? [index] : [],
+		);
+		const [ebi = -1, ...others] = members;
+		const costs = others.map((index) => frameworks.cost[index] ?? Number.NaN);
+		const reference = costs.every((cost) => Number.isFinite(cost))
+			? (others[costs.indexOf(Math.min(...costs))] ?? -1)
+			: -1;
+		return {
+			reference: variants[reference]?.name,
+			vsBest: (frameworks.cost[ebi] ?? Number.NaN) / (frameworks.cost[reference] ?? Number.NaN),
+		};
 	};
+	return { rows, ...group(false), appServer: group(true) };
 }
 
 function tableRow(cells: string[]): string {
@@ -447,7 +468,10 @@ process.stdout.write(
 			]),
 		),
 		"",
-		`ebi uses ${cpu.vsBest.toFixed(2)}× the server CPU per request of ${cpu.reference ?? "the best other variant (a sample failed)"}.`,
+		...[cpu, cpu.appServer].map(
+			({ reference, vsBest }, index) =>
+				`${index === 0 ? "ebi" : "ebi on app-server"} uses ${vsBest.toFixed(2)}× the server CPU per request of ${reference ?? "the best other variant (a sample failed)"}.`,
+		),
 		"",
 		checkLine(),
 		"",
