@@ -49,6 +49,7 @@ export {
 	useRouteLoaderData,
 	useSearchParams,
 	useSubmit,
+	useViewTransitionState,
 } from "../client/router.js";
 export {
 	//,
@@ -109,9 +110,9 @@ type LinkProps = Omit<ComponentProps<"a">, "href"> & {
 	to: To;
 	reloadDocument?: boolean;
 	preventScrollReset?: boolean;
+	viewTransition?: boolean;
 	// React Router props that ebi accepts and ignores: the router prefetches on intent.
 	prefetch?: string;
-	viewTransition?: boolean;
 	replace?: boolean;
 	discover?: string;
 	state?: unknown;
@@ -121,7 +122,7 @@ export function Link({
 	to,
 	reloadDocument = false,
 	prefetch: _prefetch,
-	viewTransition: _viewTransition,
+	viewTransition = false,
 	replace: _replace,
 	preventScrollReset = false,
 	discover: _discover,
@@ -133,6 +134,7 @@ export function Link({
 			href={createPath(to)}
 			data-reload={reloadDocument ? "" : undefined}
 			data-keep-scroll={preventScrollReset ? "" : undefined}
+			data-view-transition={viewTransition ? "" : undefined}
 			{...rest}
 		/>
 	);

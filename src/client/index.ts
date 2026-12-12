@@ -22,6 +22,7 @@ export {
 	useRevalidator,
 	useSearch,
 	useSearchParams,
+	useViewTransitionState,
 } from "./router.js";
 export type { Revalidator } from "./router.js";
 export {

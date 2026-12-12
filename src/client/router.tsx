@@ -2,6 +2,7 @@
 // The client router: segment owners, intent prefetch, TanStack Query seeding, and form submits.
 // It also renders on the server (ssr environment) for the first HTML.
 // Why a virtual module: it is TanStack Query when the app uses it, and a stub with no query-core when not.
+import { flushSync } from "react-dom";
 import type { QueryClient } from "virtual:ebi/query";
 import { QueryClientProvider, createQueryClient } from "virtual:ebi/query";
 import {
@@ -596,6 +597,38 @@ function endScroll(): void {
 	scrollWatch?.disconnect();
 	scrollWatch = null;
 	pendingScroll = null;
+}
+
+/** The paths of the view transition on its way: the page it leaves and the page it shows. */
+type Moving = { from: string; to: string };
+const transitionPaths = createStore<Moving | null>(null);
+
+/**
+ * Runs `update`, which commits a page, in a view transition of the document when the browser has
+ * one and the visitor does not prefer reduced motion. Else in a React transition.
+ *
+ * Why `flushSync` in the callback: the browser takes the new snapshot when the callback ends, so the
+ * page must be in the DOM then. Why `flushSync` for the store too: elements that read
+ * `useViewTransitionState()` must have their names in the old snapshot.
+ */
+function commitIn(next: Moving | null, update: () => void): void {
+	if (
+		next == null ||
+		typeof document.startViewTransition !== "function" ||
+		matchMedia("(prefers-reduced-motion: reduce)").matches
+	) {
+		startTransition(update);
+		return;
+	}
+	flushSync(() => {
+		setStore(transitionPaths, next);
+	});
+	const transition = document.startViewTransition(() => {
+		flushSync(update);
+	});
+	void transition.finished.finally(() => {
+		setStore(transitionPaths, (current) => (current === next ? null : current));
+	});
 }
 
 function settleScroll(): void {
@@ -1558,6 +1591,11 @@ type NavigateOptions = {
 	replace?: boolean;
 	/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
 	preventScrollReset?: boolean | undefined;
+	/**
+	 * Show the new page in a view transition of the document. With no `document.startViewTransition`,
+	 * or when the visitor prefers reduced motion, the page shows with no animation.
+	 */
+	viewTransition?: boolean | undefined;
 };
 type State = {
 	url: string;
@@ -2484,7 +2522,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				quiet?: boolean;
 			} = {},
 		): Promise<void> => {
-			const { preventScrollReset } = options;
+			const { preventScrollReset, viewTransition: animate } = options;
 			const replace = options.replace === true;
 			const pop = options.pop === true;
 			const quiet = options.quiet === true;
@@ -2501,7 +2539,12 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			navigationAbort?.abort();
 			const fresh = startNavigation(id, { quiet, fresh: options.fresh === true });
 			pendingNavigation =
-				pop || quiet ? null : { href: target.href, options: { replace, preventScrollReset } };
+				pop || quiet
+					? null
+					: {
+							href: target.href,
+							options: { replace, preventScrollReset, viewTransition: animate },
+						};
 			if (!prefetchQueries(path, client)) {
 				return;
 			}
@@ -2568,7 +2611,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				shown = committed;
 				shownIsCurrent = true;
 				const at = entryNow();
-				startTransition(() => {
+				const from = shownState?.url ?? location.pathname + location.search;
+				commitIn(animate === true && !quiet && !pop ? { from, to: path } : null, () => {
 					// Why the check: a newer navigation replaces this one. Its page must not commit while the
 					// newer one loads, as it would when its render reads the newer `loading` state (#98).
 					setState((current) =>
@@ -2766,7 +2810,10 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			if (pending?.anchor === anchor) {
 				clearTimeout(pending.timer);
 			}
-			request(anchor.href, { preventScrollReset: anchor.dataset.keepScroll != null });
+			request(anchor.href, {
+				preventScrollReset: anchor.dataset.keepScroll != null,
+				viewTransition: anchor.dataset.viewTransition != null,
+			});
 		};
 		/**
 		 * Commits the page of a POST to another page at its URL, as a navigation. Each segment is the
@@ -3495,6 +3542,23 @@ export function useNavigate(): (to: string | number, options?: NavigateOptions) 
 	};
 }
 
+/**
+ * Whether a view transition runs from or to `to`, such as to give the image of a list item and the
+ * image of its page one `view-transition-name`. Only a navigation with `viewTransition` runs one.
+ *
+ * @example
+ * const moving = useViewTransitionState(href);
+ * <img style={{ viewTransitionName: moving ? "photo" : undefined }} />
+ */
+export function useViewTransitionState(to: string): boolean {
+	const paths = useStore(transitionPaths);
+	if (paths == null) {
+		return false;
+	}
+	const { pathname } = new URL(to, location.href);
+	return [paths.from, paths.to].some((path) => new URL(path, location.href).pathname === pathname);
+}
+
 /** Prefetches a path's segments and queries, as hover intent does. */
 export function usePrefetch(): (to: string) => void {
 	return useRouter().prefetch;
@@ -3504,15 +3568,24 @@ type NavLinkProps = Omit<ComponentProps<"a">, "href" | "className"> & {
 	to: string;
 	className?: string | ((state: { isActive: boolean; isPending: boolean }) => string);
 	end?: boolean;
+	/** Show the target in a view transition of the document. See `useViewTransitionState`. */
+	viewTransition?: boolean;
 };
 
-export function NavLink({ to, className, end = false, ...rest }: NavLinkProps): ReactNode {
+export function NavLink({
+	to,
+	className,
+	end = false,
+	viewTransition = false,
+	...rest
+}: NavLinkProps): ReactNode {
 	const { pathname } = useLocation();
 	const isActive = end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`);
 	return (
 		<a
 			href={to}
 			aria-current={isActive ? "page" : undefined}
+			data-view-transition={viewTransition ? "" : undefined}
 			className={
 				typeof className === "function" ? className({ isActive, isPending: false }) : className
 			}
