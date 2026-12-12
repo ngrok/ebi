@@ -1,8 +1,8 @@
 // Measures the server CPU per `GET /endpoints` request of the app fixture and its twins, and per
 // request of one page with a PPR shell. It checks ebi's instructions per request against its own
 // merge base, which the caller builds in another checkout. A control, the base with one more
-// request for each 10, fails the check when the bench does not see it. Linux only: the CPU time comes from `/proc`, and the instructions from Valgrind.
-// Run `pnpm run build` first.
+// request for each 10, fails the check when the bench does not see it. Linux only: the CPU time
+// comes from `/proc`, and the instructions from Valgrind. Run `pnpm run build` first.
 //
 //   node ./test/bench-cpu.ts [--base <checkout>] [--json <file>] [--check]
 //
@@ -506,7 +506,7 @@ process.stdout.write(
 	[
 		`### Server CPU per request at concurrency ${String(CONCURRENCY)}`,
 		"",
-		"Each row loads `GET /endpoints` of the app fixture, unless its name gives another path. Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks. Node's `fetch` asks for gzip, so app-server compresses these answers with gzip, not with the brotli that a browser gets. The PPR shell row loads `/tagged` of the layouts fixture: a prerendered server page whose query misses its budget, so each request resumes the shell's HTML. It has no budget yet.",
+		"Each row loads `GET /endpoints` of the app fixture, unless its name gives another path. Each server runs in its own process. The app fixture's API waits 50 ms for the list, so no `/endpoints` server passes about 1,000 requests/s, and `/tagged`'s query waits 20 ms; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks. Node's `fetch` asks for gzip, so app-server compresses these answers with gzip, not with the brotli that a browser gets. The PPR shell row loads `/tagged` of the layouts fixture: a prerendered server page whose query misses its budget, so each request resumes the shell's HTML. It has no budget yet.",
 		"",
 		tableRow(["Variant", "Requests/s", "p50", "p99", "Server CPU per request"]),
 		tableRow(["---", "---:", "---:", "---:", "---:"]),
