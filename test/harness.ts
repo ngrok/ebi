@@ -291,13 +291,18 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	const url = await new Promise<string>((resolve, reject) => {
 		let buffered = "";
 		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => {
+		const onData = (chunk: string): void => {
 			buffered += chunk;
 			const listening = /"app_server\.urls":\["(?<url>[^"]+)"/u.exec(buffered)?.groups?.url;
 			if (listening != null) {
+				// Why: app-server logs each request. The stream stays in flowing mode, so it drains with no
+				// copy in this process.
+				child.stdout.off("data", onData);
+				buffered = "";
 				resolve(listening.replace(/\/$/u, "").replace("localhost", "127.0.0.1"));
 			}
-		});
+		};
+		child.stdout.on("data", onData);
 		child.once("exit", (code) => {
 			reject(new Error(`the ${name} app-server exited with ${String(code)}`));
 		});
