@@ -199,7 +199,7 @@ async function loadInTurn(
 
 /**
  * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It
- * read 1.11 to 1.13 of the base.
+ * reads about 1.07 of the base: the full collection at the window's end does not grow by 10%.
  */
 const EXTRA_EVERY = 10;
 /**
@@ -231,6 +231,8 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				// Why: V8 then runs its compilers and its garbage collector on the main thread, at points
 				// that do not depend on time. Without it, 4 counts of one build were 3.6% apart.
 				"--predictable",
+				// Why: `test/count-requests.ts` starts and ends its window with a full collection.
+				"--expose-gc",
 				countScript,
 				root,
 				String(requests),
