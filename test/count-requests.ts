@@ -5,11 +5,11 @@
 //
 // Needs `--expose-gc`. A full collection starts the counted window and another ends it. Why: under
 // `--predictable`, V8 marks only on allocation and in a task of the event loop. A major collection
-// that started in the window ended in or after it by how many requests it spanned, so a count moved
-// by tens of thousands of instructions for each request with no change in ebi's work (#254). The
-// first one runs in each count, at the same heap, so the difference of two counts drops it. The last
-// one is in the difference: the window pays for what its own requests left, and each major
-// collection in the window stays in the count.
+// could start in the window and end after it. Where it ended depended on how many requests it
+// spanned, so a count moved by tens of thousands of instructions for each request with no change in
+// ebi's work (#254). Now no collection crosses an edge. Each count runs both forced collections,
+// so the difference of two counts drops the first and most of the last. The scavenges and each
+// major collection inside the window stay in the count.
 //
 //   node ./test/count-requests.ts <checkout> <requests> [extraEvery]
 import { pathToFileURL } from "node:url";

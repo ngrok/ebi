@@ -199,7 +199,7 @@ async function loadInTurn(
 
 /**
  * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It
- * reads about 1.07 of the base: the full collection at the window's end does not grow by 10%.
+ * reads about 1.07 of the base.
  */
 const EXTRA_EVERY = 10;
 /**
