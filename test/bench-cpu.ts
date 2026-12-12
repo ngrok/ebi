@@ -1,15 +1,15 @@
 // Measures the server CPU per `GET /endpoints` request of the app fixture and its twins, and checks
 // ebi's instructions per request against its own merge base, which the caller builds in another
-// checkout. A control renders one more request for each 10, and the check fails when the bench does
-// not see it. Linux only: the CPU time comes from `/proc`, and the
-// instructions from Valgrind. Run `pnpm run build` first.
+// checkout. A control, the base with one more request for each 10, fails the check when the bench
+// does not see it. Linux only: the CPU time comes from `/proc`, and the instructions from Valgrind.
+// Run `pnpm run build` first.
 //
 //   node ./test/bench-cpu.ts [--base <checkout>] [--json <file>] [--check]
 //
 // `--base` is a checkout of the merge base with `pnpm run build` done. Without it, the bench shows
 // the framework table and does not run the check.
 import { execFile } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { cpSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -104,8 +104,6 @@ async function quiet(pid: number): Promise<void> {
 type Load = {
 	/** The CPU time over the requests of each server, in all processes. `NaN` when a read failed. */
 	cost: number[];
-	/** The same for each process, to show the spread. */
-	costs: number[][];
 	latencies: number[][];
 	/** The time of each server's measured windows. */
 	elapsed: number[];
@@ -190,17 +188,14 @@ async function loadInTurn(
 		done.length === 0 || done.includes(0) ? Number.NaN : sum(used) / sum(done);
 	return {
 		cost: serve.map((_, index) => costOf((cpu[index] ?? []).flat(), (counts[index] ?? []).flat())),
-		costs: serve.map((_, index) =>
-			(cpu[index] ?? []).map((used, run) => costOf(used, counts[index]?.[run] ?? [])),
-		),
 		latencies,
 		elapsed,
 	};
 }
 
 /**
- * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It read
- * 1.072 to 1.084 of the base in 13 CI runs, because a render just after another costs less.
+ * The control renders one more request after each `EXTRA_EVERY` requests: 10% more renders. It
+ * read 1.11 to 1.13 of the base.
  */
 const EXTRA_EVERY = 10;
 /**
@@ -213,8 +208,11 @@ const REPEATS = 2;
 
 const countScript = new URL("count-requests.ts", import.meta.url).pathname;
 
-/** The instructions of a run of `test/count-requests.ts` under Valgrind. `NaN` when the run failed. */
-async function instructions(root: string, requests: number, extraEvery: number): Promise<number> {
+/** A count of a run of `test/count-requests.ts` under Valgrind, or why the run failed. */
+type Count = { instructions: number } | { error: string };
+
+/** Counts the instructions of a run of `test/count-requests.ts` under Valgrind. */
+async function instructions(root: string, requests: number, extraEvery: number): Promise<Count> {
 	return new Promise((resolve) => {
 		execFile(
 			"valgrind",
@@ -234,10 +232,20 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				String(requests),
 				String(extraEvery),
 			],
-			{ env: { ...process.env, NODE_ENV: "production" }, maxBuffer: 16 * 1024 * 1024 },
+			{
+				// Why `EBI_FIXTURE_NO_LATENCY`: see the fixture's `wait`. ebi's and React's timers stay.
+				env: { ...process.env, NODE_ENV: "production", EBI_FIXTURE_NO_LATENCY: "1" },
+				maxBuffer: 16 * 1024 * 1024,
+			},
 			(error, _stdout, stderr) => {
 				const collected = /Collected : (?<count>\d+)/u.exec(stderr)?.groups?.count;
-				resolve(error == null && collected != null ? Number(collected) : Number.NaN);
+				resolve(
+					error == null && collected != null
+						? { instructions: Number(collected) }
+						: {
+								error: `${root} ${String(requests)}: ${error?.message ?? ""}\n${stderr.slice(-2000)}`,
+							},
+				);
 			},
 		);
 	});
@@ -270,27 +278,56 @@ type Counts = {
 	base: number[];
 	/** The control's instructions for one counted request, which renders 1.1 requests. */
 	control: number[];
+	/** Why each failed run failed. */
+	errors: string[];
 };
 
 /**
- * Counts the instructions of one request of ebi, its merge base, and the control. Why instructions,
- * not CPU time: with the same code, CPU time against the merge base on the same runner read 0.942
- * to 1.038 in 13 CI runs of 24 processes each, and a planted 10% read 1.026 to 1.143. The noise
- * came with the runner, so more processes did not remove it. Valgrind runs each process on one
- * thread at a time, so the runs can share the cores.
+ * Builds the merge base's app fixture from this checkout's fixture source, so a change to the
+ * fixture cannot move the count of one side only. `false` when the base cannot build it, such as
+ * when the fixture uses an API that the base does not have.
  */
-async function countInstructions(base: string): Promise<Counts> {
-	const head = join(import.meta.dirname, "..");
-	// Why the base's own harness: it builds the base's fixture with the base's package and config.
+async function buildBaseFixture(base: string): Promise<boolean> {
+	const from = join(import.meta.dirname, "fixtures", "app");
+	const to = join(base, "test", "fixtures", "app");
+	for (const entry of readdirSync(to)) {
+		if (entry !== "node_modules") {
+			rmSync(join(to, entry), { recursive: true, force: true });
+		}
+	}
+	cpSync(from, to, {
+		recursive: true,
+		filter: (source) => !/[/\\](?:node_modules|build)(?:[/\\]|$)/u.test(source.slice(from.length)),
+	});
+	// Why the base's own harness: it builds with the base's package and its Vite config.
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the merge base's own harness.
 	const baseHarness = (await import(pathToFileURL(join(base, "test", "harness.ts")).href)) as {
 		buildFixture: typeof buildFixture;
 	};
-	await baseHarness.buildFixture("app");
+	try {
+		await baseHarness.buildFixture("app");
+		return true;
+	} catch (error) {
+		process.stderr.write(`The merge base cannot build this fixture: ${String(error)}\n`);
+		return false;
+	}
+}
+
+/**
+ * Counts the instructions of one request of ebi, its merge base, and the control: the merge base
+ * with one more request for each `EXTRA_EVERY`. Why the base for the control: it shows what a
+ * regression reads against the same base, whether ebi got faster or slower. Why instructions, not
+ * CPU time: with the same code, CPU time against the merge base on the same runner read 0.942 to
+ * 1.038 in 13 CI runs of 24 processes each, and a planted 10% read 1.026 to 1.143. The noise came
+ * with the runner, so more processes did not remove it. Valgrind runs each process on one thread at
+ * a time, so the runs can share the cores.
+ */
+async function countInstructions(base: string): Promise<Counts> {
+	const head = join(import.meta.dirname, "..");
 	const runs = [
 		{ root: head, extraEvery: 0 },
 		{ root: base, extraEvery: 0 },
-		{ root: head, extraEvery: EXTRA_EVERY },
+		{ root: base, extraEvery: EXTRA_EVERY },
 	];
 	const tasks = Array.from({ length: REPEATS }, () =>
 		runs.flatMap(({ root, extraEvery }) =>
@@ -298,13 +335,18 @@ async function countInstructions(base: string): Promise<Counts> {
 		),
 	).flat();
 	const counted = await pooled(tasks, availableParallelism());
+	const errors = counted.flatMap((count) => ("error" in count ? [count.error] : []));
 	const perRequest = (run: number): number[] =>
 		Array.from({ length: REPEATS }, (_, repeat) => {
 			const first = (repeat * runs.length + run) * REQUESTS.length;
-			const [few = Number.NaN, many = Number.NaN] = counted.slice(first, first + 2);
-			return (many - few) / (REQUESTS[1] - REQUESTS[0]);
+			const [few, many] = counted
+				.slice(first, first + 2)
+				.map((count) => ("instructions" in count ? count.instructions : Number.NaN));
+			const delta = ((many ?? Number.NaN) - (few ?? Number.NaN)) / (REQUESTS[1] - REQUESTS[0]);
+			// Why: a count that did not grow with the requests is not a measure, and must not pass.
+			return delta > 0 ? delta : Number.NaN;
 		});
-	return { head: perRequest(0), base: perRequest(1), control: perRequest(2) };
+	return { head: perRequest(0), base: perRequest(1), control: perRequest(2), errors };
 }
 
 /** The mean. `NaN` when a value is not a number, so a failed count fails the check. */
@@ -353,18 +395,37 @@ function tableRow(cells: string[]): string {
 	return `| ${cells.join(" | ")} |`;
 }
 
+if (values.check && values.base == null) {
+	throw new Error("`--check` needs `--base`: the check compares ebi with its merge base.");
+}
 for (const variant of variants) {
 	// oxlint-disable-next-line no-await-in-loop -- the builds prerender in this process, one at a time.
 	await buildFixture(variant.fixture);
 }
+// Why the count first: the CPU table pins this process to the load's cores, and the count's
+// Valgrind processes would then share fewer cores.
+const rebaseline = values.base != null && !(await buildBaseFixture(values.base));
+const counts = values.base == null || rebaseline ? undefined : await countInstructions(values.base);
 const cpu = await serverCpu();
-const counts = values.base == null ? undefined : await countInstructions(values.base);
 const vsBase = counts == null ? Number.NaN : mean(counts.head) / mean(counts.base);
 const controlVsBase = counts == null ? Number.NaN : mean(counts.control) / mean(counts.base);
 // Why `!(… <= …)`: a ratio that is not a number comes from a failed count, and it must not pass.
 const cpuMiss = counts != null && !(vsBase <= serverCpuVsBase);
 /** The control fails the check when its planted cost would pass the budget against the base. */
 const controlMiss = counts != null && !(controlVsBase > serverCpuVsBase);
+for (const error of counts?.errors ?? []) {
+	process.stderr.write(`A count failed: ${error}\n`);
+}
+/** The line of the report about the check. */
+function checkLine(): string {
+	if (rebaseline) {
+		return "⚠️ The merge base cannot build this branch's app fixture, so the server CPU check did not run. This branch sets a new baseline.";
+	}
+	if (counts == null) {
+		return "No merge base (`--base`), so the server CPU check did not run.";
+	}
+	return `ebi runs ${vsBase.toFixed(4)}× the instructions per request of its merge base (millions per request, each count: ebi ${millions(counts.head)}; base ${millions(counts.base)}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control, the merge base with one more request for each ${String(EXTRA_EVERY)} (${millions(counts.control)}), reads ${controlVsBase.toFixed(4)}× of the merge base; it must read over the budget${controlMiss ? " ❌" : ""}.`;
+}
 function millions(numbers: number[]): string {
 	return numbers.map((number) => (number / 1e6).toFixed(3)).join(", ");
 }
@@ -388,9 +449,7 @@ process.stdout.write(
 		"",
 		`ebi uses ${cpu.vsBest.toFixed(2)}× the server CPU per request of ${cpu.reference ?? "the best other variant (a sample failed)"}.`,
 		"",
-		counts == null
-			? "No merge base (`--base`), so the server CPU check did not run."
-			: `ebi runs ${vsBase.toFixed(4)}× the instructions per request of its merge base (millions per request, each count: ebi ${millions(counts.head)}; base ${millions(counts.base)}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control that renders one more request for each ${String(EXTRA_EVERY)} (${millions(counts.control)}) reads ${controlVsBase.toFixed(4)}× of the merge base; it must read over the budget${controlMiss ? " ❌" : ""}.`,
+		checkLine(),
 		"",
 	].join("\n"),
 );

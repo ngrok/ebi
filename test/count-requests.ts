@@ -12,38 +12,6 @@ import { pathToFileURL } from "node:url";
  */
 const WARM = 200;
 
-/**
- * Timers of up to this many ms run as immediates. Why: the fixture API waits 50 ms, and a 0 ms timer
- * fires after 1 ms of wall time. Under Valgrind on a busy runner, those timers fired at other points
- * between the render's steps, so the event loop took other turns and 4 counts of one build were up
- * to 4% apart. Immediates run in the order that the code makes them, with no clock. The render's
- * cutoffs, 250 ms and more, keep their clock.
- */
-const IMMEDIATE_MS = 100;
-const clockTimeout = globalThis.setTimeout;
-const clockClear = globalThis.clearTimeout;
-const immediates = new WeakSet<object>();
-globalThis.setTimeout = ((
-	callback: (...args: unknown[]) => void,
-	ms?: number,
-	...args: unknown[]
-) => {
-	if ((ms ?? 0) > IMMEDIATE_MS) {
-		return clockTimeout(callback, ms, ...args);
-	}
-	const immediate = setImmediate(callback, ...args);
-	immediates.add(immediate);
-	return immediate;
-}) as typeof setTimeout;
-globalThis.clearTimeout = (handle?: Parameters<typeof clearTimeout>[0]): void => {
-	if (handle != null && typeof handle === "object" && immediates.has(handle)) {
-		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the handle came from setImmediate.
-		clearImmediate(handle as unknown as NodeJS.Immediate);
-	} else {
-		clockClear(handle);
-	}
-};
-
 const [root = ".", requests = "0", extraEvery = "0"] = process.argv.slice(2);
 const entry = `${root}/test/fixtures/app/build/server/rsc/index.js`;
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the ebi build's server entry.
@@ -51,7 +19,15 @@ const build = (await import(pathToFileURL(entry).href)) as {
 	default: { fetch: (request: Request) => Promise<Response> };
 };
 
-async function render(): Promise<void> {
+/** The links of the fixture's 20 endpoints that a whole `/endpoints` page has. */
+const ENDPOINT_LINKS = 20;
+
+/**
+ * Sends one request. With `check`, it throws unless the page has each endpoint's link. Why: a page
+ * that streams an error still answers 200, and an empty page would count as a cheap one. Why only
+ * once: reading the text costs instructions that ebi does not spend.
+ */
+async function render(check = false): Promise<void> {
 	const response = await build.default.fetch(
 		new Request("http://localhost/endpoints", {
 			headers: {
@@ -60,15 +36,24 @@ async function render(): Promise<void> {
 			},
 		}),
 	);
-	await response.arrayBuffer();
 	if (response.status !== 200) {
 		throw new Error(`/endpoints sent ${String(response.status)}`);
 	}
+	if (!check) {
+		await response.arrayBuffer();
+		return;
+	}
+	const links = (await response.text()).match(/href="\/endpoints\/ep_\d{4}"/gu)?.length ?? 0;
+	if (links !== ENDPOINT_LINKS) {
+		throw new Error(
+			`/endpoints has ${String(links)} endpoint links, not ${String(ENDPOINT_LINKS)}`,
+		);
+	}
 }
 
-for (let index = 0; index < WARM; index += 1) {
+for (let index = 1; index <= WARM; index += 1) {
 	// oxlint-disable-next-line no-await-in-loop -- one request at a time.
-	await render();
+	await render(index === WARM);
 }
 for (let index = 1; index <= Number(requests); index += 1) {
 	// oxlint-disable-next-line no-await-in-loop -- one request at a time.

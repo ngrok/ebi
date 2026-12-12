@@ -7,7 +7,6 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { availableParallelism } from "node:os";
 import { extname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -188,27 +187,39 @@ export function cpuMs(pid: number): number {
 	}
 }
 
+/** The CPU ids of a list such as `"0-3,6"`. */
+function cpuList(list: string): number[] {
+	return list.split(",").flatMap((range) => {
+		const [first = 0, last = first] = range.split("-").map(Number);
+		return Array.from({ length: last - first + 1 }, (_, index) => first + index);
+	});
+}
+
 /**
- * The CPUs of the core that has CPU 0, and the other CPUs. `undefined` when the machine has one core
- * or no `/sys`. Why a whole core: the two threads of one core share it, so a server on one thread
- * runs slower while the load generator runs on the other thread.
+ * Of the CPUs that this process may use, the threads of the first one's core, and the other CPUs.
+ * `undefined` when only one core is allowed, or with no `/proc` or `/sys`. Why a whole core: the two
+ * threads of one core share it, so a server on one thread runs slower while the load generator runs
+ * on the other thread. Why the allowed list: under `taskset` or a cpuset, CPU 0 can be outside it.
  */
 export function splitCores(): { server: string; client: string } | undefined {
 	try {
-		const siblings = readFileSync(
-			"/sys/devices/system/cpu/cpu0/topology/thread_siblings_list",
-			"utf8",
-		).trim();
-		const server = new Set(
-			siblings.split(",").flatMap((range) => {
-				const [first = 0, last = first] = range.split("-").map(Number);
-				return Array.from({ length: last - first + 1 }, (_, index) => first + index);
-			}),
+		const allowed = cpuList(
+			/^Cpus_allowed_list:\s+(?<list>\S+)$/mu.exec(readFileSync("/proc/self/status", "utf8"))
+				?.groups?.list ?? "",
 		);
-		const client = Array.from({ length: availableParallelism() }, (_, cpu) => cpu).filter(
-			(cpu) => !server.has(cpu),
+		const first = allowed[0];
+		if (first == null) {
+			return undefined;
+		}
+		const siblings = cpuList(
+			readFileSync(
+				`/sys/devices/system/cpu/cpu${String(first)}/topology/thread_siblings_list`,
+				"utf8",
+			).trim(),
 		);
-		return client.length === 0 ? undefined : { server: siblings, client: client.join(",") };
+		const server = allowed.filter((cpu) => siblings.includes(cpu));
+		const client = allowed.filter((cpu) => !siblings.includes(cpu));
+		return client.length === 0 ? undefined : { server: server.join(","), client: client.join(",") };
 	} catch {
 		return undefined;
 	}
