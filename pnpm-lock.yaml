@@ -40,11 +40,11 @@ importers:
         specifier: 0.5.6
         version: 0.5.6(@tanstack/react-router@1.171.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(hono@4.13.24)(react-router@8.5.3(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
       '@ngrok/mantle':
-        specifier: 0.101.0
-        version: 0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+        specifier: 0.102.0
+        version: 0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       '@ngrok/mantle-vite-plugins':
-        specifier: 1.4.0
-        version: 1.4.0(@ngrok/mantle@0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
+        specifier: 1.4.1
+        version: 1.4.1(@ngrok/mantle@0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
       '@phosphor-icons/react':
         specifier: 2.1.10
         version: 2.1.10(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -189,8 +189,8 @@ packages:
     engines: {node: '>=6.0.0'}
     hasBin: true
 
-  '@babel/parser@8.1.6':
-    resolution: {integrity: sha512-ewaBwtMMn8yE9QWL1HFqeLuUYn+x99czIYeK+zy0Be6RvVsSLbXf8T9/MO4u9WUHBtmAfjLbIBNbQUvPuDRE/Q==}
+  '@babel/parser@8.1.7':
+    resolution: {integrity: sha512-IeoTsDpexObyay4A7bgKja/7NjfJ1rJiDylxwudtKuNwDB9LTjZfe+KCzqIGVL4hIr6QGAdpPWtiJwZdaivP/Q==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
 
@@ -648,14 +648,14 @@ packages:
     peerDependencies:
       react: ^19
 
-  '@ngrok/mantle-server-syntax-highlighter@1.2.2':
-    resolution: {integrity: sha512-Oe5UcUhM9rFKy5HWzKkLUGQ7q7oaFj0zZH5ZnjWaCPR/FIRl27vFf6Di9SmG8+IMgYsVPm5gOKd1rGnQsKd6MQ==}
+  '@ngrok/mantle-server-syntax-highlighter@1.2.3':
+    resolution: {integrity: sha512-cvqglRkRLUrRxuZw0ENOr4n4QOMPyigywK2+z3LFGlEFEj1fvTLpcmon8msspy9JFbUn0sa64YB9h1PVCYFNtw==}
     engines: {node: ^26.0.0}
     peerDependencies:
       '@ngrok/mantle': '>=0.96.0'
 
-  '@ngrok/mantle-vite-plugins@1.4.0':
-    resolution: {integrity: sha512-biOmVqOKlxJdnXdtQbY277EALACgNjOEzLSDJ43N/pvOIyQGqpMdghgUnZtX2EDZzjKOGICGDv9F3x4KdimXmw==}
+  '@ngrok/mantle-vite-plugins@1.4.1':
+    resolution: {integrity: sha512-m1IMFDLgTaPTRU/usFwQ1WqANWxgXdZVxn3zM7iYlt4RrvdZbxXoosHoiBJ+e1QRwMksYAn4fhuyFPm0J1rUlQ==}
     engines: {node: ^26.0.0}
     peerDependencies:
       '@ngrok/mantle': '>=0.96.0'
@@ -664,8 +664,8 @@ packages:
       vite:
         optional: true
 
-  '@ngrok/mantle@0.101.0':
-    resolution: {integrity: sha512-lCHvSJXz5lqa7T9jbgFnHaXXovbI59hP5zCWr9r6QRC+7wpVyL6206KXZT6gSIx2063LfJi+9B6kDuwD0kufuw==}
+  '@ngrok/mantle@0.102.0':
+    resolution: {integrity: sha512-sFlFP7YM++fV/50dx/EiSPocFDUa9KzzHits9j0cI0nMohfNBa+9RoSGb6+kMZ8OtJyQytzH51bEAKDisqcdrg==}
     engines: {node: ^26.0.0}
     peerDependencies:
       react: ^19
@@ -1614,8 +1614,8 @@ packages:
     peerDependencies:
       react: '>=18'
 
-  '@tanstack/react-virtual@3.14.32':
-    resolution: {integrity: sha512-ptjGbGvyEm8zhdO8gdqLIz7QsS6cbWy5TRd6mhmir+U64Ka8NHa1qb6s6DSe97y/2eaU7WOxTA64DiooomXDbw==}
+  '@tanstack/react-virtual@3.14.34':
+    resolution: {integrity: sha512-RxK8QJ84ZEiJvsH0Mcxkd2QvTDKkUpVxzlYj3cLm9pzjnkdKx79467YytZcNzA7hns6mjMuSHKsoMweQ0SNusA==}
     peerDependencies:
       react: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
       react-dom: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
@@ -1688,8 +1688,8 @@ packages:
     resolution: {integrity: sha512-zQvlxSNi2qGM3L4jh85Z6hqMfdIR5qOfD9KHOU32nuKFJGN0RlJ7UvV1lsPb1fPVhpFYI0VP3jJGxLdLDpTKjQ==}
     engines: {node: '>=20'}
 
-  '@tanstack/virtual-core@3.19.17':
-    resolution: {integrity: sha512-oPqgWxdEaEVPdksi76yQ0IuLWA/mPv/ThES3pbTVicrnHOhDAYJMWOrigfPwgTZO0LrebMM/TEW8/VqZWpNCrw==}
+  '@tanstack/virtual-core@3.20.0':
+    resolution: {integrity: sha512-rCoZM0eKlBOwhpZu9Ai/RRyGV4E8z4IrPRYB4wikodOAm70Ty322FEILocX/ZFC8x4AwUBbD7nC4DSDO0gZ93A==}
 
   '@tanstack/virtual-file-routes@1.162.0':
     resolution: {integrity: sha512-uhOeFyxLcU41HzvrxsGpiWdcMbScY1EDgbZ5K7DVRMYInbLYWAC0EA/kx9wXAoSM8q82bUG2hRl8+EAjE6XAbA==}
@@ -3256,7 +3256,7 @@ snapshots:
     dependencies:
       '@babel/types': 7.29.18
 
-  '@babel/parser@8.1.6':
+  '@babel/parser@8.1.7':
     dependencies:
       '@babel/types': 8.1.6
 
@@ -3699,31 +3699,31 @@ snapshots:
     dependencies:
       react: 19.3.1
 
-  '@ngrok/mantle-server-syntax-highlighter@1.2.2(@ngrok/mantle@0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))':
+  '@ngrok/mantle-server-syntax-highlighter@1.2.3(@ngrok/mantle@0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))':
     dependencies:
-      '@babel/parser': 8.1.6
-      '@ngrok/mantle': 0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+      '@babel/parser': 8.1.7
+      '@ngrok/mantle': 0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       parse5: 8.1.1
       shiki: 4.6.1
 
-  '@ngrok/mantle-vite-plugins@1.4.0(@ngrok/mantle@0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))':
+  '@ngrok/mantle-vite-plugins@1.4.1(@ngrok/mantle@0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
-      '@ngrok/mantle': 0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
-      '@ngrok/mantle-server-syntax-highlighter': 1.2.2(@ngrok/mantle@0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))
+      '@ngrok/mantle': 0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+      '@ngrok/mantle-server-syntax-highlighter': 1.2.3(@ngrok/mantle@0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5))
       magic-string: 1.4.5
       oxc-parser: 0.162.0
       postcss: 8.5.34
     optionalDependencies:
       vite: 8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1)
 
-  '@ngrok/mantle@0.101.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
+  '@ngrok/mantle@0.102.0(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
     dependencies:
       '@ngrok/mantle-icons': 0.1.0(react@19.3.1)
       '@shikijs/core': 4.6.1
       '@shikijs/engine-javascript': 4.6.1
       '@shikijs/langs': 4.6.1
       '@tanstack/react-table': 9.3.1(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@tanstack/react-virtual': 3.14.32(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@tanstack/react-virtual': 3.14.34(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react: 19.3.1
       react-day-picker: 10.0.2(@types/react@19.3.3)(react@19.3.1)
       react-dom: 19.3.1(react@19.3.1)
@@ -4367,9 +4367,9 @@ snapshots:
       - '@types/react'
       - react-dom
 
-  '@tanstack/react-virtual@3.14.32(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@tanstack/react-virtual@3.14.34(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
-      '@tanstack/virtual-core': 3.19.17
+      '@tanstack/virtual-core': 3.20.0
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
 
@@ -4497,7 +4497,7 @@ snapshots:
     dependencies:
       '@tanstack/store': 0.11.3
 
-  '@tanstack/virtual-core@3.19.17': {}
+  '@tanstack/virtual-core@3.20.0': {}
 
   '@tanstack/virtual-file-routes@1.162.0': {}
 
