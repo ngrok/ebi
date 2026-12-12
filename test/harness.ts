@@ -291,13 +291,19 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	const url = await new Promise<string>((resolve, reject) => {
 		let buffered = "";
 		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => {
+		const onData = (chunk: string): void => {
 			buffered += chunk;
 			const listening = /"app_server\.urls":\["(?<url>[^"]+)"/u.exec(buffered)?.groups?.url;
 			if (listening != null) {
+				// Why: app-server writes a log line for each request. A string that grows with each line,
+				// and a match on all of it, cost the bench CPU and memory. With no `data` listener, the
+				// stream stays in flowing mode, and Node discards each chunk.
+				child.stdout.off("data", onData);
+				buffered = "";
 				resolve(listening.replace(/\/$/u, "").replace("localhost", "127.0.0.1"));
 			}
-		});
+		};
+		child.stdout.on("data", onData);
 		child.once("exit", (code) => {
 			reject(new Error(`the ${name} app-server exited with ${String(code)}`));
 		});
