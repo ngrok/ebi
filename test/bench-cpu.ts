@@ -219,9 +219,9 @@ const REQUESTS = [200, 1200] as const;
 const REPEATS = 2;
 /**
  * The requests in flight in the count under load. Why 10: the requests then share the heap as on a
- * served page, and the count sees what moves to V8's old space (#250). Why it only reports: one
- * build read 3.730M, 3.730M, and 3.580M instructions per request in 3 counts, because one major
- * collection fell inside the window or outside it. The same counts of #254 were 0.02% apart.
+ * served page, and the count sees what moves to V8's old space (#250). Why it only reports: React's
+ * `setTimeout(0)` flush fires by the clock, so the count lands on one of about 3 levels of garbage
+ * collection at random. Do not gate on it.
  */
 const UNDER_LOAD_IN_FLIGHT = 10;
 
@@ -497,7 +497,7 @@ function underLoadLine({
 	vsBase: ratio,
 	controlVsBase: control,
 }: NonNullable<typeof underLoad>): string {
-	return `With ${String(UNDER_LOAD_IN_FLIGHT)} requests in flight and the API's wait, ebi runs ${ratio.toFixed(4)}× the instructions per request of its merge base (ebi ${millions(loadCounts.head)}; base ${millions(loadCounts.base)}; control ${control.toFixed(4)}×). This count only reports: one major collection more or less in its window moves it by up to 4%.`;
+	return `With ${String(UNDER_LOAD_IN_FLIGHT)} requests in flight and the API's wait, ebi runs ${ratio.toFixed(4)}× the instructions per request of its merge base (ebi ${millions(loadCounts.head)}; base ${millions(loadCounts.base)}; control ${control.toFixed(4)}×). Report-only: React's \`setTimeout(0)\` flush makes it land on one of about 3 GC levels at random, so the same code can read up to 4% apart.`;
 }
 function millions(numbers: number[]): string {
 	return numbers.map((number) => (number / 1e6).toFixed(3)).join(", ");
