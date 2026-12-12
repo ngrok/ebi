@@ -1347,6 +1347,45 @@ describe("site", () => {
 		},
 	);
 
+	it("a view transition that a newer one skips shows the page, with no unhandled rejection", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			const rejections: unknown[] = [];
+			Object.assign(globalThis, { rejections });
+			addEventListener("unhandledrejection", (event) => {
+				rejections.push(String(event.reason));
+			});
+			// Why a second transition at once: it skips the router's, as a fast second click does.
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				const transition = start(update);
+				start(() => {});
+				return transition;
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+		// Why a frame: the browser reports an unhandled rejection after the microtasks.
+		await page.evaluate(
+			async () =>
+				new Promise<void>((resolve) => {
+					requestAnimationFrame(() => {
+						resolve();
+					});
+				}),
+		);
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { rejections: unknown[] }).rejections),
+		).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
 		const page = await browser.newPage({ reducedMotion: "reduce" });
 		await page.addInitScript(() => {

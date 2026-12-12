@@ -4,7 +4,10 @@
 import { useMemo } from "react";
 import type { ComponentProps, ReactNode } from "react";
 
-import { useLocation } from "../client/router.js";
+import {
+	useLocation,
+	useViewTransitionState as useEbiViewTransitionState,
+} from "../client/router.js";
 import { decodePath, matchPath } from "./match.js";
 import type { ParamParseKey, PathMatch, PathPattern } from "./match.js";
 
@@ -49,7 +52,6 @@ export {
 	useRouteLoaderData,
 	useSearchParams,
 	useSubmit,
-	useViewTransitionState,
 } from "../client/router.js";
 export {
 	//,
@@ -78,6 +80,11 @@ function withPrefix(value: string | undefined, prefix: string): string {
 		return "";
 	}
 	return value.startsWith(prefix) ? value : `${prefix}${value}`;
+}
+
+/** React Router's `useViewTransitionState`, which takes a path or a path object. */
+export function useViewTransitionState(to: To): boolean {
+	return useEbiViewTransitionState(createPath(to));
 }
 
 export function createPath(to: To): string {

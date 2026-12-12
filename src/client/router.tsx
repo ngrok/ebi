@@ -608,8 +608,9 @@ const transitionPaths = createStore<Moving | null>(null);
  * one and the visitor does not prefer reduced motion. Else in a React transition.
  *
  * Why `flushSync` in the callback: the browser takes the new snapshot when the callback ends, so the
- * page must be in the DOM then. Why `flushSync` for the store too: elements that read
- * `useViewTransitionState()` must have their names in the old snapshot.
+ * page must be in the DOM then. Why no `flushSync` for the store: a component can call
+ * `navigate()` in an effect, where React does not allow it. The store's render is sync, so React
+ * runs it in a microtask, before the browser takes the old snapshot.
  */
 function commitIn(next: Moving | null, update: () => void): void {
 	if (
@@ -620,15 +621,17 @@ function commitIn(next: Moving | null, update: () => void): void {
 		startTransition(update);
 		return;
 	}
-	flushSync(() => {
-		setStore(transitionPaths, next);
-	});
+	setStore(transitionPaths, next);
 	const transition = document.startViewTransition(() => {
 		flushSync(update);
 	});
-	void transition.finished.finally(() => {
+	const clear = (): void => {
 		setStore(transitionPaths, (current) => (current === next ? null : current));
-	});
+	};
+	// Why the handlers: a newer view transition, a hidden tab, or a repeated name skips this one.
+	// Then `ready` and `finished` reject, and the page still shows, with no animation.
+	transition.ready.catch(() => {});
+	transition.finished.then(clear, clear);
 }
 
 function settleScroll(): void {
@@ -3543,7 +3546,7 @@ export function useNavigate(): (to: string | number, options?: NavigateOptions) 
 }
 
 /**
- * Whether a view transition runs from or to `to`, such as to give the image of a list item and the
+ * Whether a view transition runs from or to `to`, a path that starts with `/`, such as to give the image of a list item and the
  * image of its page one `view-transition-name`. Only a navigation with `viewTransition` runs one.
  *
  * @example
@@ -3566,11 +3569,14 @@ export function usePrefetch(): (to: string) => void {
 
 type NavLinkProps = Omit<ComponentProps<"a">, "href" | "className"> & {
 	to: string;
-	className?: string | ((state: { isActive: boolean; isPending: boolean }) => string);
+	className?: string | ((state: NavLinkState) => string);
 	end?: boolean;
 	/** Show the target in a view transition of the document. See `useViewTransitionState`. */
 	viewTransition?: boolean;
 };
+
+/** What `NavLink`'s `className` function gets. */
+type NavLinkState = { isActive: boolean; isPending: boolean; isTransitioning: boolean };
 
 export function NavLink({
 	to,
@@ -3581,13 +3587,16 @@ export function NavLink({
 }: NavLinkProps): ReactNode {
 	const { pathname } = useLocation();
 	const isActive = end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`);
+	const isTransitioning = useViewTransitionState(to) && viewTransition;
 	return (
 		<a
 			href={to}
 			aria-current={isActive ? "page" : undefined}
 			data-view-transition={viewTransition ? "" : undefined}
 			className={
-				typeof className === "function" ? className({ isActive, isPending: false }) : className
+				typeof className === "function"
+					? className({ isActive, isPending: false, isTransitioning })
+					: className
 			}
 			{...rest}
 		/>
