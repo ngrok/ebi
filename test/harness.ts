@@ -248,6 +248,35 @@ export function rssMB(pid: number): number {
 	}
 }
 
+/**
+ * How a server process started: its arguments after the Node binary, with paths relative to the
+ * repository, then its `NODE_OPTIONS`. Why: one V8 flag moves ebi's server CPU by about 10%, so a
+ * report must show the entry and the flags of each server. Empty where there is no `/proc`.
+ */
+export function startCommand(pid: number): string {
+	try {
+		const read = (file: string): string[] =>
+			readFileSync(`/proc/${String(pid)}/${file}`, "utf8")
+				.split("\0")
+				.filter(Boolean);
+		const repository = `${join(import.meta.dirname, "..")}/`;
+		const options = read("environ")
+			.find((variable) => variable.startsWith("NODE_OPTIONS="))
+			?.slice("NODE_OPTIONS=".length)
+			.trim();
+		// Why the length check: Next.js writes its process title over its arguments, so its one argument is that title.
+		const argv = read("cmdline").map((argument) => argument.trim());
+		return [
+			...(argv.length > 1 ? argv.slice(1) : argv).map((argument) =>
+				argument.replaceAll(repository, ""),
+			),
+			...(options == null || options === "" ? [] : [`NODE_OPTIONS="${options}"`]),
+		].join(" ");
+	} catch {
+		return "";
+	}
+}
+
 /** A fixture server: its URL, its process id, and a function that stops it. */
 export type Served = { url: string; pid: number; close: () => void };
 

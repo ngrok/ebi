@@ -24,7 +24,7 @@ import {
 	noShellFirstByteBudgetMs,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
-import { buildFixture, serveFixture } from "./harness.ts";
+import { buildFixture, serveFixture, startCommand } from "./harness.ts";
 import { installVitals, readVitals } from "./vitals.ts";
 import type { Vitals } from "./vitals.ts";
 
@@ -319,6 +319,10 @@ for (const variant of variants) {
 await buildFixture("held");
 const served = await Promise.all(variants.map(async (variant) => serveFixture(variant.fixture)));
 const heldServer = await serveFixture("held");
+const servers = variants.map((variant, index) => ({
+	variant: variant.name,
+	command: startCommand(served[index]?.pid ?? 0),
+}));
 await buildFixture("site");
 
 /** The time to the first byte of `url` for `userAgent`, from this process, with no throttle. */
@@ -496,6 +500,8 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
+		`Servers on Node ${process.version}: ${servers.map(({ variant, command }) => `${variant} \`${command}\``).join(", ")}.`,
+		"",
 		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
 		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
@@ -536,6 +542,8 @@ if (values.json != null) {
 			{
 				profile,
 				rounds,
+				node: process.version,
+				servers,
 				rows,
 				botRows,
 				botFirstByteSamples,
