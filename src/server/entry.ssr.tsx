@@ -330,8 +330,8 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function builtDocument(
 	prelude: string,
 	flight: Uint8Array,
-	placeholder: string,
-): { flight: string; script: string; at: number } | undefined {
+	{ placeholder, queryHolesOnly }: { placeholder: string; queryHolesOnly: boolean },
+): { flight: string; script: string; at: number; queryHolesOnly: boolean } | undefined {
 	const end = prelude.lastIndexOf(`${bootstrapScriptContent()}</script>`);
 	const at = end === -1 ? -1 : prelude.lastIndexOf("<script", end);
 	if (at === -1) {
@@ -343,6 +343,7 @@ function builtDocument(
 			flight: text,
 			script: inlineScript(`self.${BUILT_DOCUMENT}=${JSON.stringify(text)}`, placeholder),
 			at,
+			queryHolesOnly,
 		};
 	} catch {
 		return undefined;
@@ -439,8 +440,11 @@ export async function prerenderHtml({
 }): Promise<{
 	prelude: string;
 	postponed: PostponedState | null;
-	/** The document for `resumeBuilt`, when `reusable` and the shell has HTML. */
-	built?: { flight: string; script: string; at: number } | undefined;
+	/**
+	 * The document for `resumeBuilt`, when `reusable` and the shell has HTML. `queryHolesOnly` is
+	 * whether each hole of the shell is a segment that waits for its queries.
+	 */
+	built?: { flight: string; script: string; at: number; queryHolesOnly: boolean } | undefined;
 	/**
 	 * Where the document's tags go in the prelude of a shell, and the HTML of the build's tags.
 	 * `prelude` holds no document tag. `undefined` when the prelude has no head: the request's render
@@ -466,13 +470,19 @@ export async function prerenderHtml({
 		};
 	};
 	const mark = tagsMark(placeholder);
+	let queryHolesOnly = true;
 	const pending = prerender(root(read, placeholder), {
 		...PRERENDER_OPTIONS,
 		signal: controller.signal,
-		onError(error) {
+		onError(error, { componentStack }) {
 			if (!controller.signal.aborted) {
 				onError(error);
+				return;
 			}
+			// After the cutoff, React calls this one time for each hole, with the stack of the component
+			// that waits. A segment waits only for its queries (see `awaitQueries`).
+			queryHolesOnly &&=
+				componentStack?.trimStart().split("\n", 1)[0]?.includes(SEGMENT_FRAME) === true;
 		},
 	});
 	if (shell) {
@@ -495,7 +505,7 @@ export async function prerenderHtml({
 		return {
 			prelude: shown,
 			postponed: result.postponed,
-			built: reusable ? builtDocument(shown, flight, placeholder) : undefined,
+			built: reusable ? builtDocument(shown, flight, { placeholder, queryHolesOnly }) : undefined,
 			...(at !== -1 && { tags: { at, html: tagsHtml(segments) } }),
 		};
 	}
@@ -592,7 +602,8 @@ export function resumeBuilt({
 	tags?: string | undefined;
 	/** Reports each error of the HTML render. No Flight render reports it first. */
 	onServerError?: (error: unknown) => void;
-	built: { flight: string; at: number };
+	/** With `queryHolesOnly`, each hole of the shell is a segment that waits for its queries. */
+	built: { flight: string; at: number; queryHolesOnly?: true | undefined };
 	page: BuiltPage;
 	queries: Promise<string | ReadableStream<Uint8Array>> | null;
 	/** The Flight data of a `HoleData`, when the request renders segments (see `BuiltPage.holes`). */
@@ -661,11 +672,12 @@ export function resumeBuilt({
 	// Why the render starts after the queries: each segment that reads a query waits for all the
 	// queries of the document (see `queryData`), and V8 moves what an earlier render holds across
 	// that wait to the old space, which cost 15% of the CPU of each document (#250).
-	// The cost: a boundary outside those segments that waits for other data starts after the queries.
+	// Why only with `queryHolesOnly`: a hole outside those segments, such as a layout's boundary
+	// that reads data of its own, must start its data at once.
 	return shellStream(head, {
 		render,
 		scripts: sent == null ? undefined : queryScripts(sent, nonce),
-		after: sent,
+		after: built_.queryHolesOnly === true ? sent : undefined,
 	});
 }
 

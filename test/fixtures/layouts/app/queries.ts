@@ -143,3 +143,47 @@ export const lazyQuery = {
 			}, 300);
 		}),
 };
+
+/**
+ * The query of the `tallied` page. It answers when `ownQuery` starts, or after 1 s, and counts its
+ * answers of the process in a global. Why the 1 s: a server that starts `ownQuery` late must fail
+ * the check, not stop the document.
+ */
+export const turnQuery = {
+	queryKey: ["turn"],
+	queryFn: async (): Promise<string> => {
+		if (typeof document !== "undefined") {
+			return "browser";
+		}
+		await new Promise<void>((resolve) => {
+			Reflect.set(globalThis, "turnRelease", resolve);
+			setTimeout(resolve, 1000);
+		});
+		Reflect.deleteProperty(globalThis, "turnRelease");
+		const answers = Number(Reflect.get(globalThis, "turnAnswers") ?? 0) + 1;
+		Reflect.set(globalThis, "turnAnswers", answers);
+		return String(answers);
+	},
+};
+
+/**
+ * The own data of the `tally` layout, which no route declares. It says how many `turnQuery` answers
+ * the process had when it started. Why no answer in a build: no `turnQuery` runs there, so the
+ * layout's boundary is a hole of the shell, and each request starts this query.
+ */
+export const ownQuery = {
+	queryKey: ["own"],
+	queryFn: async (): Promise<string> => {
+		if (typeof document !== "undefined") {
+			return "browser";
+		}
+		const answers = Number(Reflect.get(globalThis, "turnAnswers") ?? 0);
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `turnQuery` wrote its own resolver.
+		const release = Reflect.get(globalThis, "turnRelease") as (() => void) | undefined;
+		if (release == null && answers === 0) {
+			return Promise.withResolvers<string>().promise;
+		}
+		release?.();
+		return String(answers);
+	},
+};

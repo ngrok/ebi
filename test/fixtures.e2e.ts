@@ -5456,6 +5456,35 @@ describe("layouts", () => {
 		);
 	});
 
+	it("a layout's own data starts before the page's queries settle, in a document that takes its layouts from the build", async () => {
+		const response = await fetch(`${base("layouts")}/tallied`, { headers: asBrowser });
+		const html = await response.text();
+		const { "own-seen": seen, "turn-answer": answer } = texts(html);
+
+		expect(response.headers.get("x-ebi")).toBe("ppr");
+		expect(html).toContain("self.__EBI_BUILT=");
+		// The layout's query started before the answer that the page got: it counted one less.
+		expect({ seen, answer }).toStrictEqual({ seen: String(Number(answer) - 1), answer });
+	});
+
+	it("the build marks only a shell whose holes all wait for queries, so only its render waits for them", () => {
+		const shells = readFileSync(
+			join(fixturesDirectory, "layouts", "build", "server", "rsc", "__ebi_ppr.js"),
+			"utf8",
+		);
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
+		const manifest = JSON.parse(shells.slice("export default ".length)) as Record<
+			string,
+			{ built?: { queryHolesOnly?: true } } | null
+		>;
+
+		// Why the build's file: a render that starts early sends the same document, with more CPU (#250).
+		expect({
+			plain: manifest.plain?.built?.queryHolesOnly,
+			tallied: manifest.tallied?.built?.queryHolesOnly,
+		}).toStrictEqual({ plain: true, tallied: undefined });
+	});
+
 	it("the build's layouts and the page come before the script that starts the app", async () => {
 		const html = await (await fetch(`${base("layouts")}/plain`)).text();
 		// The last text is of the bootstrap script: it stores its nonce, then imports the app.
