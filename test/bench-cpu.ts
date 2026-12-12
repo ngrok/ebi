@@ -227,6 +227,8 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				// Why: V8 then runs its compilers and its garbage collector on the main thread, at points
 				// that do not depend on time. Without it, 4 counts of one build were 3.6% apart.
 				"--predictable",
+				// Why: `test/count-requests.ts` starts and ends its window with a full collection.
+				"--expose-gc",
 				countScript,
 				root,
 				String(requests),
