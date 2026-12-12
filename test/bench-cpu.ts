@@ -219,10 +219,9 @@ const REQUESTS = [200, 1200] as const;
 const REPEATS = 2;
 /**
  * The requests in flight in the count under load. Why 10: the requests then share the heap as on a
- * served page, and the count sees what moves to V8's old space (#250). Do not gate on it. React's
+ * served page, and the count sees what moves to V8's old space (#250). Why it only reports: React's
  * `setTimeout(0)` flush fires by the clock, so the count lands on one of about 3 levels of garbage
- * collection at random. Two checkouts of the same code read 3.594M to 3.733M per request, and CI
- * read the same code at 1.02 of itself two times. It still shows a large regression.
+ * collection at random. Do not gate on it.
  */
 const UNDER_LOAD_IN_FLIGHT = 10;
 
