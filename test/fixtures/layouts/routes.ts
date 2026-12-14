@@ -1,6 +1,7 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
 import type { HandleError } from "../../../dist/core/index.js";
 import {
+	afterGateQuery,
 	besideQuery,
 	brokenQuery,
 	heldQuery,
@@ -370,6 +371,15 @@ export default [
 						prefetch: ({ prefetch }) => {
 							prefetch(plainQuery);
 						},
+						prerender: true,
+					}),
+					// The page's query ends after the gate's component rendered, inside its budget.
+					route("ward-slow", "/gated/ward/slow", {
+						client: () => import("./app/held.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(afterGateQuery);
+						},
+						queryTimeoutMs: 2000,
 						prerender: true,
 					}),
 					// The page's query never answers, and it is late when the gate's loader ends.
