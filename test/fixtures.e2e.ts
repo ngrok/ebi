@@ -156,18 +156,24 @@ async function coldClick(page: Page, href: string): Promise<void> {
 	}, href);
 }
 
+/** The parts of a PPR shell that the checks read from a build's manifest. */
+type BuiltShell = {
+	prelude: string;
+	built?: { queryHolesOnly?: true };
+};
+
 /**
- * The prelude of each PPR shell of a build, from the build's manifest. Why a read of the file and not
+ * The PPR shells of a build, from the build's manifest. Why a read of the file and not
  * an `import()`: Node keeps the first module that it loads from a path, and a test can build again.
  */
-function readShells(build: string): Record<string, { prelude: string } | null> {
+function readShells(build: string): Record<string, BuiltShell | null> {
 	const file = readFileSync(join(build, "server", "rsc", "__ebi_ppr.js"), "utf8");
 	const text = /^export default JSON\.parse\((?<text>".*")\)\n$/su.exec(file)?.groups?.text;
 	if (text == null) {
 		throw new Error(`the manifest of ${build} is not \`export default JSON.parse("…")\``);
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
-	return JSON.parse(JSON.parse(text) as string) as Record<string, { prelude: string } | null>;
+	return JSON.parse(JSON.parse(text) as string) as Record<string, BuiltShell | null>;
 }
 
 /** The files of the app fixture's `prefetch` chunks, from the route table of its build. */
@@ -5704,15 +5710,7 @@ describe("layouts", () => {
 	});
 
 	it("the build marks only a shell whose holes all wait for queries, so only its render waits for them", () => {
-		const shells = readFileSync(
-			join(fixturesDirectory, "layouts", "build", "server", "rsc", "__ebi_ppr.js"),
-			"utf8",
-		);
-		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
-		const manifest = JSON.parse(shells.slice("export default ".length)) as Record<
-			string,
-			{ built?: { queryHolesOnly?: true } } | null
-		>;
+		const manifest = readShells(join(fixturesDirectory, "layouts", "build"));
 
 		// Why the build's file: a render that starts early sends the same document, with more CPU (#250).
 		expect({
