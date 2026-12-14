@@ -8039,18 +8039,36 @@ export default function Write({ params, loaderData }) {
 			link.textContent = "Signed out";
 			document.body.append(link);
 		}, href);
-		const reads = (): number =>
-			requests.filter((path) => path.startsWith("/docs/signed-out/_ebi?")).length;
-
-		await hover(page, href);
-
-		expect(reads()).toBe(1);
-
-		// Why: the session can change before the click, so the click asks the server again.
+		const isRead = (request: Request): boolean =>
+			new URL(request.url()).pathname === "/docs/signed-out/_ebi";
+		// Why failed too: the router aborts the hover's request when its 401 arrives.
+		const hovered = Promise.race([
+			page.waitForEvent("requestfinished", isRead),
+			page.waitForEvent("requestfailed", isRead),
+		]);
+		const documents: string[] = [];
+		page.on("request", (request) => {
+			if (request.resourceType() === "document") {
+				documents.push(request.url());
+			}
+		});
+		await page.hover(`a[href="${href}"]`);
+		await hovered;
+		// Why a timer in the page: the network can end the request before the page's code reads its
+		// 401, and a click in between takes the request and renders its answer, as it should.
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		// The session changes before the click.
+		await page.context().addCookies([{ name: "who", value: "ada", url: base("errors") }]);
 		await page.click(`a[href="${href}"]`);
-		await page.waitForSelector("#signed-out:text('Signed out as nobody')");
+		await page.waitForSelector("#signed-out");
 
-		expect(reads()).toBe(2);
+		await expect(page.textContent("#signed-out")).resolves.toBe("Signed out as ada");
+		expect(requests.filter((path) => path.startsWith("/docs/signed-out/_ebi?"))).toHaveLength(2);
+		expect(documents).toStrictEqual([]);
 
 		await page.close();
 	});

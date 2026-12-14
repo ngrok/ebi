@@ -137,9 +137,6 @@ let fetcherReloads:
 	  }
 	| undefined;
 
-/** Segments of a 401 payload, such as a loader's `data(value, { status: 401 })`. A prefetch keeps none. */
-const signedOut = new WeakSet<Segment>();
-
 /** The payload of a navigation or action request. */
 async function fetchPayload(
 	url: string | URL,
@@ -167,9 +164,7 @@ async function fetchPayload(
 		throw new NoPayloadError(response.status);
 	}
 	if (response.status === 401) {
-		for (const segment of (await payload).segments) {
-			signedOut.add(segment);
-		}
+		dropSignedOut(init.signal);
 	}
 	return payload;
 }
@@ -845,6 +840,18 @@ function dropHandoff(): void {
 }
 
 /**
+ * Drops the prefetch whose request got a 401 page, such as a loader's `data(value, { status: 401 })`,
+ * when the 401 arrives. Why then and not when the page settles: a click while a module or a static
+ * file still loads would take it. Why by the signal: a click that took the request cleared `handoff`,
+ * so it renders the 401, and a 401 of another request leaves the prefetch.
+ */
+function dropSignedOut(signal: AbortSignal | null | undefined): void {
+	if (signal != null && handoff?.abort.signal === signal) {
+		dropHandoff();
+	}
+}
+
+/**
  * The request of the navigation that waits for one. Why: a newer navigation aborts it, so a click
  * that the visitor replaced does not use the network.
  */
@@ -1368,9 +1375,9 @@ function startHandoff(path: string): void {
 		timer: setTimeout(dropHandoff, HANDOFF_MS),
 	};
 	void held.work.then((loaded) => {
-		// Why drop a redirect, a failure, or a 401 page: the session can change before the click, so
+		// Why drop a redirect or a failure, such as a 401: the session can change before the click, so
 		// the click asks the server again. A click that already took the request still gets its answer.
-		if (Array.isArray(loaded) && !loaded.some((segment) => signedOut.has(segment))) {
+		if (Array.isArray(loaded)) {
 			held.done = loaded;
 		} else if (handoff === held) {
 			dropHandoff();
