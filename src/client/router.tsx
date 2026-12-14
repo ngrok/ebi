@@ -137,6 +137,9 @@ let fetcherReloads:
 	  }
 	| undefined;
 
+/** Segments of a 401 payload, such as a loader's `data(value, { status: 401 })`. A prefetch keeps none. */
+const signedOut = new WeakSet<Segment>();
+
 /** The payload of a navigation or action request. */
 async function fetchPayload(
 	url: string | URL,
@@ -162,6 +165,11 @@ async function fetchPayload(
 	if (payload == null) {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
+	}
+	if (response.status === 401) {
+		for (const segment of (await payload).segments) {
+			signedOut.add(segment);
+		}
 	}
 	return payload;
 }
@@ -1360,9 +1368,9 @@ function startHandoff(path: string): void {
 		timer: setTimeout(dropHandoff, HANDOFF_MS),
 	};
 	void held.work.then((loaded) => {
-		// Why drop a redirect or a failure, such as a 401: the session can change before the click, so
+		// Why drop a redirect, a failure, or a 401 page: the session can change before the click, so
 		// the click asks the server again. A click that already took the request still gets its answer.
-		if (Array.isArray(loaded)) {
+		if (Array.isArray(loaded) && !loaded.some((segment) => signedOut.has(segment))) {
 			held.done = loaded;
 		} else if (handoff === held) {
 			dropHandoff();

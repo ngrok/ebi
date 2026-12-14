@@ -8030,6 +8030,31 @@ export default function Write({ params, loaderData }) {
 		});
 	});
 
+	it("keeps no prefetch of a loader's 401 page, so the click reads it again", async () => {
+		const { page, requests } = await openPage("errors", "/docs");
+		const href = "/docs/signed-out?mode=data";
+		await page.evaluate((target) => {
+			const link = document.createElement("a");
+			link.href = target;
+			link.textContent = "Signed out";
+			document.body.append(link);
+		}, href);
+		const reads = (): number =>
+			requests.filter((path) => path.startsWith("/docs/signed-out/_ebi?")).length;
+
+		await hover(page, href);
+
+		expect(reads()).toBe(1);
+
+		// Why: the session can change before the click, so the click asks the server again.
+		await page.click(`a[href="${href}"]`);
+		await page.waitForSelector("#signed-out:text('Signed out as nobody')");
+
+		expect(reads()).toBe(2);
+
+		await page.close();
+	});
+
 	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {
 		for (const [form, text] of [
 			["#no-action", "405"],
