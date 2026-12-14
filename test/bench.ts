@@ -39,6 +39,35 @@ const { values } = parseArgs({
 		base: { type: "string" },
 	},
 });
+/**
+ * The measured bytes that each `jsGzipBytes` line of a `test/bench-budgets.ts` names, desktop first.
+ * Why from the text: the merge base's file is only text here, and each line has this form.
+ */
+function jsLines(text: string): number[] {
+	const lines = [...text.matchAll(/jsGzipBytes: (?<bytes>\d[\d_]*) \+ JS_ALLOWANCE_BYTES/gu)].map(
+		(match) => Number(match.groups?.bytes?.replaceAll("_", "")),
+	);
+	// Why: a line in another form would turn the check off with no sign.
+	if (lines.length !== 2) {
+		throw new Error(
+			"test/bench-budgets.ts must have two lines `jsGzipBytes: <bytes> + JS_ALLOWANCE_BYTES`.",
+		);
+	}
+	return lines;
+}
+/**
+ * Why: a branch that changes the line must name its own measured bytes. A number under them hides
+ * bytes in the allowance, and a number over them gives later changes room that no one measured.
+ * The allowance still covers a branch that does not change the line. Why before the run: a bad
+ * ref then fails at once, not after the measurements.
+ */
+const headLines = jsLines(readFileSync(new URL("bench-budgets.ts", import.meta.url), "utf8"));
+const baseLines =
+	values.base == null
+		? undefined
+		: jsLines(
+				execFileSync("git", ["show", `${values.base}:test/bench-budgets.ts`], { encoding: "utf8" }),
+			);
 const rounds = Number(values.rounds);
 const profile = values.slow ? "mobile" : "desktop";
 
@@ -474,27 +503,6 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
-/**
- * The measured bytes that each `jsGzipBytes` line of a `test/bench-budgets.ts` names, desktop first.
- * Why from the text: the merge base's file is only text here, and each line has this form.
- */
-function jsLines(text: string): number[] {
-	return [...text.matchAll(/jsGzipBytes: (?<bytes>\d[\d_]*) \+ JS_ALLOWANCE_BYTES/gu)].map(
-		(match) => Number(match.groups?.bytes?.replaceAll("_", "")),
-	);
-}
-/**
- * Why: a branch that changes the line must name its own measured bytes. A number under them hides
- * bytes in the allowance, and a number over them gives later changes room that no one measured.
- * The allowance still covers a branch that does not change the line.
- */
-const headLines = jsLines(readFileSync(new URL("bench-budgets.ts", import.meta.url), "utf8"));
-const baseLines =
-	values.base == null
-		? undefined
-		: jsLines(
-				execFileSync("git", ["show", `${values.base}:test/bench-budgets.ts`], { encoding: "utf8" }),
-			);
 const jsLine = headLines[profile === "desktop" ? 0 : 1];
 const jsLineChanged = baseLines != null && baseLines.join(",") !== headLines.join(",");
 const jsLineMiss = jsLineChanged && jsLine !== ebiRow?.jsGzipBytes;
