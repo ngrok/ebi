@@ -4,12 +4,14 @@
 // with a Googlebot user agent. `test/bench-cpu.ts` measures each server's CPU. Run `pnpm run build`
 // first.
 //
-//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
+//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check] [--base <ref>]
 //
 // `--slow` emulates a mobile device as Lighthouse does: a 412 × 823 viewport, 150 ms round trip,
 // 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
-// `test/bench-budgets.ts`.
-import { writeFileSync } from "node:fs";
+// `test/bench-budgets.ts`. With `--base`, the git ref of the merge base, it also fails when this
+// branch changes a `jsGzipBytes` line to a number that is not ebi's measured bytes.
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
@@ -34,8 +36,38 @@ const { values } = parseArgs({
 		slow: { type: "boolean", default: false },
 		json: { type: "string" },
 		check: { type: "boolean", default: false },
+		base: { type: "string" },
 	},
 });
+/**
+ * The measured bytes that each `jsGzipBytes` line of a `test/bench-budgets.ts` names, desktop first.
+ * Why from the text: the merge base's file is only text here, and each line has this form.
+ */
+function jsLines(text: string): number[] {
+	const lines = [...text.matchAll(/jsGzipBytes: (?<bytes>\d[\d_]*) \+ JS_ALLOWANCE_BYTES/gu)].map(
+		(match) => Number(match.groups?.bytes?.replaceAll("_", "")),
+	);
+	// Why: a line in another form would turn the check off with no sign.
+	if (lines.length !== 2) {
+		throw new Error(
+			"test/bench-budgets.ts must have two lines `jsGzipBytes: <bytes> + JS_ALLOWANCE_BYTES`.",
+		);
+	}
+	return lines;
+}
+/**
+ * Why: a branch that changes the line must name its own measured bytes. A number under them hides
+ * bytes in the allowance, and a number over them gives later changes room that no one measured.
+ * The allowance still covers a branch that does not change the line. Why before the run: a bad
+ * ref then fails at once, not after the measurements.
+ */
+const headLines = jsLines(readFileSync(new URL("bench-budgets.ts", import.meta.url), "utf8"));
+const baseLines =
+	values.base == null
+		? undefined
+		: jsLines(
+				execFileSync("git", ["show", `${values.base}:test/bench-budgets.ts`], { encoding: "utf8" }),
+			);
 const rounds = Number(values.rounds);
 const profile = values.slow ? "mobile" : "desktop";
 
@@ -471,6 +503,9 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
+const jsLine = headLines[profile === "desktop" ? 0 : 1];
+const jsLineChanged = baseLines != null && baseLines.join(",") !== headLines.join(",");
+const jsLineMiss = jsLineChanged && jsLine !== ebiRow?.jsGzipBytes;
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
@@ -546,6 +581,12 @@ process.stdout.write(
 			? "ebi's Googlebot row is within its budgets."
 			: `ebi's Googlebot row misses its budget for ${botMisses.map((metric) => (metric === "ttfbMs" ? "TTFB" : "LCP")).join(", ")}.`,
 		"",
+		...(jsLineChanged
+			? [
+					`This branch changes the first-load JS line to ${String(jsLine)} B. ebi measures ${String(ebiRow?.jsGzipBytes)} B; the line must name that number${jsLineMiss ? " ❌" : ""}.`,
+					"",
+				]
+			: []),
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
@@ -578,7 +619,12 @@ if (values.json != null) {
 }
 if (
 	values.check &&
-	(misses.length > 0 || botMisses.length > 0 || botFirstByteMiss || chainMiss || noShellMiss)
+	(misses.length > 0 ||
+		botMisses.length > 0 ||
+		botFirstByteMiss ||
+		chainMiss ||
+		noShellMiss ||
+		jsLineMiss)
 ) {
 	process.exitCode = 1;
 }
