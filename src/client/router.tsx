@@ -163,6 +163,9 @@ async function fetchPayload(
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
+	if (response.status === 401) {
+		dropSignedOut(init.signal);
+	}
 	return payload;
 }
 
@@ -556,8 +559,21 @@ const SCROLL_ENTRIES_MAX = 50;
 const SCROLL_STORAGE_KEY = "ebi:scroll";
 /** The index of the history entry that `history.state` names. */
 let currentIndex = 0;
-/** The index of the entry whose page is on screen. It moves when React commits the page. */
-let shownIndex = 0;
+/**
+ * The page on screen, as one value: its history entry, the state that React committed, and whether
+ * its segments are the current page of the entry (see `shownIsCurrent`). Why not `currentEntry`: a
+ * navigation moves to its entry before React commits its page, and on back `location` already shows
+ * the next URL. Why the entry apart from `state.at`: a move to a fragment of the page changes the
+ * entry with no new state. Why one value: a canceled navigation restores each part of it, in
+ * `cancelPending` (#105).
+ */
+let onScreen: Shown & { readonly state?: State | undefined; readonly current: boolean } = {
+	entry: 0,
+	index: 0,
+	key: "",
+	href: "",
+	current: true,
+};
 /**
  * How the commit of `path` scrolls. Why kept past one commit: a PPR page can be too short for its
  * offset, or lack its fragment, until a hole fills. Input from the visitor drops it.
@@ -599,50 +615,19 @@ function endScroll(): void {
 	pendingScroll = null;
 }
 
+/** The scroll that the page on screen still owes. A navigation on its way owns any other. */
+function owedScroll(): typeof pendingScroll {
+	return pendingScroll?.index === onScreen.index ? pendingScroll : null;
+}
+
 /** The paths of the view transition on its way: the page it leaves and the page it shows. */
 type Moving = { from: string; to: string };
 const transitionPaths = createStore<Moving | null>(null);
 /** The view transitions that wait for navigation `id`, or a newer one, to commit or end. */
 const transitionWaiters: { id: number; resolve: () => void }[] = [];
 
-/**
- * Runs `update`, which commits the page of navigation `id`, in a React transition. When the browser
- * has view transitions and the visitor does not prefer reduced motion, it runs in one.
- *
- * Why the callback waits for the commit: the browser takes the new snapshot when the callback's
- * promise ends, so the page must be in the DOM then. A page that suspends keeps the old snapshot on
- * screen until it commits, as with no view transition. Why not `flushSync`: it shows a fallback for
- * a page that suspends, and it brings `react-dom`'s index into the router chunk, 1.3 KB gzip. The
- * store's render is sync, so React runs it in a microtask, before the browser takes the old snapshot.
- */
-function commitIn(id: number, next: Moving | null, update: () => void): void {
-	if (
-		next == null ||
-		typeof document.startViewTransition !== "function" ||
-		matchMedia("(prefers-reduced-motion: reduce)").matches
-	) {
-		startTransition(update);
-		return;
-	}
-	setStore(transitionPaths, next);
-	const transition = document.startViewTransition(async () => {
-		const committed = new Promise<void>((resolve) => {
-			transitionWaiters.push({ id, resolve });
-		});
-		startTransition(update);
-		await committed;
-	});
-	const clear = (): void => {
-		setStore(transitionPaths, (current) => (current === next ? null : current));
-	};
-	// Why the handlers: a newer view transition, a hidden tab, or a repeated name skips this one.
-	// Then `ready` and `finished` reject, and the page still shows, with no animation.
-	transition.ready.catch(() => {});
-	transition.finished.then(clear, clear);
-}
-
 function settleScroll(): void {
-	const waiting = pendingScroll?.index === shownIndex ? pendingScroll : null;
+	const waiting = owedScroll();
 	if (waiting != null && applyScroll(waiting)) {
 		pendingScroll = null;
 	}
@@ -680,8 +665,9 @@ function offsets(): Map<number, readonly [number, number]> {
 /** Saves the scroll offset of the entry on screen. The least recent offset goes past the cap. */
 function saveScroll(): void {
 	const map = offsets();
-	map.delete(shownIndex);
-	map.set(shownIndex, [globalThis.scrollX, globalThis.scrollY]);
+	const { index } = onScreen;
+	map.delete(index);
+	map.set(index, [globalThis.scrollX, globalThis.scrollY]);
 	if (map.size > SCROLL_ENTRIES_MAX) {
 		map.delete(map.keys().next().value ?? 0);
 	}
@@ -865,6 +851,18 @@ function dropHandoff(): void {
 }
 
 /**
+ * Drops the prefetch whose request got a 401 page, such as a loader's `data(value, { status: 401 })`,
+ * when the 401 arrives. Why then and not when the page settles: a click while a module or a static
+ * file still loads would take it. Why by the signal: a click that took the request cleared `handoff`,
+ * so it renders the 401, and a 401 of another request leaves the prefetch.
+ */
+function dropSignedOut(signal: AbortSignal | null | undefined): void {
+	if (signal != null && handoff?.abort.signal === signal) {
+		dropHandoff();
+	}
+}
+
+/**
  * The request of the navigation that waits for one. Why: a newer navigation aborts it, so a click
  * that the visitor replaced does not use the network.
  */
@@ -1020,6 +1018,46 @@ function settleNavigation(id: number): void {
 		queueMicrotask(drainOwed);
 	}
 	syncRevalidation();
+}
+
+/**
+ * Runs `update`, which commits the page of navigation `id`, in a React transition. When the browser
+ * has view transitions and the visitor does not prefer reduced motion, it runs in one.
+ *
+ * Why the callback waits for the commit: the browser takes the new snapshot when the callback's
+ * promise ends, so the page must be in the DOM then. A page that suspends keeps the old snapshot on
+ * screen until it commits, as with no view transition. Why not `flushSync`: it shows a fallback for
+ * a page that suspends, and it brings `react-dom`'s index into the router chunk, 1.3 KB gzip. The
+ * store's render is sync, so React runs it in a microtask, before the browser takes the old snapshot.
+ */
+function commitIn(id: number, next: Moving | null, update: () => void): void {
+	if (
+		next == null ||
+		typeof document.startViewTransition !== "function" ||
+		matchMedia("(prefers-reduced-motion: reduce)").matches
+	) {
+		startTransition(update);
+		return;
+	}
+	setStore(transitionPaths, next);
+	const transition = document.startViewTransition(async () => {
+		startTransition(update);
+		// Why the check: the browser calls this in a later frame, and the navigation can end before
+		// then, such as on back. Nothing resolves a waiter of a navigation that ended already, so the
+		// page would draw no frame until the browser's own limit of 4 s.
+		if (id > committedNavigation) {
+			await new Promise<void>((resolve) => {
+				transitionWaiters.push({ id, resolve });
+			});
+		}
+	});
+	const clear = (): void => {
+		setStore(transitionPaths, (current) => (current === next ? null : current));
+	};
+	// Why the handlers: a newer view transition, a hidden tab, or a repeated name skips this one.
+	// Then `ready` and `finished` reject, and the page still shows, with no animation.
+	transition.ready.catch(() => {});
+	transition.finished.then(clear, clear);
 }
 
 /** Sets `useRevalidator()`'s state from the reloads that wait. */
@@ -1414,6 +1452,9 @@ function forgetPages(): void {
 	keptPages.clear();
 	dropHandoff();
 	shownIsCurrent = false;
+	// Why the page too: a navigation on its way sets `shownIsCurrent` for its own segments, and a
+	// cancel of it must not make the page on screen current again.
+	onScreen = { ...onScreen, current: false };
 }
 
 /**
@@ -2213,13 +2254,23 @@ type NavigationGuard = {
 	reset: () => void;
 };
 let guard: NavigationGuard | null = null;
-/**
- * The history entry of the page on screen. Why not `currentEntry`: a navigation moves to its entry
- * before React commits its page, and on back `location` already shows the next URL.
- */
-let shownAt: Shown = { entry: 0, index: 0, key: "", href: "" };
-/** The state on screen. A canceled navigation sets it again, so a render that waits cannot commit. */
-let shownState: State | undefined;
+/** The path and query of the page on screen. Why not `location`: on back or forward, it shows the next entry first. */
+function screenUrl(): string {
+	return onScreen.state?.url ?? location.pathname + location.search;
+}
+
+/** The page on screen takes the current history entry, as after a move to one of its fragments. */
+function claimEntry(): void {
+	onScreen = { ...onScreen, ...entryNow() };
+}
+
+/** Why: a replace that did not commit already wrote its URL into the entry on screen. */
+function restoreUrl(): void {
+	const { entry, index, href } = onScreen;
+	if (indexOf(history.state) === index && location.href !== href) {
+		history.replaceState({ ebi: entry, idx: index }, "", href);
+	}
+}
 
 /**
  * Whether the visitor left the page at `path`: another page is on screen, or a navigation or a form
@@ -2228,7 +2279,7 @@ let shownState: State | undefined;
  */
 function leftPage(path: string): boolean {
 	const moving = latestNavigation !== committedNavigation && quietRead !== latestNavigation;
-	return moving || (shownState?.url ?? location.pathname + location.search) !== path;
+	return moving || screenUrl() !== path;
 }
 
 /**
@@ -2239,11 +2290,7 @@ function submitTarget(
 	path: string,
 	{ sentAt, carries }: { sentAt: number; carries: boolean },
 ): { target: readonly Match[] | undefined; all: boolean } {
-	// Why the page on screen: on back or forward, the address bar can show the next entry first.
-	const target =
-		path === (shownState?.url ?? location.pathname + location.search)
-			? undefined
-			: findMatches(path);
+	const target = path === screenUrl() ? undefined : findMatches(path);
 	// Why each segment for a carried reload: its commit ends that reload, as a read would.
 	return { target, all: target != null || (carries && carry(sentAt)) };
 }
@@ -2308,15 +2355,15 @@ function dropEarlyLoads(): void {
  */
 function startFetcherReloads(id: number, to?: string, action?: URL): void {
 	dropEarlyLoads();
-	const onScreen = shownState?.url ?? location.pathname + location.search;
-	const next = new URL(action?.href ?? to ?? onScreen, location.href);
+	const from = screenUrl();
+	const next = new URL(action?.href ?? to ?? from, location.href);
 	// Why not for an older navigation: a newer one owns the page, and its commit decides.
 	if (
 		(action != null && to != null) ||
 		loadedFetchers.size === 0 ||
 		id < latestNavigation ||
 		next.origin !== location.origin ||
-		next.pathname + next.search !== onScreen
+		next.pathname + next.search !== from
 	) {
 		return;
 	}
@@ -2403,8 +2450,9 @@ export const blockerHost = {
 	install(next: NavigationGuard): void {
 		guard = next;
 	},
-	shown: (): Shown => shownAt,
+	shown: (): Shown => onScreen,
 	cancel: (): void => cancelPending?.(),
+	restoreUrl,
 	entryOf,
 	/** Whether the router renders `path`: a route that is not a resource route. */
 	renders: (path: string): boolean => {
@@ -2421,14 +2469,13 @@ function moveInPage(
 	target: URL,
 	{ replace, keep }: { replace: boolean; keep: boolean | undefined },
 ): boolean {
-	if (target.hash === "" || !samePage(target.href) || currentEntry !== shownAt.entry) {
+	if (target.hash === "" || !samePage(target.href) || currentEntry !== onScreen.entry) {
 		return false;
 	}
 	// Why: an older navigation that still loads must not replace the page after this move.
 	cancelPending?.();
 	moveEntry({ pop: false, replace, href: target.href, fragment: true });
-	shownIndex = currentIndex;
-	shownAt = entryNow();
+	claimEntry();
 	startScroll({
 		path: target.pathname + target.search,
 		index: currentIndex,
@@ -2500,7 +2547,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			shown = initial.segments;
 			currentEntry = entryOf(history.state) ?? nextEntry++;
 			currentIndex = indexOf(history.state) ?? history.length - 1;
-			shownIndex = currentIndex;
 			// Why: a return from another document to an entry that the router left does not get the
 			// browser's restoration, so the router restores it.
 			if (history.scrollRestoration === "manual") {
@@ -2521,7 +2567,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			segments: initial.segments,
 			leaf: initial.leaf,
 			queries: initial.queries,
-			at: isBrowser ? entryNow() : shownAt,
+			at: isBrowser ? entryNow() : onScreen,
 		};
 	});
 	const [navigation] = useState(() => createStore<Navigation>(IDLE));
@@ -2653,7 +2699,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 				shown = committed;
 				shownIsCurrent = true;
 				const at = entryNow();
-				const from = shownState?.url ?? location.pathname + location.search;
+				const from = onScreen.state?.url ?? location.pathname + location.search;
 				commitIn(id, animate === true && !quiet && !pop ? { from, to: path } : null, () => {
 					// Why the check: a newer navigation replaces this one. Its page must not commit while the
 					// newer one loads, as it would when its render reads the newer `loading` state (#98).
@@ -2740,7 +2786,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	/** Loads the page on screen again, fresh, as a quiet navigation to its URL. */
 	const reload = useCallback((): void => {
 		keptPages.clear();
-		void navigate(shownState?.url ?? location.pathname + location.search, {
+		void navigate(screenUrl(), {
 			replace: true,
 			fresh: true,
 			quiet: true,
@@ -2911,7 +2957,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			// forward: the browser already shows the next entry, so its page must commit there. The
 			// submit's answer shows until then, as on a page with no router.
 			const entry = entryOf(history.state);
-			const traversing = entry != null && entry !== shownAt.entry;
+			const traversing = entry != null && entry !== onScreen.entry;
 			const sentAt = traversing ? latestNavigation : ++latestNavigation;
 			if (!traversing) {
 				navigationAbort?.abort();
@@ -3138,7 +3184,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			// Why now: the page on screen is still the one that the visitor leaves.
 			saveScroll();
-			if (entry !== shownAt.entry) {
+			if (entry !== onScreen.entry) {
 				// Why the fallback: an entry that an earlier ebi wrote has no index. Its page still loads.
 				currentIndex = index ?? currentIndex;
 				void navigate(location.href, { pop: true });
@@ -3146,14 +3192,13 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			// Back to the page on screen while the next page waits to render or to be read, such as
 			// forward before a back's read answers: that navigation ends.
-			if (currentEntry !== shownAt.entry || readingNavigation === latestNavigation) {
+			if (currentEntry !== onScreen.entry || readingNavigation === latestNavigation) {
 				cancelPending?.();
 			}
 			currentIndex = index ?? currentIndex;
 			// Back and forward between two fragments of the page on screen. With manual restoration, the
 			// browser does not scroll for them.
-			shownIndex = currentIndex;
-			shownAt = entryNow();
+			claimEntry();
 			if (history.scrollRestoration === "manual") {
 				startScroll({
 					path: location.pathname + location.search,
@@ -3179,15 +3224,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			}
 			// Why not for an entry that a redirect left on back or forward: its page is not on screen, so
 			// its next document restores the saved offset, which needs manual restoration.
-			if (entryOf(history.state) === shownAt.entry && !keepManualScroll) {
+			if (entryOf(history.state) === onScreen.entry && !keepManualScroll) {
 				history.scrollRestoration = "auto";
 			}
 		};
 		const onHash = (): void => {
 			if (history.state == null) {
-				currentIndex = shownIndex + 1;
-				shownIndex = currentIndex;
-				shownAt = entryNow();
+				currentIndex = onScreen.index + 1;
+				claimEntry();
 				history.replaceState({ ebi: currentEntry, idx: currentIndex }, "");
 			}
 		};
@@ -3268,6 +3312,8 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			handoff = null;
 			shown = [];
 			shownIsCurrent = false;
+			// Why the page too: a cancel of the reload must not make the old code's page current again.
+			onScreen = { ...onScreen, current: false };
 			saveScroll();
 			void (pendingNavigation == null
 				? navigate(location.href, { pop: true })
@@ -3290,11 +3336,14 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 	// Why an insertion effect: it runs before each layout effect of the page, so a navigation that a
 	// child starts there sees the page that it leaves.
 	useInsertionEffect(() => {
-		if (shownState?.at !== state.at) {
-			shownAt = state.at;
-			shownIndex = state.at.index;
-		}
-		shownState = state;
+		onScreen = {
+			// Why the check: a fragment move gave the page a newer entry than its state names.
+			...(onScreen.state?.at === state.at ? onScreen : state.at),
+			state,
+			// Why the check: `shownIsCurrent` is about `shown`, which can be the segments of a
+			// navigation on its way while the page on screen renders again.
+			current: state.segments === shown ? shownIsCurrent : onScreen.current,
+		};
 	}, [state]);
 
 	useEffect(() => {
@@ -3304,24 +3353,26 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			settleNavigation(latestNavigation);
 			navigationAbort?.abort();
 			pendingNavigation = null;
+			// The history slot goes back to the page on screen, each part of it: the scroll, the URL of
+			// the entry, the entry, and the segments.
+			const committed = onScreen.state;
 			// Why the check: the page on screen can still owe its own scroll, such as when a child's
 			// layout effect starts the navigation that a blocker stops.
-			if (pendingScroll?.index !== shownIndex) {
+			if (owedScroll() == null) {
 				endScroll();
 			}
-			// Why: a replace that did not commit already wrote its URL into the entry on screen.
-			if (indexOf(history.state) === shownAt.index && location.href !== shownAt.href) {
-				history.replaceState({ ebi: shownAt.entry, idx: shownAt.index }, "", shownAt.href);
-			}
-			currentEntry = shownAt.entry;
-			currentIndex = shownIndex;
+			restoreUrl();
+			currentEntry = onScreen.entry;
+			currentIndex = onScreen.index;
 			setNavigation(IDLE);
 			// Why: a page that waits in a transition renders after it, so the state on screen wins, and
 			// back keeps the segments on screen for this entry.
-			if (shownState != null) {
-				shown = shownState.segments;
-				setState(shownState);
+			if (committed != null) {
+				shown = committed.segments;
+				setState(committed);
 			}
+			// Why: the navigation set it for its own segments, or cleared it for a redirect's entry.
+			shownIsCurrent = onScreen.current;
 		};
 		return () => {
 			cancelPending = undefined;
@@ -3350,7 +3401,6 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 		if (waiting == null || waiting !== pendingScroll) {
 			return;
 		}
-		shownIndex = waiting.index;
 		settleScroll();
 	}, [state]);
 

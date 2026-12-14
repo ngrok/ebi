@@ -156,6 +156,20 @@ async function coldClick(page: Page, href: string): Promise<void> {
 	}, href);
 }
 
+/**
+ * The prelude of each PPR shell of a build, from the build's manifest. Why a read of the file and not
+ * an `import()`: Node keeps the first module that it loads from a path, and a test can build again.
+ */
+function readShells(build: string): Record<string, { prelude: string } | null> {
+	const file = readFileSync(join(build, "server", "rsc", "__ebi_ppr.js"), "utf8");
+	const text = /^export default JSON\.parse\((?<text>".*")\)\n$/su.exec(file)?.groups?.text;
+	if (text == null) {
+		throw new Error(`the manifest of ${build} is not \`export default JSON.parse("…")\``);
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
+	return JSON.parse(JSON.parse(text) as string) as Record<string, { prelude: string } | null>;
+}
+
 /** The files of the app fixture's `prefetch` chunks, from the route table of its build. */
 function prefetchChunkFiles(): string[] {
 	const assets = join(fixturesDirectory, "app", "build", "client", "assets");
@@ -755,14 +769,11 @@ describe("site", () => {
 		const html = await response.text();
 		const fallback = html.indexOf("Loading item");
 		const hole = html.search(/Item (?:<!-- -->)?7/u);
-		const shells = readFileSync(
-			join(fixturesDirectory, "site", "build", "server", "rsc", "__ebi_ppr.js"),
-			"utf8",
-		);
+		const shells = readShells(join(fixturesDirectory, "site", "build"));
 
 		// Why the shell of the build: a request can render the fallback too, and then the request uses
 		// no key of the build.
-		expect(shells).toContain(String.raw`<p id=\"item\">Loading item</p>`);
+		expect(shells.item?.prelude).toContain('<p id="item">Loading item</p>');
 		// The shell comes first, with the fallback, then the server sends the hole. `$RX` is React's
 		// script for a boundary that the browser must render.
 		expect({ fallback: fallback !== -1, holeAfterFallback: hole > fallback }).toStrictEqual({
@@ -1385,6 +1396,88 @@ describe("site", () => {
 
 		await page.close();
 	});
+
+	it.each(["before", "after"] as const)(
+		"back %s the browser calls the update of a view transition keeps the page on screen and ends the transition",
+		async (order) => {
+			type Counts = { started: number; updating: number; ended: number };
+			const page = await browser.newPage();
+			await page.addInitScript((untilBack) => {
+				const start = document.startViewTransition.bind(document);
+				const transitions = { started: 0, updating: 0, ended: 0 };
+				Object.assign(globalThis, { transitions });
+				// Why the timer: the router's own listener for the event runs first.
+				const back = new Promise<void>((resolve) => {
+					addEventListener("popstate", () => {
+						setTimeout(resolve, 0);
+					});
+				});
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) => {
+					transitions.started += 1;
+					const transition = start(async () => {
+						// Why the wait: the browser calls the update in a later frame, which can come after back.
+						if (untilBack) {
+							await back;
+						}
+						transitions.updating += 1;
+						await (update as ViewTransitionUpdateCallback)();
+					});
+					const end = (): void => {
+						transitions.ended += 1;
+					};
+					transition.finished.then(end, end);
+					return transition;
+				};
+			}, order === "before");
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			// Why the hold: the next page's render suspends, so the view transition waits for its commit.
+			await page.evaluate(() => {
+				const { promise, resolve } = Promise.withResolvers<null>();
+				Reflect.set(globalThis, "ebiHold", promise);
+				Reflect.set(globalThis, "ebiRelease", () => {
+					Reflect.deleteProperty(globalThis, "ebiHold");
+					resolve(null);
+				});
+				document.querySelector("#vt-link")?.setAttribute("href", "/contact");
+			});
+			const counts = async (): Promise<Counts> =>
+				page.evaluate(() => (globalThis as unknown as { transitions: Counts }).transitions);
+			// Why a timer and not a frame: the browser draws no frame while a view transition updates.
+			const until = async (check: () => boolean): Promise<unknown> =>
+				page.waitForFunction(check, undefined, { polling: 50, timeout: 2000 });
+			await page.evaluate(() => {
+				document.querySelector<HTMLElement>("#vt-link")?.click();
+			});
+			await until(() => location.pathname === "/contact");
+			if (order === "after") {
+				await until(
+					() => (globalThis as unknown as { transitions: Counts }).transitions.updating === 1,
+				);
+			}
+			const waiting = await counts();
+			await page.goBack();
+			await until(() => location.pathname === "/about");
+			// Why before the release, in 2 s: an update that still waits for the page ends only when the
+			// browser's own limit of 4 s cuts it off, and the page is frozen until then.
+			await until(() => (globalThis as unknown as { transitions: Counts }).transitions.ended === 1);
+			const title = await page.textContent("h1");
+			await page.evaluate(() => {
+				(Reflect.get(globalThis, "ebiRelease") as () => void)();
+			});
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("h1:text('Pricing')");
+
+			expect(waiting).toStrictEqual({ started: 1, updating: order === "after" ? 1 : 0, ended: 0 });
+			expect(title).toBe("About");
+			// The page that waited did not commit after its release, and no other transition started.
+			await expect(counts()).resolves.toStrictEqual({ started: 1, updating: 1, ended: 1 });
+			await expect(page.locator("h1").allTextContents()).resolves.toStrictEqual(["Pricing"]);
+
+			await page.close();
+		},
+	);
 
 	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
 		const page = await browser.newPage({ reducedMotion: "reduce" });
@@ -4278,6 +4371,46 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("back to a page that showed an action's error loads it again after back ended a navigation that waited to render", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		// Why the hold: the next page's render suspends, so the navigation has its entry but no page.
+		await page.evaluate(() => {
+			const { promise, resolve } = Promise.withResolvers<null>();
+			Reflect.set(globalThis, "ebiHold", promise);
+			Reflect.set(globalThis, "ebiRelease", () => {
+				Reflect.deleteProperty(globalThis, "ebiHold");
+				resolve(null);
+			});
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/about"]')
+				?.setAttribute("href", "/contact?again");
+		});
+		await coldClick(page, "/contact?again");
+		await page.waitForFunction(() => location.search === "?again");
+		// Why the wait: a page that did not hold commits here, with no action data.
+		await page.waitForTimeout(300);
+		const heldError = await page.locator("#error").count();
+		await page.goBack();
+		await page.waitForFunction(() => location.search === "");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiRelease") as () => void)();
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Contact')");
+		await page.waitForSelector("#subscribed");
+		await page.waitForLoadState("networkidle");
+
+		// Why the first count: the action's page stayed on screen while the next page waited.
+		expect(heldError).toBe(1);
+		await expect(page.locator("#error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
 	it("a loader redirect to its own URL keeps the entry of the page before it", async () => {
 		const { page } = await openPage("site", "/");
 		await coldClick(page, "/about");
@@ -6609,10 +6742,18 @@ describe("layouts", () => {
 	const PAGE_DATA = /shape\W+round/u;
 
 	/** What the gate's loader and the queries under it wrote on the server. */
-	async function gateState(): Promise<{ gateLoads: number; heldQuery: string | null }> {
+	async function gateState(): Promise<{
+		gateLoads: number;
+		heldQuery: string | null;
+		heldRuns: number;
+	}> {
 		const response = await fetch(`${base("layouts")}/gate-state`);
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's route writes this JSON.
-		return (await response.json()) as { gateLoads: number; heldQuery: string | null };
+		return (await response.json()) as {
+			gateLoads: number;
+			heldQuery: string | null;
+			heldRuns: number;
+		};
 	}
 
 	it.each([
@@ -6681,6 +6822,72 @@ describe("layouts", () => {
 		await expect(gateState()).resolves.toMatchObject({ heldQuery: "aborted" });
 		expect(html).not.toContain("ward-data:");
 	});
+
+	it("a late query under a dynamic layout whose component refuses at render time ends at once", async () => {
+		const { heldRuns: before } = await gateState();
+		const started = performance.now();
+		const { html, ...answer } = await documentOf("/gated/ward/held?render-gone", {
+			cookie: "user=ana",
+		});
+		const tookMs = performance.now() - started;
+		const handled: { url: string }[] = await (await fetch(`${base("layouts")}/handled`)).json();
+
+		// Why 200: the shell went out before the gate's component refused.
+		expect(answer).toStrictEqual({ status: 200, mode: "ppr" });
+		// Why 5 s: the query never answers by itself, and its deadline is 30 s after its budget.
+		expect(tookMs).toBeLessThan(5000);
+		await expect(gateState()).resolves.toMatchObject({
+			heldRuns: before + 1,
+			heldQuery: "aborted",
+		});
+		expect(html).not.toContain("the held query ended");
+		// Why: the refusal and the end of the query are no error of the server.
+		expect(handled.filter(({ url }) => url.includes("render-gone"))).toStrictEqual([]);
+	});
+
+	it("a query that ends after a dynamic layout's component refused is not in the document", async () => {
+		const shown = await documentOf("/gated/ward/slow", { cookie: "user=ana" });
+		const refused = await documentOf("/gated/ward/slow?render-gone", { cookie: "user=ana" });
+
+		expect(shown.html).toContain("after-gate-data");
+		expect(refused.html).not.toContain("after-gate-data");
+		expect({ status: refused.status, mode: refused.mode }).toStrictEqual({
+			status: 200,
+			mode: "ppr",
+		});
+	});
+
+	it("a document's queries start before its loaders end", async () => {
+		const { html, ...answer } = await documentOf("/beside");
+
+		// Why no `mode`: the page is not prerendered, so each request renders it whole.
+		expect(answer).toStrictEqual({ status: 200, mode: null });
+		expect(texts(html).beside).toBe("started:beside");
+	});
+
+	it.each([
+		["redirects", { path: "/gated/ward/held", cookie: "" }],
+		["fails", { path: "/gated/ward/held?gone", cookie: "user=ana" }],
+	])(
+		"a late query under a layout that %s ends with the layout's loader, in a document for a bot",
+		async (_name, { path, cookie }) => {
+			const { heldRuns: before } = await gateState();
+			const started = performance.now();
+			const { html } = await documentOf(path, {
+				cookie,
+				"user-agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
+			});
+			const tookMs = performance.now() - started;
+
+			expect(tookMs).toBeLessThan(5000);
+			// Why the run: the query started with the gate's loader, so the gate must end it.
+			await expect(gateState()).resolves.toMatchObject({
+				heldRuns: before + 1,
+				heldQuery: "aborted",
+			});
+			expect(html).not.toContain("ward-data:");
+		},
+	);
 });
 
 describe("held", () => {
@@ -7631,12 +7838,7 @@ export default function Write({ params, loaderData }) {
 			expect(outcome).toBe(BUILT);
 
 			const built = join(root, "build");
-			const shells = readFileSync(join(built, "server", "rsc", "__ebi_ppr.js"), "utf8");
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
-			const manifest = JSON.parse(shells.slice("export default ".length)) as Record<
-				string,
-				{ prelude: string } | null
-			>;
+			const manifest = readShells(built);
 
 			expect(readFileSync(join(built, "client", "pick", "b", "index.html"), "utf8")).toMatch(
 				/Pick (?:<!-- -->)?b/u,
@@ -8094,6 +8296,49 @@ export default function Write({ params, loaderData }) {
 			kept: true,
 			documents: [],
 		});
+	});
+
+	it("keeps no prefetch of a loader's 401 page, so the click reads it again", async () => {
+		const { page, requests } = await openPage("errors", "/docs");
+		const href = "/docs/signed-out?mode=data";
+		await page.evaluate((target) => {
+			const link = document.createElement("a");
+			link.href = target;
+			link.textContent = "Signed out";
+			document.body.append(link);
+		}, href);
+		const isRead = (request: Request): boolean =>
+			new URL(request.url()).pathname === "/docs/signed-out/_ebi";
+		// Why failed too: the router aborts the hover's request when its 401 arrives.
+		const hovered = Promise.race([
+			page.waitForEvent("requestfinished", isRead),
+			page.waitForEvent("requestfailed", isRead),
+		]);
+		const documents: string[] = [];
+		page.on("request", (request) => {
+			if (request.resourceType() === "document") {
+				documents.push(request.url());
+			}
+		});
+		await page.hover(`a[href="${href}"]`);
+		await hovered;
+		// Why a timer in the page: the network can end the request before the page's code reads its
+		// 401, and a click in between takes the request and renders its answer, as it should.
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		// The session changes before the click.
+		await page.context().addCookies([{ name: "who", value: "ada", url: base("errors") }]);
+		await page.click(`a[href="${href}"]`);
+		await page.waitForSelector("#signed-out");
+
+		await expect(page.textContent("#signed-out")).resolves.toBe("Signed out as ada");
+		expect(requests.filter((path) => path.startsWith("/docs/signed-out/_ebi?"))).toHaveLength(2);
+		expect(documents).toStrictEqual([]);
+
+		await page.close();
 	});
 
 	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {

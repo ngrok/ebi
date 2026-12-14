@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Install Valgrind on a GitHub runner from package files, and download the files when the directory
+# has none. The workflow keeps the directory in its cache.
+#
+#   ./scripts/install-valgrind <directory of the package files>
+#
+# Why the files: apt does not leave a mirror that sends data slowly, so `apt-get install valgrind`
+# ran into the step's time limit in 2 of 62 runs of the `bench-cpu` job (actions/runner-images#14823).
+# With the files, a run sends no request to a mirror.
+
+set -euo pipefail
+
+# Why an absolute path: apt reads an argument with no `/` at its start as the name of a package.
+debs="$(realpath --canonicalize-missing "$1")"
+
+# Downloads Valgrind and the packages that it needs into apt's archive directory, and stops after
+# the given number of seconds.
+download() {
+  sudo timeout --kill-after=5 "$1" sh -c 'apt-get update && apt-get install --yes --download-only valgrind'
+}
+
+if ! compgen -G "${debs}/*.deb" >/dev/null; then
+  sudo apt-get clean
+  # Why 60 s: the download takes 6 s to 11 s, and 41 s from a mirror that is slow but usable.
+  # Why the second try: the image's mirror list has the cloud's own mirror first, with `priority:1`.
+  # Without that line, apt uses archive.ubuntu.com.
+  if ! download 60; then
+    sudo sed -i '/priority:1$/d' /etc/apt/apt-mirrors.txt
+    download 150
+  fi
+  mkdir -p "${debs}"
+  cp /var/cache/apt/archives/*.deb "${debs}"
+fi
+
+# Why no sources: when a source lists the version that a file has, apt downloads that package from
+# the source. With no source, apt knows only the files and the installed packages.
+#
+# Why no hooks after dpkg: PackageKit's hook waited 7 s and printed `Error: Timeout was reached` in
+# each run with the files, and in no run that started with `apt-get update`. The other hook in the
+# log, needrestart, restarts services, which a runner that lives for one job does not need.
+no_hooks="$(mktemp)"
+echo '#clear DPkg::Post-Invoke;' >"${no_hooks}"
+sudo apt-get install --yes --config-file "${no_hooks}" \
+  -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+  "${debs}"/*.deb
+valgrind --version
