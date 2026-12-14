@@ -155,7 +155,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
 		coldMs: 215,
 		coldRequests: 2,
-		// Why 40, not 30: #75 reverted #59's instant commit (see desktop). Why 46: on this profile a
+		// Why over 30: #75 reverted #59's instant commit (see desktop). Why 46: on this profile a
 		// slower runner moves each timing row at once, so `prefetchedVsStartMs` gates the click against
 		// TanStack Start's in the same run. This ceiling still catches a regression that a faster
 		// TanStack Start would hide. In 67 CI runs, TanStack Start read 17 to 36 ms, so 46 is its

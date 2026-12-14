@@ -23,8 +23,8 @@ import {
 	botFirstByteBudgetMs,
 	budgets,
 	chainBudgetMs,
-	prefetchedVsStartMs,
 	noShellFirstByteBudgetMs,
+	prefetchedVsStartMs,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
 import { buildFixture, serveFixture, startCommand } from "./harness.ts";
@@ -595,7 +595,7 @@ process.stdout.write(
 			: []),
 		...(values.slow
 			? [
-					`ebi: the prefetched click takes ${String(prefetchedOverStart)} ms more than TanStack Start's in this run; the budget is ${String(prefetchedVsStartMs)} ms${prefetchedOverStartMiss ? " ❌" : ""}.`,
+					`ebi: its prefetched click minus TanStack Start's in this run is ${String(prefetchedOverStart)} ms; the budget is ${String(prefetchedVsStartMs)} ms${prefetchedOverStartMiss ? " ❌" : ""}.`,
 					"",
 				]
 			: []),
