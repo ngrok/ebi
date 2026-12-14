@@ -1564,9 +1564,12 @@ function keepErrorHeaders(response: Response, route: RouteDef): void {
 	for (const cookie of response.headers.getSetCookie()) {
 		headers.append("set-cookie", cookie);
 	}
-	const retryAfter = response.headers.get("retry-after");
-	if (retryAfter != null) {
-		headers.set("retry-after", retryAfter);
+	// Why these: a client retries by `Retry-After`, and a 401 carries its challenge (RFC 9110).
+	for (const name of ["retry-after", "www-authenticate"]) {
+		const value = response.headers.get(name);
+		if (value != null) {
+			headers.set(name, value);
+		}
 	}
 	addResponseInit({ headers }, `route \`${route.id}\``);
 	// Why the catch: the action can have read the body, and a read body refuses to cancel.
@@ -1805,16 +1808,26 @@ async function actionAnswer({
 		);
 	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
 	// it streams, and must see the same request as the loaders.
-	const answer = async (): Promise<Response> =>
-		answerResponse(
+	const answer = async (): Promise<Response> => {
+		const segments = await render();
+		// Why: a log, a proxy, and a monitor read the status, as for the document POST and in React
+		// Router. The client reads the body by its type, so a 401 or 403 here still renders the boundary.
+		// Why only the action's own error: a layout that fails after a successful action keeps the
+		// action's status, such as a 201, as in React Router, and a loader's 204 or 304 cannot have a body.
+		const failed = actionError == null ? undefined : segments.at(-1)?.error;
+		if (failed != null && statusOf(failed) >= 400) {
+			addResponseInit({ status: statusOf(failed) }, `route \`${leaf.route.id}\``);
+		}
+		return answerResponse(
 			{
-				segments: await render(),
+				segments,
 				...(actionError == null && { actionData }),
 				// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
 				...(changed && { revalidate: true }),
 			},
 			request,
 		);
+	};
 	const store = scope.getStore();
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }

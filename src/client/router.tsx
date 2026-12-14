@@ -153,9 +153,10 @@ async function fetchPayload(
 		redirect: "manual",
 		cache: "no-store",
 	});
-	// Why the 401 first: the status says that the session ended, whatever the body is. Why the 204,
-	// 205, and 304: they have no body, whatever their type says.
-	const payload = [401, 204, 205, 304].includes(response.status)
+	// Why a 401 reads its body: only ebi's server sends a payload type, so a 401 with one is an action's
+	// error to show, and a 401 with another type, such as auth middleware's, loads the document. Why
+	// the 204, 205, and 304: they have no body, whatever their type says.
+	const payload = [204, 205, 304].includes(response.status)
 		? undefined
 		: readPayload(response, decoder.fetchPayload);
 	if (payload == null) {
