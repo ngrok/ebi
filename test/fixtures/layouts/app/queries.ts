@@ -113,11 +113,15 @@ export const wardQuery = {
 		),
 };
 
-/** Never answers. It ends when its signal aborts, and a global says which of the two it did. */
+/**
+ * Never answers. It ends when its signal aborts, and a global says which of the two it did. Another
+ * global counts its runs.
+ */
 export const heldQuery = {
 	queryKey: ["held"],
 	queryFn: async ({ signal }: { signal: AbortSignal }): Promise<string> =>
 		new Promise((_resolve, reject) => {
+			Reflect.set(globalThis, "heldRuns", Number(Reflect.get(globalThis, "heldRuns") ?? 0) + 1);
 			Reflect.set(globalThis, "heldQuery", "running");
 			signal.addEventListener("abort", () => {
 				Reflect.set(globalThis, "heldQuery", "aborted");
@@ -142,4 +146,25 @@ export const lazyQuery = {
 				resolve("dyed");
 			}, 300);
 		}),
+};
+
+/**
+ * Says whether it started while the loader of the `beside` route ran. It waits for the loader's flag
+ * for 500 ms at most, then tells the loader that it started. Why globals: the server has one copy
+ * of this module for `prefetch` and another for the components.
+ */
+export const besideQuery = {
+	queryKey: ["beside"],
+	queryFn: async (): Promise<string> => {
+		const deadline = performance.now() + 500;
+		while (Reflect.get(globalThis, "besideLoader") !== true && performance.now() < deadline) {
+			// oxlint-disable-next-line no-await-in-loop -- each turn waits for the loader's flag.
+			await new Promise((resolve) => {
+				setTimeout(resolve, 5);
+			});
+		}
+		const beside = Reflect.get(globalThis, "besideLoader") === true;
+		Reflect.set(globalThis, "besideQuery", true);
+		return `started:${beside ? "beside" : "after"}`;
+	},
 };
