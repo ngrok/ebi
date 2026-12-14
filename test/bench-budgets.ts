@@ -155,11 +155,26 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
 		coldMs: 215,
 		coldRequests: 2,
-		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
-		prefetchedMs: 40,
+		// Why 40, not 30: #75 reverted #59's instant commit (see desktop). Why 46: on this profile a
+		// slower runner moves each timing row at once, so `prefetchedVsStartMs` gates the click against
+		// TanStack Start's in the same run. This ceiling still catches a regression that a faster
+		// TanStack Start would hide. In 67 CI runs, TanStack Start read 17 to 36 ms, so 46 is its
+		// highest plus the 10 ms of `prefetchedVsStartMs`. The ceiling then fails no run that the
+		// relative gate passes on a runner seen so far. The slowest runner read ebi 42, Start 36.
+		prefetchedMs: 46,
 		prefetchedRequests: 0,
 	},
 };
+
+/**
+ * The most that ebi's prefetched click on the mobile profile may take over TanStack Start's prefetched
+ * click in the same run. Why: the profile slows the CPU 4×, so the runner's speed moves each timing
+ * row. In 67 CI runs ebi read 23 to 42 ms, but ebi minus TanStack Start read 0 to 6 ms, with 6 on
+ * the slowest runner. With each core busy on one machine, the two moved from 40 and 39 to 89 and
+ * 94 ms. Why 10: the highest difference, 6, plus a 4 ms margin. A TanStack Start version bump moves
+ * this reference: whoever bumps it must check this difference again.
+ */
+export const prefetchedVsStartMs = 10;
 
 /**
  * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.

@@ -23,6 +23,7 @@ import {
 	botFirstByteBudgetMs,
 	budgets,
 	chainBudgetMs,
+	prefetchedVsStartMs,
 	noShellFirstByteBudgetMs,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
@@ -510,6 +511,11 @@ const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
 const chainMiss = chainMs > chainBudgetMs[profile];
+// Why mobile only: see `prefetchedVsStartMs`. `NaN` fails the check when a row is missing.
+const startRow = rows.find((row) => row.variant === "tanstack start");
+const prefetchedOverStart =
+	(ebiRow?.prefetchedMs ?? Number.NaN) - (startRow?.prefetchedMs ?? Number.NaN);
+const prefetchedOverStartMiss = values.slow && !(prefetchedOverStart <= prefetchedVsStartMs);
 const hydratingMs = Math.round(
 	median(
 		samples
@@ -587,6 +593,12 @@ process.stdout.write(
 					"",
 				]
 			: []),
+		...(values.slow
+			? [
+					`ebi: the prefetched click takes ${String(prefetchedOverStart)} ms more than TanStack Start's in this run; the budget is ${String(prefetchedVsStartMs)} ms${prefetchedOverStartMiss ? " ❌" : ""}.`,
+					"",
+				]
+			: []),
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
@@ -623,6 +635,7 @@ if (
 		botMisses.length > 0 ||
 		botFirstByteMiss ||
 		chainMiss ||
+		prefetchedOverStartMiss ||
 		noShellMiss ||
 		jsLineMiss)
 ) {
