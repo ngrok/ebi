@@ -720,8 +720,11 @@ function applyScroll({ mode, index }: { mode: ScrollMode; index: number }): bool
 
 /** The live region that names each new page. */
 let announcer: HTMLElement | undefined;
-/** The pathname that the visitor heard last. */
-let spokenPath = isBrowser ? location.pathname : "";
+/**
+ * The pathname of the page that committed last. Why not the one read out last: a page can commit
+ * and go before it is read out, such as back from a shell whose holes did not fill.
+ */
+let shownPath = isBrowser ? location.pathname : "";
 /** The pathname of a committed page that is not read out yet. */
 let unspoken: string | undefined;
 
@@ -767,7 +770,11 @@ function announce(href: string, mode: ScrollMode | undefined): void {
 			body.setAttribute("tabindex", own);
 		}
 	}
-	unspoken = pathname === spokenPath ? undefined : pathname;
+	// Why a same-path commit keeps the read: a shell's fill or a revalidation commits the page again.
+	if (pathname !== shownPath) {
+		shownPath = pathname;
+		unspoken = pathname;
+	}
 }
 
 /** The element of a fragment: by id, then an `<a>` by `name`, first as written, then decoded. */
@@ -818,20 +825,19 @@ const shells = new WeakSet<Segment>();
  * shell on screen: a hole can redirect, fail, or set the title, so the page is not final yet.
  */
 function speak(segments: readonly Segment[]): void {
-	if (unspoken == null || segments.some((segment) => shells.has(segment))) {
+	const path = unspoken;
+	if (path == null || segments.some((segment) => shells.has(segment))) {
 		return;
 	}
+	// Why the check in the task: a newer page can commit first, and its own commit reads it out.
 	setTimeout(() => {
-		if (unspoken == null) {
+		if (unspoken !== path) {
 			return;
 		}
-		spokenPath = unspoken;
 		unspoken = undefined;
 		const h1 = document.querySelector("h1");
-		// Why the label, then the image's `alt`: they are the heading's accessible name.
-		const heading = h1?.ariaLabel ?? h1?.textContent?.trim() ?? "";
 		addAnnouncer().textContent =
-			document.title || heading || h1?.querySelector("img")?.alt.trim() || spokenPath;
+			document.title || h1?.ariaLabel?.trim() || h1?.textContent?.trim() || path;
 	}, 0);
 }
 

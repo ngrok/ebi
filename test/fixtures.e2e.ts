@@ -1465,10 +1465,28 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("back from a PPR page whose holes did not fill reads out the page before", async () => {
+		const { page } = await openPage("site", "/about");
+		await holdPayload(page, "/pricing");
+		await page.click('a[href="/pricing"]');
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(announced(page)).resolves.toBe("");
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+
+		// Why: the visitor heard nothing at Pricing, so the page they came back to is new to them.
+		await expect(announced(page)).resolves.toBe("About");
+
+		await page.close();
+	});
+
 	it("preventScrollReset keeps the focus, and a search-only change reads out nothing", async () => {
 		const { page } = await openPage("site", "/search");
 		await page.locator("#search").pressSequentially("ab");
-		await page.waitForFunction(() => location.search === "?q=ab");
+		// Why the page's own text: the address bar moves before React commits the search.
+		await page.waitForSelector("#query:text('?q=ab')");
 
 		await expect(focused(page)).resolves.toBe("search");
 		await expect(page.inputValue("#search")).resolves.toBe("ab");
@@ -1485,8 +1503,8 @@ describe("site", () => {
 				?.setAttribute("href", "/moved");
 		});
 		await coldClick(page, "/moved");
-		// Why the page's own element: the address bar moves before the page renders.
-		await page.waitForSelector("#region");
+		// Why the filled hole: the shell's fallback has the same id, and the page is read out after the fill.
+		await page.waitForSelector("#region:text('Prices for everywhere')");
 
 		await expect(announced(page)).resolves.toBe("ebi site fixture");
 		await expect(focused(page)).resolves.toBe("BODY");
