@@ -294,10 +294,24 @@ jobs:
       - name: Build 🏗️
         run: pnpm run build
 
-      # Why: the server CPU check counts instructions with Valgrind's callgrind.
+      # Why the image and the architecture in the key: Valgrind's package files hold the libc
+      # packages that go with one runner image, so each image version downloads them one time.
+      # Why the script in the key: a change to the packages that it downloads needs new files.
+      - name: Read the runner image 🏷️
+        id: image
+        run: echo "version=${ImageOS:?}-${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Valgrind's packages 🗃️
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/valgrind-debs
+          key: valgrind-debs-${{ steps.image.outputs.version }}-${{ runner.arch }}-${{ hashFiles('scripts/install-valgrind') }}
+
+      # Why: the server CPU check counts instructions with Valgrind's callgrind. Why the script and
+      # the cache: the apt mirror stalled this step until it timed out (see scripts/install-valgrind).
       - name: Install Valgrind 🔍
         timeout-minutes: 5
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+        run: ./scripts/install-valgrind ~/valgrind-debs
 
       # Why the base: on a pull request the checkout is the merge commit, and its first parent is
       # the target branch. On a push, the base is the branch before the push, so a push of several
