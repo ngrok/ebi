@@ -725,8 +725,11 @@ let announcer: HTMLElement | undefined;
  * and go before it is read out, such as back from a shell whose holes did not fill.
  */
 let shownPath = isBrowser ? location.pathname : "";
-/** The pathname of a committed page that is not read out yet. */
-let unspoken: string | undefined;
+/**
+ * The committed page that is not read out yet. Why an object: a task reads out only the commit that
+ * scheduled it, also when a later commit has the same pathname.
+ */
+let unspoken: { path: string } | undefined;
 
 /**
  * Adds the empty live region. Why before the first navigation: Chrome with NVDA and Safari with
@@ -773,7 +776,7 @@ function announce(href: string, mode: ScrollMode | undefined): void {
 	// Why a same-path commit keeps the read: a shell's fill or a revalidation commits the page again.
 	if (pathname !== shownPath) {
 		shownPath = pathname;
-		unspoken = pathname;
+		unspoken = { path: pathname };
 	}
 }
 
@@ -825,19 +828,19 @@ const shells = new WeakSet<Segment>();
  * shell on screen: a hole can redirect, fail, or set the title, so the page is not final yet.
  */
 function speak(segments: readonly Segment[]): void {
-	const path = unspoken;
-	if (path == null || segments.some((segment) => shells.has(segment))) {
+	const page = unspoken;
+	if (page == null || segments.some((segment) => shells.has(segment))) {
 		return;
 	}
 	// Why the check in the task: a newer page can commit first, and its own commit reads it out.
 	setTimeout(() => {
-		if (unspoken !== path) {
+		if (unspoken !== page) {
 			return;
 		}
 		unspoken = undefined;
 		const h1 = document.querySelector("h1");
 		addAnnouncer().textContent =
-			document.title || h1?.ariaLabel?.trim() || h1?.textContent?.trim() || path;
+			document.title || h1?.ariaLabel?.trim() || h1?.textContent?.trim() || page.path;
 	}, 0);
 }
 

@@ -1486,7 +1486,7 @@ describe("site", () => {
 		const { page } = await openPage("site", "/search");
 		await page.locator("#search").pressSequentially("ab");
 		// Why the page's own text: the address bar moves before React commits the search.
-		await page.waitForSelector("#query:text('?q=ab')");
+		await page.waitForSelector('#search[data-query="?q=ab"]');
 
 		await expect(focused(page)).resolves.toBe("search");
 		await expect(page.inputValue("#search")).resolves.toBe("ab");
