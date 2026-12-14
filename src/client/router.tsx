@@ -108,10 +108,10 @@ class NoPayloadError extends Error {
 
 /**
  * Whether an action's answer that is not a payload goes to a document load of the form's target: a 401,
- * or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
+ * a 409 of another build, or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
  */
 function loadsDocument({ status }: NoPayloadError): boolean {
-	return status === 401 || status === 0 || (status >= 300 && status < 400);
+	return status === 401 || status === 409 || status === 0 || (status >= 300 && status < 400);
 }
 
 /**
@@ -137,6 +137,9 @@ let fetcherReloads:
 	  }
 	| undefined;
 
+/** Where the static segment files are. The document's payload sets it. */
+let segmentDirectory = "";
+
 /** The payload of a navigation or action request. */
 async function fetchPayload(
 	url: string | URL,
@@ -147,23 +150,37 @@ async function fetchPayload(
 	// must not keep such a redirect for the next request.
 	// Why `accept` on each request, a POST too: the server sends JSON text only to a browser that
 	// reads it, and a tab from before a deploy reads only Flight.
+	// Why the build both ways: another app on the origin, or another deploy, has other routes and
+	// chunks. Its server answers a GET with 409, and its Flight answer to a POST is not decoded. Why
+	// encoded: a header holds no raw non-ASCII text, such as an `assetsDir` of `画像`.
+	const build = encodeURI(segmentDirectory);
 	const response = await fetch(url, {
 		...init,
-		headers: { ...init.headers, accept: PAYLOAD_ACCEPT },
+		headers: { ...init.headers, accept: PAYLOAD_ACCEPT, [BUILD_HEADER]: build },
 		redirect: "manual",
 		cache: "no-store",
 	});
 	// Why a 401 reads its body: only ebi's server sends a payload type, so a 401 with one is an action's
 	// error to show, and a 401 with another type, such as auth middleware's, loads the document. Why
-	// the 204, 205, and 304: they have no body, whatever their type says.
+	// the 204, 205, and 304: they have no body, whatever their type says. Why JSON of another build
+	// still reads: it holds no element, only a redirect or action data.
 	const payload = [204, 205, 304].includes(response.status)
 		? undefined
-		: readPayload(response, decoder.fetchPayload);
+		: readPayload(
+				response,
+				response.headers.get(BUILD_HEADER) === build ? decoder.fetchPayload : otherBuild,
+			);
 	if (payload == null) {
 		void response.body?.cancel();
 		throw new NoPayloadError(response.status);
 	}
 	return payload;
+}
+
+/** Flight of another build: the router loads the document, as for a 409 to a GET. Its write is not sent again. */
+async function otherBuild(response: Promise<Response>): Promise<never> {
+	void (await response).body?.cancel();
+	throw new NoPayloadError(409);
 }
 
 // ---------- route modules ----------
@@ -1132,9 +1149,6 @@ function formTarget(
 /** The number of dev updates so far. A response to a request from before the last update is dropped. */
 let generation = 0;
 
-/** Where the static segment files are. The document's payload sets it. */
-let segmentDirectory = "";
-
 async function fetchStatic(key: string, signal: AbortSignal | undefined): Promise<Segment | null> {
 	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
 	const response = await fetch(segmentFile(key, { directory: segmentDirectory }), {
@@ -1190,10 +1204,7 @@ async function fetchDynamic(
 	const base = pathname === "/" ? "" : pathname;
 	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
-	const payload = await fetchPayload(url, {
-		signal: signal ?? null,
-		headers: { [BUILD_HEADER]: segmentDirectory },
-	});
+	const payload = await fetchPayload(url, { signal: signal ?? null });
 	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
 	if (payload.redirect != null) {
 		return { to: payload.redirect, document: payload.reload === true };

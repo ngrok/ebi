@@ -117,6 +117,26 @@ function base(name: Fixture): string {
 	return server.url;
 }
 
+/**
+ * The `x-ebi-build` header of a fixture's tab: its build's segment directory, read from its server
+ * build. Why: a payload request with no build loads the document, as one from another build does.
+ */
+function tabBuild(name: Fixture): Record<string, string> {
+	const found: string[] = [];
+	const walk = (directory: string): void => {
+		for (const entry of readdirSync(directory, { withFileTypes: true })) {
+			const file = join(directory, entry.name);
+			if (entry.isDirectory()) {
+				walk(file);
+			} else if (file.endsWith(".js")) {
+				found.push(...(readFileSync(file, "utf8").match(/\/assets\/ebi\/[\da-f]{16}\//gu) ?? []));
+			}
+		}
+	};
+	walk(join(fixturesDirectory, name, "build", "server"));
+	return { "x-ebi-build": found[0] ?? "" };
+}
+
 /** A fresh page and a list of the paths that it requests from the fixture's origin. */
 async function openPage(name: Fixture, path: string): Promise<{ page: Page; requests: string[] }> {
 	const page = await browser.newPage();
@@ -1053,12 +1073,14 @@ describe("site", () => {
 
 	it("a navigation payload holds only the segments that the client asks for", async () => {
 		const payload = async (path: string): Promise<string> =>
-			(await fetch(`${base("site")}${path}`)).text();
+			(await fetch(`${base("site")}${path}`, { headers: tabBuild("site") })).text();
 		// The root layout's nav holds "Pricing"; the client has that segment already.
 		const comma = await payload("/tags/a,b/_ebi?_ebi_key=tag%40%2Ftags%2Fa%2Cb");
 		// Two of the three segments of `/docs`: the root layout and the page, with no docs layout.
 		const text = await (
-			await fetch(`${base("errors")}/docs/_ebi?_ebi_key=root&_ebi_key=index%40%2Fdocs`)
+			await fetch(`${base("errors")}/docs/_ebi?_ebi_key=root&_ebi_key=index%40%2Fdocs`, {
+				headers: tabBuild("errors"),
+			})
 		).text();
 
 		expect({
@@ -1141,7 +1163,7 @@ describe("site", () => {
 
 	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
 		const answer = async (fixture: Fixture, path: string): Promise<string> => {
-			const response = await fetch(`${base(fixture)}${path}`);
+			const response = await fetch(`${base(fixture)}${path}`, { headers: tabBuild(fixture) });
 			const type = response.headers.get("content-type")?.split(";")[0];
 			const body = await response.text();
 			// The page renders `files {params["*"]}`; Flight sends the param as its own string.
@@ -1517,18 +1539,34 @@ describe("site", () => {
 		const { page, requests } = await openPage("site", "/");
 		// Why: the tab names its build, so a server of another deploy, or another app on the origin
 		// whose `*` route matches the path, must not answer with its own payload.
+		const sent: (string | undefined)[] = [];
+		const statuses: number[] = [];
 		await page.route(
 			(url) => url.pathname === "/contact/_ebi",
 			async (route) => {
-				await route.continue({
-					headers: { ...route.request().headers(), "x-ebi-build": "/assets/ebi/other/" },
+				const headers = route.request().headers();
+				sent.push(headers["x-ebi-build"]);
+				const response = await route.fetch({
+					headers: { ...headers, "x-ebi-build": "/assets/ebi/other/" },
 				});
+				statuses.push(response.status());
+				await route.fulfill({ response });
 			},
+		);
+		const own = await page.evaluate(
+			() =>
+				[...document.querySelectorAll("link")]
+					.map((link) => link.href)
+					.find((href) => href.includes("/assets/ebi/")) ?? "",
 		);
 		await coldClick(page, "/contact");
 		await page.waitForFunction(() => location.pathname === "/contact");
 		await page.waitForSelector("h1:text('Contact')");
 
+		expect(sent).toHaveLength(1);
+		expect(sent[0]).toMatch(/^\/assets\/ebi\/[\da-f]{16}\/$/u);
+		expect(own === "" || own.includes(sent[0] ?? "none")).toBe(true);
+		expect(statuses).toStrictEqual([409]);
 		expect(requests.filter((path) => path.startsWith("/contact"))).toStrictEqual([
 			expect.stringMatching(/^\/contact\/_ebi\?/u),
 			"/contact",
@@ -4265,9 +4303,13 @@ describe("site", () => {
 	});
 
 	it("a payload gives the page's path only to a cookie that takes the default, and loads the document when no Path can hold it", async () => {
-		const forgot = await fetch(`${base("site")}/password/forgot/_ebi`);
+		const forgot = await fetch(`${base("site")}/password/forgot/_ebi`, {
+			headers: tabBuild("site"),
+		});
 		// A `;` ends a `Path` attribute, so the router must load the document of this page.
-		const semicolon = await (await fetch(`${base("site")}/files/a;b/c/_ebi`)).text();
+		const semicolon = await (
+			await fetch(`${base("site")}/files/a;b/c/_ebi`, { headers: tabBuild("site") })
+		).text();
 
 		expect({
 			cookies: forgot.headers.getSetCookie(),
@@ -4754,7 +4796,7 @@ describe("app", () => {
 
 	it("a navigation payload sends loader cookies and is not cached", async () => {
 		const response = await fetch(`${base("app")}/usage/_ebi`, {
-			headers: { cookie: "session=abc" },
+			headers: { ...tabBuild("app"), cookie: "session=abc" },
 		});
 
 		expect(response.headers.get("content-type")).toContain("text/x-component");
@@ -4766,7 +4808,7 @@ describe("app", () => {
 	});
 
 	it("a redirect in a navigation payload keeps its Set-Cookie", async () => {
-		const response = await fetch(`${base("app")}/usage/_ebi?leave`);
+		const response = await fetch(`${base("app")}/usage/_ebi?leave`, { headers: tabBuild("app") });
 
 		await expect(response.text()).resolves.toContain("/endpoints");
 		expect(response.headers.getSetCookie()).toStrictEqual(["left=usage; Path=/"]);
@@ -4804,7 +4846,7 @@ describe("app", () => {
 	it("a redirect sends its cookies after a slower layout's cookies", async () => {
 		const cookies = async (path: string): Promise<string[]> => {
 			const response = await fetch(`${base("app")}${path}`, {
-				headers: { cookie: "session=abc" },
+				headers: { ...tabBuild("app"), cookie: "session=abc" },
 				redirect: "manual",
 			});
 			return response.headers.getSetCookie();
@@ -4820,16 +4862,16 @@ describe("app", () => {
 
 	it("a layout's Content-Type does not replace a navigation redirect's", async () => {
 		const response = await fetch(`${base("app")}/usage/_ebi?leave`, {
-			headers: { cookie: "shared=1" },
+			headers: { ...tabBuild("app"), cookie: "shared=1" },
 		});
 
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 	});
 
-	it("a payload varies on Accept, also when a layout sets its own cache policy and Vary", async () => {
+	it("a payload varies on Accept and the build, also when a layout sets its own cache policy and Vary", async () => {
 		const headers = async (path: string, accept: string): Promise<(string | null)[]> => {
 			const response = await fetch(`${base("app")}${path}`, {
-				headers: { cookie: "shared=1", accept },
+				headers: { ...tabBuild("app"), cookie: "shared=1", accept },
 			});
 			await response.body?.cancel();
 			return ["content-type", "cache-control", "vary"].map((name) => response.headers.get(name));
@@ -4842,9 +4884,21 @@ describe("app", () => {
 			flight: await headers("/usage/_ebi?leave=plain", "*/*"),
 			segments: await headers("/usage/_ebi", "application/vnd.ebi+json, text/x-component"),
 		}).toStrictEqual({
-			json: ["application/vnd.ebi+json;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
-			flight: ["text/x-component;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
-			segments: ["text/x-component;charset=utf-8", "private, no-store", "Accept, Cookie"],
+			json: [
+				"application/vnd.ebi+json;charset=utf-8",
+				"public, max-age=60",
+				"Accept, x-ebi-build, Cookie",
+			],
+			flight: [
+				"text/x-component;charset=utf-8",
+				"public, max-age=60",
+				"Accept, x-ebi-build, Cookie",
+			],
+			segments: [
+				"text/x-component;charset=utf-8",
+				"private, no-store",
+				"Accept, x-ebi-build, Cookie",
+			],
 		});
 	});
 
@@ -6596,7 +6650,7 @@ describe("layouts", () => {
 
 	it("a dynamic loader's redirect with a cookie fails on a navigation too, with no cookie", async () => {
 		const response = await fetch(`${base("layouts")}/gated/_ebi?cookie&_ebi_key=gate`, {
-			headers: { cookie: "user=ana", "user-agent": BROWSER },
+			headers: { ...tabBuild("layouts"), cookie: "user=ana", "user-agent": BROWSER },
 			redirect: "manual",
 		});
 		const body = await response.text();
@@ -8539,7 +8593,9 @@ describe("site on app-server", () => {
 			staticPage: await cacheControl("/about"),
 			pprPage: await cacheControl("/pricing"),
 			renderedPage: await cacheControl("/contact"),
-			navigationPayload: await cacheControl("/contact/_ebi?_ebi_key=contact%40%2Fcontact"),
+			navigationPayload: await cacheControl("/contact/_ebi?_ebi_key=contact%40%2Fcontact", {
+				headers: tabBuild("site-app-server"),
+			}),
 			actionPayload: await cacheControl("/contact", {
 				method: "POST",
 				headers: { origin: at, "x-ebi": "action" },
@@ -8585,14 +8641,14 @@ describe("site on app-server", () => {
 
 	it("renders a loader's thrown Response as a route error, privately, on a document and a navigation", async () => {
 		const at = base("site-app-server");
-		const answer = async (path: string): Promise<string> => {
-			const response = await fetch(`${at}${path}`);
+		const answer = async (path: string, headers?: Record<string, string>): Promise<string> => {
+			const response = await fetch(`${at}${path}`, { headers: headers ?? {} });
 			return `${response.status} ${response.headers.get("cache-control") ?? "none"}`;
 		};
 
 		expect({
 			document: await answer("/gone"),
-			navigation: await answer("/gone/_ebi?_ebi_key=gone%40%2Fgone"),
+			navigation: await answer("/gone/_ebi?_ebi_key=gone%40%2Fgone", tabBuild("site-app-server")),
 		}).toStrictEqual({
 			document: "410 private, no-store",
 			// The navigation answer carries the error segment, which the router renders.
