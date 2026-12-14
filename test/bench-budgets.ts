@@ -158,13 +158,22 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 /**
  * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
  * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
- * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
- * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
- * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
- * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
+ * not get slower with no one seeing it. TTFB here and `botFirstByteBudgetMs` guard the server's
+ * path: a wait for a loader before the first byte fails them. LCP guards the paint, such as a script
+ * that blocks it. The mobile budgets and desktop TTFB are the highest of three CI runs with #179 plus
+ * about 10%: TTFB 3, 3, 3 on desktop, and TTFB 151, 151, 151 and LCP 208, 220, 212 on mobile. Why 10
+ * ms for desktop TTFB, not 4: one runner pause of a few milliseconds would fail a 4 ms budget, and a
+ * bot path that waits for a loader adds tens of ms.
+ *
+ * Why 92 ms for desktop LCP: the document's last byte arrives at 54 to 57 ms, and the paint after it
+ * takes 7 to 28 ms. That part waits for Chrome's next frame, about 16.7 ms, and the browser reports
+ * it in steps of 4 ms, so it moves by one frame with no change in the code. 92 is the usual 72, plus one frame, plus one
+ * 4 ms step for a slower runner. 43 CI runs (medians of 5) read 60 ×3, 68 ×10, 72 ×25, 76 ×2,
+ * 80 ×2, and 84 ×1. The old budget, 80, was less than one frame over 72, and the frame alone failed
+ * it.
  */
 export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
-	desktop: { ttfbMs: 10, lcpMs: 80 },
+	desktop: { ttfbMs: 10, lcpMs: 92 },
 	mobile: { ttfbMs: 166, lcpMs: 242 },
 };
 
