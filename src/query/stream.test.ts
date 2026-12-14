@@ -318,4 +318,22 @@ describe("routeQueries", () => {
 
 		expect(queryFn).not.toHaveBeenCalled();
 	});
+
+	it("calls no query function when the request ends in the turn in which its route declares the query", async () => {
+		const request = new AbortController();
+		const queryFn = vi.fn<() => Promise<string>>(async () => "data");
+		const pending = routeQueries({
+			search: {},
+			params: {},
+			budgetMs: 1000,
+			signal: request.signal,
+			prefetch: ({ prefetch }) => {
+				prefetch({ queryKey: ["declared"], queryFn });
+			},
+		});
+		request.abort(new Error("the client left"));
+
+		await expect(pending).resolves.toStrictEqual([{ key: ["declared"], ok: false }]);
+		expect(queryFn).not.toHaveBeenCalled();
+	});
 });

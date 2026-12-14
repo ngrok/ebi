@@ -185,6 +185,11 @@ export const errors = {
 			"The `meta` of a `dynamic` route returned a document tag, such as a title, a `robots` tag, or a canonical link. On a PPR page the shell's head goes out before that `meta` runs, so a visitor with no JavaScript gets the build's tags.",
 		fix: "Return the document tags from the `meta` of a segment that is not `dynamic`. A `dynamic` route's `meta` can still return a stylesheet link or an `itemProp` tag.",
 	},
+	EBI_DYNAMIC_RENDER_RESPONSE: {
+		cause:
+			"The component of a `dynamic` layout threw a `Response` when it rendered, such as with `notFound()` or `redirect()`. The server starts the queries of the routes under the layout before the component renders, so the document can hold their data for a visitor that the component refuses.",
+		fix: "Throw the `Response` in the layout's `loader`. When a loader refuses the visitor, the document holds no query data of the layout or of a route under it.",
+	},
 	EBI_DYNAMIC_HEADERS: {
 		cause:
 			"The loader of a `dynamic` route set a status or a header with `data()`, or redirected with a cookie. On a PPR page it runs after the shell went out with its status and headers, so a navigation refuses them too.",

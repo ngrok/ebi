@@ -762,8 +762,10 @@ export function ebi({
 					].join("\n");
 				}
 				if (id === `\0${APP_SERVER}`) {
-					// Why `loadModule` for each request: app-server's entry runs in the ssr environment, and
-					// the handler in the rsc environment. In development, each call gets the module after HMR.
+					// Why `loadModule`: app-server's entry runs in the ssr environment, and the handler in the
+					// rsc environment. Why for each request in development: each call gets the module after
+					// HMR. Why one time in a build: an `import()` for each request goes through Node's module
+					// loader for each request.
 					// Why the catch in development: the handler cannot answer when its own module fails to load,
 					// such as for a route table that throws, so this answer carries the overlay instead.
 					const devError = JSON.stringify(packageFile("server/dev-error", ".ts"));
@@ -780,11 +782,13 @@ export function ebi({
 									"\t}",
 									"\treturn handler.fetch(request, context);",
 									"} };",
+									"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 								]
 							: [
-									"export default { fetch: async (request, context) => (await rsc()).default.fetch(request, context) };",
+									"const built = await rsc();",
+									"export default { fetch: (request, context) => built.default.fetch(request, context) };",
+									"export const prerenderedPaths = import.meta.env.DEV ? undefined : await built.prerenderedPaths();",
 								]),
-						"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 					].join("\n");
 				}
 				if (id === `\0${QUERY}`) {
@@ -998,7 +1002,12 @@ export function ebi({
 							plugin.name.startsWith("@ngrok/app-server"),
 						),
 					});
-					fs.writeFileSync(sidecar, `export default ${JSON.stringify(ppr)}\n`);
+					// Why `JSON.parse` of a text and not an object literal: a literal with the key
+					// `__proto__`, such as a resource of that name in React's state, sets a prototype.
+					fs.writeFileSync(
+						sidecar,
+						`export default JSON.parse(${JSON.stringify(JSON.stringify(ppr))})\n`,
+					);
 					builder.config.logger.info(`[ebi] ppr shells: ${Object.keys(ppr).join(", ") || "none"}`);
 				},
 			},

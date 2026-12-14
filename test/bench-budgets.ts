@@ -98,10 +98,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// link to it does not load a document (#229). Why 101,192 B: view transitions, 224 B (100,968 →
 		// 101,192 bytes), so `<Link viewTransition>` and `navigate(to, { viewTransition: true })`
 		// animate as in React Router. Not `flushSync`: it brings `react-dom`'s index into the router, 459 B.
-		// Why 101,255 B: the matcher gives a URL with the reserved `_ebi_key` param no route, 32 B
-		// (101,223 → 101,255 bytes), so a click on a client route loads the document, as a reload does
-		// (#127). The 101,223 B are the 101,192 B above and 31 B of two changes that the allowance took.
-		jsGzipBytes: 101_255 + JS_ALLOWANCE_BYTES,
+		// Why 101,245 B: CI measures `main` at 101,223 B after #238. A prefetch drops its page when its
+		// payload gets a 401, 22 B (101,223 → 101,245 bytes), so a click after a hover reads the page
+		// again when the session changed (#239).
+		jsGzipBytes: 101_245 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
 		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
@@ -145,9 +145,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, 100,968 B, 101,192 B,
-		// and 101,255 B: see desktop.
-		jsGzipBytes: 101_255 + JS_ALLOWANCE_BYTES,
+		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, 100,968 B, 101,192 B, and 101,245 B: see desktop.
+		jsGzipBytes: 101_245 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
@@ -162,13 +161,22 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 /**
  * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
  * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
- * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
- * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
- * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
- * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
+ * not get slower with no one seeing it. TTFB here and `botFirstByteBudgetMs` guard the server's
+ * path: a wait for a loader before the first byte fails them. LCP guards the paint, such as a script
+ * that blocks it. The mobile budgets and desktop TTFB are the highest of three CI runs with #179 plus
+ * about 10%: TTFB 3, 3, 3 on desktop, and TTFB 151, 151, 151 and LCP 208, 220, 212 on mobile. Why 10
+ * ms for desktop TTFB, not 4: one runner pause of a few milliseconds would fail a 4 ms budget, and a
+ * bot path that waits for a loader adds tens of ms.
+ *
+ * Why 92 ms for desktop LCP: the document's last byte arrives at 54 to 57 ms, and the paint after it
+ * takes 7 to 28 ms. That part waits for Chrome's next frame, about 16.7 ms, and the browser reports
+ * it in steps of 4 ms, so it moves by one frame with no change in the code. 92 is the usual 72, plus one frame, plus one
+ * 4 ms step for a slower runner. 43 CI runs (medians of 5) read 60 ×3, 68 ×10, 72 ×25, 76 ×2,
+ * 80 ×2, and 84 ×1. The old budget, 80, was less than one frame over 72, and the frame alone failed
+ * it.
  */
 export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
-	desktop: { ttfbMs: 10, lcpMs: 80 },
+	desktop: { ttfbMs: 10, lcpMs: 92 },
 	mobile: { ttfbMs: 166, lcpMs: 242 },
 };
 
@@ -210,9 +218,7 @@ export const noShellFirstByteBudgetMs = 100;
  * The most memory that ebi may measure in `test/bench-memory.ts`. Each is the highest of 3 runs plus
  * 10%, but for the kinds of growth, which have their own reason below.
  * - `serverHeapMB`: the server's heap after the warm-up, read when collections free no more. The
- *   runs measured 30.7, 30.6, and 30.7 MB.
- * - `serverRssMB`: the server's resident memory after the last set, when V8 gave its free pages
- *   back. The runs measured 131.8, 135.4, and 134.4 MB.
+ *   3 runs each measured 24.8 MB.
  * - `serverGrowthBytes`: the slope of the heap for each request. The runs measured 19, 22, and 25 B.
  *   Why 100 and not 28: that growth is warm-up, which changes with the code that a request runs.
  *   Over 44,000 requests the heap holds still after 24,000. So a leak of about 80 B for each
@@ -222,10 +228,13 @@ export const noShellFirstByteBudgetMs = 100;
  *   and the three twins measured 2.1 to 5.1 KB.
  * - `pageNodesGrowth` and `pageListenersGrowth`: the DOM nodes and event listeners that each
  *   navigation adds. Why 0: the two pages have the same count on each visit, and each run measured 0.
+ *
+ * Why no budget for the server's resident set size (RSS): it moves between runners with the same
+ * code. 3 CI runs of one commit measured 118.7, 125.9, and 123.8 MB (issue #250). The heap and its
+ * growth show a leak, and the bench reports the RSS with its parts.
  */
 export const memoryBudgets = {
-	serverHeapMB: 33.8,
-	serverRssMB: 149,
+	serverHeapMB: 27.3,
 	serverGrowthBytes: 100,
 	pageHeapMB: 3.7,
 	pageGrowthKB: 1.8,

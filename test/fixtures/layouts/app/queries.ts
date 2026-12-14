@@ -168,3 +168,18 @@ export const besideQuery = {
 		return `started:${beside ? "beside" : "after"}`;
 	},
 };
+
+/**
+ * Ends 600 ms after it starts: after the loader and the component of the session gate, and inside
+ * the budget of the `ward-slow` route. Why: a check must tell a query that ends after the gate's
+ * component refused from one that ended before.
+ */
+export const afterGateQuery = {
+	queryKey: ["after-gate"],
+	queryFn: async (): Promise<string> =>
+		new Promise((resolve) => {
+			setTimeout(() => {
+				resolve("after-gate-data");
+			}, 600);
+		}),
+};

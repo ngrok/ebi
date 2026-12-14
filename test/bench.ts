@@ -64,8 +64,11 @@ type Sample = Vitals & {
 	chainColdMs: number;
 	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
 	hydratingMs: number;
-	/** The same document load with a Googlebot user agent. */
-	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs">;
+	/**
+	 * The same document load with a Googlebot user agent. `doneMs` is the time to the document's last
+	 * byte, which the server's wait sets and the browser's frames do not.
+	 */
+	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs"> & { doneMs: number };
 };
 
 /** How long the island of the hydrating row waits to hydrate after the click. */
@@ -222,6 +225,11 @@ async function measure(
 		userAgent: googlebotUserAgent(browser),
 	});
 	const { ttfbMs, fcpMs, lcpMs } = await readVitals(crawled.page);
+	const doneMs = await crawled.page.evaluate(
+		() =>
+			(performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)
+				?.responseEnd ?? 0,
+	);
 	await crawled.page.context().close();
 	// Why ebi only: the other variants have no `/deep` route. Why a chain: a dashboard route imports
 	// shared chunks that import more chunks, and a cold click must load them all at once.
@@ -309,7 +317,7 @@ async function measure(
 		prefetchedRequests,
 		chainColdMs,
 		hydratingMs,
-		bot: { ttfbMs, fcpMs, lcpMs },
+		bot: { ttfbMs, fcpMs, lcpMs, doneMs },
 	};
 }
 
@@ -437,6 +445,7 @@ const botRows = variants.map((variant) => {
 		ttfbMs: pick("ttfbMs"),
 		fcpMs: pick("fcpMs"),
 		lcpMs: pick("lcpMs"),
+		doneMs: pick("doneMs"),
 	};
 });
 
@@ -512,14 +521,17 @@ process.stdout.write(
 		"",
 		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
-		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
-		tableRow(["---", "---:", "---:", "---:"]),
+		"Last byte is the time to the document's last byte. It has no budget yet.",
+		"",
+		tableRow(["Variant", "TTFB", "FCP", "LCP", "Last byte"]),
+		tableRow(["---", "---:", "---:", "---:", "---:"]),
 		...botRows.map((row) =>
 			tableRow([
 				row.variant,
 				`${String(row.ttfbMs)} ms`,
 				`${String(row.fcpMs)} ms`,
 				`${String(row.lcpMs)} ms`,
+				`${String(row.doneMs)} ms`,
 			]),
 		),
 		tableRow([
@@ -527,6 +539,7 @@ process.stdout.write(
 			`${String(botBudget.ttfbMs)} ms${botMisses.includes("ttfbMs") ? " ❌" : ""}`,
 			"",
 			`${String(botBudget.lcpMs)} ms${botMisses.includes("lcpMs") ? " ❌" : ""}`,
+			"",
 		]),
 		"",
 		botMisses.length === 0
