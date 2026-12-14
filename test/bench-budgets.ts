@@ -166,8 +166,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
  * bot path that waits for a loader adds tens of ms.
  *
  * Why 92 ms for desktop LCP: the document's last byte arrives at 54 to 57 ms, and the paint after it
- * takes 7 to 28 ms. That part lands on Chrome's next frame of about 16.7 ms, in steps of 4 ms, so
- * it moves by one frame with no change in the code. 92 is the usual 72, plus one frame, plus one
+ * takes 7 to 28 ms. That part waits for Chrome's next frame, about 16.7 ms, and the browser reports
+ * it in steps of 4 ms, so it moves by one frame with no change in the code. 92 is the usual 72, plus one frame, plus one
  * 4 ms step for a slower runner. 43 CI runs (medians of 5) read 60 ×3, 68 ×10, 72 ×25, 76 ×2,
  * 80 ×2, and 84 ×1. The old budget, 80, was less than one frame over 72, and the frame alone failed
  * it.
