@@ -22,7 +22,9 @@ export type Metric =
  * The room over the measured bytes of the first-load JS, for all changes together and not for each
  * one: the change that goes past it measures again and names its bytes. Why not 0: a change with no
  * feature, such as a rename, moves the gzip size by a few bytes. Why 50 B: the smallest change that
- * the history below names is 56 B, so each such change must raise the budget.
+ * the history below names is 56 B, so each such change must raise the budget. A branch that changes
+ * a `jsGzipBytes` line must name the bytes that it measures: `test/bench.ts --base` fails otherwise.
+ * Keep the form `jsGzipBytes: <bytes> + JS_ALLOWANCE_BYTES`; the check reads it from the text.
  */
 const JS_ALLOWANCE_BYTES = 50;
 
@@ -100,8 +102,9 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// animate as in React Router. Not `flushSync`: it brings `react-dom`'s index into the router, 459 B.
 		// Why 101,245 B: CI measures `main` at 101,223 B after #238. A prefetch drops its page when its
 		// payload gets a 401, 22 B (101,223 → 101,245 bytes), so a click after a hover reads the page
-		// again when the session changed (#239).
-		jsGzipBytes: 101_245 + JS_ALLOWANCE_BYTES,
+		// again when the session changed (#239). Why 101,260 B: CI measures `main` at 101,260 B after
+		// #264; its line named 15 B less.
+		jsGzipBytes: 101_260 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
 		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
@@ -145,8 +148,8 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, 100,968 B, 101,192 B, and 101,245 B: see desktop.
-		jsGzipBytes: 101_245 + JS_ALLOWANCE_BYTES,
+		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, 100,968 B, 101,192 B, 101,245 B, and 101,260 B: see desktop.
+		jsGzipBytes: 101_260 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
