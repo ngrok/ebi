@@ -722,6 +722,8 @@ function applyScroll({ mode, index }: { mode: ScrollMode; index: number }): bool
 let announcer: HTMLElement | undefined;
 /** The pathname that the visitor heard last. */
 let spokenPath = isBrowser ? location.pathname : "";
+/** The pathname of a committed page that is not read out yet. */
+let unspoken: string | undefined;
 
 /**
  * Adds the empty live region. Why before the first navigation: Chrome with NVDA and Safari with
@@ -745,8 +747,7 @@ function addAnnouncer(): HTMLElement {
 
 /**
  * Does for a committed page what a document load does for a screen reader: a navigation that resets
- * the scroll starts the next Tab at the top of the page, and a new pathname is read out. Why the
- * title: React writes the new page's `<title>` before this layout effect, as Next.js reads it.
+ * the scroll starts the next Tab at the top of the page, and `speak` reads out a new pathname.
  */
 function announce(href: string, mode: ScrollMode | undefined): void {
 	// Why read first: the focus below runs blur handlers, and one can start the next navigation. Why
@@ -766,12 +767,7 @@ function announce(href: string, mode: ScrollMode | undefined): void {
 			body.setAttribute("tabindex", own);
 		}
 	}
-	if (pathname === spokenPath) {
-		return;
-	}
-	spokenPath = pathname;
-	addAnnouncer().textContent =
-		document.title || document.querySelector("h1")?.textContent || pathname;
+	unspoken = pathname === spokenPath ? undefined : pathname;
 }
 
 /** The element of a fragment: by id, then an `<a>` by `name`, first as written, then decoded. */
@@ -815,6 +811,29 @@ type Loaded = Segment[] | Redirect;
  * a page that the visitor leaves before its fill lands keeps its shells, and back fills them.
  */
 const shells = new WeakSet<Segment>();
+
+/**
+ * Reads out the committed page that `announce` left unspoken. Why a task after the commit: an error
+ * boundary removes its route's head tags in a second render of the same entry. Why only with no
+ * shell on screen: a hole can redirect, fail, or set the title, so the page is not final yet.
+ */
+function speak(segments: readonly Segment[]): void {
+	if (unspoken == null || segments.some((segment) => shells.has(segment))) {
+		return;
+	}
+	setTimeout(() => {
+		if (unspoken == null) {
+			return;
+		}
+		spokenPath = unspoken;
+		unspoken = undefined;
+		const h1 = document.querySelector("h1");
+		// Why the label, then the image's `alt`: they are the heading's accessible name.
+		const heading = h1?.ariaLabel ?? h1?.textContent?.trim() ?? "";
+		addAnnouncer().textContent =
+			document.title || heading || h1?.querySelector("img")?.alt.trim() || spokenPath;
+	}, 0);
+}
 
 /** The one prefetched page. A new intent replaces it, a click takes it, and it expires. */
 let handoff: {
@@ -3316,6 +3335,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			spokenAt.current = state.at;
 			announce(state.at.href, waiting?.mode);
 		}
+		speak(state.segments);
 		// Why the check after `announce`: a blur handler that its focus runs can start the next
 		// navigation, which owns the scroll then.
 		if (waiting == null || waiting !== pendingScroll) {
