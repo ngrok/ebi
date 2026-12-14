@@ -32,5 +32,9 @@ if ! compgen -G "${debs}/*.deb" >/dev/null; then
   cp /var/cache/apt/archives/*.deb "${debs}"
 fi
 
-sudo apt-get install --yes "${debs}"/*.deb
+# Why no sources: when a source lists the version that a file has, apt downloads that package from
+# the source. With no source, apt knows only the files and the installed packages.
+sudo apt-get install --yes \
+  -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+  "${debs}"/*.deb
 valgrind --version
