@@ -72,7 +72,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// URL. A form submit sends after the writes on their way, so each action's reload lands and the
 		// newest answer shows. Why 97.7: the browser reads a PPR document's layouts from the build's
 		// Flight text and its queries from JSON text, 0.3 KB. A request then renders nothing to Flight
-		// (see `serverCpuVsBest`). Why 97.8: the tags that a request writes into a PPR shell add 0.1 KB.
+		// (see `serverCpuVsBase`). Why 97.8: the tags that a request writes into a PPR shell add 0.1 KB.
 		// The router leaves a link that React does not move to the head in its segment, and gives React
 		// a number `content` as text, so the shell hydrates with no new render and no second tag. Why
 		// 97.9: `fetcher.load` and the form submit that `useSubmit` shares add 0.1 KB to `useFetcher` and
@@ -95,8 +95,10 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// goes in after hydration, as a screen reader skips the text of a region that comes in with it.
 		// Why 100,968 B: a static part of a route also matches in the spelling of a request, 89 B
 		// (100,879 → 100,968 bytes). So `/café` matches the `/caf%C3%A9` that a browser sends, and a
-		// link to it does not load a document (#229).
-		jsGzipBytes: 100_968 + JS_ALLOWANCE_BYTES,
+		// link to it does not load a document (#229). Why 101,192 B: view transitions, 224 B (100,968 →
+		// 101,192 bytes), so `<Link viewTransition>` and `navigate(to, { viewTransition: true })`
+		// animate as in React Router. Not `flushSync`: it brings `react-dom`'s index into the router, 459 B.
+		jsGzipBytes: 101_192 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
 		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
@@ -141,7 +143,7 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
 		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, and 100,968 B: see desktop.
-		jsGzipBytes: 100_968 + JS_ALLOWANCE_BYTES,
+		jsGzipBytes: 101_192 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
@@ -176,15 +178,14 @@ export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: n
 export const botFirstByteBudgetMs = 25;
 
 /**
- * The most server CPU per `/endpoints` request that ebi may use, as a share of the other variant
- * that uses the least, in the same desktop run. `test/bench.ts` starts 3 processes of each server,
- * loads them in turn, and takes each server's CPU over its requests in each process, with no rounding.
- * The check uses the lowest of the 3 ratios, because one process can measure 0.3 higher than another. Why a ratio: the time per
- * request changes with the runner's CPU. Why 1.2: ebi measured 0.86 ms against TanStack Start's
- * 0.80 ms. The 3 ratios were 1.05, 1.07, and 1.12, and the budget is the lowest plus 0.15. It was
- * 1.6 while ebi rendered each document twice: the Flight payload, then the HTML from it.
+ * The most instructions per `/endpoints` request that ebi may run, as a share of its merge base on
+ * the same runner, counted by Valgrind in `test/bench-cpu.ts`. Why instructions, not CPU time: CPU
+ * time moves with the runner. With the same code, ebi read 1.08 to 1.12 of TanStack Start's CPU time
+ * on an AMD EPYC 7763 and 1.13 to 1.25 on an EPYC 9V45, and 0.942 to 1.038 of its own merge base.
+ * Why 1.02: 3 counts of one build were 0.13% apart, two checkouts of the same code read 1.003,
+ * and the control, the base with 10% more requests, read 1.07. The check fails when the control reads under this budget.
  */
-export const serverCpuVsBest = 1.2;
+export const serverCpuVsBase = 1.02;
 
 /**
  * The most time that a cold click (no hover) into `/deep` may take. Its module imports a chain of

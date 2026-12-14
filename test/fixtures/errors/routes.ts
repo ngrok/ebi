@@ -24,6 +24,7 @@ export default [
 			route("gone", "/docs/gone", { server: () => import("./app/gone.tsx") }),
 			route("act", "/docs/act", { server: () => import("./app/act.tsx") }),
 			route("old", "/docs/old", { server: () => import("./app/old.tsx") }),
+			route("signed-out", "/docs/signed-out", { server: () => import("./app/signed-out.tsx") }),
 			route("client", "/docs/client", {
 				client: () => import("./app/client.tsx"),
 				search: tabSearch,
