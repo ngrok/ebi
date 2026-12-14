@@ -762,8 +762,10 @@ export function ebi({
 					].join("\n");
 				}
 				if (id === `\0${APP_SERVER}`) {
-					// Why `loadModule` for each request: app-server's entry runs in the ssr environment, and
-					// the handler in the rsc environment. In development, each call gets the module after HMR.
+					// Why `loadModule`: app-server's entry runs in the ssr environment, and the handler in the
+					// rsc environment. Why for each request in development: each call gets the module after
+					// HMR. Why one time in a build: an `import()` for each request goes through Node's module
+					// loader for each request.
 					// Why the catch in development: the handler cannot answer when its own module fails to load,
 					// such as for a route table that throws, so this answer carries the overlay instead.
 					const devError = JSON.stringify(packageFile("server/dev-error", ".ts"));
@@ -780,11 +782,13 @@ export function ebi({
 									"\t}",
 									"\treturn handler.fetch(request, context);",
 									"} };",
+									"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 								]
 							: [
-									"export default { fetch: async (request, context) => (await rsc()).default.fetch(request, context) };",
+									"const built = await rsc();",
+									"export default { fetch: (request, context) => built.default.fetch(request, context) };",
+									"export const prerenderedPaths = import.meta.env.DEV ? undefined : await built.prerenderedPaths();",
 								]),
-						"export const prerenderedPaths = import.meta.env.DEV ? undefined : await (await rsc()).prerenderedPaths();",
 					].join("\n");
 				}
 				if (id === `\0${QUERY}`) {
