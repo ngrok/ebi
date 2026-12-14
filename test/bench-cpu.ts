@@ -1,8 +1,8 @@
-// Measures the server CPU per `GET /endpoints` request of the app fixture and its twins, and checks
-// ebi's instructions per request against its own merge base, which the caller builds in another
-// checkout. A control, the base with one more request for each 10, fails the check when the bench
-// does not see it. Linux only: the CPU time comes from `/proc`, and the instructions from Valgrind.
-// Run `pnpm run build` first.
+// Measures the server CPU per `GET /endpoints` request of the app fixture and its twins, and per
+// request of one page with a PPR shell. It checks ebi's instructions per request against its own
+// merge base, which the caller builds in another checkout. A control, the base with one more
+// request for each 10, fails the check when the bench does not see it. Linux only: the CPU time
+// comes from `/proc`, and the instructions from Valgrind. Run `pnpm run build` first.
 //
 //   node ./test/bench-cpu.ts [--base <checkout>] [--json <file>] [--check]
 //
@@ -37,6 +37,14 @@ const variants = [
 	{ name: "ebi on app-server", fixture: "app-app-server", appServer: true },
 	{ name: "react-router 8 on app-server", fixture: "app-rr8-app-server", appServer: true },
 	{ name: "tanstack start on app-server", fixture: "app-start-app-server", appServer: true },
+	// A server page with a PPR shell: each request resumes the built shell's HTML (#260). It is not
+	// in a comparison, because no other variant renders this page.
+	{
+		name: "ebi PPR shell on app-server (`/tagged`)",
+		fixture: "layouts-app-server",
+		path: "/tagged",
+		appServer: true,
+	},
 ];
 
 /** The clients that send requests at the same time in the throughput run. */
@@ -55,7 +63,7 @@ type Throughput = {
 const SERVER_USER_AGENT =
 	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
-/** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
+/** Sends `GET url` with `CONCURRENCY` clients for `ms`, and returns each latency. */
 async function hammer(url: string, ms: number): Promise<number[]> {
 	const end = performance.now() + ms;
 	const latencies: number[] = [];
@@ -65,13 +73,13 @@ async function hammer(url: string, ms: number): Promise<number[]> {
 				const start = performance.now();
 				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
 				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
-				const response = await fetch(`${url}/endpoints`, {
+				const response = await fetch(url, {
 					headers: { "user-agent": SERVER_USER_AGENT },
 				});
 				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
 				await response.arrayBuffer();
 				if (response.status !== 200) {
-					throw new Error(`${url}/endpoints sent ${String(response.status)}`);
+					throw new Error(`${url} sent ${String(response.status)}`);
 				}
 				latencies.push(performance.now() - start);
 			}
@@ -209,6 +217,13 @@ const EXTRA_EVERY = 10;
 const REQUESTS = [200, 1200] as const;
 /** How many times to count each build. */
 const REPEATS = 2;
+/**
+ * The requests in flight in the count under load. Why 10: the requests then share the heap as on a
+ * served page, and the count sees what moves to V8's old space (#250). Why it only reports: React's
+ * `setTimeout(0)` flush fires by the clock, so the count lands on one of about 3 levels of garbage
+ * collection at random. Do not gate on it.
+ */
+const UNDER_LOAD_IN_FLIGHT = 10;
 
 const countScript = new URL("count-requests.ts", import.meta.url).pathname;
 
@@ -216,7 +231,10 @@ const countScript = new URL("count-requests.ts", import.meta.url).pathname;
 type Count = { instructions: number } | { error: string };
 
 /** Counts the instructions of a run of `test/count-requests.ts` under Valgrind. */
-async function instructions(root: string, requests: number, extraEvery: number): Promise<Count> {
+async function instructions(
+	root: string,
+	{ requests, extraEvery, inFlight }: { requests: number; extraEvery: number; inFlight: number },
+): Promise<Count> {
 	return new Promise((resolve) => {
 		execFile(
 			"valgrind",
@@ -243,10 +261,10 @@ async function instructions(root: string, requests: number, extraEvery: number):
 				root,
 				String(requests),
 				String(extraEvery),
+				String(inFlight),
 			],
 			{
-				// Why `EBI_FIXTURE_NO_LATENCY`: see the fixture's `wait`. ebi's and React's timers stay.
-				env: { ...process.env, NODE_ENV: "production", EBI_FIXTURE_NO_LATENCY: "1" },
+				env: { ...process.env, NODE_ENV: "production" },
 				maxBuffer: 16 * 1024 * 1024,
 			},
 			(error, _stdout, stderr) => {
@@ -327,29 +345,34 @@ async function buildBaseFixture(base: string): Promise<boolean> {
 
 /**
  * Counts the instructions of one request of ebi, its merge base, and the control: the merge base
- * with one more request for each `EXTRA_EVERY`. Why the base for the control: it shows what a
- * regression reads against the same base, whether ebi got faster or slower. Why instructions, not
- * CPU time: with the same code, CPU time against the merge base on the same runner read 0.942 to
- * 1.038 in 13 CI runs of 24 processes each, and a planted 10% read 1.026 to 1.143. The noise came
- * with the runner, so more processes did not remove it. Valgrind runs each process on one thread at
- * a time, so the runs can share the cores.
+ * with one more request for each `EXTRA_EVERY`, with `inFlight` requests at a time. Why the base
+ * for the control: it shows what a regression reads against the same base, whether ebi got faster or
+ * slower. Why instructions, not CPU time: with the same code, CPU time against the merge base on
+ * the same runner read 0.942 to 1.038 in 13 CI runs of 24 processes each, and a planted 10% read
+ * 1.026 to 1.143. The noise came with the runner, so more processes did not remove it. Valgrind runs
+ * each process on one thread at a time, so the runs can share the cores.
  */
-async function countInstructions(base: string): Promise<Counts> {
+async function countInstructions(
+	base: string,
+	{ inFlight, repeats }: { inFlight: number; repeats: number },
+): Promise<Counts> {
 	const head = join(import.meta.dirname, "..");
 	const runs = [
 		{ root: head, extraEvery: 0 },
 		{ root: base, extraEvery: 0 },
 		{ root: base, extraEvery: EXTRA_EVERY },
 	];
-	const tasks = Array.from({ length: REPEATS }, () =>
+	const tasks = Array.from({ length: repeats }, () =>
 		runs.flatMap(({ root, extraEvery }) =>
-			REQUESTS.map((requests) => async () => instructions(root, requests, extraEvery)),
+			REQUESTS.map(
+				(requests) => async () => instructions(root, { requests, extraEvery, inFlight }),
+			),
 		),
 	).flat();
 	const counted = await pooled(tasks, availableParallelism());
 	const errors = counted.flatMap((count) => ("error" in count ? [count.error] : []));
 	const perRequest = (run: number): number[] =>
-		Array.from({ length: REPEATS }, (_, repeat) => {
+		Array.from({ length: repeats }, (_, repeat) => {
 			const first = (repeat * runs.length + run) * REQUESTS.length;
 			const [few, many] = counted
 				.slice(first, first + 2)
@@ -379,7 +402,10 @@ type ServerCpu = {
 /** Measures the server CPU time per request of each variant, for the table. */
 async function serverCpu(): Promise<ServerCpu> {
 	const frameworks = await loadInTurn(
-		variants.map((variant) => async () => serveFixture(variant.fixture)),
+		variants.map((variant) => async () => {
+			const served = await serveFixture(variant.fixture);
+			return { ...served, url: `${served.url}${variant.path ?? "/endpoints"}` };
+		}),
 		{ processes: 2, turns: 2, windowMs: 1000 },
 	);
 	const rows = variants.map((variant, index) => {
@@ -397,7 +423,7 @@ async function serverCpu(): Promise<ServerCpu> {
 	// Why in groups: app-server's own work, such as compression, is in each request of its rows.
 	const group = (onAppServer: boolean): { reference: string | undefined; vsBest: number } => {
 		const members = variants.flatMap((variant, index) =>
-			(variant.appServer ?? false) === onAppServer ? [index] : [],
+			(variant.appServer ?? false) === onAppServer && variant.path == null ? [index] : [],
 		);
 		const [ebi = -1, ...others] = members;
 		const costs = others.map((index) => frameworks.cost[index] ?? Number.NaN);
@@ -426,7 +452,22 @@ for (const variant of variants) {
 // Why the count first: the CPU table pins this process to the load's cores, and the count's
 // Valgrind processes would then share fewer cores.
 const rebaseline = values.base != null && !(await buildBaseFixture(values.base));
-const counts = values.base == null || rebaseline ? undefined : await countInstructions(values.base);
+const counts =
+	values.base == null || rebaseline
+		? undefined
+		: await countInstructions(values.base, { inFlight: 1, repeats: REPEATS });
+const loaded =
+	values.base == null || rebaseline
+		? undefined
+		: await countInstructions(values.base, { inFlight: UNDER_LOAD_IN_FLIGHT, repeats: 1 });
+const underLoad =
+	loaded == null
+		? undefined
+		: {
+				counts: loaded,
+				vsBase: mean(loaded.head) / mean(loaded.base),
+				controlVsBase: mean(loaded.control) / mean(loaded.base),
+			};
 const cpu = await serverCpu();
 const vsBase = counts == null ? Number.NaN : mean(counts.head) / mean(counts.base);
 const controlVsBase = counts == null ? Number.NaN : mean(counts.control) / mean(counts.base);
@@ -436,6 +477,9 @@ const cpuMiss = counts != null && !(vsBase <= serverCpuVsBase);
 const controlMiss = counts != null && !(controlVsBase > serverCpuVsBase);
 for (const error of counts?.errors ?? []) {
 	process.stderr.write(`A count failed: ${error}\n`);
+}
+for (const error of loaded?.errors ?? []) {
+	process.stderr.write(`A count under load failed (it only reports): ${error}\n`);
 }
 /** The line of the report about the check. */
 function checkLine(): string {
@@ -447,14 +491,22 @@ function checkLine(): string {
 	}
 	return `ebi runs ${vsBase.toFixed(4)}× the instructions per request of its merge base (millions per request, each count: ebi ${millions(counts.head)}; base ${millions(counts.base)}). The budget is ${String(serverCpuVsBase)}×${cpuMiss ? " ❌" : ""}. A control, the merge base with one more request for each ${String(EXTRA_EVERY)} (${millions(counts.control)}), reads ${controlVsBase.toFixed(4)}× of the merge base; it must read over the budget${controlMiss ? " ❌" : ""}.`;
 }
+/** The line of the report about the count under load. It does not fail the check. */
+function underLoadLine({
+	counts: loadCounts,
+	vsBase: ratio,
+	controlVsBase: control,
+}: NonNullable<typeof underLoad>): string {
+	return `With ${String(UNDER_LOAD_IN_FLIGHT)} requests in flight and the API's wait, ebi runs ${ratio.toFixed(4)}× the instructions per request of its merge base (ebi ${millions(loadCounts.head)}; base ${millions(loadCounts.base)}; control ${control.toFixed(4)}×). Report-only: React's \`setTimeout(0)\` flush makes it land on one of about 3 GC levels at random, so the same code can read up to 4% apart.`;
+}
 function millions(numbers: number[]): string {
 	return numbers.map((number) => (number / 1e6).toFixed(3)).join(", ");
 }
 process.stdout.write(
 	[
-		`### Server CPU, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}`,
+		`### Server CPU per request at concurrency ${String(CONCURRENCY)}`,
 		"",
-		"Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks.",
+		"Each row loads `GET /endpoints` of the app fixture, unless its name gives another path. Each server runs in its own process. The app fixture's API waits 50 ms for the list, so no `/endpoints` server passes about 1,000 requests/s, and `/tagged`'s query waits 20 ms; the CPU time per request shows the cost of a render. The CPU time differs by the runner's CPU model, and so does the ratio of two frameworks. Node's `fetch` asks for gzip, so app-server compresses these answers with gzip, not with the brotli that a browser gets. The PPR shell row loads `/tagged` of the layouts fixture: a prerendered server page whose query misses its budget, so each request resumes the shell's HTML. It has no budget yet.",
 		"",
 		tableRow(["Variant", "Requests/s", "p50", "p99", "Server CPU per request"]),
 		tableRow(["---", "---:", "---:", "---:", "---:"]),
@@ -475,10 +527,14 @@ process.stdout.write(
 		"",
 		checkLine(),
 		"",
+		...(underLoad == null ? [] : [underLoadLine(underLoad), ""]),
 	].join("\n"),
 );
 if (values.json != null) {
-	writeFileSync(values.json, JSON.stringify({ ...cpu, counts, vsBase, controlVsBase }, null, 2));
+	writeFileSync(
+		values.json,
+		JSON.stringify({ ...cpu, counts, vsBase, controlVsBase, underLoad }, null, 2),
+	);
 }
 if (values.check && (cpuMiss || controlMiss)) {
 	process.exitCode = 1;

@@ -11,7 +11,14 @@
 // so the difference of two counts drops the first and most of the last. The scavenges and each
 // major collection inside the window stay in the count.
 //
-//   node ./test/count-requests.ts <checkout> <requests> [extraEvery]
+// The fixture's API waits through a `wait` that this script injects, so its answer does not depend
+// on the clock.
+// With `inFlight` 1, the API answers in the next turn of the event loop, and one request runs at a
+// time. With more, `inFlight` requests run at once, and the API answers after one turn for each
+// millisecond of its latency. Then the objects of a request that waits live while the other
+// requests allocate, as on a server under load, and V8 can move them to its old space (#250).
+//
+//   node ./test/count-requests.ts <checkout> <requests> [extraEvery] [inFlight]
 import { pathToFileURL } from "node:url";
 
 /**
@@ -20,11 +27,26 @@ import { pathToFileURL } from "node:url";
  */
 const WARM = 200;
 
-const [root = ".", requests = "0", extraEvery = "0"] = process.argv.slice(2);
+const [root = ".", requests = "0", extraEvery = "0", inFlight = "1"] = process.argv.slice(2);
 const { gc } = globalThis;
 if (gc == null) {
 	throw new Error("count-requests.ts needs `node --expose-gc`.");
 }
+/** One turn of the event loop, as a served request ends with. */
+async function turn(): Promise<void> {
+	await new Promise((resolve) => {
+		setImmediate(resolve);
+	});
+}
+// Why before the import: the fixture's routes read it when they load. See `WAIT_KEY` in the fixture.
+Object.assign(globalThis, {
+	[Symbol.for("ebi.fixture.wait")]: async (ms: number): Promise<void> => {
+		for (let left = Number(inFlight) > 1 ? ms : 1; left > 0; left -= 1) {
+			// oxlint-disable-next-line no-await-in-loop -- one turn after another.
+			await turn();
+		}
+	},
+});
 const entry = `${root}/test/fixtures/app/build/server/rsc/index.js`;
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the ebi build's server entry.
 const build = (await import(pathToFileURL(entry).href)) as {
@@ -62,22 +84,35 @@ async function render(check = false): Promise<void> {
 		await response.arrayBuffer();
 	}
 	// Why: a served request ends in a turn of the event loop, and V8 marks in such a turn.
-	await new Promise((resolve) => {
-		setImmediate(resolve);
-	});
+	await turn();
 }
 
-for (let index = 1; index <= WARM; index += 1) {
-	// oxlint-disable-next-line no-await-in-loop -- one request at a time.
-	await render(index === WARM);
+/**
+ * Sends `total` requests, `inFlight` at a time, and with `extra`, one more after each `extra`th.
+ * Each in-flight slot takes the next number when its request ends, so the order is the same in
+ * each run.
+ */
+async function send(total: number, extra = 0): Promise<void> {
+	let next = 1;
+	await Promise.all(
+		Array.from({ length: Number(inFlight) }, async () => {
+			while (next <= total) {
+				const index = next;
+				next += 1;
+				// oxlint-disable-next-line no-await-in-loop -- each slot sends one request at a time.
+				await render();
+				if (extra > 0 && index % extra === 0) {
+					// oxlint-disable-next-line no-await-in-loop -- each slot sends one request at a time.
+					await render();
+				}
+			}
+		}),
+	);
 }
+
+// Why `WARM - 1`: the check request is the last unmeasured one.
+await send(WARM - 1);
+await render(true);
 gc();
-for (let index = 1; index <= Number(requests); index += 1) {
-	// oxlint-disable-next-line no-await-in-loop -- one request at a time.
-	await render();
-	if (Number(extraEvery) > 0 && index % Number(extraEvery) === 0) {
-		// oxlint-disable-next-line no-await-in-loop -- one request at a time.
-		await render();
-	}
-}
+await send(Number(requests), Number(extraEvery));
 gc();

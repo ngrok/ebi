@@ -1,6 +1,8 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
 import type { HandleError } from "../../../dist/core/index.js";
 import {
+	afterGateQuery,
+	besideQuery,
 	brokenQuery,
 	heldQuery,
 	hintQuery,
@@ -50,6 +52,13 @@ export default [
 		[route("sunk", "/sunk", { server: () => import("./app/still.tsx") })],
 	),
 	layout("root", { server: () => import("./app/root.tsx") }, [
+		// A page with a loader and a query: the query must start before the loader ends.
+		route("beside", "/beside", {
+			server: () => import("./app/beside.tsx"),
+			prefetch: ({ prefetch }) => {
+				prefetch(besideQuery);
+			},
+		}),
 		// Why outside `frame`: the root has no Suspense boundary, so the page's queries suspend the whole
 		// document. The build has no HTML before the hole, so the page gets no shell.
 		route("bare", "/bare", {
@@ -375,6 +384,15 @@ export default [
 						prefetch: ({ prefetch }) => {
 							prefetch(plainQuery);
 						},
+						prerender: true,
+					}),
+					// The page's query ends after the gate's component rendered, inside its budget.
+					route("ward-slow", "/gated/ward/slow", {
+						client: () => import("./app/held.tsx"),
+						prefetch: ({ prefetch }) => {
+							prefetch(afterGateQuery);
+						},
+						queryTimeoutMs: 2000,
 						prerender: true,
 					}),
 					// The page's query never answers, and it is late when the gate's loader ends.
