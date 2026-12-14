@@ -1306,6 +1306,191 @@ describe("site", () => {
 		},
 	);
 
+	it.each(["#vt-link", "#vt-compat", "#vt-navigate"])(
+		"%s shows the page in a view transition, and useViewTransitionState names it in both snapshots",
+		async (selector) => {
+			const page = await browser.newPage();
+			// Why a wrapper: the test reads the DOM that each snapshot of the transition takes.
+			await page.addInitScript(() => {
+				const start = document.startViewTransition.bind(document);
+				const seen: { before: unknown[]; after: unknown[] } = { before: [], after: [] };
+				Object.assign(globalThis, { seen });
+				const read = (): unknown => [
+					document.querySelector("h1")?.textContent,
+					document.querySelector<HTMLElement>("#vt-pricing")?.dataset.moving != null,
+				];
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) =>
+					start(async () => {
+						seen.before.push(read());
+						await (update as ViewTransitionUpdateCallback)();
+						seen.after.push(read());
+					});
+			});
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			await page.evaluate((target) => {
+				document.querySelector<HTMLElement>(target)?.click();
+			}, selector);
+			await page.waitForSelector("h1:text('Pricing')");
+			// Why attached: the span is empty, so it is never visible.
+			await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+
+			await expect(
+				page.evaluate(() => (globalThis as unknown as { seen: unknown }).seen),
+			).resolves.toStrictEqual({
+				before: [["About", true]],
+				after: [["Pricing", true]],
+			});
+
+			await page.close();
+		},
+	);
+
+	it("a view transition that a newer one skips shows the page, with no unhandled rejection", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			const rejections: unknown[] = [];
+			Object.assign(globalThis, { rejections });
+			addEventListener("unhandledrejection", (event) => {
+				rejections.push(String(event.reason));
+			});
+			// Why a second transition at once: it skips the router's, as a fast second click does.
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				const transition = start(update);
+				start(() => {});
+				return transition;
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+		// Why a frame: the browser reports an unhandled rejection after the microtasks.
+		await page.evaluate(
+			async () =>
+				new Promise<void>((resolve) => {
+					requestAnimationFrame(() => {
+						resolve();
+					});
+				}),
+		);
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { rejections: unknown[] }).rejections),
+		).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it.each(["before", "after"] as const)(
+		"back %s the browser calls the update of a view transition keeps the page on screen and ends the transition",
+		async (order) => {
+			type Counts = { started: number; updating: number; ended: number };
+			const page = await browser.newPage();
+			await page.addInitScript((untilBack) => {
+				const start = document.startViewTransition.bind(document);
+				const transitions = { started: 0, updating: 0, ended: 0 };
+				Object.assign(globalThis, { transitions });
+				// Why the timer: the router's own listener for the event runs first.
+				const back = new Promise<void>((resolve) => {
+					addEventListener("popstate", () => {
+						setTimeout(resolve, 0);
+					});
+				});
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) => {
+					transitions.started += 1;
+					const transition = start(async () => {
+						// Why the wait: the browser calls the update in a later frame, which can come after back.
+						if (untilBack) {
+							await back;
+						}
+						transitions.updating += 1;
+						await (update as ViewTransitionUpdateCallback)();
+					});
+					const end = (): void => {
+						transitions.ended += 1;
+					};
+					transition.finished.then(end, end);
+					return transition;
+				};
+			}, order === "before");
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			// Why the hold: the next page's render suspends, so the view transition waits for its commit.
+			await page.evaluate(() => {
+				const { promise, resolve } = Promise.withResolvers<null>();
+				Reflect.set(globalThis, "ebiHold", promise);
+				Reflect.set(globalThis, "ebiRelease", () => {
+					Reflect.deleteProperty(globalThis, "ebiHold");
+					resolve(null);
+				});
+				document.querySelector("#vt-link")?.setAttribute("href", "/contact");
+			});
+			const counts = async (): Promise<Counts> =>
+				page.evaluate(() => (globalThis as unknown as { transitions: Counts }).transitions);
+			// Why a timer and not a frame: the browser draws no frame while a view transition updates.
+			const until = async (check: () => boolean): Promise<unknown> =>
+				page.waitForFunction(check, undefined, { polling: 50, timeout: 2000 });
+			await page.evaluate(() => {
+				document.querySelector<HTMLElement>("#vt-link")?.click();
+			});
+			await until(() => location.pathname === "/contact");
+			if (order === "after") {
+				await until(
+					() => (globalThis as unknown as { transitions: Counts }).transitions.updating === 1,
+				);
+			}
+			const waiting = await counts();
+			await page.goBack();
+			await until(() => location.pathname === "/about");
+			// Why before the release, in 2 s: an update that still waits for the page ends only when the
+			// browser's own limit of 4 s cuts it off, and the page is frozen until then.
+			await until(() => (globalThis as unknown as { transitions: Counts }).transitions.ended === 1);
+			const title = await page.textContent("h1");
+			await page.evaluate(() => {
+				(Reflect.get(globalThis, "ebiRelease") as () => void)();
+			});
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("h1:text('Pricing')");
+
+			expect(waiting).toStrictEqual({ started: 1, updating: order === "after" ? 1 : 0, ended: 0 });
+			expect(title).toBe("About");
+			// The page that waited did not commit after its release, and no other transition started.
+			await expect(counts()).resolves.toStrictEqual({ started: 1, updating: 1, ended: 1 });
+			await expect(page.locator("h1").allTextContents()).resolves.toStrictEqual(["Pricing"]);
+
+			await page.close();
+		},
+	);
+
+	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
+		const page = await browser.newPage({ reducedMotion: "reduce" });
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			Object.assign(globalThis, { started: 0 });
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				(globalThis as unknown as { started: number }).started += 1;
+				return start(update);
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { started: number }).started),
+		).resolves.toBe(0);
+
+		await page.close();
+	});
+
 	/** The text of the router's live region, or null when the page has none. */
 	async function announced(page: Page): Promise<string | null> {
 		return page.evaluate(
@@ -4128,6 +4313,46 @@ describe("site", () => {
 		await page.waitForSelector("h1:text('Contact')");
 		await page.waitForSelector("#subscribed");
 
+		await expect(page.locator("#error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("back to a page that showed an action's error loads it again after back ended a navigation that waited to render", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		// Why the hold: the next page's render suspends, so the navigation has its entry but no page.
+		await page.evaluate(() => {
+			const { promise, resolve } = Promise.withResolvers<null>();
+			Reflect.set(globalThis, "ebiHold", promise);
+			Reflect.set(globalThis, "ebiRelease", () => {
+				Reflect.deleteProperty(globalThis, "ebiHold");
+				resolve(null);
+			});
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/about"]')
+				?.setAttribute("href", "/contact?again");
+		});
+		await coldClick(page, "/contact?again");
+		await page.waitForFunction(() => location.search === "?again");
+		// Why the wait: a page that did not hold commits here, with no action data.
+		await page.waitForTimeout(300);
+		const heldError = await page.locator("#error").count();
+		await page.goBack();
+		await page.waitForFunction(() => location.search === "");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiRelease") as () => void)();
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Contact')");
+		await page.waitForSelector("#subscribed");
+		await page.waitForLoadState("networkidle");
+
+		// Why the first count: the action's page stayed on screen while the next page waited.
+		expect(heldError).toBe(1);
 		await expect(page.locator("#error").count()).resolves.toBe(0);
 
 		await page.close();
@@ -7889,6 +8114,22 @@ export default function Write({ params, loaderData }) {
 		const busy = await post("busy");
 		const created = await post("created", { "x-ebi": "action" });
 		const busyHtml = await busy.text();
+		// Why: a 401 keeps the action's challenge, on a client submit too.
+		const challenge = await post("unauthorized", { "x-ebi": "action" });
+		await challenge.body?.cancel();
+		// Why: a log or a monitor reads the status of a client submit too, as in React Router.
+		const client = await Promise.all(
+			[
+				["error", {}],
+				["forbidden", {}],
+				["unauthorized", {}],
+				["forbidden", { "x-ebi-fetcher": "1" }],
+			].map(async ([kind, extra]) => {
+				const answer = await post(kind as string, { "x-ebi": "action", ...(extra as object) });
+				await answer.body?.cancel();
+				return answer.status;
+			}),
+		);
 
 		expect(failed.status).toBe(500);
 		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
@@ -7908,12 +8149,16 @@ export default function Write({ params, loaderData }) {
 			reset: (await post("reset")).status,
 			read: (await post("read")).status,
 			created: [created.status, created.headers.get("location")],
+			client,
+			challenge: [challenge.status, challenge.headers.get("www-authenticate")],
 		}).toStrictEqual({
 			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
 			busyPage: true,
 			reset: 205,
 			read: 422,
 			created: [201, "/docs/act/1"],
+			client: [500, 403, 401, 403],
+			challenge: [401, 'Bearer realm="ebi"'],
 		});
 	});
 
@@ -7922,8 +8167,11 @@ export default function Write({ params, loaderData }) {
 			["#error", "error Unexpected Server Error"],
 			["#forbidden", "403 Forbidden"],
 			["#fetcher", "403 Forbidden"],
+			["#unauthorized", "401 Unauthorized"],
 		] as const) {
 			const { page } = await openPage("errors", "/docs/act");
+			// Why: a document load, as for a session that ended, would clear it.
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
 			const posted = page.waitForRequest((request) => request.method() === "POST");
 			await page.click(`${form} button`);
 			await page.waitForSelector(`#docs-error:text('${text}')`);
@@ -7931,9 +8179,51 @@ export default function Write({ params, loaderData }) {
 			// The router sent the form, not the browser.
 			expect((await posted).headers()["x-ebi"]).toBe("action");
 			await expect(page.content()).resolves.not.toContain("the mail server is down");
+			await expect(page.evaluate(() => "kept" in globalThis)).resolves.toBe(true);
 
 			await page.close();
 		}
+	});
+
+	it("a loader's 401 renders on a client navigation, thrown to the boundary or returned as data", async () => {
+		const visit = async (
+			mode: string,
+			shown: string,
+		): Promise<{ kept: boolean; documents: string[] }> => {
+			const { page } = await openPage("errors", "/docs");
+			const documents: string[] = [];
+			page.on("request", (request) => {
+				if (request.resourceType() === "document") {
+					documents.push(new URL(request.url()).pathname);
+				}
+			});
+			const href = `/docs/signed-out?mode=${mode}`;
+			// Why: a document load clears it.
+			await page.evaluate((target) => {
+				Object.assign(globalThis, { kept: true });
+				const link = document.createElement("a");
+				link.href = target;
+				link.textContent = "Signed out";
+				document.body.append(link);
+			}, href);
+			await coldClick(page, href);
+			await page.waitForSelector(shown);
+			const result = { kept: await page.evaluate(() => "kept" in globalThis), documents };
+			await page.close();
+			return result;
+		};
+
+		// As in React Router: a thrown `Response` is the route's error, not a session that ended. An app
+		// that must leave the page throws `redirect()`, or answers the 401 from middleware.
+		await expect(visit("throw", "#docs-error:text('401 Unauthorized')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
+		// A 401 with ebi's payload type renders its page, as on a document load and in React Router.
+		await expect(visit("data", "#signed-out:text('Signed out as nobody')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
 	});
 
 	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {
@@ -8780,6 +9070,24 @@ describe("mantle", () => {
 		expect(logged).toStrictEqual([]);
 
 		await page.context().close();
+	});
+
+	it("a server page renders a mantle Label that works before React runs", async () => {
+		const { page, logged } = await openDark("/account");
+
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+
+		// Why no JavaScript: the server HTML alone must hold the label and tie it to its input.
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const noScript = await context.newPage();
+		await noScript.goto(`${base("mantle")}/account`);
+		await noScript.click("label[for=email]");
+
+		await expect(noScript.evaluate(() => document.activeElement?.id)).resolves.toBe("email");
+
+		await context.close();
 	});
 
 	it("a prerendered page paints the cookie's theme before first paint", async () => {

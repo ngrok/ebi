@@ -1,7 +1,7 @@
 // The HTML half of a document render, and the transform that puts the Flight data in the HTML. Each
 // document request runs both. The page has the size of the app fixture's `/endpoints`: 50 rows.
 // Why not the Flight encode: React's server build needs the `react-server` export condition, which
-// this process does not have. `pnpm run bench` measures the whole render as server CPU per request.
+// this process does not have. `pnpm run bench:cpu` measures the whole render as instructions per request.
 
 import { createElement } from "react";
 import type { ReactNode } from "react";

@@ -4,7 +4,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 
-import { useLocation, useNavigate } from "../../../../dist/client/index.js";
+import { useLocation, useNavigate, useViewTransitionState } from "../../../../dist/client/index.js";
 
 export function NavSheet(): ReactNode {
 	const location = useLocation();
@@ -15,9 +15,21 @@ export function NavSheet(): ReactNode {
 		setNavigations(navigations + 1);
 	}
 	const navigate = useNavigate();
+	const moving = useViewTransitionState("/pricing");
 	return (
 		<>
 			<span id="navigations">{navigations}</span>{" "}
+			{/* The `useViewTransitionState` check: set only while a view transition to or from `/pricing` runs. */}
+			<span id="vt-pricing" data-moving={moving ? "" : undefined} />
+			<button
+				type="button"
+				id="vt-navigate"
+				onClick={() => {
+					navigate("/pricing", { viewTransition: true });
+				}}
+			>
+				Pricing, in a view transition
+			</button>
 			{/* The `preventScrollReset` check of `navigate()`, as a filter or a tab does it. */}
 			<button
 				type="button"
