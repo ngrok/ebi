@@ -1513,6 +1513,30 @@ describe("site", () => {
 		return page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName || "");
 	}
 
+	it("loads the document of a page whose payload server is another build or app", async () => {
+		const { page, requests } = await openPage("site", "/");
+		// Why: the tab names its build, so a server of another deploy, or another app on the origin
+		// whose `*` route matches the path, must not answer with its own payload.
+		await page.route(
+			(url) => url.pathname === "/contact/_ebi",
+			async (route) => {
+				await route.continue({
+					headers: { ...route.request().headers(), "x-ebi-build": "/assets/ebi/other/" },
+				});
+			},
+		);
+		await coldClick(page, "/contact");
+		await page.waitForFunction(() => location.pathname === "/contact");
+		await page.waitForSelector("h1:text('Contact')");
+
+		expect(requests.filter((path) => path.startsWith("/contact"))).toStrictEqual([
+			expect.stringMatching(/^\/contact\/_ebi\?/u),
+			"/contact",
+		]);
+
+		await page.close();
+	});
+
 	it("a navigation reads out the new page's title and starts the next Tab at the top; back does too", async () => {
 		const { page } = await openPage("site", "/");
 

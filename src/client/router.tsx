@@ -44,7 +44,7 @@ import {
 	segmentFile,
 	walkRoutes,
 } from "../core/routes.js";
-import { PAYLOAD_ACCEPT } from "../core/transport.js";
+import { BUILD_HEADER, PAYLOAD_ACCEPT } from "../core/transport.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -1190,7 +1190,10 @@ async function fetchDynamic(
 	const base = pathname === "/" ? "" : pathname;
 	const url = `${location.origin}${base}/${PAYLOAD_SEGMENT}?${query}`;
 	const sentAt = generation;
-	const payload = await fetchPayload(url, { signal: signal ?? null });
+	const payload = await fetchPayload(url, {
+		signal: signal ?? null,
+		headers: { [BUILD_HEADER]: segmentDirectory },
+	});
 	// Why no document load here: a prefetch gets the redirect too, and only a click follows it.
 	if (payload.redirect != null) {
 		return { to: payload.redirect, document: payload.reload === true };

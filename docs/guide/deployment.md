@@ -48,6 +48,12 @@ appServer({ framework: ebiAdapter(), host: vercel() });
 
 Then run `vercel deploy --prebuilt`. The CDN serves the static files and segment files, and the function streams PPR pages and runs actions. The function runs on the Node.js of the build. The fixtures check the output on a local copy of Vercel's routing, and `.github/workflows/vercel-deploy.yml` deploys it to a real project when the repo has the Vercel secrets.
 
+## Two apps on one origin
+
+Two ebi apps can share an origin, as ngrok.com serves www and the blog. Give each app its own `build.assetsDir` in `vite.config.ts`, such as `blog-assets/build`, so its chunks and segment files do not share a directory with the other app's. Declare each route with its full path, such as `/blog/:slug`, and route the app's paths and its assets directory to it at the edge.
+
+A navigation payload's URL is under its page, such as `/blog/launch/_ebi`, so it reaches the app that owns the page. Each payload request names the tab's build. When it reaches another app, such as when the other app's `*` route matches the path, or another build after a deploy, the server answers 409 with no payload, and the router loads the page as a document. A link between the two apps therefore makes one small extra request first, and a hover prefetch of such a link keeps nothing.
+
 ## On another host
 
 Any host that takes a `fetch` handler can run `build/server/rsc/index.js`. Serve `build/client` as static files first, and send each other request to the handler:
