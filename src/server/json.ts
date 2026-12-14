@@ -71,6 +71,54 @@ function holds(value: unknown, walk: Walk): boolean {
 	return plain;
 }
 
+function copyOf(value: unknown): unknown {
+	if (typeof value !== "object" || value == null) {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		// Why a spread and then a write to each index: the array has its size at once. With `push`
+		// on an empty array, the copy took a third more time.
+		const source: readonly unknown[] = value;
+		const items = [...source];
+		for (let index = 0; index < items.length; index += 1) {
+			items[index] = copyOf(items[index]);
+		}
+		return items;
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- an object of JSON has string keys.
+	const source = value as Record<string, unknown>;
+	const copy: Record<string, unknown> = {};
+	for (const key of Object.keys(source)) {
+		if (key === "__proto__") {
+			// Why: an assignment to this key sets the prototype of the copy, and `JSON.parse` makes it
+			// an own property.
+			Object.defineProperty(copy, key, {
+				value: copyOf(source[key]),
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+		} else {
+			copy[key] = copyOf(source[key]);
+		}
+	}
+	return copy;
+}
+
+/**
+ * A copy of a value that `JSON.parse` returned: each array and each object of the copy is new, so a
+ * write to the copy does not change `value`. Why not `structuredClone`: for the postponed state of
+ * a PPR shell, it took 24 µs, and this function took 3 µs.
+ *
+ * @example
+ * const state = cloneJson(shell.postponed);
+ * // React can now write to `state`, and the next request gets its own copy.
+ */
+export function cloneJson<T>(value: T): T {
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the copy has the shape of `value`.
+	return copyOf(value) as T;
+}
+
 /**
  * Whether `JSON.parse(JSON.stringify(value))` gives the value back: a string, a boolean, a finite
  * number but `-0`, `null`, an array with no hole, or a plain object, with no cycle. Not a `bigint`,
