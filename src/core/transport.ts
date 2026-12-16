@@ -15,3 +15,11 @@ export const JSON_TYPE = "application/vnd.ebi+json";
  * request that names `JSON_TYPE` here, so a tab from before a deploy still gets Flight.
  */
 export const PAYLOAD_ACCEPT = `${JSON_TYPE}, ${FLIGHT_TYPE}`;
+
+/**
+ * The header of a navigation request that names the tab's build: its segment directory. A server of
+ * another build, such as after a deploy, or of another app on the same origin, answers 409 with no
+ * payload, and the router loads the document. Why: the tab's route table and chunks are not that
+ * server's, so its payload would render wrong.
+ */
+export const BUILD_HEADER = "x-ebi-build";

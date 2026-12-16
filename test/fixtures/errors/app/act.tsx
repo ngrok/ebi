@@ -8,6 +8,10 @@ export async function action({ formData }: { formData: FormData }): Promise<Resp
 	if (kind === "created") {
 		return new Response("made", { status: 201, headers: { location: "/docs/act/1" } });
 	}
+	// Why returned: a raw 409, such as an edit conflict, is the action's error to show, not another build.
+	if (kind === "conflict") {
+		return new Response("Edit conflict", { status: 409 });
+	}
 	if (kind === "read") {
 		// Why: an action can read an upstream error, as to log it, before it throws it.
 		const upstream = new Response("invalid", { status: 422 });
@@ -64,7 +68,12 @@ export default function Act(): ReactNode {
 				<input type="hidden" name="kind" value="created" />
 				<button type="submit">Create</button>
 			</form>
+			<form method="post" id="conflict">
+				<input type="hidden" name="kind" value="conflict" />
+				<button type="submit">Save</button>
+			</form>
 			<FetcherForm id="fetcher" kind="forbidden" />
+			<FetcherForm id="fetcher-conflict" kind="conflict" />
 			<FetcherForm id="fetcher-no-action" kind="forbidden" action="/docs" />
 			<FetcherForm id="fetcher-created" kind="created" />
 		</>

@@ -44,7 +44,7 @@ import {
 	segmentFile,
 	walkRoutes,
 } from "../core/routes.js";
-import { PAYLOAD_ACCEPT } from "../core/transport.js";
+import { BUILD_HEADER, PAYLOAD_ACCEPT } from "../core/transport.js";
 import {
 	errorPlan,
 	RenderBoundary,
@@ -98,20 +98,25 @@ export function setDecoder(next: Decoder): void {
  */
 class NoPayloadError extends Error {
 	public readonly status: number;
+	/** The answer is a payload of another build, which this router must not read. */
+	public readonly foreign: boolean;
 
-	public constructor(status: number) {
+	public constructor(status: number, foreign = false) {
 		super(`ebi: expected a payload, got status ${status}`);
 		this.name = "NoPayloadError";
 		this.status = status;
+		this.foreign = foreign;
 	}
 }
 
 /**
- * Whether an action's answer that is not a payload goes to a document load of the form's target: a 401,
- * or a redirect, opaque (status 0) or readable, such as a 300. The browser then follows the server.
+ * Whether an action's answer that is not a payload goes to a document load of the form's target: a
+ * payload of another build, a 401, or a redirect, opaque (status 0) or readable, such as a 300. The
+ * browser then follows the server. Why not each 409: an action's own 409, such as an edit conflict,
+ * is a route error.
  */
-function loadsDocument({ status }: NoPayloadError): boolean {
-	return status === 401 || status === 0 || (status >= 300 && status < 400);
+function loadsDocument({ status, foreign }: NoPayloadError): boolean {
+	return foreign || status === 401 || status === 0 || (status >= 300 && status < 400);
 }
 
 /**
@@ -137,6 +142,9 @@ let fetcherReloads:
 	  }
 	| undefined;
 
+/** Where the static segment files are. The document's payload sets it. */
+let segmentDirectory = "";
+
 /** The payload of a navigation or action request. */
 async function fetchPayload(
 	url: string | URL,
@@ -147,21 +155,28 @@ async function fetchPayload(
 	// must not keep such a redirect for the next request.
 	// Why `accept` on each request, a POST too: the server sends JSON text only to a browser that
 	// reads it, and a tab from before a deploy reads only Flight.
+	// Why the build both ways: another app on the origin, or another deploy, has other routes and
+	// chunks. Its server answers a GET with 409, and its payload is not read. Why encoded: a header
+	// holds no raw non-ASCII text, such as an `assetsDir` of `画像`.
+	const build = encodeURI(segmentDirectory);
 	const response = await fetch(url, {
 		...init,
-		headers: { ...init.headers, accept: PAYLOAD_ACCEPT },
+		headers: { ...init.headers, accept: PAYLOAD_ACCEPT, [BUILD_HEADER]: build },
 		redirect: "manual",
 		cache: "no-store",
 	});
 	// Why a 401 reads its body: only ebi's server sends a payload type, so a 401 with one is an action's
 	// error to show, and a 401 with another type, such as auth middleware's, loads the document. Why
-	// the 204, 205, and 304: they have no body, whatever their type says.
+	// the 204, 205, and 304: they have no body, whatever their type says. Why JSON of another build is
+	// not read either: its action data and redirect are for that build's routes. The router loads the
+	// document, and does not send a write again.
 	const payload = [204, 205, 304].includes(response.status)
 		? undefined
-		: readPayload(response, decoder.fetchPayload);
+		: readPayload(response, decoder.fetchPayload, response.headers.get(BUILD_HEADER) === build);
 	if (payload == null) {
 		void response.body?.cancel();
-		throw new NoPayloadError(response.status);
+		// oxlint-disable-next-line ebi/prefer-null-check -- `null` is another build's payload, `undefined` none.
+		throw new NoPayloadError(response.status, payload !== undefined);
 	}
 	if (response.status === 401) {
 		dropSignedOut(init.signal);
@@ -1146,9 +1161,6 @@ function formTarget(
 }
 /** The number of dev updates so far. A response to a request from before the last update is dropped. */
 let generation = 0;
-
-/** Where the static segment files are. The document's payload sets it. */
-let segmentDirectory = "";
 
 async function fetchStatic(key: string, signal: AbortSignal | undefined): Promise<Segment | null> {
 	// Why `manual`: a prefetch must not follow auth middleware's redirect to a login page.
@@ -4030,8 +4042,9 @@ export function useFetcher<T = unknown>(): Fetcher<T> {
 						}
 						return;
 					}
-					// Why the status: a redirect (0) can follow a write, as a bare 303 does; a 401 ran nothing.
-					const ran = error.status === 0;
+					// Why the status: a redirect (0) can follow a write, as a bare 303 does, and another build's
+					// payload follows its action; a 401 ran nothing.
+					const ran = error.status === 0 || error.foreign;
 					// The visitor went to another page during the POST, or a newer submit owns the fetcher:
 					// the document stays, and a redirect's write loads the page again.
 					if (!owns || (loadsDocument(error) && leftPage(from))) {

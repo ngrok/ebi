@@ -29,6 +29,13 @@ describe("readPayload", () => {
 	});
 
 	it.each([
+		["JSON", "application/vnd.ebi+json"],
+		["Flight", "text/x-component"],
+	])("reads %s of another build as a payload not to read", (_name, type) => {
+		expect(readPayload(answer(type), flight, false)).toBeNull();
+	});
+
+	it.each([
 		["an action's own JSON `Response`", "application/json"],
 		["the HTML of a login page", "text/html;charset=utf-8"],
 		["an answer with no type", null],

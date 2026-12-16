@@ -72,6 +72,7 @@ import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.
 import type { Scope } from "./request.js";
 import { payloadResponse } from "./transport.js";
 import { isData } from "../core/data.js";
+import { BUILD_HEADER } from "../core/transport.js";
 
 setErrorCatalog(errors);
 
@@ -1442,11 +1443,15 @@ async function queryData(
 	);
 }
 
+/** The build's segment directory as the router sends it. Why encoded: a header holds no raw non-ASCII text. */
+const buildTag = encodeURI(segmentDirectory);
+
 /** The answer to a navigation or a submit, in the format that `payloadResponse` picks. */
 function answerResponse(payload: NavPayload, request: Request): Response {
 	return payloadResponse(payload, {
 		request,
 		flight: (answer) => renderToReadableStream(answer, flightOptions()),
+		build: buildTag,
 	});
 }
 
@@ -1587,6 +1592,12 @@ function redirectPayload(value: unknown, request: Request): Response | null {
 
 /** Segment payloads for a client navigation or a prefetch: only the keys the client lacks. */
 async function navigationPayload(request: Request, url: URL): Promise<Response> {
+	// Why before the match: another app on the origin can match the path with its own `*` route.
+	// Why a request with no build fails too: a tab from before this check sends none, and its routes
+	// and chunks can differ from this build's, so it loads the document once.
+	if (request.headers.get(BUILD_HEADER) !== buildTag) {
+		return new Response("Conflict", { status: 409, headers: { "cache-control": "no-store" } });
+	}
 	// The page's URL: the request's, with no `/_ebi` at the end and no key params. Why the raw
 	// search: a loader reads the same `url.search` as on a document load.
 	const target = new URL(url);
@@ -1970,6 +1981,15 @@ async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Pro
 	if (actionData instanceof Response) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		return privateResponse(actionData);
+	}
+	// A tab of another build, or from before the check, can't read this build's segments: it loads the
+	// form's page as a document. Why after the action: it ran, and must not run again.
+	if (request.headers.get(BUILD_HEADER) !== buildTag) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return answerResponse(
+			{ segments: [], redirect: args.url.pathname + args.url.search, reload: true },
+			request,
+		);
 	}
 	return actionAnswer(args);
 }

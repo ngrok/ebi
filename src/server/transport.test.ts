@@ -49,11 +49,15 @@ describe("payloadResponse", () => {
 		],
 	])("sends %s as JSON, with no Flight encode", async (_name, payload, body) => {
 		const { calls, flight } = flightSpy();
-		const response = payloadResponse(payload, { request: requestWith(), flight });
+		const response = payloadResponse(payload, {
+			request: requestWith(),
+			flight,
+			build: "/assets/ebi/x/",
+		});
 
 		expect(response.headers.get("content-type")).toBe("application/vnd.ebi+json;charset=utf-8");
 		expect(response.headers.get("cache-control")).toBe("private, no-store");
-		expect(response.headers.get("vary")).toBe("Accept");
+		expect(response.headers.get("vary")).toBe("Accept, x-ebi-build");
 		await expect(response.json()).resolves.toStrictEqual(body);
 		expect(calls).toStrictEqual([]);
 	});
@@ -67,7 +71,11 @@ describe("payloadResponse", () => {
 		["one object in two places", { segments: [], actionData: { rows: [row], selected: row } }],
 	])("sends an answer with %s as Flight", async (_name, payload) => {
 		const { calls, flight } = flightSpy();
-		const response = payloadResponse(payload, { request: requestWith(), flight });
+		const response = payloadResponse(payload, {
+			request: requestWith(),
+			flight,
+			build: "/assets/ebi/x/",
+		});
 
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 		expect(response.headers.get("cache-control")).toBe("private, no-store");
@@ -83,11 +91,15 @@ describe("payloadResponse", () => {
 	])("sends a redirect as Flight to a request with %s", (_name, accept) => {
 		const { calls, flight } = flightSpy();
 		const payload = { segments: [], redirect: "/login" };
-		const response = payloadResponse(payload, { request: requestWith(accept), flight });
+		const response = payloadResponse(payload, {
+			request: requestWith(accept),
+			flight,
+			build: "/assets/ebi/x/",
+		});
 
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
 		// A cache must not give this answer to a request that gets JSON text.
-		expect(response.headers.get("vary")).toBe("Accept");
+		expect(response.headers.get("vary")).toBe("Accept, x-ebi-build");
 		expect(calls).toStrictEqual([payload]);
 	});
 });

@@ -1,16 +1,19 @@
 import type { NavPayload } from "../core/routes.js";
-import { FLIGHT_TYPE, JSON_TYPE } from "../core/transport.js";
+import { BUILD_HEADER, FLIGHT_TYPE, JSON_TYPE } from "../core/transport.js";
 import { isJson } from "./json.js";
 
 // Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
 // keeps its own cache in memory. A prerendered segment is a file under the assets directory instead.
 // Why `vary`: the request's `accept` picks the format. A loader can replace the cache policy, and a
 // cache must then not give the JSON text to a client that reads only Flight.
-function payloadHeaders(type: string): Record<string, string> {
+// Why the build: the router decodes Flight only of its own build. Why `vary` on it: a cache that a
+// loader allows must not give one build's answer to another.
+function payloadHeaders(type: string, build: string): Record<string, string> {
 	return {
 		"content-type": `${type};charset=utf-8`,
 		"cache-control": "private, no-store",
-		vary: "Accept",
+		vary: `Accept, ${BUILD_HEADER}`,
+		[BUILD_HEADER]: build,
 	};
 }
 
@@ -28,7 +31,7 @@ function payloadHeaders(type: string): Record<string, string> {
  *
  * @example
  * const request = new Request("https://app.example/a/_ebi", { headers: { accept: PAYLOAD_ACCEPT } });
- * payloadResponse({ segments: [], redirect: "/login" }, { request, flight }).headers.get("content-type");
+ * payloadResponse({ segments: [], redirect: "/login" }, { request, flight, build }).headers.get("content-type");
  * // => "application/vnd.ebi+json;charset=utf-8"
  */
 export function payloadResponse(
@@ -36,7 +39,13 @@ export function payloadResponse(
 	{
 		request,
 		flight,
-	}: { request: Request; flight: (payload: NavPayload) => ReadableStream<Uint8Array> },
+		build,
+	}: {
+		request: Request;
+		flight: (payload: NavPayload) => ReadableStream<Uint8Array>;
+		/** The build's segment directory, URI-encoded, as the router sends it. */
+		build: string;
+	},
 ): Response {
 	// Why only `actionData`: the other fields of an answer with no segment are strings and booleans.
 	// Why `undefined` passes: JSON drops the key, and the browser then reads `undefined`.
@@ -45,6 +54,6 @@ export function payloadResponse(
 		request.headers.get("accept")?.includes(JSON_TYPE) === true &&
 		(payload.actionData == null || isJson(payload.actionData, { exact: true }));
 	return plain
-		? Response.json(payload, { headers: payloadHeaders(JSON_TYPE) })
-		: new Response(flight(payload), { headers: payloadHeaders(FLIGHT_TYPE) });
+		? Response.json(payload, { headers: payloadHeaders(JSON_TYPE, build) })
+		: new Response(flight(payload), { headers: payloadHeaders(FLIGHT_TYPE, build) });
 }
