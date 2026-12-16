@@ -1982,6 +1982,15 @@ async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Pro
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		return privateResponse(actionData);
 	}
+	// A tab of another build, or from before the check, can't read this build's segments: it loads the
+	// form's page as a document. Why after the action: it ran, and must not run again.
+	if (request.headers.get(BUILD_HEADER) !== buildTag) {
+		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
+		return answerResponse(
+			{ segments: [], redirect: args.url.pathname + args.url.search, reload: true },
+			request,
+		);
+	}
 	return actionAnswer(args);
 }
 

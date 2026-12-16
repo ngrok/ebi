@@ -1097,7 +1097,13 @@ describe("site", () => {
 		): Promise<Response> =>
 			fetch(`${base("site")}/tally`, {
 				method: "POST",
-				headers: { origin: base("site"), "x-ebi": "action", accept, ...headers },
+				headers: {
+					origin: base("site"),
+					"x-ebi": "action",
+					accept,
+					...tabBuild("site"),
+					...headers,
+				},
 				body: new URLSearchParams(fields),
 				redirect: "manual",
 			});
@@ -1553,19 +1559,13 @@ describe("site", () => {
 				await route.fulfill({ response });
 			},
 		);
-		const own = await page.evaluate(
-			() =>
-				[...document.querySelectorAll("link")]
-					.map((link) => link.href)
-					.find((href) => href.includes("/assets/ebi/")) ?? "",
-		);
 		await coldClick(page, "/contact");
 		await page.waitForFunction(() => location.pathname === "/contact");
 		await page.waitForSelector("h1:text('Contact')");
 
 		expect(sent).toHaveLength(1);
 		expect(sent[0]).toMatch(/^\/assets\/ebi\/[\da-f]{16}\/$/u);
-		expect(own === "" || own.includes(sent[0] ?? "none")).toBe(true);
+		expect(sent[0]).toBe(tabBuild("site")["x-ebi-build"]);
 		expect(statuses).toStrictEqual([409]);
 		expect(requests.filter((path) => path.startsWith("/contact"))).toStrictEqual([
 			expect.stringMatching(/^\/contact\/_ebi\?/u),
@@ -1573,6 +1573,50 @@ describe("site", () => {
 		]);
 
 		await page.close();
+	});
+
+	it("a submit whose answer is of another build, or from a tab before the check, loads the form's page", async () => {
+		for (const swap of ["request", "response"] as const) {
+			const { page, requests } = await openPage("site", "/contact");
+			let posts = 0;
+			await page.route(
+				(url) => url.pathname === "/contact",
+				async (route) => {
+					if (route.request().method() !== "POST") {
+						await route.fallback();
+						return;
+					}
+					posts += 1;
+					// A tab from before the check sends no build. A server of another build names its own.
+					const { "x-ebi-build": _sent, ...headers } = route.request().headers();
+					const response = await route.fetch(swap === "request" ? { headers } : {});
+					await route.fulfill({
+						response,
+						headers: {
+							...response.headers(),
+							...(swap === "response" && { "x-ebi-build": "/assets/ebi/other/" }),
+						},
+					});
+				},
+			);
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
+			await page.fill('input[name="email"]', "not-an-email");
+			const loaded = page.waitForEvent("load");
+			await page.click('button[type="submit"]');
+			await loaded;
+			await page.waitForSelector("h1:text('Contact')");
+
+			// The action ran once, its data does not show, and the page came from a document load.
+			expect({
+				posts,
+				error: await page.locator("#error").count(),
+				kept: await page.evaluate(() => "kept" in globalThis),
+				// The first load, the POST, and the document load.
+				contact: requests.filter((path) => path === "/contact").length,
+			}).toStrictEqual({ posts: 1, error: 0, kept: false, contact: 3 });
+
+			await page.close();
+		}
 	});
 
 	it("a navigation reads out the new page's title and starts the next Tab at the top; back does too", async () => {
@@ -8189,7 +8233,7 @@ export default function Write({ params, loaderData }) {
 		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
 			fetch(`${base("errors")}/docs/act`, {
 				method: "POST",
-				headers: { origin: base("errors"), ...headers },
+				headers: { origin: base("errors"), ...tabBuild("errors"), ...headers },
 				body: new URLSearchParams({ kind }),
 				redirect: "manual",
 			});
@@ -8314,6 +8358,8 @@ export default function Write({ params, loaderData }) {
 		for (const [form, text] of [
 			["#no-action", "405"],
 			["#fetcher-no-action", "405"],
+			["#conflict", "409"],
+			["#fetcher-conflict", "409"],
 			["#created", null],
 			["#fetcher-created", null],
 		] as const) {
