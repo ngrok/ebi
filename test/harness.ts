@@ -11,8 +11,6 @@ import { extname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { createBuilder } from "vite";
-
 export const fixturesDirectory = join(import.meta.dirname, "fixtures");
 
 function isNext(name: string): boolean {
@@ -31,6 +29,9 @@ export async function buildFixture(name: string): Promise<void> {
 		});
 		return;
 	}
+	// Why not at the top: `test/serve.ts` loads this file in each server that it starts. Vite and its
+	// native bundler add 23 MB and 6 threads to a process that only serves.
+	const { createBuilder } = await import("vite");
 	const builder = await createBuilder({ root: join(fixturesDirectory, name), logLevel: "warn" });
 	await builder.buildApp();
 }
@@ -90,14 +91,24 @@ async function send(response: Response, out: ServerResponse): Promise<void> {
 	out.end();
 }
 
-type FetchHandler = (request: Request) => Promise<Response>;
+type FetchHandler = (request: Request, context?: { nonce: string }) => Promise<Response>;
+
+/**
+ * The response with a policy that allows a stylesheet only with the nonce. Why: a host with a strict
+ * policy gives each request a nonce, and a test asks for one with the `x-test-nonce` header.
+ */
+function withStylePolicy(response: Response, nonce: string): Response {
+	const headers = new Headers(response.headers);
+	headers.set("content-security-policy", `style-src 'nonce-${nonce}'`);
+	return new Response(response.body, { status: response.status, headers });
+}
 
 /** The request handler of a server build: a default export with `fetch` (ebi, TanStack Start), else a React Router build. */
 async function handlerOf(file: string): Promise<FetchHandler> {
 	const build: { default?: { fetch: FetchHandler } } = await import(pathToFileURL(file).href);
 	if (build.default != null) {
 		const ebiEntry = build.default;
-		return async (request) => ebiEntry.fetch(request);
+		return async (request, context) => ebiEntry.fetch(request, context);
 	}
 	const { createRequestHandler } = await import("react-router");
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a React Router server build module is its `ServerBuild`.
@@ -129,8 +140,11 @@ export async function listen(name: string, port = 0): Promise<string> {
 			out.end(readFileSync(file));
 			return;
 		}
-		fetchHandler(toRequest(message, origin))
-			.then(async (response) => send(response, out))
+		const nonce = message.headers["x-test-nonce"];
+		fetchHandler(toRequest(message, origin), typeof nonce === "string" ? { nonce } : undefined)
+			.then(async (response) =>
+				send(typeof nonce === "string" ? withStylePolicy(response, nonce) : response, out),
+			)
 			.catch((error: unknown) => {
 				out.writeHead(500);
 				out.end(String(error));
@@ -174,6 +188,53 @@ export function cpuMs(pid: number): number {
 	}
 }
 
+/** The CPU ids of a list such as `"0-3,6"`. */
+function cpuList(list: string): number[] {
+	return list.split(",").flatMap((range) => {
+		const [first = 0, last = first] = range.split("-").map(Number);
+		return Array.from({ length: last - first + 1 }, (_, index) => first + index);
+	});
+}
+
+/**
+ * Of the CPUs that this process may use, the threads of the first one's core, and the other CPUs.
+ * `undefined` when only one core is allowed, or with no `/proc` or `/sys`. Why a whole core: the two
+ * threads of one core share it, so a server on one thread runs slower while the load generator runs
+ * on the other thread. Why the allowed list: under `taskset` or a cpuset, CPU 0 can be outside it.
+ */
+export function splitCores(): { server: string; client: string } | undefined {
+	try {
+		const allowed = cpuList(
+			/^Cpus_allowed_list:\s+(?<list>\S+)$/mu.exec(readFileSync("/proc/self/status", "utf8"))
+				?.groups?.list ?? "",
+		);
+		const first = allowed[0];
+		if (first == null) {
+			return undefined;
+		}
+		const siblings = cpuList(
+			readFileSync(
+				`/sys/devices/system/cpu/cpu${String(first)}/topology/thread_siblings_list`,
+				"utf8",
+			).trim(),
+		);
+		const server = allowed.filter((cpu) => siblings.includes(cpu));
+		const client = allowed.filter((cpu) => !siblings.includes(cpu));
+		return client.length === 0 ? undefined : { server: server.join(","), client: client.join(",") };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Runs each thread of a process and its children on the given CPUs, such as `"0-1"`. */
+export function pinToCpus(pid: number, cpus: string): void {
+	for (const id of processTree(pid)) {
+		execFileSync("taskset", ["--all-tasks", "--cpu-list", "--pid", cpus, String(id)], {
+			stdio: "ignore",
+		});
+	}
+}
+
 /** The resident memory, in MB, of a process and its children, read from `/proc`. `NaN` where there is no `/proc`. */
 export function rssMB(pid: number): number {
 	try {
@@ -185,6 +246,36 @@ export function rssMB(pid: number): number {
 		return kB / 1024;
 	} catch {
 		return Number.NaN;
+	}
+}
+
+/**
+ * How a server process started: its arguments after the Node binary, with paths relative to the
+ * repository, then its `NODE_OPTIONS`. Why: one V8 flag moves ebi's server CPU by about 10%, so a
+ * report must show the entry and the flags of each server. Empty where there is no `/proc`.
+ */
+export function startCommand(pid: number): string {
+	try {
+		const read = (file: string): string[] =>
+			readFileSync(`/proc/${String(pid)}/${file}`, "utf8")
+				.split("\0")
+				.filter(Boolean);
+		const repository = `${join(import.meta.dirname, "..")}/`;
+		const options = read("environ")
+			.find((variable) => variable.startsWith("NODE_OPTIONS="))
+			?.slice("NODE_OPTIONS=".length)
+			.trim();
+		// Why the length check: Next.js writes its process title over its arguments, so its one argument
+		// is that title. Its flags on the command line do not show; its `NODE_OPTIONS` do.
+		const argv = read("cmdline").map((argument) => argument.trim());
+		return [
+			...(argv.length > 1 ? argv.slice(1) : argv).map((argument) =>
+				argument.replaceAll(repository, ""),
+			),
+			...(options == null || options === "" ? [] : [`NODE_OPTIONS="${options}"`]),
+		].join(" ");
+	} catch {
+		return "";
 	}
 }
 
@@ -201,13 +292,19 @@ async function serveWithAppServer(name: string): Promise<Served> {
 	const url = await new Promise<string>((resolve, reject) => {
 		let buffered = "";
 		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => {
+		const onData = (chunk: string): void => {
 			buffered += chunk;
 			const listening = /"app_server\.urls":\["(?<url>[^"]+)"/u.exec(buffered)?.groups?.url;
 			if (listening != null) {
+				// Why: app-server writes a log line for each request. A string that grows with each line,
+				// and a match on all of it, cost the bench CPU and memory. With no `data` listener, the
+				// stream stays in flowing mode, and Node discards each chunk.
+				child.stdout.off("data", onData);
+				buffered = "";
 				resolve(listening.replace(/\/$/u, "").replace("localhost", "127.0.0.1"));
 			}
-		});
+		};
+		child.stdout.on("data", onData);
 		child.once("exit", (code) => {
 			reject(new Error(`the ${name} app-server exited with ${String(code)}`));
 		});

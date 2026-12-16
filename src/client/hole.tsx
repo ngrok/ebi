@@ -5,9 +5,9 @@
 import { use, useEffect } from "react";
 import type { ReactNode } from "react";
 
-import type { BuiltPage, Payload, QueryEntry, Segment } from "../core/routes.js";
+import type { BuiltPage, Payload, RouteQueries, Segment } from "../core/routes.js";
 import { isRouteErrorResponse, RouteErrorBoundary, useRouteError } from "./route-error.js";
-import { ClientRoute, loadDocument, useNavigate } from "./router.js";
+import { loadDocument, useNavigate } from "./router.js";
 
 /** Never settles: the server render of the build's segment of a `dynamic` route waits at it. */
 const never = new Promise<never>(() => {
@@ -92,7 +92,7 @@ export function holePayload({
 }: {
 	built: Payload;
 	page: BuiltPage;
-	queries: Promise<QueryEntry[]> | null;
+	queries: RouteQueries[] | null;
 	holes: readonly Segment[];
 }): Payload {
 	const { leaf, key, url, heads } = page;
@@ -111,9 +111,8 @@ export function holePayload({
 				}
 				return segment;
 			}
-			return page.client === true
-				? { id: leaf.id, key, element: <ClientRoute id={leaf.id} params={leaf.params} /> }
-				: { ...segment, key };
+			// Why no element for a client page: the segment component renders it from its module.
+			return page.client === true ? { id: leaf.id, key, element: null } : { ...segment, key };
 		}),
 		leaf,
 		url,

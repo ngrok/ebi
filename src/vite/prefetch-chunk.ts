@@ -603,6 +603,8 @@ export type PrefetchSplit = {
 	code: string;
 	/** The code of each chunk, in the order of the routes file. */
 	chunks: string[];
+	/** The id of the route of each chunk, or `?` for a route call that does not spell it out. */
+	routeIds: string[];
 };
 
 type Options = {
@@ -748,5 +750,5 @@ export function splitPrefetch(code: string, options: Options): PrefetchSplit | u
 		}
 	}
 	parts.push(code.slice(at), "\n", stubs.join("\n"), "\n");
-	return { code: parts.join(""), chunks };
+	return { code: parts.join(""), chunks, routeIds: targets.map((target) => target.routeId) };
 }

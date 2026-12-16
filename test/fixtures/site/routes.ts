@@ -57,7 +57,11 @@ export default [
 		route("files", "/files/*", { server: () => import("./app/files.tsx") }),
 		route("again", "/again", { server: () => import("./app/again.tsx") }),
 		route("draft", "/draft", { server: () => import("./app/draft.tsx") }),
+		route("search", "/search", { server: () => import("./app/search.tsx"), prerender: true }),
 		route("thanks", "/thanks", { server: () => import("./app/thanks.tsx"), prerender: true }),
+		// Why these paths: a request has the spelling of the URL parser, `/caf%C3%A9`, not the table's.
+		route("cafe", "/café", { server: () => import("./app/cafe.tsx"), prerender: true }),
+		route("cafe-dish", "/café/:dish", { server: () => import("./app/cafe-dish.tsx") }),
 		route("quiet", "/quiet", { server: () => import("./app/quiet.tsx"), intent: false }),
 		// Outlet context: a client frame passes it; a nested layout's `Outlet` passes none.
 		layout("ctx", { server: () => import("./app/ctx.tsx") }, [
@@ -82,6 +86,10 @@ export default [
 			route("collision-page", "/collision", { client: () => import("./app/collision-page.tsx") }),
 		]),
 		resource("tally-bump", "/tally-bump", { server: () => import("./app/tally-bump.ts") }),
+		route("view-version", "/view-version", { server: () => import("./app/view-version.tsx") }),
+		resource("view-version-read", "/view-version-read", {
+			server: () => import("./app/view-version-read.ts"),
+		}),
 		resource("tally-file", "/tally-file", { server: () => import("./app/tally-file.ts") }),
 		layout("ctx-server", { server: () => import("./app/ctx-server.tsx") }, [
 			route("ctx-server-page", "/ctx-server", {

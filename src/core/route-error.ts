@@ -85,7 +85,16 @@ export function routeErrorOf(
 				...(error.stack != null && { stack: error.stack }),
 				...(digest != null && { digest }),
 			}
-		: { kind: "error", message: String(error) };
+		: { kind: "error", message: messageOf(error) };
+}
+
+/** A thrown value as text. Why the fallback: `String()` throws for an object with no prototype. */
+function messageOf(error: unknown): string {
+	try {
+		return String(error);
+	} catch {
+		return Object.prototype.toString.call(error);
+	}
 }
 
 /** The HTTP status of a page that shows a route error. */

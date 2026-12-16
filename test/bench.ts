@@ -1,15 +1,17 @@
 // Measures the app fixture against its React Router 8 twin in a real browser: the Core Web Vitals of
 // a document load, JavaScript per page, navigation latency cold and after a hover prefetch, and the
-// requests that each navigation makes. The desktop run also measures each server's throughput for
-// the `/endpoints` document. Each page sends a Chrome user agent, and a row loads the page with a
-// Googlebot user agent. Run `pnpm run build` first.
+// requests that each navigation makes. Each page sends a Chrome user agent, and a row loads the page
+// with a Googlebot user agent. `test/bench-cpu.ts` measures each server's CPU. Run `pnpm run build`
+// first.
 //
-//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
+//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check] [--base <ref>]
 //
 // `--slow` emulates a mobile device as Lighthouse does: a 412 × 823 viewport, 150 ms round trip,
 // 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
-// `test/bench-budgets.ts`.
-import { writeFileSync } from "node:fs";
+// `test/bench-budgets.ts`. With `--base`, the git ref of the merge base, it also fails when this
+// branch changes a `jsGzipBytes` line to a number that is not ebi's measured bytes.
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
@@ -17,13 +19,15 @@ import { chromium } from "playwright";
 import type { Browser, Page } from "playwright";
 
 import {
+	botBudgets,
+	botFirstByteBudgetMs,
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
-	serverCpuVsBest,
+	prefetchedVsStartMs,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
-import { buildFixture, cpuMs, serveFixture } from "./harness.ts";
+import { buildFixture, serveFixture, startCommand } from "./harness.ts";
 import { installVitals, readVitals } from "./vitals.ts";
 import type { Vitals } from "./vitals.ts";
 
@@ -33,8 +37,38 @@ const { values } = parseArgs({
 		slow: { type: "boolean", default: false },
 		json: { type: "string" },
 		check: { type: "boolean", default: false },
+		base: { type: "string" },
 	},
 });
+/**
+ * The measured bytes that each `jsGzipBytes` line of a `test/bench-budgets.ts` names, desktop first.
+ * Why from the text: the merge base's file is only text here, and each line has this form.
+ */
+function jsLines(text: string): number[] {
+	const lines = [...text.matchAll(/jsGzipBytes: (?<bytes>\d[\d_]*) \+ JS_ALLOWANCE_BYTES/gu)].map(
+		(match) => Number(match.groups?.bytes?.replaceAll("_", "")),
+	);
+	// Why: a line in another form would turn the check off with no sign.
+	if (lines.length !== 2) {
+		throw new Error(
+			"test/bench-budgets.ts must have two lines `jsGzipBytes: <bytes> + JS_ALLOWANCE_BYTES`.",
+		);
+	}
+	return lines;
+}
+/**
+ * Why: a branch that changes the line must name its own measured bytes. A number under them hides
+ * bytes in the allowance, and a number over them gives later changes room that no one measured.
+ * The allowance still covers a branch that does not change the line. Why before the run: a bad
+ * ref then fails at once, not after the measurements.
+ */
+const headLines = jsLines(readFileSync(new URL("bench-budgets.ts", import.meta.url), "utf8"));
+const baseLines =
+	values.base == null
+		? undefined
+		: jsLines(
+				execFileSync("git", ["show", `${values.base}:test/bench-budgets.ts`], { encoding: "utf8" }),
+			);
 const rounds = Number(values.rounds);
 const profile = values.slow ? "mobile" : "desktop";
 
@@ -44,6 +78,12 @@ const variants: Variant[] = [
 	{ name: "react-router 8", fixture: "app-rr8" },
 	{ name: "tanstack start", fixture: "app-start" },
 	{ name: "next.js 16", fixture: "app-next" },
+	// The same three apps behind `@ngrok/app-server`, as production serves them. Why next to the rows
+	// above, not in place of them: those rows keep their budgets and their history. These rows have
+	// no budget yet.
+	{ name: "ebi on app-server", fixture: "app-app-server" },
+	{ name: "react-router 8 on app-server", fixture: "app-rr8-app-server" },
+	{ name: "tanstack start on app-server", fixture: "app-start-app-server" },
 ];
 
 type Sample = Vitals & {
@@ -57,8 +97,11 @@ type Sample = Vitals & {
 	chainColdMs: number;
 	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
 	hydratingMs: number;
-	/** The same document load with a Googlebot user agent. */
-	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs">;
+	/**
+	 * The same document load with a Googlebot user agent. `doneMs` is the time to the document's last
+	 * byte, which the server's wait sets and the browser's frames do not.
+	 */
+	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs"> & { doneMs: number };
 };
 
 /** How long the island of the hydrating row waits to hydrate after the click. */
@@ -215,6 +258,11 @@ async function measure(
 		userAgent: googlebotUserAgent(browser),
 	});
 	const { ttfbMs, fcpMs, lcpMs } = await readVitals(crawled.page);
+	const doneMs = await crawled.page.evaluate(
+		() =>
+			(performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)
+				?.responseEnd ?? 0,
+	);
 	await crawled.page.context().close();
 	// Why ebi only: the other variants have no `/deep` route. Why a chain: a dashboard route imports
 	// shared chunks that import more chunks, and a cold click must load them all at once.
@@ -302,155 +350,7 @@ async function measure(
 		prefetchedRequests,
 		chainColdMs,
 		hydratingMs,
-		bot: { ttfbMs, fcpMs, lcpMs },
-	};
-}
-
-/** The clients that send requests at the same time in the throughput run. */
-const CONCURRENCY = 50;
-
-type Throughput = {
-	variant: string;
-	rps: number;
-	p50Ms: number;
-	p99Ms: number;
-	/** CPU time that the server's processes spend on one request. */
-	cpuMsPerRequest: number;
-};
-
-/** The user agent of the throughput run: desktop Chrome, as a browser sends. */
-const SERVER_USER_AGENT =
-	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-
-/** Sends `GET /endpoints` with `CONCURRENCY` clients for `ms`, and returns each latency. */
-async function hammer(url: string, ms: number): Promise<number[]> {
-	const end = performance.now() + ms;
-	const latencies: number[] = [];
-	await Promise.all(
-		Array.from({ length: CONCURRENCY }, async () => {
-			while (performance.now() < end) {
-				const start = performance.now();
-				// oxlint-disable-next-line no-await-in-loop -- each client sends its next request when the last one ends.
-				// Why the user agent: Node's own, `node`, is a bot to `isbot`.
-				const response = await fetch(`${url}/endpoints`, {
-					headers: { "user-agent": SERVER_USER_AGENT },
-				});
-				// oxlint-disable-next-line no-await-in-loop -- the time includes the whole body.
-				await response.arrayBuffer();
-				if (response.status !== 200) {
-					throw new Error(`${url}/endpoints sent ${String(response.status)}`);
-				}
-				latencies.push(performance.now() - start);
-			}
-		}),
-	);
-	return latencies;
-}
-
-/**
- * The throughput run starts a new process of each server `PROCESSES` times. Each process gets a
- * warm-up and `ROUNDS` rounds, and each round loads each server for `ROUND_MS`, one at a time.
- */
-const PROCESSES = 3;
-const ROUNDS = 3;
-const ROUND_MS = 1000;
-/** The unmeasured load just before each measured window, so each server starts with warm connections. */
-const REWARM_MS = 250;
-
-type Rounds = {
-	rows: Throughput[];
-	/** The other variant with the least CPU per request, or `undefined` when a sample failed. */
-	reference: string | undefined;
-	/** ebi's CPU per request over the reference's, in all processes. `NaN` when a sample failed. */
-	cpuRatio: number;
-	/** The same ratio for each process, to show the spread. */
-	cpuRatios: number[];
-};
-
-/**
- * Loads each server in turn, in order and then in reverse, so ebi and each other server load within
- * seconds of each other, and no server always follows the same one. A server's CPU per request is
- * its CPU over its requests in all rounds of all its processes.
- *
- * Why new processes: the ratio moved from 1.16 to 1.60 between runs of the same code, while the
- * rounds of one process stayed close (1.28 to 1.43 in one run, 1.45 to 2.0 in another). So most of
- * the spread comes with a process, such as from its heap or the CPU core that it gets, and only more
- * processes average it. Why pooled, not a median of rounds: a 10 ms CPU tick is about 0.012 ms of a
- * request in one round, and it moved a median near the budget across it.
- */
-async function throughput(names: string[], fixtures: string[]): Promise<Rounds> {
-	const latencies = names.map((): number[] => []);
-	const cpu = names.map((): number[][] => []);
-	const counts = names.map((): number[][] => []);
-	const elapsed = names.map(() => 0);
-	for (let process = 0; process < PROCESSES; process += 1) {
-		// oxlint-disable-next-line no-await-in-loop -- each set of processes runs alone.
-		const servers = await Promise.all(fixtures.map(async (fixture) => serveFixture(fixture)));
-		try {
-			for (const { url } of servers) {
-				// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-				await hammer(url, 1000);
-			}
-			for (const index of names.keys()) {
-				cpu[index]?.push([]);
-				counts[index]?.push([]);
-			}
-			for (let round = 0; round < ROUNDS; round += 1) {
-				const order = [...names.keys()];
-				if ((process * ROUNDS + round) % 2 === 1) {
-					order.reverse();
-				}
-				for (const index of order) {
-					const { url, pid } = servers[index] ?? { url: "", pid: 0 };
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-					await hammer(url, REWARM_MS);
-					const before = cpuMs(pid);
-					const started = performance.now();
-					// oxlint-disable-next-line no-await-in-loop -- one server at a time, so the servers share no CPU.
-					const times = await hammer(url, ROUND_MS);
-					// Why the time of the call: `hammer` waits for the requests in flight at its deadline.
-					elapsed[index] = (elapsed[index] ?? 0) + performance.now() - started;
-					latencies[index]?.push(...times);
-					cpu[index]?.at(-1)?.push(cpuMs(pid) - before);
-					counts[index]?.at(-1)?.push(times.length);
-				}
-			}
-		} finally {
-			for (const server of servers) {
-				server.close();
-			}
-		}
-	}
-	const sum = (numbers: number[]): number => numbers.reduce((total, number) => total + number, 0);
-	// CPU per request in the given processes. `NaN` when a `/proc` read failed or a round had no request.
-	const costOf = (index: number, processes: number[]): number => {
-		const used = processes.flatMap((process) => cpu[index]?.[process] ?? []);
-		const done = processes.flatMap((process) => counts[index]?.[process] ?? []);
-		return done.length === 0 || done.includes(0) ? Number.NaN : sum(used) / sum(done);
-	};
-	const all = Array.from({ length: PROCESSES }, (_, process) => process);
-	const perRequest = names.map((_, index) => costOf(index, all));
-	const others = perRequest.slice(1);
-	const reference = others.every((cost) => Number.isFinite(cost))
-		? 1 + others.indexOf(Math.min(...others))
-		: -1;
-	const rows = names.map((variant, index) => {
-		const sorted = (latencies[index] ?? []).toSorted((a, b) => a - b);
-		const at = (share: number): number =>
-			Math.round(sorted[Math.floor((sorted.length - 1) * share)] ?? Number.NaN);
-		return {
-			variant,
-			rps: Math.round(sorted.length / ((elapsed[index] ?? Number.NaN) / 1000)),
-			p50Ms: at(0.5),
-			p99Ms: at(0.99),
-			cpuMsPerRequest: Math.round((perRequest[index] ?? Number.NaN) * 100) / 100,
-		};
-	});
-	return {
-		rows,
-		reference: names[reference],
-		cpuRatio: (perRequest[0] ?? Number.NaN) / (perRequest[reference] ?? Number.NaN),
-		cpuRatios: all.map((process) => costOf(0, [process]) / costOf(reference, [process])),
+		bot: { ttfbMs, fcpMs, lcpMs, doneMs },
 	};
 }
 
@@ -466,7 +366,25 @@ for (const variant of variants) {
 await buildFixture("held");
 const served = await Promise.all(variants.map(async (variant) => serveFixture(variant.fixture)));
 const heldServer = await serveFixture("held");
+const servers = variants.map((variant, index) => ({
+	variant: variant.name,
+	command: startCommand(served[index]?.pid ?? 0),
+}));
 await buildFixture("site");
+
+/** The time to the first byte of `url` for `userAgent`, from this process, with no throttle. */
+async function firstByteMs(url: string, userAgent: string): Promise<number> {
+	const started = performance.now();
+	const response = await fetch(url, { headers: { "user-agent": userAgent } });
+	if (response.status !== 200) {
+		throw new Error(`${url} answered ${String(response.status)} to ${userAgent}`);
+	}
+	const reader = response.body?.getReader();
+	await reader?.read();
+	const elapsed = performance.now() - started;
+	await reader?.cancel();
+	return elapsed;
+}
 
 /**
  * The time to the first byte of a document with no PPR shell, whose one boundary takes 1 s: the
@@ -501,8 +419,7 @@ const browser = await chromium.launch(
 	process.env.EBI_CHROME == null ? {} : { executablePath: process.env.EBI_CHROME },
 );
 const samples: Sample[] = [];
-let servers: Throughput[] = [];
-let cpu: Rounds | undefined;
+const botFirstByteSamples: number[] = [];
 try {
 	for (let round = 0; round < rounds; round += 1) {
 		for (const [index, variant] of variants.entries()) {
@@ -512,13 +429,12 @@ try {
 			);
 		}
 	}
-	// Why desktop only: the mobile profile throttles the browser, not the server.
-	if (!values.slow) {
-		cpu = await throughput(
-			variants.map((variant) => variant.name),
-			variants.map((variant) => variant.fixture),
-		);
-		servers = cpu.rows;
+	// Why from Node, not the browser: the mobile profile's 150 ms latency hides a server wait of up to
+	// about that long, such as a loader that only the mobile Googlebot waits for.
+	const botUserAgent = googlebotUserAgent(browser);
+	for (let round = 0; round < rounds; round += 1) {
+		// oxlint-disable-next-line no-await-in-loop -- one request at a time, so each time is its own.
+		botFirstByteSamples.push(await firstByteMs(`${served[0]?.url ?? ""}/endpoints`, botUserAgent));
 	}
 } finally {
 	await browser.close();
@@ -535,7 +451,7 @@ const rows: Row[] = variants.map((variant) => {
 		median(own.map((sample) => sample[key]));
 	return {
 		variant: variant.name,
-		jsGzipKB: Math.round(pick("jsGzipBytes") / 102.4) / 10,
+		jsGzipBytes: pick("jsGzipBytes"),
 		ttfbMs: Math.round(pick("ttfbMs")),
 		fcpMs: Math.round(pick("fcpMs")),
 		lcpMs: Math.round(pick("lcpMs")),
@@ -551,15 +467,26 @@ const rows: Row[] = variants.map((variant) => {
 
 const botRows = variants.map((variant) => {
 	const own = samples.filter((sample) => sample.variant === variant.name);
-	const pick = (key: keyof Sample["bot"]): number =>
-		Math.round(median(own.map((sample) => sample.bot[key])));
+	// Why NaN: `readVitals` gives 0 for a metric that the page never reported, such as a blank page
+	// with no LCP. A NaN fails the check, and a 0 would pass it.
+	const pick = (key: keyof Sample["bot"]): number => {
+		const measured = own.map((sample) => sample.bot[key]);
+		return measured.every((value) => value > 0) ? Math.round(median(measured)) : Number.NaN;
+	};
 	return {
 		variant: variant.name,
 		ttfbMs: pick("ttfbMs"),
 		fcpMs: pick("fcpMs"),
 		lcpMs: pick("lcpMs"),
+		doneMs: pick("doneMs"),
 	};
 });
+
+const botBudget = botBudgets[profile];
+const ebiBot = botRows[0];
+const botMisses = (["ttfbMs", "lcpMs"] as const).filter(
+	(metric) => ebiBot != null && !(ebiBot[metric] <= botBudget[metric]),
+);
 
 const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "ttfbMs", label: "TTFB", unit: " ms" },
@@ -568,7 +495,7 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 	{ metric: "cls", label: "CLS", unit: "" },
 	{ metric: "tbtMs", label: "TBT", unit: " ms" },
 	{ metric: "inpMs", label: "INP", unit: " ms" },
-	{ metric: "jsGzipKB", label: "JS (gzip)", unit: " KB" },
+	{ metric: "jsGzipBytes", label: "JS (gzip)", unit: " B" },
 	{ metric: "coldMs", label: "Cold nav", unit: " ms" },
 	{ metric: "coldRequests", label: "Requests", unit: "" },
 	{ metric: "prefetchedMs", label: "Prefetched nav", unit: " ms" },
@@ -577,21 +504,18 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
-const cpuRatio = cpu?.cpuRatio ?? Number.NaN;
-/**
- * The check uses the lowest ratio of the processes. Why: a change in ebi's code moves the ratio of
- * each process, while one process of the same code can measure up to 0.3 higher than another, such
- * as 1.51, 1.81, and 1.63 in one CI run. The pooled ratio of 3 processes still went from 1.35 to
- * 1.64 between two runs of the same code.
- */
-const cpuGateRatio = Math.min(...(cpu?.cpuRatios ?? [Number.NaN]));
-// Why `!(… <= …)`: on Linux, a ratio that is not a number comes from a failed sample, and it must
-// not pass. Other systems have no `/proc`, so the CPU time is not known there.
-const cpuMiss = cpu != null && process.platform === "linux" && !(cpuGateRatio <= serverCpuVsBest);
+const jsLine = headLines[profile === "desktop" ? 0 : 1];
+const jsLineChanged = baseLines != null && baseLines.join(",") !== headLines.join(",");
+const jsLineMiss = jsLineChanged && jsLine !== ebiRow?.jsGzipBytes;
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
 const chainMiss = chainMs > chainBudgetMs[profile];
+// Why mobile only: see `prefetchedVsStartMs`. `NaN` fails the check when a row is missing.
+const startRow = rows.find((row) => row.variant === "tanstack start");
+const prefetchedOverStart =
+	(ebiRow?.prefetchedMs ?? Number.NaN) - (startRow?.prefetchedMs ?? Number.NaN);
+const prefetchedOverStartMiss = values.slow && !(prefetchedOverStart <= prefetchedVsStartMs);
 const hydratingMs = Math.round(
 	median(
 		samples
@@ -602,6 +526,8 @@ const hydratingMs = Math.round(
 const hydratingRuns = samples.filter(
 	(sample) => sample.variant === "ebi" && !Number.isNaN(sample.hydratingMs),
 ).length;
+const botFirstByte = Math.round(median(botFirstByteSamples));
+const botFirstByteMiss = !(botFirstByte <= botFirstByteBudgetMs);
 const noShellMs = Math.round(median(noShellSamples));
 const noShellMiss = noShellMs > noShellFirstByteBudgetMs;
 function tableRow(cells: string[]): string {
@@ -630,47 +556,57 @@ process.stdout.write(
 			? "ebi is within each budget."
 			: `ebi misses its budget for ${misses.map((miss) => miss.label).join(", ")}.`,
 		"",
-		"The same document load with a Googlebot user agent, which a server may answer with its bot path. No budget.",
+		"The rows on app-server run each framework behind `@ngrok/app-server`, as production does. app-server compresses each answer with brotli and adds security headers (such as `x-content-type-options` and `referrer-policy`), `server-timing`, and a request id, and writes a log line for each request. Their times differ from the rows above by that work, not by a change in the framework. They have no budget yet.",
 		"",
-		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
-		tableRow(["---", "---:", "---:", "---:"]),
+		`Servers on Node ${process.version}: ${servers.map(({ variant, command }) => (command === "" ? variant : `${variant} \`${command}\``)).join(", ")}.`,
+		"",
+		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
+		"",
+		"Last byte is the time to the document's last byte. It has no budget yet.",
+		"",
+		tableRow(["Variant", "TTFB", "FCP", "LCP", "Last byte"]),
+		tableRow(["---", "---:", "---:", "---:", "---:"]),
 		...botRows.map((row) =>
 			tableRow([
 				row.variant,
 				`${String(row.ttfbMs)} ms`,
 				`${String(row.fcpMs)} ms`,
 				`${String(row.lcpMs)} ms`,
+				`${String(row.doneMs)} ms`,
 			]),
 		),
+		tableRow([
+			"ebi budget",
+			`${String(botBudget.ttfbMs)} ms${botMisses.includes("ttfbMs") ? " ❌" : ""}`,
+			"",
+			`${String(botBudget.lcpMs)} ms${botMisses.includes("lcpMs") ? " ❌" : ""}`,
+			"",
+		]),
 		"",
+		botMisses.length === 0
+			? "ebi's Googlebot row is within its budgets."
+			: `ebi's Googlebot row misses its budget for ${botMisses.map((metric) => (metric === "ttfbMs" ? "TTFB" : "LCP")).join(", ")}.`,
+		"",
+		...(jsLineChanged
+			? [
+					`This branch changes the first-load JS line to ${String(jsLine)} B. ebi measures ${String(ebiRow?.jsGzipBytes)} B; the line must name that number${jsLineMiss ? " ❌" : ""}.`,
+					"",
+				]
+			: []),
+		...(values.slow
+			? [
+					`ebi: its prefetched click minus TanStack Start's in this run is ${String(prefetchedOverStart)} ms; the budget is ${String(prefetchedVsStartMs)} ms${prefetchedOverStartMiss ? " ❌" : ""}.`,
+					"",
+				]
+			: []),
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
 		"",
+		`ebi: \`/endpoints\` sends its first byte to this profile's Googlebot in ${String(botFirstByte)} ms, from Node with no throttle; the budget is ${String(botFirstByteBudgetMs)} ms${botFirstByteMiss ? " ❌" : ""}.`,
+		"",
 		`ebi: a document with no PPR shell and a boundary of 1 s (the site fixture's \`/pricing?__noppr\`) sends its first byte in ${String(noShellMs)} ms; the budget is ${String(noShellFirstByteBudgetMs)} ms${noShellMiss ? " ❌" : ""}.`,
 		"",
-		...(servers.length === 0
-			? []
-			: [
-					`### Server throughput, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}, ${String(PROCESSES)} processes of each server, ${String(ROUNDS)} rounds of ${String(ROUND_MS / 1000)} s each`,
-					"",
-					"Each server runs in its own process. The fixture API waits 50 ms for the list, so no server passes about 1,000 requests/s; the CPU time per request shows the cost of a render.",
-					"",
-					tableRow(["Variant", "Requests/s", "p50", "p99", "Server CPU per request"]),
-					tableRow(["---", "---:", "---:", "---:", "---:"]),
-					...servers.map((row) =>
-						tableRow([
-							row.variant,
-							String(row.rps),
-							`${String(row.p50Ms)} ms`,
-							`${String(row.p99Ms)} ms`,
-							`${String(row.cpuMsPerRequest)} ms`,
-						]),
-					),
-					"",
-					`ebi uses ${cpuRatio.toFixed(2)}× the server CPU per request of ${cpu?.reference ?? "the best other variant (a sample failed)"}, over all processes (each process: ${(cpu?.cpuRatios ?? []).map((ratio) => ratio.toFixed(2)).join(", ")}). The budget is ${String(serverCpuVsBest)}× for the lowest process, ${cpuGateRatio.toFixed(2)}×${cpuMiss ? " ❌" : ""}.`,
-					"",
-				]),
 	].join("\n"),
 );
 if (values.json != null) {
@@ -680,13 +616,11 @@ if (values.json != null) {
 			{
 				profile,
 				rounds,
+				node: process.version,
+				servers,
 				rows,
 				botRows,
-				servers,
-				cpu:
-					cpu == null
-						? null
-						: { reference: cpu.reference, ratio: cpu.cpuRatio, rounds: cpu.cpuRatios },
+				botFirstByteSamples,
 				samples,
 				noShellSamples,
 			},
@@ -695,6 +629,15 @@ if (values.json != null) {
 		),
 	);
 }
-if (values.check && (misses.length > 0 || cpuMiss || chainMiss || noShellMiss)) {
+if (
+	values.check &&
+	(misses.length > 0 ||
+		botMisses.length > 0 ||
+		botFirstByteMiss ||
+		chainMiss ||
+		prefetchedOverStartMiss ||
+		noShellMiss ||
+		jsLineMiss)
+) {
 	process.exitCode = 1;
 }

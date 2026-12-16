@@ -50,8 +50,11 @@ export type PrefetchArgs<RouteParams = Params, Search = unknown> = {
 	prefetch: (options: QueryOptionsLike) => void;
 };
 
-/** What a route's `prefetch` declares: the queries that its page mounts first. */
-export type PrefetchFn = (args: PrefetchArgs) => void;
+/**
+ * What a route's `prefetch` declares: the queries that its page mounts first. The server waits for a
+ * promise that it returns before it reads the declared queries.
+ */
+export type PrefetchFn = (args: PrefetchArgs) => void | Promise<void>;
 
 export type ServerRouteModule = {
 	default: unknown;
@@ -198,6 +201,26 @@ export type ResourceModule<RouteParams = Params> = {
 
 export type ClientRouteModule = { default: unknown; ErrorBoundary?: unknown; handle?: unknown };
 
+/**
+ * What a build knows about a route module that it dropped, such as the names that it exports. The
+ * rsc build writes it in place of a client module's import when it can read the module.
+ */
+export type ModuleFacts = { exports: readonly string[] };
+
+/** Whether a route option is the facts of a dropped module. */
+export function isModuleFacts(value: unknown): value is ModuleFacts {
+	return typeof value === "object" && value != null && Array.isArray(Reflect.get(value, "exports"));
+}
+
+/**
+ * The names that a route's `side` module exports, when the build wrote them, or `undefined`. Why one
+ * function: a `module` route (#121) keeps the client half's facts in another place.
+ */
+export function routeExports(item: RouteDef, side: "client"): readonly string[] | undefined {
+	const value = item[side];
+	return isModuleFacts(value) ? value.exports : undefined;
+}
+
 export type RouteDef = {
 	id: string;
 	/** The absolute pattern of a page, such as `/endpoints/:id`. A layout has none. */
@@ -206,15 +229,18 @@ export type RouteDef = {
 	kind?: "resource";
 	/** A server route or layout. `true` in the ssr and client builds. */
 	server?: (() => Promise<ServerRouteModule>) | true;
-	/** A client route: the browser renders it, so a navigation to it needs no server payload. */
-	client?: (() => Promise<ClientRouteModule>) | true;
+	/**
+	 * A client route: the browser renders it, so a navigation to it needs no server payload. In the
+	 * rsc build, the module's `ModuleFacts` when the build can read them, or `true`.
+	 */
+	client?: (() => Promise<ClientRouteModule>) | true | ModuleFacts;
 	/**
 	 * The queries to warm on intent and to stream into the document on the first load.
 	 * Why a method: each route types its own params, and a method's parameter is bivariant, so a
 	 * typed route still fits `RouteDef`.
 	 */
 	// oxlint-disable-next-line typescript/method-signature-style -- the bivariance above is the point.
-	prefetch?(args: PrefetchArgs): void;
+	prefetch?(args: PrefetchArgs): void | Promise<void>;
 	/** A Standard Schema (zod, valibot, …) for the page's search params. Pages only. */
 	search?: StandardSchemaV1;
 	/** Prerender at build time. A page with dynamic holes gets a partial prerender (PPR) shell. */
@@ -429,6 +455,23 @@ function compilePage(item: RouteDef & { path: string }, parents: readonly Match[
 	return page;
 }
 
+/**
+ * Each character that the URL parser writes as an escape in a path, such as the `é` of `/café`. Why
+ * not half of a surrogate pair (`\p{Cs}`): `encodeURIComponent` throws on it, and no request has it.
+ */
+const REQUEST_ESCAPES = /[^!-~\p{Cs}]|["#<>?^`{}]/gu;
+
+/**
+ * A route path in the spelling of a request: a browser and `new URL().pathname` give `/caf%C3%A9`
+ * for `/café`. It keeps an escape that the path has, so `/%7Eana` and `/~ana` stay two paths.
+ *
+ * @example
+ * requestSpelling("/café/:dish"); // => "/caf%C3%A9/:dish"
+ */
+export function requestSpelling(path: string): string {
+	return path.replaceAll(REQUEST_ESCAPES, encodeURIComponent);
+}
+
 /** Whether a page's pattern can match a path with `count` segments. */
 function fits(page: CompiledPage, count: number): boolean {
 	return page.splat ? count >= page.parts.length - 1 : page.parts.length === count;
@@ -577,7 +620,17 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 				const self = Object.freeze({ route: item, params: NO_PARAMS, key: item.id });
 				visit(item.children, Object.freeze([...parents, self]));
 			} else if (item.path != null) {
-				pages.push(compilePage({ ...item, path: item.path }, parents));
+				const page = compilePage({ ...item, path: item.path }, parents);
+				pages.push(page);
+				// Why a copy: the lookup matches a static part by its characters, and a request spells
+				// `/café` as `/caf%C3%A9`. The copy is beside its page, so the order of the table still
+				// decides, and it keeps the page's chain, so both spellings give one segment key. Why at
+				// compile time: a lookup then does no more work.
+				const parts = segmentsOf(requestSpelling(item.path));
+				// Why the check: the name of a param is in no request, so its spelling makes no new pattern.
+				if (parts.some((part, index) => page.names[index] == null && part !== page.parts[index])) {
+					pages.push({ ...page, parts });
+				}
 			}
 		}
 	};
@@ -638,10 +691,10 @@ export function compileRoutes(routes: readonly RouteDef[]): Matcher {
 		}
 		const { page, params } = found;
 		const search = page.keysQuery && query !== "" ? sortedSearch(query) : "";
-		return [
-			...page.parents,
-			{ route: page.route, params, key: `${page.route.id}@${pathname}${search}` },
-		];
+		// Why the key of the chain for an exact static path: a request can spell the path another way,
+		// and the server leaves out an empty query, so both sides must name one segment.
+		const key = exact?.chain?.at(-1)?.key ?? `${page.route.id}@${pathname}`;
+		return [...page.parents, { route: page.route, params, key: key + search }];
 	};
 }
 
@@ -774,6 +827,23 @@ export type QueryEntry =
 	| { key: readonly unknown[]; ok: true; data: unknown; at: number }
 	| { key: readonly unknown[]; ok: false; late?: Promise<unknown> };
 
+/**
+ * The streamed queries of one route of a document. Why the id from the server: the browser's route
+ * table cannot tell whether a `prefetch` that it imports is defined.
+ */
+export type RouteQueries = {
+	id: string;
+	entries: Promise<QueryEntry[]>;
+	/**
+	 * How `entries` ended, as a promise that does not reject. The router sets it one time. Why on
+	 * this object: a render must read the same promise each time, and a table of them costs more.
+	 */
+	settled?: Promise<QueriesSettled>;
+};
+
+/** How a route's streamed queries ended: their entries, or the error of the route's `prefetch`. */
+export type QueriesSettled = readonly QueryEntry[] | { error: unknown };
+
 /** The answer to a navigation or a form submit: the segments the client lacks, or a redirect. */
 export type NavPayload = {
 	segments: Segment[];
@@ -790,8 +860,11 @@ export type Payload = NavPayload & {
 	/** The page route and its params, so the client can rebuild its matches and seed queries. */
 	leaf: { id: string; params: Params };
 	url: string;
-	/** The page's streamed queries. In a PPR shell this never resolves, so it is a dynamic hole. */
-	queries?: Promise<QueryEntry[]> | null;
+	/**
+	 * The streamed queries of each route of the page that declares some, layouts first. In a PPR
+	 * shell they never settle, so the first route that declares queries is a dynamic hole.
+	 */
+	queries?: RouteQueries[] | null;
 	/**
 	 * Where the browser fetches static segment files: the build's own directory. Why in the payload
 	 * and not in the client code: the directory changes on each build, and a client chunk that held it
@@ -806,9 +879,10 @@ export type Payload = NavPayload & {
  * then renders nothing to Flight, and the server and the browser build the page's segment from
  * these values.
  *
- * `sent` is present when the page declares queries. A later script of the document pushes one item:
- * the JSON text of the queries, or 0 when JSON cannot hold them and the document's Flight data has
- * them.
+ * `sent` and `queried` are present when a route of the page declares queries. `queried` has the id
+ * of each such route, layouts first. A later script of the document pushes one item to `sent`: the
+ * JSON text of the queries, one list for each id, or 0 when JSON cannot hold them and the
+ * document's Flight data has them.
  *
  * `heads` is present when the request's document tags are not the build's: the `head` of each
  * layout, outer layout first, with `null` for a layout that has none.
@@ -818,6 +892,7 @@ export type BuiltPage = {
 	key: string;
 	url: string;
 	sent?: (string | 0)[] | undefined;
+	queried?: string[] | undefined;
 	heads?: (readonly MetaDescriptor[] | null)[] | undefined;
 	/**
 	 * The place of each segment that the request renders, such as a `dynamic` layout. The document's
@@ -829,13 +904,28 @@ export type BuiltPage = {
 	client?: true | undefined;
 };
 
-/** The Flight data of a document with holes (see `BuiltPage`): the request's segments, and the page's queries. */
+/**
+ * The Flight data of a document with holes (see `BuiltPage`): the request's segments, and the
+ * queries of each route of the page that declares some. Each route waits for its own queries in its
+ * segment. So a hole waits only for the queries of the routes inside it, and a route above each
+ * hole waits for its own as in each other document.
+ */
 export type HoleData = {
 	segments: Promise<Segment[]>;
-	queries: Promise<QueryEntry[]> | null;
+	queries: RouteQueries[] | null;
 };
 
 /** The global with the Flight text of the build's document, which holds the layouts of a `BuiltPage`. */
 export const BUILT_DOCUMENT = "__EBI_BUILT";
 /** The global with the `BuiltPage` of a document. */
 export const BUILT_PAGE = "__EBI_PAGE";
+
+/**
+ * The files of the client build that a document asks the browser for with its HTML, as URLs: the
+ * entry with each chunk that it imports, and for each client route, by its id, the chunks and the
+ * styles of its module and of its `prefetch`. A route's list leaves out the entry's chunks.
+ */
+export type Preloads = {
+	entry: readonly string[];
+	routes: Readonly<Record<string, { js: readonly string[]; css: readonly string[] }>>;
+};

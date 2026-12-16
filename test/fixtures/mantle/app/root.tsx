@@ -1,5 +1,6 @@
 import {
 	extractThemeCookie,
+	getInitialHtmlThemeProps,
 	PreventWrongThemeFlashScript,
 	ThemeProvider,
 } from "@ngrok/mantle/theme";
@@ -11,7 +12,6 @@ import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
 import { nonce } from "../../../../dist/server/index.js";
-import { Document } from "./document.tsx";
 import "./app.css";
 
 /**
@@ -25,7 +25,11 @@ export function loader({ request }: { request: Request }): { ssrCookie: string |
 export default function Root({ loaderData }: { loaderData: ReturnType<typeof loader> }): ReactNode {
 	const { ssrCookie } = loaderData;
 	return (
-		<Document ssrCookie={ssrCookie}>
+		<html
+			lang="en"
+			{...getInitialHtmlThemeProps({ className: "h-full", ssrCookie })}
+			suppressHydrationWarning
+		>
 			<head>
 				<meta charSet="utf-8" />
 				{/* Why: with no icon, Chromium requests /favicon.ico and logs its 404 as a console error. */}
@@ -47,6 +51,6 @@ export default function Root({ loaderData }: { loaderData: ReturnType<typeof loa
 					</TooltipProvider>
 				</ThemeProvider>
 			</body>
-		</Document>
+		</html>
 	);
 }

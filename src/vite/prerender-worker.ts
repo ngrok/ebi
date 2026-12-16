@@ -5,12 +5,12 @@ import { parentPort, workerData } from "node:worker_threads";
 import type { build } from "../server/entry.rsc.js";
 
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `prerenderInWorker` passes this shape.
-const { entry } = workerData as { entry: string };
+const { entry, dotenvKeys } = workerData as { entry: string; dotenvKeys: string[] };
 try {
 	// oxlint-disable-next-line typescript/no-unsafe-assignment -- `import()` of a built file has no type; it is this package's rsc entry.
 	const module: { build: typeof build } = await import(entry);
 	// oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker's MessagePort has no origin.
-	parentPort?.postMessage({ result: await module.build() });
+	parentPort?.postMessage({ result: await module.build({ dotenvKeys }) });
 } catch (error) {
 	// Why the fields: an error loses its class and its fields when it goes to another thread.
 	const sent = {

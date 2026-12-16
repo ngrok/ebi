@@ -110,7 +110,7 @@ export default function createQueryClient(): QueryClient {
 
 - The router calls the function once in the browser and once for each server request. Two requests never share a client.
 - The router uses the client as it is. The browser's intent prefetch and each page's hooks use it, so its `QueryCache` hooks see each query that they start.
-- On a document load, the server calls each declared query's own `queryFn`, not the client. So each query that a route `prefetch` declares needs its own `queryFn`. A result in the time budget goes into the client with `setQueryData`, which runs no `QueryCache` `onSuccess`. A result that misses the budget resolves through the client in the browser, which runs it.
+- On a document load, the server calls each declared query's own `queryFn`, not the client. So each query that a route `prefetch` declares needs its own `queryFn`. A result in the time budget goes into the client with `setQueryData`, which runs no `QueryCache` `onSuccess`. A result that misses the budget resolves through the client, on the server and in the browser, which runs it.
 - On the server, TanStack keeps a query's cache with no timer by default. A finite `gcTime` in the client's options keeps each request's cache in memory for that long. Set `gcTime` only in the browser, such as with `typeof window === "undefined" ? {} : { gcTime: 300_000 }`.
 - Render no second `QueryClientProvider` in the app. A page under it reads the other client, and a prefetched query fetches again.
 - Setting `client` turns Query on. A path that names no file stops the build with `EBI_QUERY_CLIENT`.
@@ -118,7 +118,16 @@ export default function createQueryClient(): QueryClient {
 
 ## The query time budget
 
-On a document load, the server waits `queryTimeoutMs` (default 300) for the route's queries. A query that settles in time is in the first HTML. A query that misses the budget streams later in the same response, and the browser takes the server's result. It does not start the request again.
+On a document load, the server waits `queryTimeoutMs` (default 300) for the route's queries. A query that settles in time is in the first HTML. A query that misses the budget streams later in the same response: the server renders the route when the query answers, and the browser takes the server's result. It does not start the request again.
+
+- Each route waits for its own queries only. A layout whose queries answer in time is in the first HTML when its page's query is late.
+- The route shows the nearest `Suspense` fallback until its late query answers. With no boundary above the route, the document waits for the query.
+- No boundary can be above a root layout. So a root layout that declares `prefetch` holds the first byte of each document under it until its queries answer, past the budget too. Declare the queries in a layout under a boundary to send the document at once. The cost is the time of the query: in ebi's `layouts` fixture, a root layout whose query takes 150 ms sends the first byte of its document at 158 ms, and a document whose late query is under a boundary sends it at 6 ms.
+- A late query fails when its request ends, and after 30 seconds.
+- The component that reads a late query that fails decides what shows. `useSuspenseQuery` throws the error, so the route's error boundary shows, with a 500 when no byte of the document went out. `useQuery` with its default options does not throw: the document is a 200, the component renders as pending on the server, and the browser runs the query again. Options such as `throwOnError` and `retryOnMount: false` change that, as they do in the browser.
+- When a layout and its page declare a query with the same key, the server sends one request for it.
+- A `prefetch` can be `async`. The server waits for it before it reads the route's queries, so the wait adds to the time before the route renders.
+- An error that a route's `prefetch` throws goes to the error boundary of that route.
 
 Set a lower budget for a page whose first paint matters more than its data:
 
@@ -153,6 +162,8 @@ export default function Pricing() {
 ```
 
 Call `request()` only after `await dynamic()`. `isPrerendering()` is `true` while the build renders a page.
+
+A hole guards its own output only. To keep the pages under a layout from a visitor, check the session in the layout's `loader`: a check in a component, such as one around `<Outlet />`, refuses after the server started the queries of those pages, and the document can hold their data.
 
 ## An API next to the app
 

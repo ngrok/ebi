@@ -13,6 +13,8 @@ export type LinkProps<Path extends RoutePath> = Omit<ComponentProps<"a">, "href"
 		reloadDocument?: boolean;
 		/** Keep the scroll offset, such as for a tab or a filter that changes the URL of the page on screen. */
 		preventScrollReset?: boolean;
+		/** Show the target in a view transition of the document. See `useViewTransitionState`. */
+		viewTransition?: boolean;
 	};
 
 /**
@@ -28,6 +30,7 @@ export function Link<const Path extends RoutePath>({
 	hash,
 	reloadDocument = false,
 	preventScrollReset = false,
+	viewTransition = false,
 	...rest
 }: LinkProps<Path>): ReactNode {
 	const url = buildHref(to, { params, search, hash });
@@ -36,6 +39,7 @@ export function Link<const Path extends RoutePath>({
 			href={url}
 			data-reload={reloadDocument ? "" : undefined}
 			data-keep-scroll={preventScrollReset ? "" : undefined}
+			data-view-transition={viewTransition ? "" : undefined}
 			{...rest}
 		/>
 	);

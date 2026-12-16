@@ -4,6 +4,13 @@ import { EbiError } from "./errors.ts";
 import { decodeErrorDigest, errorDigest, routeErrorOf, statusOf } from "./route-error.ts";
 
 describe("routeErrorOf", () => {
+	it("describes a thrown object with no prototype in dev instead of throwing", () => {
+		expect(routeErrorOf(Object.create(null), { dev: true })).toStrictEqual({
+			kind: "error",
+			message: "[object Object]",
+		});
+	});
+
 	it("keeps the status of a thrown response and names it", () => {
 		const error = routeErrorOf(new Response(null, { status: 404 }), { dev: false });
 

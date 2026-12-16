@@ -6,8 +6,8 @@
 //
 // `--check` exits with 1 when ebi misses a budget in `test/bench-budgets.ts`, or when the control does not show its
 // planted leak. `--built` skips the fixture builds, for a run just after `test/bench.ts`.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism, cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -83,13 +83,16 @@ async function load(url: string, count: number): Promise<void> {
 	);
 }
 
-/** The memory of each process of a server, added up. A process that is gone counts as nothing. */
-async function readProbes(directory: string): Promise<ProbeMemory> {
+/**
+ * The memory of each process of a server, added up. A process that is gone counts as nothing.
+ * `settled` reads after V8 gave its free pages back, which the RSS needs.
+ */
+async function readProbes(directory: string, read: "" | "settled" = ""): Promise<ProbeMemory> {
 	const each = await Promise.all(
 		readdirSync(directory).map(async (pid): Promise<ProbeMemory | undefined> => {
 			const port = readFileSync(join(directory, pid), "utf8");
 			try {
-				return (await (await fetch(`http://127.0.0.1:${port}/`)).json()) as ProbeMemory;
+				return (await (await fetch(`http://127.0.0.1:${port}/${read}`)).json()) as ProbeMemory;
 			} catch {
 				return undefined;
 			}
@@ -106,12 +109,39 @@ async function readProbes(directory: string): Promise<ProbeMemory> {
 	};
 }
 
+/**
+ * The anonymous part and the file part of a server's RSS, in bytes, added up over its processes.
+ * `NaN` where there is no `/proc`. The anonymous part is the memory that the process allocated. The
+ * file part is the pages of the Node.js binary and its libraries. Why: when the RSS is off, the two
+ * parts show which kind of memory moved.
+ */
+function rssParts(directory: string): { anon: number; file: number } {
+	if (!existsSync("/proc/self/status")) {
+		return { anon: Number.NaN, file: Number.NaN };
+	}
+	const parts = { anon: 0, file: 0 };
+	// Why the names: the probe of each process writes a file with its process id as the name.
+	for (const pid of readdirSync(directory)) {
+		try {
+			const status = readFileSync(`/proc/${pid}/status`, "utf8");
+			parts.anon += Number(/^RssAnon:\s+(?<kB>\d+) kB$/mu.exec(status)?.groups?.kB) * 1024;
+			parts.file += Number(/^RssFile:\s+(?<kB>\d+) kB$/mu.exec(status)?.groups?.kB) * 1024;
+		} catch {
+			// A process that is gone counts as nothing, as in `readProbes`.
+		}
+	}
+	return parts;
+}
+
 type ServerRow = {
 	variant: string;
 	/** The heap in use after the warm-up. */
 	heapMB: number;
-	/** The resident set size after the last request. */
+	/** The resident set size after the last request, when V8 gave its free pages back. */
 	rssMB: number;
+	/** The anonymous part and the file part of that RSS. */
+	rssAnonMB: number;
+	rssFileMB: number;
 	/** How much the heap in use grows for each request after the warm-up. */
 	growthBytes: number;
 	/** The heap in use at each read, for the samples file. */
@@ -150,10 +180,15 @@ async function serverMemory(variant: Variant, plantedBytes = 0): Promise<ServerR
 			reads.push(await readProbes(directory));
 		}
 		const last = reads.at(-1);
+		// Why after the last heap read: the settled read drops compiled code, which moves the heap.
+		const settled = await readProbes(directory, "settled");
+		const parts = rssParts(directory);
 		return {
 			variant: variant.name,
 			heapMB: Math.round(((reads[0]?.heap ?? Number.NaN) / MB) * 10) / 10,
-			rssMB: Math.round(((last?.rss ?? Number.NaN) / MB) * 10) / 10,
+			rssMB: Math.round((settled.rss / MB) * 10) / 10,
+			rssAnonMB: Math.round((parts.anon / MB) * 10) / 10,
+			rssFileMB: Math.round((parts.file / MB) * 10) / 10,
 			growthBytes: Math.round(slope(reads.map((read, at) => [at * SERVER_WINDOW, read.heap]))),
 			heapBytes: reads.map((read) => read.heap),
 			leaked: last?.leaked ?? 0,
@@ -288,12 +323,6 @@ const checks: { label: string; value: number; budget: number; unit: string }[] =
 		unit: " MB",
 	},
 	{
-		label: "server RSS",
-		value: ebiServer?.rssMB ?? Number.NaN,
-		budget: budgets.serverRssMB,
-		unit: " MB",
-	},
-	{
 		label: "server growth for each request",
 		value: ebiServer?.growthBytes ?? Number.NaN,
 		budget: budgets.serverGrowthBytes,
@@ -327,6 +356,9 @@ const checks: { label: string; value: number; budget: number; unit: string }[] =
 // Why `!(<=)`: a `NaN` value must not pass.
 const misses = checks.filter(({ value, budget }) => !(value <= budget));
 
+// Why the runner: the RSS moves between runners, so each report says which CPU the run had.
+const runner = { cpu: cpus()[0]?.model, cores: availableParallelism() };
+
 function tableRow(cells: string[]): string {
 	return `| ${cells.join(" | ")} |`;
 }
@@ -336,27 +368,33 @@ process.stdout.write(
 		"",
 		`### Server memory, \`GET /endpoints\` at concurrency ${String(CONCURRENCY)}`,
 		"",
-		`Each server gets ${String(SERVER_WARM)} requests, then ${String(SERVER_WINDOWS)} sets of ${String(SERVER_WINDOW)}. The heap is the JavaScript heap in use with the memory outside it that its objects hold, after a forced collection, added up over the server's processes. The growth is the slope of the heap over the sets.`,
+		`Each server gets ${String(SERVER_WARM)} requests, then ${String(SERVER_WINDOWS)} sets of ${String(SERVER_WINDOW)}. The heap is the JavaScript heap in use with the memory outside it that its objects hold, after a forced collection, added up over the server's processes. The growth is the slope of the heap over the sets. The RSS is one more read, after V8 gave its free pages back to the system. Its anonymous part is the memory that the process allocated, and its file part is the pages of the Node.js binary and its libraries. The RSS has no budget, because it moves between runners with the same code. This run: ${runner.cpu ?? "an unknown CPU"}, ${String(runner.cores)} cores.`,
 		"",
 		tableRow([
 			"Variant",
 			"Heap after warm-up",
 			"RSS after the last set",
+			"Anonymous part",
+			"File part",
 			"Growth for each request",
 		]),
-		tableRow(["---", "---:", "---:", "---:"]),
+		tableRow(["---", "---:", "---:", "---:", "---:", "---:"]),
 		...[...servers, control].map((row) =>
 			tableRow([
 				row.variant,
 				`${String(row.heapMB)} MB`,
 				`${String(row.rssMB)} MB`,
+				`${String(row.rssAnonMB)} MB`,
+				`${String(row.rssFileMB)} MB`,
 				`${String(row.growthBytes)} B`,
 			]),
 		),
 		tableRow([
 			"ebi budget",
 			`${String(budgets.serverHeapMB)} MB`,
-			`${String(budgets.serverRssMB)} MB`,
+			"none",
+			"",
+			"",
 			`${String(budgets.serverGrowthBytes)} B`,
 		]),
 		"",
@@ -392,7 +430,10 @@ process.stdout.write(
 	].join("\n"),
 );
 if (values.json != null) {
-	writeFileSync(values.json, JSON.stringify({ servers, control, controlShown, pages }, null, 2));
+	writeFileSync(
+		values.json,
+		JSON.stringify({ runner, servers, control, controlShown, pages }, null, 2),
+	);
 }
 if (values.check && (misses.length > 0 || !controlShown)) {
 	process.exitCode = 1;

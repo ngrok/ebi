@@ -1,5 +1,5 @@
 import { EbiError } from "./errors.js";
-import { PAYLOAD_SEGMENT } from "./routes.js";
+import { isModuleFacts, PAYLOAD_SEGMENT, requestSpelling } from "./routes.js";
 import type { RouteDef } from "./routes.js";
 
 /** One route as JSON: what `ebi routes --json` prints and what an agent reads. */
@@ -31,33 +31,32 @@ export function validateRoutes(routes: readonly RouteDef[]): void {
 				throw new EbiError({ code: "EBI_ROUTE_DUPLICATE_ID", detail: `id \`${item.id}\`` });
 			}
 			ids.add(item.id);
-			if (item.children != null) {
-				if (item.client != null) {
-					throw new EbiError({ code: "EBI_LAYOUT_CLIENT", detail: `layout \`${item.id}\`` });
-				}
-				if (item.server == null) {
-					throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `layout \`${item.id}\`` });
-				}
-				visit(item.children);
-			} else if (item.server == null && item.client == null) {
-				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: `route \`${item.id}\`` });
+			// A layout has `server` or `client`, as a page does.
+			const named = `${item.children == null ? "route" : "layout"} \`${item.id}\``;
+			if (item.server == null && item.client == null) {
+				throw new EbiError({ code: "EBI_ROUTE_NO_MODULE", detail: named });
 			} else if (item.server != null && item.client != null) {
-				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: `route \`${item.id}\`` });
+				throw new EbiError({ code: "EBI_ROUTE_BOTH_MODULES", detail: named });
 			} else if (item.kind === "resource" && item.client != null) {
-				throw new EbiError({ code: "EBI_RESOURCE_CLIENT", detail: `route \`${item.id}\`` });
+				throw new EbiError({ code: "EBI_RESOURCE_CLIENT", detail: named });
+			}
+			if (item.children != null) {
+				visit(item.children);
 			}
 			if (item.path?.split("/").includes(PAYLOAD_SEGMENT) === true) {
 				throw new EbiError({ code: "EBI_ROUTE_RESERVED", detail: `route \`${item.id}\`` });
 			}
 			if (item.path != null && item.children == null) {
-				const other = paths.get(item.path);
+				// Why the spelling of a request: `/café` and `/caf%C3%A9` are one URL.
+				const path = requestSpelling(item.path);
+				const other = paths.get(path);
 				if (other != null && (other.kind === "resource") !== (item.kind === "resource")) {
 					throw new EbiError({
 						code: "EBI_RESOURCE_PAGE_CONFLICT",
 						detail: `\`${other.id}\` and \`${item.id}\` at \`${item.path}\``,
 					});
 				}
-				paths.set(item.path, item);
+				paths.set(path, item);
 			}
 		}
 	};
@@ -77,7 +76,7 @@ export function assertDropped(routes: readonly RouteDef[], side: "server" | "cli
 	const kept = side === "server" ? "client" : "server";
 	for (const item of routes) {
 		// Why not only a function: an eager `import()` promise also loads the module.
-		if (item[side] != null && item[side] !== true) {
+		if (item[side] != null && item[side] !== true && !isModuleFacts(item[side])) {
 			throw new EbiError({
 				code: "EBI_ROUTE_IMPORT_FORM",
 				detail: `route \`${item.id}\`: its \`${side}\` module reached a build that must not load it`,
@@ -149,4 +148,21 @@ export function routeManifest(routes: readonly RouteDef[]): ManifestRoute[] {
 	};
 	visit(routes, null);
 	return out;
+}
+
+/**
+ * The dev warning for each root layout that declares `prefetch`. Why a warning and no error: the
+ * result is correct, and the cost is the app's choice. No `Suspense` boundary can be above a root
+ * layout, so its document cannot leave before the layout's queries answer.
+ *
+ * @example
+ * rootPrefetchWarnings([layout("root", { server, prefetch }, [])]); // => ["[ebi] The root layout `root` declares …"]
+ */
+export function rootPrefetchWarnings(routes: readonly RouteDef[]): string[] {
+	return routes
+		.filter((item) => item.children != null && item.prefetch != null)
+		.map(
+			(item) =>
+				`[ebi] The root layout \`${item.id}\` declares \`prefetch\`. No \`Suspense\` boundary can be above a root layout, so each document under it waits for these queries before its first byte. A query that misses its time budget (\`queryTimeoutMs\`) holds the document until it answers. To send the document at once, declare the queries in a layout under a \`Suspense\` boundary.`,
+		);
 }

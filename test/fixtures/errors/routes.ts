@@ -24,6 +24,7 @@ export default [
 			route("gone", "/docs/gone", { server: () => import("./app/gone.tsx") }),
 			route("act", "/docs/act", { server: () => import("./app/act.tsx") }),
 			route("old", "/docs/old", { server: () => import("./app/old.tsx") }),
+			route("signed-out", "/docs/signed-out", { server: () => import("./app/signed-out.tsx") }),
 			route("client", "/docs/client", {
 				client: () => import("./app/client.tsx"),
 				search: tabSearch,
@@ -35,6 +36,9 @@ export default [
 		layout("twice", { server: () => import("./app/twice-layout.tsx") }, [
 			route("twice-page", "/twice", { server: () => import("./app/twice-page.tsx") }),
 		]),
+		route("rethrow", "/rethrow", { server: () => import("./app/rethrow.tsx") }),
+		route("void-throw", "/void-throw", { server: () => import("./app/void-throw.tsx") }),
+		route("void-suspense", "/void-suspense", { server: () => import("./app/void-suspense.tsx") }),
 		layout("hdr", { server: () => import("./app/hdr.tsx") }, [
 			route("hdr-page", "/hdr", { server: () => import("./app/hdr-page.tsx") }),
 		]),
@@ -43,6 +47,20 @@ export default [
 			layout("fallback-mid", { server: () => import("./app/fallback-mid.tsx") }, [
 				route("fallback-two", "/fallback-two", { server: () => import("./app/fallback-page.tsx") }),
 			]),
+			layout(
+				"fallback-client-layout",
+				{ server: () => import("./app/fallback-client-layout.tsx") },
+				[
+					route("fallback-client", "/fallback-client", {
+						client: () => import("./app/fallback-client.tsx"),
+						search: tabSearch,
+					}),
+					route("fallback-client-own", "/fallback-client-own", {
+						client: () => import("./app/fallback-client-own.tsx"),
+						search: tabSearch,
+					}),
+				],
+			),
 			route("fallback-render", "/fallback-render", {
 				server: () => import("./app/fallback-render.tsx"),
 			}),

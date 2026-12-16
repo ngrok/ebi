@@ -2,6 +2,7 @@
 // forms with and without JavaScript, and the number of requests that each navigation makes.
 // Run `pnpm run build`, then `pnpm run test:fixtures`. In CI, run `pnpm exec playwright install chromium` too; elsewhere,
 // `EBI_CHROME` can name a Chrome binary.
+import { execFileSync } from "node:child_process";
 import {
 	cpSync,
 	existsSync,
@@ -18,7 +19,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { chromium } from "playwright";
-import { createServer as createViteServer, resolveConfig } from "vite";
+import { createBuilder, createLogger, createServer as createViteServer, resolveConfig } from "vite";
 import type { Browser, Page, Request } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -46,17 +47,21 @@ beforeAll(async () => {
 	await buildFixture("held");
 	await buildFixture("mdx");
 	await buildFixture("layouts");
-	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx, layouts] = await Promise.all([
-		serveFixture("site"),
-		serveFixture("app"),
-		serveFixture("site-app-server"),
-		serveFixture("errors"),
-		serveFixture("site-vercel"),
-		serveFixture("mantle"),
-		serveFixture("held"),
-		serveFixture("mdx"),
-		serveFixture("layouts"),
-	]);
+	await buildFixture("app-client");
+	const [site, app, onAppServer, errors, onVercel, mantle, held, mdx, layouts, appClient] =
+		await Promise.all([
+			serveFixture("site"),
+			serveFixture("app"),
+			serveFixture("site-app-server"),
+			serveFixture("errors"),
+			serveFixture("site-vercel"),
+			serveFixture("mantle"),
+			serveFixture("held"),
+			serveFixture("mdx"),
+			serveFixture("layouts"),
+			serveFixture("app-client"),
+		]);
+	servers["app-client"] = appClient;
 	servers.layouts = layouts;
 	servers.held = held;
 	servers.site = site;
@@ -101,7 +106,8 @@ type Fixture =
 	| "mantle"
 	| "held"
 	| "mdx"
-	| "layouts";
+	| "layouts"
+	| "app-client";
 
 function base(name: Fixture): string {
 	const server = servers[name];
@@ -148,6 +154,20 @@ async function coldClick(page: Page, href: string): Promise<void> {
 	await page.evaluate((target) => {
 		document.querySelector<HTMLAnchorElement>(`a[href="${target}"]`)?.click();
 	}, href);
+}
+
+/**
+ * The prelude of each PPR shell of a build, from the build's manifest. Why a read of the file and not
+ * an `import()`: Node keeps the first module that it loads from a path, and a test can build again.
+ */
+function readShells(build: string): Record<string, { prelude: string } | null> {
+	const file = readFileSync(join(build, "server", "rsc", "__ebi_ppr.js"), "utf8");
+	const text = /^export default JSON\.parse\((?<text>".*")\)\n$/su.exec(file)?.groups?.text;
+	if (text == null) {
+		throw new Error(`the manifest of ${build} is not \`export default JSON.parse("…")\``);
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
+	return JSON.parse(JSON.parse(text) as string) as Record<string, { prelude: string } | null>;
 }
 
 /** The files of the app fixture's `prefetch` chunks, from the route table of its build. */
@@ -294,12 +314,116 @@ describe("site", () => {
 		await expect(response.text()).resolves.toMatch(/<h1>Home<\/h1>/u);
 	});
 
+	it("a link to a page with a non-ASCII path opens it with no document load", async () => {
+		const { page, requests } = await openPage("site", "/caf%C3%A9");
+		requests.length = 0;
+		await page.click("#dish-link");
+		await page.waitForSelector("h1:text('Dish té')");
+
+		expect(new URL(page.url()).pathname).toBe("/caf%C3%A9/t%C3%A9");
+		// Why: a path that the client does not match loads a document.
+		expect(requests).not.toContain("/caf%C3%A9/t%C3%A9");
+
+		await page.close();
+	});
+
 	it("a prerender reads the values in the app's .env files", async () => {
 		const response = await fetch(`${base("site")}/thanks`);
 
 		expect(response.headers.get("x-static")).toBe("1");
 		await expect(response.text()).resolves.toContain('<p id="site-name">Fixture Site</p>');
 	});
+
+	it("the build names each route whose prerender read a .env value, and not a real one", async () => {
+		const root = join(fixturesDirectory, ".prerender-env");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "site"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const dotenv = join(root, ".env.production");
+		const keys = ["MODULE", "COMPONENT", "META", "RESOURCE"].map((key) => `EBI_FIXTURE_${key}=x`);
+		writeFileSync(
+			dotenv,
+			["EBI_FIXTURE_SITE_NAME=Copy One", "EBI_FIXTURE_REAL=from the file", ...keys, ""].join("\n"),
+		);
+		const edit = (file: string, from: string, to: string): void => {
+			const at = join(root, "app", file);
+			writeFileSync(at, readFileSync(at, "utf8").replace(from, to));
+		};
+		edit(
+			"thanks.tsx",
+			"siteName: process.env.EBI_FIXTURE_SITE_NAME",
+			"siteName: process.env.EBI_FIXTURE_SITE_NAME ?? process.env.EBI_FIXTURE_REAL",
+		);
+		// A read in a module, a component, and `meta` count for the page; a resource's for itself.
+		edit(
+			"about.tsx",
+			"export function meta",
+			"const mod = process.env.EBI_FIXTURE_MODULE;\nexport function meta",
+		);
+		edit(
+			"about.tsx",
+			'{ title: "About" }',
+			'{ title: mod == null ? "About" : process.env.EBI_FIXTURE_META }',
+		);
+		edit(
+			"about.tsx",
+			"<h1>About</h1>",
+			'<h1 data-x={"EBI_FIXTURE_COMPONENT" in process.env}>About</h1>',
+		);
+		edit(
+			"feed.ts",
+			"<title>Fixture</title>",
+			`<title>\${process.env.EBI_FIXTURE_RESOURCE}</title>`,
+		);
+		edit("feed.ts", '"<rss>', "`<rss>");
+		edit("feed.ts", '</rss>",', "</rss>`,");
+		const warnings: string[] = [];
+		const logger = createLogger("warn");
+		logger.warn = (message) => {
+			warnings.push(message);
+		};
+		const build = async (): Promise<void> =>
+			(await createBuilder({ root, customLogger: logger })).buildApp();
+		const thanksHtml = (): string =>
+			readFileSync(join(root, "build", "client", "thanks", "index.html"), "utf8");
+		// A value that the real environment sets is the deployment's, not the build machine's file.
+		process.env.EBI_FIXTURE_REAL = "from the environment";
+		let first = "";
+		let second = "";
+		try {
+			await build();
+			first = thanksHtml();
+			// A second build in the same process reads the edited file, as after a dev server restart.
+			writeFileSync(dotenv, readFileSync(dotenv, "utf8").replace("Copy One", "Copy Two"));
+			warnings.length = 0;
+			await build();
+			second = thanksHtml();
+		} finally {
+			delete process.env.EBI_FIXTURE_REAL;
+			rmSync(root, { recursive: true, force: true });
+		}
+		const notices = warnings
+			.map(
+				(message) =>
+					/^\[ebi\] route `(?<route>[^`]+)`: its prerender read (?<keys>.*) from a \.env file/u.exec(
+						message,
+					)?.groups,
+			)
+			.filter((groups) => groups != null)
+			.map((groups) => `${groups.route}: ${groups.keys}`);
+
+		expect(notices.toSorted((a, b) => a.localeCompare(b))).toStrictEqual([
+			"about: `EBI_FIXTURE_COMPONENT`, `EBI_FIXTURE_META`, `EBI_FIXTURE_MODULE`",
+			"feed: `EBI_FIXTURE_RESOURCE`",
+			"thanks: `EBI_FIXTURE_SITE_NAME`",
+		]);
+		expect(warnings.find((message) => message.includes("route `thanks`"))).toContain(
+			"import.meta.env",
+		);
+		expect([first.includes("Copy One"), second.includes("Copy Two")]).toStrictEqual([true, true]);
+	}, 120_000);
 
 	it("a prerendered resource is a file in the client build", async () => {
 		const response = await fetch(`${base("site")}/feed.xml`);
@@ -327,7 +451,9 @@ describe("site", () => {
 				"<url><loc>https://example.com/ppr-strict</loc></url>",
 				"<url><loc>https://example.com/preview</loc></url>",
 				"<url><loc>https://example.com/clash</loc></url>",
+				"<url><loc>https://example.com/search</loc></url>",
 				"<url><loc>https://example.com/thanks</loc></url>",
+				"<url><loc>https://example.com/caf%C3%A9</loc></url>",
 				"<url><loc>https://example.com/items/1</loc><lastmod>2026-12-05</lastmod></url>",
 				"<url><loc>https://example.com/items/a&amp;b</loc><lastmod>2026-12-01T00:00:00.000Z</lastmod></url>",
 				"</urlset>",
@@ -643,14 +769,11 @@ describe("site", () => {
 		const html = await response.text();
 		const fallback = html.indexOf("Loading item");
 		const hole = html.search(/Item (?:<!-- -->)?7/u);
-		const shells = readFileSync(
-			join(fixturesDirectory, "site", "build", "server", "rsc", "__ebi_ppr.js"),
-			"utf8",
-		);
+		const shells = readShells(join(fixturesDirectory, "site", "build"));
 
 		// Why the shell of the build: a request can render the fallback too, and then the request uses
 		// no key of the build.
-		expect(shells).toContain(String.raw`<p id=\"item\">Loading item</p>`);
+		expect(shells.item?.prelude).toContain('<p id="item">Loading item</p>');
 		// The shell comes first, with the fallback, then the server sends the hole. `$RX` is React's
 		// script for a boundary that the browser must render.
 		expect({ fallback: fallback !== -1, holeAfterFallback: hole > fallback }).toStrictEqual({
@@ -944,6 +1067,78 @@ describe("site", () => {
 		}).toStrictEqual({ comma: true, two: true });
 	});
 
+	it("an answer with no segment is JSON text for a request that accepts it, and each other answer is Flight", async () => {
+		const accept = "application/vnd.ebi+json, text/x-component";
+		const post = async (
+			fields: Record<string, string>,
+			headers: Record<string, string> = {},
+		): Promise<Response> =>
+			fetch(`${base("site")}/tally`, {
+				method: "POST",
+				headers: { origin: base("site"), "x-ebi": "action", accept, ...headers },
+				body: new URLSearchParams(fields),
+				redirect: "manual",
+			});
+		const redirect = await post({ next: "1" });
+		const fetcher = await post({}, { "x-ebi-fetcher": "1" });
+		const form = await post({});
+		// A tab that loaded before a deploy: its requests name no payload type, and it reads only Flight.
+		const oldRedirect = await post({ next: "1" }, { accept: "*/*" });
+		const oldFetcher = await post({}, { "x-ebi-fetcher": "1", accept: "*/*" });
+		const type = (response: Response): string | undefined =>
+			response.headers.get("content-type")?.split(";")[0];
+
+		expect(
+			[redirect, fetcher, form, oldRedirect, oldFetcher].map((response) => type(response)),
+		).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+			"text/x-component",
+			"text/x-component",
+			"text/x-component",
+		]);
+		await expect(redirect.json()).resolves.toStrictEqual({ segments: [], redirect: "/tally?next" });
+		await expect(fetcher.json()).resolves.toStrictEqual({
+			segments: [],
+			actionData: { added: expect.any(Number) as number },
+			revalidate: true,
+		});
+
+		await Promise.all([form, oldRedirect, oldFetcher].map(async (old) => old.body?.cancel()));
+	});
+
+	it("the router's navigation, form submit, and fetcher submit each ask for the JSON payload type", async () => {
+		const { page } = await openPage("site", "/tally");
+		const asked: string[] = [];
+		const answered: string[] = [];
+		page.on("response", (response) => {
+			const request = response.request();
+			const { pathname } = new URL(request.url());
+			if (request.method() === "POST" || pathname.endsWith("/_ebi")) {
+				asked.push(`${request.method()} ${request.headers().accept ?? ""}`);
+				answered.push(response.headers()["content-type"]?.split(";")[0] ?? "");
+			}
+		});
+		const { count } = await serverTally(page);
+
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("idle ${count + 1}")`);
+		await page.click("#tally-next");
+		await page.waitForFunction(() => location.search === "?next");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+
+		const accept = "application/vnd.ebi+json, text/x-component";
+
+		expect(new Set(asked)).toStrictEqual(new Set([`POST ${accept}`, `GET ${accept}`]));
+		// The fetcher's data and the form's redirect are JSON text; each page read holds segments.
+		expect(answered.filter((type) => type !== "text/x-component")).toStrictEqual([
+			"application/vnd.ebi+json",
+			"application/vnd.ebi+json",
+		]);
+
+		await page.close();
+	});
+
 	it("a navigation payload is Flight on each host, and a splat param has no /_ebi", async () => {
 		const answer = async (fixture: Fixture, path: string): Promise<string> => {
 			const response = await fetch(`${base(fixture)}${path}`);
@@ -1046,6 +1241,8 @@ describe("site", () => {
 			loader: await sent("/fallback"),
 			render: await sent("/fallback-render"),
 			two: await sent("/fallback-two"),
+			client: await sent("/fallback-client?tab=bad"),
+			clientOwn: await sent("/fallback-client-own?tab=bad"),
 		}).toStrictEqual({
 			// The layout's boundary renders, so its `headers` wins and sees the 503's headers.
 			loader: [503, "fallback", "down", true],
@@ -1054,6 +1251,10 @@ describe("site", () => {
 			// A layout that fails with a plain error above a page that throws a 503: the boundary gets
 			// the 503's headers, as in React Router.
 			two: [500, "fallback", "down", true],
+			// A client page's 400 with no boundary of its own: the outer layout's boundary renders.
+			client: [400, "fallback", "none", true],
+			// A client page with its own boundary: the walk stops there, so the layout above it wins.
+			clientOwn: [400, "mid", null, false],
 		});
 	});
 
@@ -1115,6 +1316,260 @@ describe("site", () => {
 			await page.close();
 		},
 	);
+
+	it.each(["#vt-link", "#vt-compat", "#vt-navigate"])(
+		"%s shows the page in a view transition, and useViewTransitionState names it in both snapshots",
+		async (selector) => {
+			const page = await browser.newPage();
+			// Why a wrapper: the test reads the DOM that each snapshot of the transition takes.
+			await page.addInitScript(() => {
+				const start = document.startViewTransition.bind(document);
+				const seen: { before: unknown[]; after: unknown[] } = { before: [], after: [] };
+				Object.assign(globalThis, { seen });
+				const read = (): unknown => [
+					document.querySelector("h1")?.textContent,
+					document.querySelector<HTMLElement>("#vt-pricing")?.dataset.moving != null,
+				];
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) =>
+					start(async () => {
+						seen.before.push(read());
+						await (update as ViewTransitionUpdateCallback)();
+						seen.after.push(read());
+					});
+			});
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			await page.evaluate((target) => {
+				document.querySelector<HTMLElement>(target)?.click();
+			}, selector);
+			await page.waitForSelector("h1:text('Pricing')");
+			// Why attached: the span is empty, so it is never visible.
+			await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+
+			await expect(
+				page.evaluate(() => (globalThis as unknown as { seen: unknown }).seen),
+			).resolves.toStrictEqual({
+				before: [["About", true]],
+				after: [["Pricing", true]],
+			});
+
+			await page.close();
+		},
+	);
+
+	it("a view transition that a newer one skips shows the page, with no unhandled rejection", async () => {
+		const page = await browser.newPage();
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			const rejections: unknown[] = [];
+			Object.assign(globalThis, { rejections });
+			addEventListener("unhandledrejection", (event) => {
+				rejections.push(String(event.reason));
+			});
+			// Why a second transition at once: it skips the router's, as a fast second click does.
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				const transition = start(update);
+				start(() => {});
+				return transition;
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.waitForSelector("#vt-pricing:not([data-moving])", { state: "attached" });
+		// Why a frame: the browser reports an unhandled rejection after the microtasks.
+		await page.evaluate(
+			async () =>
+				new Promise<void>((resolve) => {
+					requestAnimationFrame(() => {
+						resolve();
+					});
+				}),
+		);
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { rejections: unknown[] }).rejections),
+		).resolves.toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it.each(["before", "after"] as const)(
+		"back %s the browser calls the update of a view transition keeps the page on screen and ends the transition",
+		async (order) => {
+			type Counts = { started: number; updating: number; ended: number };
+			const page = await browser.newPage();
+			await page.addInitScript((untilBack) => {
+				const start = document.startViewTransition.bind(document);
+				const transitions = { started: 0, updating: 0, ended: 0 };
+				Object.assign(globalThis, { transitions });
+				// Why the timer: the router's own listener for the event runs first.
+				const back = new Promise<void>((resolve) => {
+					addEventListener("popstate", () => {
+						setTimeout(resolve, 0);
+					});
+				});
+				document.startViewTransition = (
+					update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+				) => {
+					transitions.started += 1;
+					const transition = start(async () => {
+						// Why the wait: the browser calls the update in a later frame, which can come after back.
+						if (untilBack) {
+							await back;
+						}
+						transitions.updating += 1;
+						await (update as ViewTransitionUpdateCallback)();
+					});
+					const end = (): void => {
+						transitions.ended += 1;
+					};
+					transition.finished.then(end, end);
+					return transition;
+				};
+			}, order === "before");
+			await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+			// Why the hold: the next page's render suspends, so the view transition waits for its commit.
+			await page.evaluate(() => {
+				const { promise, resolve } = Promise.withResolvers<null>();
+				Reflect.set(globalThis, "ebiHold", promise);
+				Reflect.set(globalThis, "ebiRelease", () => {
+					Reflect.deleteProperty(globalThis, "ebiHold");
+					resolve(null);
+				});
+				document.querySelector("#vt-link")?.setAttribute("href", "/contact");
+			});
+			const counts = async (): Promise<Counts> =>
+				page.evaluate(() => (globalThis as unknown as { transitions: Counts }).transitions);
+			// Why a timer and not a frame: the browser draws no frame while a view transition updates.
+			const until = async (check: () => boolean): Promise<unknown> =>
+				page.waitForFunction(check, undefined, { polling: 50, timeout: 2000 });
+			await page.evaluate(() => {
+				document.querySelector<HTMLElement>("#vt-link")?.click();
+			});
+			await until(() => location.pathname === "/contact");
+			if (order === "after") {
+				await until(
+					() => (globalThis as unknown as { transitions: Counts }).transitions.updating === 1,
+				);
+			}
+			const waiting = await counts();
+			await page.goBack();
+			await until(() => location.pathname === "/about");
+			// Why before the release, in 2 s: an update that still waits for the page ends only when the
+			// browser's own limit of 4 s cuts it off, and the page is frozen until then.
+			await until(() => (globalThis as unknown as { transitions: Counts }).transitions.ended === 1);
+			const title = await page.textContent("h1");
+			await page.evaluate(() => {
+				(Reflect.get(globalThis, "ebiRelease") as () => void)();
+			});
+			await coldClick(page, "/pricing");
+			await page.waitForSelector("h1:text('Pricing')");
+
+			expect(waiting).toStrictEqual({ started: 1, updating: order === "after" ? 1 : 0, ended: 0 });
+			expect(title).toBe("About");
+			// The page that waited did not commit after its release, and no other transition started.
+			await expect(counts()).resolves.toStrictEqual({ started: 1, updating: 1, ended: 1 });
+			await expect(page.locator("h1").allTextContents()).resolves.toStrictEqual(["Pricing"]);
+
+			await page.close();
+		},
+	);
+
+	it("a viewTransition navigation shows the page with no transition when the visitor prefers reduced motion", async () => {
+		const page = await browser.newPage({ reducedMotion: "reduce" });
+		await page.addInitScript(() => {
+			const start = document.startViewTransition.bind(document);
+			Object.assign(globalThis, { started: 0 });
+			document.startViewTransition = (
+				update?: ViewTransitionUpdateCallback | StartViewTransitionOptions,
+			) => {
+				(globalThis as unknown as { started: number }).started += 1;
+				return start(update);
+			};
+		});
+		await page.goto(`${base("site")}/about`, { waitUntil: "networkidle" });
+		await page.click("#vt-link");
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(
+			page.evaluate(() => (globalThis as unknown as { started: number }).started),
+		).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	/** The text of the router's live region, or null when the page has none. */
+	async function announced(page: Page): Promise<string | null> {
+		return page.evaluate(
+			() => document.querySelector('[aria-live="assertive"]')?.textContent ?? null,
+		);
+	}
+
+	async function focused(page: Page): Promise<string> {
+		return page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName || "");
+	}
+
+	it("a navigation reads out the new page's title and starts the next Tab at the top; back does too", async () => {
+		const { page } = await openPage("site", "/");
+
+		// Why empty and there: a screen reader skips the text of a region that comes in with its text.
+		await expect(announced(page)).resolves.toBe("");
+
+		await page.click('a[href="/about"]');
+		await page.waitForSelector("h1:text('About')");
+
+		// Why "About", not the home title: the router reads the title after the new head commits.
+		await expect(announced(page)).resolves.toBe("About");
+		await expect(focused(page)).resolves.toBe("BODY");
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')", { state: "detached" });
+
+		await expect(announced(page)).resolves.toBe("ebi site fixture");
+
+		await page.close();
+	});
+
+	it("preventScrollReset keeps the focus, and a search-only change reads out nothing", async () => {
+		const { page } = await openPage("site", "/search");
+		await page.locator("#search").pressSequentially("ab");
+		await page.waitForFunction(() => location.search === "?q=ab");
+
+		await expect(focused(page)).resolves.toBe("search");
+		await expect(page.inputValue("#search")).resolves.toBe("ab");
+		await expect(announced(page)).resolves.toBe("");
+
+		await page.close();
+	});
+
+	it("a redirect reads out its target once, and a blocked navigation reads out nothing", async () => {
+		const { page } = await openPage("site", "/about");
+		await page.evaluate(() => {
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/contact"]')
+				?.setAttribute("href", "/moved");
+		});
+		await coldClick(page, "/moved");
+		// Why the page's own element: the address bar moves before the page renders.
+		await page.waitForSelector("#region");
+
+		await expect(announced(page)).resolves.toBe("ebi site fixture");
+		await expect(focused(page)).resolves.toBe("BODY");
+
+		await page.goto(`${base("site")}/draft`, { waitUntil: "networkidle" });
+		await page.fill("#draft", "unsaved");
+		await coldClick(page, "/about");
+		await page.waitForSelector("#blocked");
+
+		await expect(announced(page)).resolves.toBe("");
+		await expect(focused(page)).resolves.toBe("draft");
+
+		await page.close();
+	});
 
 	it("a push that redirects pushes the target, keeps the offset, and back returns to the page before", async () => {
 		const { page } = await openPage("site", "/about");
@@ -2924,6 +3379,144 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a fetcher's action reloads a loaded fetcher beside the page's read, once", async () => {
+		const { page, requests } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		const start = requests.length;
+
+		const during = await requestsDuring(requests, async () => {
+			await page.click("#tally-fetch");
+			await hold.sent;
+
+			// Why while the read is held: the fetcher's GET must not wait for the page's commit.
+			await expect
+				.poll(() => requests.slice(start).includes("/tally-bump"), { timeout: 3000 })
+				.toBe(true);
+
+			hold.release();
+			await page.waitForSelector(`#tally-loaded:text("idle ${count + 1}")`);
+			await settle(page);
+		});
+
+		expect(during.filter((path) => path === "/tally-bump")).toHaveLength(1);
+		await expect(page.textContent("#tally-page")).resolves.toBe(`Page ${count + 1}`);
+
+		await page.close();
+	});
+
+	it("a canceled read's early fetcher GETs do not show at a later commit", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch-done");
+		await hold.sent;
+		// Why a fragment: it cancels the redirect's read, which then never commits.
+		await page.click("#tally-fragment");
+		hold.release();
+		await settle(page);
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+		await page.evaluate(() => {
+			const again = document.createElement("a");
+			again.id = "tally-again";
+			again.href = "/tally";
+			again.textContent = "Again";
+			document.body.append(again);
+		});
+
+		await page.click("#tally-again");
+		await page.waitForSelector(`#tally-page:text("Page ${count + 2}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a mutation during another mutation's read drops that read's early fetcher GETs", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		// Why two gates: the redirect's read and the second mutation's read are released apart.
+		const gates = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		const sent = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
+		let reads = 0;
+		await page.route(
+			(url) => url.pathname === "/tally/_ebi",
+			async (route) => {
+				const at = Math.min(reads, 1);
+				reads += 1;
+				const response = await route.fetch();
+				sent[at]?.resolve(undefined);
+				await gates[at]?.promise;
+				await route.fulfill({ response }).catch(() => undefined);
+			},
+		);
+		await page.click("#tally-fetch-done");
+		await sent[0]?.promise;
+		await page.click("#tally-fetch");
+		await page.waitForSelector(`#tally-fetcher:text("loading ${count + 2}")`);
+
+		gates[0]?.resolve(undefined);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		gates[1]?.resolve(undefined);
+		await page.close();
+	});
+
+	it("a newer fetcher.load during a mutation's read is not rolled back by its early GET", async () => {
+		const { page } = await openPage("site", "/tally");
+		const { count } = await serverTally(page);
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count}")`);
+		const hold = await holdPayload(page, "/tally");
+		await page.click("#tally-fetch");
+		await hold.sent;
+		await page.evaluate(async () => fetch("/tally-bump", { method: "POST" }));
+
+		await page.click("#tally-load");
+		await page.waitForSelector(`#tally-loaded:text("idle ${count + 2}")`);
+		hold.release();
+		await page.waitForSelector(`#tally-page:text("Page ${count + 1}")`);
+		await settle(page);
+
+		await expect(page.textContent("#tally-loaded")).resolves.toBe(`idle ${count + 2}`);
+
+		await page.close();
+	});
+
+	it("a fetcher reloaded beside a mutation's read sees a cookie that the page's loader sets on its next load", async () => {
+		const { page } = await openPage("site", "/view-version");
+		await page.click("#vv-load");
+		await page.waitForFunction(() =>
+			/^idle \d+$/u.test(document.querySelector("#vv-loaded")?.textContent ?? ""),
+		);
+		const before = Number((await page.textContent("#vv-loaded"))?.split(" ")[1]);
+
+		await page.click("#vv-act");
+		await page.waitForSelector(`#vv-page:text("Page ${before + 1}")`);
+		await settle(page);
+
+		// Why the old value: as in React Router, the fetcher's GET goes out beside the page's read,
+		// before the browser has the cookie that the read sets.
+		await expect(page.textContent("#vv-loaded")).resolves.toBe(`idle ${before}`);
+
+		await page.click("#vv-load");
+
+		await expect
+			.poll(async () => page.textContent("#vv-loaded"), { timeout: 3000 })
+			.toBe(`idle ${before + 1}`);
+
+		await page.close();
+	});
+
 	it("a fetcher's action with a bare 2xx reloads the page", async () => {
 		const { page } = await openPage("site", "/tally");
 		const { count } = await serverTally(page);
@@ -3736,6 +4329,46 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("back to a page that showed an action's error loads it again after back ended a navigation that waited to render", async () => {
+		const { page } = await openPage("site", "/contact");
+		await page.click("button[type=submit]");
+		await page.waitForSelector("#error");
+		// Why the hold: the next page's render suspends, so the navigation has its entry but no page.
+		await page.evaluate(() => {
+			const { promise, resolve } = Promise.withResolvers<null>();
+			Reflect.set(globalThis, "ebiHold", promise);
+			Reflect.set(globalThis, "ebiRelease", () => {
+				Reflect.deleteProperty(globalThis, "ebiHold");
+				resolve(null);
+			});
+			document
+				.querySelector<HTMLAnchorElement>('a[href="/about"]')
+				?.setAttribute("href", "/contact?again");
+		});
+		await coldClick(page, "/contact?again");
+		await page.waitForFunction(() => location.search === "?again");
+		// Why the wait: a page that did not hold commits here, with no action data.
+		await page.waitForTimeout(300);
+		const heldError = await page.locator("#error").count();
+		await page.goBack();
+		await page.waitForFunction(() => location.search === "");
+		await page.evaluate(() => {
+			(Reflect.get(globalThis, "ebiRelease") as () => void)();
+		});
+		await coldClick(page, "/pricing");
+		await page.waitForSelector("h1:text('Pricing')");
+		await page.goBack();
+		await page.waitForSelector("h1:text('Contact')");
+		await page.waitForSelector("#subscribed");
+		await page.waitForLoadState("networkidle");
+
+		// Why the first count: the action's page stayed on screen while the next page waited.
+		expect(heldError).toBe(1);
+		await expect(page.locator("#error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
 	it("a loader redirect to its own URL keeps the entry of the page before it", async () => {
 		const { page } = await openPage("site", "/");
 		await coldClick(page, "/about");
@@ -3877,6 +4510,28 @@ describe("app", () => {
 		// Six routes have `prefetch`. The three that prefetch `slow()` have the same code, so they share a chunk.
 		expect(chunks.size).toBe(4);
 		expect(bodies.every((body) => /\.(?:slow|detail|list|get)\(/u.test(body))).toBe(true);
+	});
+
+	it("the `prefetch` chunks load after hydration in a browser that is never idle", async () => {
+		const page = await browser.newPage();
+		// Why: Chromium runs an idle callback after a frame, and a page that draws nothing more after
+		// hydration has none. Here no idle period comes at all, so only the callback's timeout runs it.
+		await page.addInitScript(() => {
+			globalThis.requestIdleCallback = (callback, options) =>
+				options?.timeout == null
+					? 0
+					: Number(
+							setTimeout(() => {
+								callback({ didTimeout: true, timeRemaining: () => 0 });
+							}, options.timeout),
+						);
+		});
+		await page.goto(`${base("app")}/endpoints`, { waitUntil: "networkidle" });
+		await prefetchChunksLoaded(page);
+
+		expect(prefetchChunkFiles()).toHaveLength(4);
+
+		await page.close();
 	});
 
 	it("a click with no hover starts its data request and its module request in the click's own task", async () => {
@@ -4145,6 +4800,28 @@ describe("app", () => {
 		});
 
 		expect(response.headers.get("content-type")).toBe("text/x-component;charset=utf-8");
+	});
+
+	it("a payload varies on Accept, also when a layout sets its own cache policy and Vary", async () => {
+		const headers = async (path: string, accept: string): Promise<(string | null)[]> => {
+			const response = await fetch(`${base("app")}${path}`, {
+				headers: { cookie: "shared=1", accept },
+			});
+			await response.body?.cancel();
+			return ["content-type", "cache-control", "vary"].map((name) => response.headers.get(name));
+		};
+
+		// The layout lets a shared cache keep the redirect, so the cache must keep one for each format.
+		// The page sets a cookie, so its segments are private.
+		expect({
+			json: await headers("/usage/_ebi?leave=plain", "application/vnd.ebi+json, text/x-component"),
+			flight: await headers("/usage/_ebi?leave=plain", "*/*"),
+			segments: await headers("/usage/_ebi", "application/vnd.ebi+json, text/x-component"),
+		}).toStrictEqual({
+			json: ["application/vnd.ebi+json;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			flight: ["text/x-component;charset=utf-8", "public, max-age=60", "Accept, Cookie"],
+			segments: ["text/x-component;charset=utf-8", "private, no-store", "Accept, Cookie"],
+		});
 	});
 
 	it("a prerendered route's loader that sets headers stops the build", async () => {
@@ -4493,6 +5170,437 @@ describe("app", () => {
 	});
 });
 
+describe("app with client layouts", () => {
+	it("a document renders each client layout on the server, with its `handle`, and hydrates with no error", async () => {
+		const html = await (await fetch(`${base("app-client")}/live/endpoints`)).text();
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+		await page.click("#shell-counter");
+
+		expect(html).toContain('<p id="crumbs">Console / Shell</p>');
+		expect(html.match(/<li>/gu)).toHaveLength(20);
+		expect(/<head>.*<title>Console<\/title>.*<\/head>/su.test(html)).toBe(true);
+
+		await expect(page.textContent("#shell-counter")).resolves.toBe("shell 1");
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("the modules of a document's client routes load together, not each after its layout's", async () => {
+		const page = await browser.newPage();
+		const early: string[] = [];
+		let held = true;
+		page.on("request", (request) => {
+			if (held) {
+				early.push(new URL(request.url()).pathname);
+			}
+		});
+		// The root layout's module answers late. The modules of the routes under it must not wait for it.
+		await page.route("**/assets/root-*.js", async (route) => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+			held = false;
+			await route.continue();
+		});
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+
+		expect(early.some((path) => /\/assets\/shell-/u.test(path))).toBe(true);
+		expect(early.some((path) => /\/assets\/endpoints-/u.test(path))).toBe(true);
+		await expect(page.locator("li").count()).resolves.toBe(20);
+
+		await page.close();
+	});
+
+	/** The file name of each script that a document's head preloads, and of each stylesheet in it. */
+	async function headFiles(
+		fixture: Fixture,
+		path: string,
+	): Promise<{ modules: string[]; styles: string[] }> {
+		const html = await (await fetch(`${base(fixture)}${path}`)).text();
+		const head = html.slice(0, html.indexOf("</head>"));
+		const files = (rel: string): string[] =>
+			(head.match(/<link[^>]*>/gu) ?? [])
+				.filter((link) => link.includes(`rel="${rel}"`))
+				.map((link) => /href="\/assets\/(?<name>[^"]*)"/u.exec(link)?.groups?.name ?? link)
+				// The name with no hash, such as `shell` for `shell-1a2b3c4d.js`.
+				.map((name) => name.replace(/-[\w-]{8}\.(?:js|css)$/u, ""));
+		return { modules: files("modulepreload"), styles: files("stylesheet") };
+	}
+
+	it.for(["/live/endpoints", "/endpoints"])(
+		"the head of %s preloads the entry with its imports, and the module, the styles, and the `prefetch` chunk of each client route",
+		async (path) => {
+			const { modules, styles } = await headFiles("app-client", path);
+
+			expect(modules.slice(0, 3)).toStrictEqual(["index", "router", "query"]);
+			// The root layout, the shell with its import, the page with its imports, and its `prefetch`.
+			expect(modules.slice(4)).toStrictEqual([
+				"root",
+				"shell",
+				"crumbs",
+				"endpoints",
+				"useSuspenseQuery",
+				"queries",
+				"routes",
+			]);
+			expect(styles).toStrictEqual(["shell"]);
+		},
+	);
+
+	it("a document preloads no module of a route that does not render", async () => {
+		const missing = await headFiles("app-client", "/nope");
+		const closed = await headFiles("layouts", "/shut");
+
+		// A 404 renders the outer layout only.
+		expect(missing.modules.slice(4)).toStrictEqual(["root"]);
+		// The server layout of `/shut` renders no outlet, so its client page does not render.
+		expect(closed.modules.filter((name) => name === "plain")).toStrictEqual([]);
+	});
+
+	it("a document of a client page under server layouts preloads the page's module", async () => {
+		const { modules } = await headFiles("app", "/live");
+
+		expect(modules).toContain("live");
+	});
+
+	it("a client layout's styles apply with no JavaScript", async () => {
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const page = await context.newPage();
+		await page.goto(`${base("app-client")}/live/endpoints`);
+		const color = await page
+			.locator("#shell-counter")
+			.evaluate((node) => getComputedStyle(node).color);
+
+		expect(color).toBe("rgb(1, 2, 3)");
+
+		await context.close();
+	});
+
+	/** The handler of the fixture's build. Why not its server: a host gives the nonce, and the server has none. */
+	async function builtHandler(): Promise<{
+		fetch: (request: globalThis.Request, context: { nonce: string }) => Promise<Response>;
+	}> {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(fixturesDirectory, "app-client", "build", "server", "rsc", "index.js"))
+				.href
+		)) as { default: Awaited<ReturnType<typeof builtHandler>> };
+		return build.default;
+	}
+
+	it.for(["/live/endpoints", "/endpoints"])(
+		"a client layout's stylesheet in the document of %s has the request's nonce",
+		async (path) => {
+			const handler = await builtHandler();
+			const response = await handler.fetch(new globalThis.Request(`http://app.example${path}`), {
+				nonce: "bm9uY2U",
+			});
+			const html = await response.text();
+
+			// Why: a policy with a nonce in `style-src` blocks a stylesheet with no nonce.
+			expect(/<link[^>]*rel="stylesheet"[^>]*>/u.exec(html)?.[0]).toContain('nonce="bm9uY2U"');
+		},
+	);
+
+	it("a document leaves its request to the garbage collector when it ends", () => {
+		// Why its own process: the test runner keeps the values of a test in memory.
+		const kept = execFileSync(
+			process.execPath,
+			["--expose-gc", join(import.meta.dirname, "request-memory.ts"), "app-client", "/endpoints"],
+			{ env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8" },
+		);
+
+		// Why: React keeps the last value of a context. A function of one render as that value kept
+		// the request of the render.
+		expect(kept.trim()).toBe("0");
+	});
+
+	it("the stylesheets of a document's routes are in route order, so a page's rule overrides its layouts' rules", async () => {
+		const { styles } = await headFiles("layouts", "/tone");
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const page = await context.newPage();
+		await page.goto(`${base("layouts")}/tone`);
+		const color = await page.locator("#tone").evaluate((node) => getComputedStyle(node).color);
+		await context.close();
+
+		// A client layout, a server layout, and a client page, as after a navigation.
+		expect(styles).toStrictEqual(["tint", "wash", "tone"]);
+		expect(color).toBe("rgb(0, 0, 255)");
+	});
+
+	it("a client page in the hole of a PPR shell has its styles when the hole fills, before the app starts", async () => {
+		const page = await browser.newPage();
+		const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+		// The entry does not arrive, so the app does not start, and no module loads a stylesheet.
+		await page.route("**/assets/index-*.js", async (route) => {
+			await held;
+			await route.continue();
+		});
+		await page.goto(`${base("layouts")}/veiled`, { waitUntil: "commit" });
+		await page.waitForSelector("#veiled");
+		const color = await page.locator("#veiled").evaluate((node) => getComputedStyle(node).color);
+		release(undefined);
+
+		expect(color).toBe("rgb(4, 5, 6)");
+
+		await page.close();
+	});
+
+	it("a document asks for the stylesheet of a client page before the page's query answers", async () => {
+		const response = await fetch(`${base("layouts")}/dyed`);
+		const reader = response.body?.getReader();
+		const first = new TextDecoder().decode((await reader?.read())?.value);
+		await reader?.cancel();
+
+		// Why: the page renders its stylesheet after its query, and the browser can load it during the wait.
+		expect(first).not.toContain('id="dyed"');
+		expect(
+			(first.match(/<link[^>]*>/gu) ?? []).filter(
+				(link) =>
+					link.includes('rel="preload"') && /href="\/assets\/dyed-[\w-]{8}\.css"/u.test(link),
+			),
+		).toHaveLength(1);
+	});
+
+	/** The tags of a document that give a nonce to Vite's loader. */
+	async function loaderNonceTags(path: string, headers: Record<string, string>): Promise<string[]> {
+		const html = await (await fetch(`${base("layouts")}${path}`, { headers })).text();
+		return html.match(/<meta property="csp-nonce"[^>]*>/gu) ?? [];
+	}
+
+	// A PPR shell, a static page, and a page that each request renders.
+	it.for(["/dyed", "/shut", "/tone"])(
+		"the document of %s has no tag for Vite's loader with no nonce",
+		async (path) => {
+			const tags = await loaderNonceTags(path, {});
+
+			// Why: the tag then says nothing, and a static page never has a nonce.
+			expect(tags).toStrictEqual([]);
+		},
+	);
+
+	it.for(["/dyed", "/tone"])(
+		"the document of %s gives Vite's loader the request's nonce",
+		async (path) => {
+			const tags = await loaderNonceTags(path, { "x-test-nonce": "bm9uY2U" });
+
+			expect(tags).toStrictEqual(['<meta property="csp-nonce" nonce="bm9uY2U"/>']);
+		},
+	);
+
+	it("a client page that waits for its query gets its styles under a policy with a nonce in `style-src`", async () => {
+		const context = await browser.newContext({ extraHTTPHeaders: { "x-test-nonce": "bm9uY2U" } });
+		const page = await context.newPage();
+		const thrown: string[] = [];
+		page.on("pageerror", (error) => {
+			thrown.push(String(error));
+		});
+		await page.goto(`${base("layouts")}/dyed`, { waitUntil: "networkidle" });
+		// Why no wait for the element: a page whose import fails has none, and the check must fail then.
+		const color = await page.evaluate(
+			"(() => { const node = document.querySelector('#dyed'); return node == null ? null : getComputedStyle(node).color; })()",
+		);
+		const sheets = await page
+			.locator('link[rel="stylesheet"][href*="/assets/dyed-"]')
+			.evaluateAll((links) =>
+				links.map((link) => (link instanceof HTMLLinkElement ? link.nonce : "")),
+			);
+		await context.close();
+
+		// Why: Vite's loader adds the page's stylesheet when the browser imports the page's module, before
+		// the server sends the page. With no nonce, the policy blocks it, and the import fails.
+		expect(thrown).toStrictEqual([]);
+		expect(color).toBe("rgb(7, 8, 9)");
+		expect(sheets.length).toBeGreaterThan(0);
+		expect(sheets.filter((nonce) => nonce !== "bm9uY2U")).toStrictEqual([]);
+	});
+
+	it("a document of a server page preloads no `prefetch` chunk", async () => {
+		const { modules } = await headFiles("layouts", "/tagged");
+
+		// Why: the page hydrates without it, and the router loads it when the browser is idle.
+		expect(modules.filter((name) => name === "routes" || name === "queries")).toStrictEqual([]);
+	});
+
+	it.for([
+		{ path: "/endpoints", call: /\.list\(\)/u },
+		{ path: "/endpoints/ep_0003", call: /\.detail\(/u },
+	])("the head of $path preloads the `prefetch` chunk of its own page", async ({ path, call }) => {
+		const html = await (await fetch(`${base("app-client")}${path}`)).text();
+		const head = html.slice(0, html.indexOf("</head>"));
+		const files = [...head.matchAll(/href="\/assets\/(?<file>routes-[\w-]+\.js)"/gu)].map(
+			(match) => match.groups?.file ?? "",
+		);
+		const assets = join(fixturesDirectory, "app-client", "build", "client", "assets");
+
+		expect(files).toHaveLength(1);
+		// Why the code of the chunk: it shows the route of the chunk with no read of the build's list.
+		expect(readFileSync(join(assets, files[0] ?? "none.js"), "utf8")).toMatch(call);
+	});
+
+	it("the modules of a document's client routes do not wait for the router's chunk", async () => {
+		const page = await browser.newPage();
+		const early: string[] = [];
+		let held = true;
+		page.on("request", (request) => {
+			if (held) {
+				early.push(new URL(request.url()).pathname);
+			}
+		});
+		// The router's chunk answers late. Before, each route's module loaded only after it ran.
+		await page.route("**/assets/router-*.js", async (route) => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+			held = false;
+			await route.continue();
+		});
+		await page.goto(`${base("app-client")}/live/endpoints`, { waitUntil: "networkidle" });
+
+		expect(
+			["root", "shell", "endpoints", "routes"].filter((name) =>
+				early.some((path) => path.startsWith(`/assets/${name}-`)),
+			),
+		).toStrictEqual(["root", "shell", "endpoints", "routes"]);
+		await expect(page.locator("li").count()).resolves.toBe(20);
+
+		await page.close();
+	});
+
+	it("a navigation under a client layout keeps the layout's state and asks for no payload", async () => {
+		const { page, requests } = await openPage("app-client", "/endpoints");
+		await page.click("#shell-counter");
+		const before = requests.length;
+		await coldClick(page, "/endpoints/ep_0003");
+		await page.waitForSelector("#endpoint");
+		await page.waitForLoadState("networkidle");
+
+		await expect(page.textContent("#shell-counter")).resolves.toBe("shell 1");
+		expect(requests.slice(before).filter((path) => PAYLOAD.test(path))).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("a navigation into another client layout renders it, with its `handle`", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		await page.click('a[href="/team/members"]');
+		await page.waitForSelector("#members");
+
+		await expect(page.textContent("#crumbs")).resolves.toBe("Console / Team");
+		await expect(page.locator("#shell-counter").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a client layout's `ErrorBoundary` renders the error of a page under it in a document", async () => {
+		const failed = await fetch(`${base("app-client")}/broken`);
+		const refused = await fetch(`${base("app-client")}/endpoints?region=xx`);
+
+		expect(failed.status).toBe(500);
+		await expect(failed.text()).resolves.toContain(
+			'<p id="shell-error">Unexpected Server Error</p>',
+		);
+		expect(refused.status).toBe(400);
+		await expect(refused.text()).resolves.toContain('<p id="shell-error">');
+	});
+
+	it("a document with the `ErrorBoundary` of a client layout hydrates with no error", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("app-client")}/broken`, { waitUntil: "networkidle" });
+		// Why the click: the server's HTML has the text with no hydration.
+		await page.click("#shell-error-counter");
+
+		await expect(page.textContent("#shell-error")).resolves.toBe("Unexpected Server Error");
+		await expect(page.textContent("#shell-error-counter")).resolves.toBe("error 1");
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
+	it("the first request after a client layout's module fails to load on the server renders an outer layout's `ErrorBoundary`", async () => {
+		// Why no other check asks for this path: the module's load must still be pending in this request.
+		const response = await fetch(`${base("app-client")}/flaky/endpoints?region=xx`);
+
+		const html = await response.text();
+
+		expect(response.status).toBe(400);
+		expect(html).toContain('<p id="shell-error">');
+		// The fallback reads the matches: the root, the shell, the layout that failed, and the page.
+		expect(html).toContain('<p id="shell-error-matches">4</p>');
+	});
+
+	it("the first error document of a server loads the modules of its client routes together", async () => {
+		// Why no other check asks for this path: the server must not hold the modules yet.
+		const response = await fetch(`${base("app-client")}/held/page?region=xx`);
+		const html = await response.text();
+		const spread = /<p id="held-spread">(?<ms>\d+)<\/p>/u.exec(html)?.groups?.ms;
+
+		expect(response.status).toBe(400);
+		// Each module waits 150 ms before it loads. One after the other, the last module starts 300 ms
+		// after the first.
+		expect(Number(spread ?? Number.NaN)).toBeLessThan(100);
+	});
+
+	it("a client layout's `ErrorBoundary` renders the error of a page under it after a click", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		await page.click('a[href="/broken"]');
+		await page.waitForSelector("#shell-error");
+
+		await expect(page.textContent("#shell-error")).resolves.toBe("the page failed");
+		// The fallback has no child route, as in a document.
+		await expect(page.textContent("#shell-error-outlet")).resolves.toBe("no child route");
+
+		await page.click("body");
+		await page.goBack();
+		await page.waitForSelector("#shell-counter");
+
+		await expect(page.locator("#shell-error").count()).resolves.toBe(0);
+
+		await page.close();
+	});
+
+	it("a revalidation at the same URL renders the page again in place of a client layout's `ErrorBoundary`", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		await page.click('a[href="/broken"]');
+		await page.waitForSelector("#shell-error");
+		await page.click("#shell-error-retry");
+		await page.waitForSelector("#fixed");
+
+		await expect(page.locator("#shell-error").count()).resolves.toBe(0);
+		expect(new URL(page.url()).pathname).toBe("/broken");
+
+		await page.close();
+	});
+
+	it("a navigation into a client layout whose module fails to load shows the error page, and the next one loads it", async () => {
+		const { page } = await openPage("app-client", "/endpoints");
+		let fail = true;
+		await page.route("**/assets/team-*.js", async (route) => {
+			await (fail ? route.fulfill({ status: 503 }) : route.continue());
+		});
+		await page.click('a[href="/team/members"]');
+		await page.waitForSelector("text=Unexpected Application Error");
+
+		expect(new URL(page.url()).pathname).toBe("/team/members");
+
+		fail = false;
+		await page.goBack();
+		await page.waitForSelector("#shell-counter");
+		await page.click('a[href="/team/members"]');
+		await page.waitForSelector("#members");
+
+		await expect(page.textContent("#crumbs")).resolves.toBe("Console / Team");
+
+		await page.close();
+	});
+});
+
 /** A browser's user agent. Why: `fetch` in Node sends one that ebi takes for a bot. */
 const BROWSER =
 	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
@@ -4534,6 +5642,31 @@ describe("layouts", () => {
 		return { shown, errors };
 	}
 
+	/** A browser's user agent. Why: a document for a bot, such as Node's `fetch`, waits for each boundary. */
+	const asBrowser = { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0" };
+
+	/**
+	 * Opens a page in the browser and returns the text of each `<p>` and `<b>` after hydration, by
+	 * its id, with each error that the page threw and the result of `after`. Why `userAgent`: ebi
+	 * takes that of headless Chromium for a bot, which gets a full render and no PPR shell.
+	 */
+	async function loaded<Result = undefined>(
+		path: string,
+		after?: (page: Page) => Promise<Result>,
+		userAgent?: string,
+	): Promise<{ shown: Record<string, string>; thrown: string[]; result: Result | undefined }> {
+		const page = await browser.newPage(userAgent == null ? {} : { userAgent });
+		const thrown: string[] = [];
+		page.on("pageerror", (error) => {
+			thrown.push(String(error));
+		});
+		await page.goto(`${base("layouts")}${path}`, { waitUntil: "networkidle" });
+		const result = await after?.(page);
+		const shown = texts(await page.content());
+		await page.close();
+		return { shown, thrown, result };
+	}
+
 	it("a request renders no Flight for a client page whose layouts are the build's", async () => {
 		const first = await fetch(`${base("layouts")}/plain`);
 		const second = await fetch(`${base("layouts")}/plain`);
@@ -4552,8 +5685,8 @@ describe("layouts", () => {
 				shape: "round",
 				items: "pear",
 				"loader-data": "null",
-				// Why: the server renders from the JSON text that the browser parses, so each gets a new object.
-				params: "open",
+				// Why: the page gets the params of the router's view, which are frozen, as in the browser.
+				params: "frozen",
 				"gate-reader": "none",
 			})),
 		);
@@ -4603,21 +5736,33 @@ describe("layouts", () => {
 		]);
 	});
 
-	it("a `prefetch` that throws in the first request of a server does not stop the server", async () => {
-		// Why a new server: its first request waits for the ssr module, which the fixture's Query client
-		// makes slow. The queries' promise had no rejection handler until that module loaded, and a
-		// rejection with no handler stops Node.
-		const server = await serveFixture("layouts");
-		const first = await fetch(`${server.url}/throws`);
-		await first.text();
-		const second = await fetch(`${server.url}/plain`).then(
-			(response) => response.status,
-			() => "no answer",
-		);
-		server.close();
+	it.each([
+		// The shell of the prerendered page goes out before the error.
+		{ name: "throws", path: "/throws", status: 200 },
+		// Why a 500: Node's `fetch` is a bot to the server, so its document waits for the whole page.
+		{ name: "fails after a wait", path: "/refuses", status: 500 },
+	])(
+		"a `prefetch` that $name in the first request of a server does not stop the server",
+		async ({ path, status }) => {
+			// Why a new server: its first request waits for the ssr module, which the fixture's Query client
+			// makes slow. The queries' promise had no rejection handler until that module loaded, and a
+			// rejection with no handler stops Node.
+			const server = await serveFixture("layouts");
+			const first = await fetch(`${server.url}${path}`);
+			await first.text();
+			// Why the wait: Node stops for a rejection with no handler after the tasks of its turn.
+			await new Promise((resolve) => {
+				setTimeout(resolve, 50);
+			});
+			const second = await fetch(`${server.url}/plain`).then(
+				(response) => response.status,
+				() => "no answer",
+			);
+			server.close();
 
-		expect([first.status, second]).toStrictEqual([200, 200]);
-	});
+			expect([first.status, second]).toStrictEqual([status, 200]);
+		},
+	);
 
 	it("a layout that reads `isPrerendering()` renders for the request", async () => {
 		const html = await (await fetch(`${base("layouts")}/staged`)).text();
@@ -4825,6 +5970,15 @@ describe("layouts", () => {
 		]);
 	});
 
+	it("a document loads no module of a client page under a server layout that renders no outlet", async () => {
+		const { page, requests } = await openPage("layouts", "/shut");
+
+		await expect(page.title()).resolves.toBe("Closed");
+		expect(requests.filter((path) => path.startsWith("/assets/plain-"))).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("a request's tag that React refuses renders the document's error page", async () => {
 		const response = await fetch(`${base("layouts")}/tagged?style`);
 		const html = await response.text();
@@ -4834,7 +5988,37 @@ describe("layouts", () => {
 		expect(html).toContain("<html");
 	});
 
-	it("a shell with an empty prelude renders its layouts for the request, after the doctype", async () => {
+	it("a PPR page's tag that React refuses stops the build with its route and its keys", async () => {
+		const root = join(fixturesDirectory, ".meta-tag-fail");
+		rmSync(root, { recursive: true, force: true });
+		cpSync(join(fixturesDirectory, "layouts"), root, {
+			recursive: true,
+			filter: (source) => !source.endsWith("/build"),
+		});
+		const file = join(root, "app", "tagged.tsx");
+		writeFileSync(
+			file,
+			readFileSync(file, "utf8").replace('url.searchParams.has("style")', "true"),
+		);
+		// Why: the page's `robots` tag replaces this one, so it does not render and is not the cause.
+		const layout = join(root, "app", "root.tsx");
+		writeFileSync(
+			layout,
+			readFileSync(layout, "utf8").replace(
+				'{ name: "robots", content: url.searchParams.has("hide") ? "noindex" : "index" }',
+				'{ name: "robots", content: "index", ...(url.pathname === "/tagged" && { style: "color: blue" }) }',
+			),
+		);
+		try {
+			await expect(buildFixture(".meta-tag-fail")).rejects.toThrow(
+				/EBI_META_TAG.*route `tagged`, the tag with `name`, `style`: /su,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("a page with no HTML before its first hole gets no shell, and each request renders it", async () => {
 		const response = await fetch(`${base("layouts")}/bare`);
 		const html = await response.text();
 
@@ -4843,12 +6027,434 @@ describe("layouts", () => {
 		const mode = await page.evaluate(() => document.compatMode);
 		await page.close();
 
-		expect(response.headers.get("x-ebi")).toBe("ppr");
-		// Why not the build's layouts: their script would go out before the doctype, which puts the
-		// document in quirks mode (`BackCompat`).
+		// Why no shell: a resume of it renders the whole document, and gives an error no status.
+		expect(response.headers.get("x-ebi")).toBeNull();
 		expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
-		expect(html).not.toContain("__EBI_BUILT");
+		expect(html).toContain('<strong id="ready">ready</strong>');
 		expect(mode).toBe("CSS1Compat");
+	});
+
+	it("a document with no Suspense boundary above a query that misses its budget waits for the query", async () => {
+		/** The status of a document, and the number of the query's run that it shows. */
+		const run = async (): Promise<{ status: number; run: number }> => {
+			const response = await fetch(`${base("layouts")}/bare-late`, { headers: asBrowser });
+			const html = await response.text();
+			return { status: response.status, run: Number(texts(html).slow?.replace("server:", "")) };
+		};
+		const first = await run();
+		const second = await run();
+		const { shown, thrown } = await loaded("/bare-late");
+		const handled: { url: string }[] = await (await fetch(`${base("layouts")}/handled`)).json();
+
+		// Why not a 500: the route waits for the server's request, and renders with its data.
+		expect(first.status).toBe(200);
+		// Why: the page reads the result of the request of `prefetch`. A request of its own would be a
+		// second run for each document.
+		expect(second.run - first.run).toBe(1);
+		// Why not `browser:1`: the browser resumes the server's request, and starts none.
+		expect(shown.slow).toMatch(/^server:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+		expect(handled.filter((entry) => entry.url.endsWith("/bare-late"))).toStrictEqual([]);
+	});
+
+	it("a document that waits for a late query renders its server components one time", async () => {
+		const response = await fetch(`${base("layouts")}/once-late`, { headers: asBrowser });
+		const shown = texts(await response.text());
+
+		expect(response.status).toBe(200);
+		// Why not `empty`: the layout's loader data is an iterator, and a second render of the
+		// document finds it used up.
+		expect(shown).toMatchObject({ once: "pear", slow: expect.stringMatching(/^server:\d+$/u) });
+	});
+
+	it("a page whose query misses its budget keeps its layout in the HTML, and the browser keeps the server's request", async () => {
+		const html = await (await fetch(`${base("layouts")}/desk-late`, { headers: asBrowser })).text();
+		const { shown, thrown } = await loaded("/desk-late");
+
+		// The layout's own query answered in time, so the layout does not wait for the page's.
+		expect(texts(html)).toMatchObject({
+			where: expect.stringMatching(/^server:\d+$/u),
+			"desk-loading": "Loading",
+			// The server renders the page when its query answers, in the same response.
+			slow: expect.stringMatching(/^server:\d+$/u),
+		});
+		expect(shown).toMatchObject({
+			where: expect.stringMatching(/^server:\d+$/u),
+			slow: expect.stringMatching(/^server:\d+$/u),
+		});
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it.each([
+		{ name: "a layout that declares queries", path: "/faulty", layout: "where" },
+		{ name: "that layout, for a server page", path: "/spoiled", layout: "where" },
+		{ name: "a layout whose imported `prefetch` has no value", path: "/ghosted", layout: "ghost" },
+	])(
+		"a page `prefetch` that throws under $name shows the page's error boundary in its layout",
+		async ({ path, layout }) => {
+			const { shown } = await loaded(path);
+
+			// Why the layout: the error of a route's `prefetch` goes to the boundary of that route, and
+			// the browser must not wait at a route that the server did not name.
+			expect(shown).toMatchObject({ [layout]: expect.any(String), "page-error": "error" });
+			expect(shown.faulty).toBeUndefined();
+		},
+	);
+
+	it("the document holds the query that an async `prefetch` declares after a wait", async () => {
+		const { shown, thrown } = await loaded("/deferred");
+
+		// Why not `browser:1`: the server waits for the `prefetch`, so the document holds the data.
+		expect(shown.where).toMatch(/^server:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a query that fails after its budget runs one time, and its page's error boundary shows", async () => {
+		const { shown, result } = await loaded("/late-fails", async (page) =>
+			page.evaluate(() => Reflect.get(globalThis, "brokenRuns") as unknown),
+		);
+		const handled: { message: string; url: string }[] = await (
+			await fetch(`${base("layouts")}/handled`)
+		).json();
+
+		expect(shown).toMatchObject({ "outer-id": expect.any(String), "page-error": "error" });
+		// Why one report: the page reads the failure of the request of `prefetch`, and starts no request.
+		expect(
+			handled.filter((entry) => entry.url.endsWith("/late-fails")).map((entry) => entry.message),
+		).toStrictEqual([expect.stringMatching(/^broken server:\d+$/u)]);
+		// The browser ran the query no time.
+		expect(result).toBeUndefined();
+	});
+
+	it("a page that reads a query that fails after its budget, with no throw of its own, gets a 200", async () => {
+		const response = await fetch(`${base("layouts")}/plain-fails`, { headers: asBrowser });
+		const html = await response.text();
+		const { shown, thrown, result } = await loaded("/plain-fails", async (page) => {
+			await page.waitForFunction(
+				() => document.querySelector("#plain-fails")?.textContent === "error",
+			);
+			return page.evaluate(() => Reflect.get(globalThis, "brokenRuns") as unknown);
+		});
+
+		// Why no error boundary: the reader decides. `useQuery` does not throw, and `useSuspenseQuery`
+		// does (see the check above).
+		expect(response.status).toBe(200);
+		// Why `pending`: TanStack Query shows a failed query that it runs again on mount as pending.
+		expect(texts(html)["plain-fails"]).toBe("pending");
+		expect(shown["plain-fails"]).toBe("error");
+		// The browser runs the query again, one time.
+		expect(result).toBe(1);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a layout and its page that declare one query run it one time for a document", async () => {
+		/** The number of the query's run that a document shows. */
+		const run = async (): Promise<number> => {
+			const html = await (await fetch(`${base("layouts")}/twin`)).text();
+			return Number(texts(html).where?.replace("server:", ""));
+		};
+		const first = await run();
+		const second = await run();
+
+		// Why: the browser's Query client sends one request for a key, and the server must too.
+		expect(second - first).toBe(1);
+	});
+
+	it("a late query that ignores its signal ends with its request", async () => {
+		// Why the built handler: the check aborts the request itself.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/layouts/build/server/rsc/index.js")).href
+		)) as { default: { fetch: (request: globalThis.Request) => Promise<Response> } };
+		const client = new AbortController();
+		const response = await build.default.fetch(
+			new globalThis.Request("http://app.example/stuck", {
+				headers: asBrowser,
+				signal: client.signal,
+			}),
+		);
+		const reader = response.body?.getReader();
+		// The shell goes out at the budget.
+		await reader?.read();
+		client.abort();
+		const ended = (async (): Promise<string> => {
+			try {
+				while ((await reader?.read())?.done === false) {
+					// The rest of the document.
+				}
+			} catch {
+				// A body that fails has ended too.
+			}
+			return "ended";
+		})();
+		const outcome = await Promise.race([
+			ended,
+			new Promise<string>((resolve) => {
+				setTimeout(resolve, 5000, "open");
+			}),
+		]);
+
+		// Why: the query's promise would hold the response, and its memory, for 30 s after the client left.
+		expect(outcome).toBe("ended");
+	});
+
+	it("a document for an action's error holds the data of its layout's query", async () => {
+		const { shown, thrown } = await loaded("/acted", async (page) => {
+			// Why `submit()`: it sends the form with no submit event, as a browser with no JS does.
+			await Promise.all([
+				page.waitForResponse((response) => response.request().method() === "POST"),
+				page.evaluate(() => {
+					document.querySelector("form")?.submit();
+				}),
+			]);
+			// Why the element first: the load state is that of the first document until the next one commits.
+			await page.waitForSelector("#page-error");
+			await page.waitForLoadState("networkidle");
+		});
+
+		// Why not `browser:1`: the layout renders around the page's error boundary, so the document
+		// holds the layout's data.
+		expect(shown).toMatchObject({
+			where: expect.stringMatching(/^server:\d+$/u),
+			"page-error": "422",
+		});
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it.each([
+		{ name: "a client layout", path: "/profile" },
+		{ name: "a server layout with a client component", path: "/roster" },
+	])(
+		"a prerendered page under $name that declares a query gets the data of each request",
+		async ({ path }) => {
+			const first = await fetch(`${base("layouts")}${path}`);
+			const second = await fetch(`${base("layouts")}${path}`);
+			const where = [texts(await first.text()).where, texts(await second.text()).where];
+			const file = join(fixturesDirectory, "layouts", "build", "client", path, "index.html");
+
+			// Why a shell and no static page: the HTML of the layout holds the data of its query, and a
+			// static page would hold the data of the build.
+			expect(first.headers.get("x-ebi")).toBe("ppr");
+			expect(existsSync(file)).toBe(false);
+			expect(where[0]).toMatch(/^server:\d+$/u);
+			expect(where[1]).toMatch(/^server:\d+$/u);
+			expect(where[1]).not.toBe(where[0]);
+		},
+	);
+
+	it.each([
+		{ name: "a client layout", path: "/profile" },
+		{ name: "a server layout with a client component", path: "/roster" },
+	])("the browser keeps the server's data of a query that $name declares", async ({ path }) => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		await page.goto(`${base("layouts")}${path}`, { waitUntil: "networkidle" });
+		const shown = await page.evaluate(() => ({
+			where: document.querySelector("#where")?.textContent,
+			still: document.querySelector("#still")?.textContent,
+		}));
+		await page.close();
+
+		// Why not `browser:1`: the document holds the data, so the browser does not run the query again.
+		expect(shown.where).toMatch(/^server:\d+$/u);
+		expect(shown.still).toBe("still");
+		expect(errors).toStrictEqual([]);
+	});
+
+	it("the document of a root layout whose query misses its budget waits for the query", async () => {
+		// Why a browser's user agent: a document for a bot, such as Node's `fetch`, waits for each boundary.
+		const response = await fetch(`${base("layouts")}/rooted`, {
+			headers: { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0" },
+		});
+		const html = await response.text();
+
+		// Why no fallback: the root layout waits, so each reader renders with the data.
+		expect(html).not.toContain('id="late-loading"');
+		expect(html).toMatch(/<b id="late-where">server:\d+<\/b>/u);
+		// Why not `pending`: this reader has no wait of its own. The browser can have the answer
+		// before it hydrates, and it would then render another text than the server's.
+		expect(html).toMatch(/<b id="late-plain">server:\d+<\/b>/u);
+		expect(html).toContain('<strong id="still">still</strong>');
+	});
+
+	it("a page that reads its late query with no wait of its own has the data in the server's HTML", async () => {
+		const response = await fetch(`${base("layouts")}/plain-late`, { headers: asBrowser });
+		const html = await response.text();
+		const { shown, thrown } = await loaded("/plain-late");
+
+		// Why not `pending`: the route waits for the server's request before it renders.
+		expect(texts(html)["plain-late"]).toMatch(/^server:\d+$/u);
+		expect(shown["plain-late"]).toMatch(/^server:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a new server runs a layout's late query one time for a document with invalid search params", async () => {
+		// Why its own server: the router waits for the module of the page's error boundary before its
+		// first commit only while the server has not loaded the module.
+		const server = await serveFixture("layouts");
+		const response = await fetch(`${server.url}/lagged?tab=none`, { headers: asBrowser });
+		const html = await response.text();
+		server.close();
+
+		expect(response.status).toBe(400);
+		// Why not `server:2`: a second run means that the render got a second Query client, which
+		// holds no late query of the server's.
+		expect(texts(html)["late-where"]).toBe("server:1");
+	});
+
+	it("a layout whose `prefetch` throws shows the layout's error boundary, not its page's", async () => {
+		const response = await fetch(`${base("layouts")}/soured`, { headers: asBrowser });
+		const shown = texts(await response.text());
+
+		expect(response.status).toBe(500);
+		expect(shown["layout-error"]).toBe("error");
+		expect(shown["page-error"]).toBeUndefined();
+	});
+
+	it("a second error in a document for an action's error ends the request with a 500", async () => {
+		const response = await fetch(`${base("layouts")}/soured`, {
+			method: "POST",
+			// Why the origin: the server refuses a post from another origin.
+			headers: {
+				...asBrowser,
+				origin: base("layouts"),
+				"content-type": "application/x-www-form-urlencoded",
+			},
+			body: "",
+		});
+		const shown = texts(await response.text());
+		const next = await fetch(`${base("layouts")}/plain`);
+
+		// Why not the page's `422`: the layout above the page does not render, because its `prefetch`
+		// threw. Why no boundary of the layout: the server renders no document a second time for an
+		// error after the first one.
+		expect(response.status).toBe(500);
+		expect(shown).toStrictEqual({});
+		expect(next.status).toBe(200);
+	});
+
+	it("a page whose loader throws shows the loader's error, and its `prefetch` does not run", async () => {
+		const response = await fetch(`${base("layouts")}/gone`, { headers: asBrowser });
+		const shown = texts(await response.text());
+		const handled: { message: string; url: string }[] = await (
+			await fetch(`${base("layouts")}/handled`)
+		).json();
+
+		expect(response.status).toBe(404);
+		// The layout above the page renders with the data of its own query.
+		expect(shown).toMatchObject({ where: expect.any(String), "page-error": "404" });
+		// Why no report: the page does not render, so the server does not call its `prefetch`, which
+		// throws.
+		expect(handled.filter((entry) => entry.url.endsWith("/gone"))).toStrictEqual([]);
+	});
+
+	it("a browser whose Query client is offline hydrates a document that waited for a late query", async () => {
+		const { result, thrown } = await loaded("/bare-late?offline", async (page) =>
+			page.evaluate(() => document.documentElement.dataset.live),
+		);
+
+		// Why: the browser resumes the server's request, which needs no network.
+		expect(result).toBe("slow");
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a late query that never answers leaves its request to the garbage collector when the client leaves", () => {
+		// Why its own process: the test runner keeps the values of a test in memory.
+		const kept = execFileSync(
+			process.execPath,
+			[
+				"--expose-gc",
+				join(import.meta.dirname, "request-memory.ts"),
+				"layouts",
+				"/stuck",
+				"3",
+				"abort",
+			],
+			{ env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8" },
+		);
+
+		// Why: the timer of the query's deadline kept the request for 30 s.
+		expect(kept.trim()).toBe("0");
+	});
+
+	it("the document of a root layout whose late query fails is the root's error boundary, with a 500", async () => {
+		const response = await fetch(`${base("layouts")}/sunk`, { headers: asBrowser });
+		const html = await response.text();
+		const { shown, thrown } = await loaded("/sunk");
+
+		// Why a whole error document: the root waits for its late query, so no byte leaves before the
+		// query fails. A query that passes its deadline fails in the same way.
+		expect(response.status).toBe(500);
+		expect(texts(html)).toMatchObject({ "root-error": "failed" });
+		expect(html).toContain("</html>");
+		expect(shown["root-error"]).toBe("failed");
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("the server runs a root layout's late query one time for each document", async () => {
+		/** The number of the query's run that a document shows. */
+		const run = async (): Promise<number> => {
+			const response = await fetch(`${base("layouts")}/rooted`, {
+				headers: { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0" },
+			});
+			return Number(
+				/id="late-where">server:(?<run>\d+)</u.exec(await response.text())?.groups?.run,
+			);
+		};
+		const first = await run();
+		const second = await run();
+
+		// Why: the component that reads the query waits for the request of `prefetch`. A request of
+		// its own would be a second run for each document.
+		expect(second - first).toBe(1);
+	});
+
+	it("the browser keeps the server's request of a root layout's late query", async () => {
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("console", (message) => {
+			if (message.type() === "error") {
+				errors.push(message.text());
+			}
+		});
+		page.on("pageerror", (error) => {
+			errors.push(String(error));
+		});
+		await page.goto(`${base("layouts")}/rooted`, { waitUntil: "networkidle" });
+		const where = await page.textContent("#late-where");
+		await page.close();
+
+		// Why not `browser:1`: the browser resumes the server's request, and starts none.
+		expect(where).toMatch(/^server:\d+$/u);
+		expect(errors).toStrictEqual([]);
+	});
+
+	it("a document holds the queries of each route of its page, layouts first", async () => {
+		const html = await (await fetch(`${base("layouts")}/member`)).text();
+		const sent = /sent\.push\((?<text>"[^<]*")\)<\/script>/u.exec(html)?.groups?.text ?? '"[]"';
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server wrote this JSON from its entries.
+		const lists = JSON.parse(JSON.parse(sent) as string) as { key: string[]; ok: boolean }[][];
+
+		// One list for each route that declares queries, and the page's script names the routes.
+		expect(lists.map((entries) => entries.map((entry) => [entry.key, entry.ok]))).toStrictEqual([
+			[[["where"], true]],
+			[[["plain"], true]],
+		]);
+		expect(html).toContain(String.raw`\"queried\":[\"team\",\"member\"]`);
+		expect(texts(html)).toMatchObject({
+			where: expect.stringMatching(/^server:\d+$/u),
+			member: "round",
+		});
+		// The page takes its layouts from the build, so the request renders no Flight.
+		expect(html).not.toContain("__FLIGHT_DATA");
 	});
 
 	it.each([
@@ -4890,7 +6496,7 @@ describe("layouts", () => {
 	});
 
 	it("a dynamic layout renders in the browser, on a document load and after a navigation", async () => {
-		const context = await browser.newContext();
+		const context = await browser.newContext({ userAgent: BROWSER });
 		await context.addCookies([{ name: "user", value: "ana", url: base("layouts") }]);
 		const page = await context.newPage();
 		const errors: string[] = [];
@@ -4903,7 +6509,7 @@ describe("layouts", () => {
 			}
 		});
 		await page.goto(`${base("layouts")}/gated`, { waitUntil: "networkidle" });
-		const loaded = {
+		const first = {
 			user: await page.textContent("#user"),
 			fallback: await page.locator("#gate-fallback").count(),
 			// Above the gate, its data is hidden in the shell and after hydration alike.
@@ -4919,7 +6525,7 @@ describe("layouts", () => {
 		await page.click("#to-client");
 		await page.waitForSelector("#gated-client:text('Client loaded')");
 
-		expect(loaded).toStrictEqual({ user: "ana", fallback: 0, reader: "none" });
+		expect(first).toStrictEqual({ user: "ana", fallback: 0, reader: "none" });
 		await expect(page.textContent("#user")).resolves.toBe("ana");
 		expect(errors).toStrictEqual([]);
 
@@ -4994,6 +6600,228 @@ describe("layouts", () => {
 		await expect(signedIn.text()).resolves.toMatch(/<title>Gated<\/title>.*id="user">ana</su);
 		expect(gone.status).toBe(404);
 	});
+
+	/** A document for a browser, with its status and the mode that the server names. */
+	async function documentOf(
+		path: string,
+		headers: Record<string, string> = {},
+	): Promise<{ status: number; mode: string | null; html: string }> {
+		const response = await fetch(`${base("layouts")}${path}`, {
+			headers: { "user-agent": BROWSER, ...headers },
+		});
+		return {
+			status: response.status,
+			mode: response.headers.get("x-ebi"),
+			html: await response.text(),
+		};
+	}
+
+	it("a dynamic layout and its page that declare one query run it one time, after the shell", async () => {
+		const first = await documentOf("/vault/twin");
+		const second = await documentOf("/vault/twin");
+		const { shown, thrown } = await loaded("/vault/twin", undefined, BROWSER);
+		/** The number of the query's run that a reader shows. */
+		const run = (text: string | undefined): number => Number(text?.replace("server:", ""));
+		const runs = [first, second].map(({ html }) => texts(html));
+
+		expect({ mode: first.mode, thrown }).toStrictEqual({ mode: "ppr", thrown: [] });
+		// The shell holds the layout's fallback, and the request's data comes after it.
+		expect(first.html).toMatch(/id="gate-fallback".*id="vault-where">server:\d+</su);
+		// The layout and the page read the data of one run, in the server's HTML and in the browser.
+		expect([runs[0]?.["vault-where"], shown["vault-where"]]).toStrictEqual([
+			runs[0]?.where,
+			shown.where,
+		]);
+		// Why: the browser's Query client sends one request for a key, and the server must too.
+		expect(run(runs[1]?.where) - run(runs[0]?.where)).toBe(1);
+		// The browser keeps the server's data, and starts no request.
+		expect(shown.where).toMatch(/^server:\d+$/u);
+	});
+
+	it("a late query inside a dynamic layout renders on the server, after the shell", async () => {
+		const { mode, html } = await documentOf("/vault/late");
+		const { shown, thrown } = await loaded("/vault/late", undefined, BROWSER);
+
+		expect(mode).toBe("ppr");
+		// Why not `pending`: the page waits for the server's request inside the hole, so the server
+		// and the browser render the same result.
+		expect(html).toMatch(/id="gate-fallback".*id="plain-late">server:\d+</su);
+		// Why not `browser:1`: the browser resumes the server's request, and starts none. It keeps
+		// the data of the layout's query too.
+		expect(shown["plain-late"]).toMatch(/^server:\d+$/u);
+		expect(shown["vault-where"]).toMatch(/^server:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a layout above a dynamic layout waits for its own query of the request", async () => {
+		const first = await documentOf("/crypt");
+		const second = await documentOf("/crypt");
+		const { shown, thrown } = await loaded("/crypt", undefined, BROWSER);
+		const runs = [first, second].map(({ html }) => texts(html));
+
+		expect({ mode: first.mode, thrown }).toStrictEqual({ mode: "ppr", thrown: [] });
+		expect(runs[0]?.where).toMatch(/^server:\d+$/u);
+		// The `dynamic` layout under it reads the same data, in the server's HTML and in the browser.
+		expect([runs[0]?.["vault-where"], shown["vault-where"]]).toStrictEqual([
+			runs[0]?.where,
+			shown.where,
+		]);
+		// The data is of each request, not of the build.
+		expect(runs[1]?.where).not.toBe(runs[0]?.where);
+		// Why not `browser:1`: the document holds the layout's data, so the browser starts no request.
+		expect(shown.where).toMatch(/^server:\d+$/u);
+	});
+
+	/** The data of the query that the page under the gate declares, in a document. */
+	const PAGE_DATA = /shape\W+round/u;
+
+	/** What the gate's loader and the queries under it wrote on the server. */
+	async function gateState(): Promise<{
+		gateLoads: number;
+		heldQuery: string | null;
+		heldRuns: number;
+	}> {
+		const response = await fetch(`${base("layouts")}/gate-state`);
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture's route writes this JSON.
+		return (await response.json()) as {
+			gateLoads: number;
+			heldQuery: string | null;
+			heldRuns: number;
+		};
+	}
+
+	it.each([
+		["redirects", { path: "/gated/ward", headers: {}, expected: { status: 200, mode: "ppr" } }],
+		[
+			"fails",
+			{
+				path: "/gated/ward?gone",
+				headers: { cookie: "user=ana" },
+				expected: { status: 200, mode: "ppr" },
+			},
+		],
+		[
+			"fails, in a document for a bot",
+			{
+				path: "/gated/ward?gone",
+				headers: {
+					cookie: "user=ana",
+					"user-agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
+				},
+				expected: { status: 404, mode: null },
+			},
+		],
+	])(
+		"a dynamic layout that %s sends no query data of the routes under it",
+		async (_name, { path, headers, expected }) => {
+			const { html, ...answer } = await documentOf(path, headers);
+
+			expect(answer).toStrictEqual(expected);
+			// Why: the gate refused the visitor, so the document must hold no data of the layout's
+			// query or of the page's query.
+			expect(html).not.toContain("ward-data:");
+			expect(html).not.toMatch(PAGE_DATA);
+		},
+	);
+
+	it("a dynamic layout that renders sends the query data of the routes under it, with no wait for its loader", async () => {
+		const { gateLoads: before } = await gateState();
+		const { html } = await documentOf("/gated/ward", { cookie: "user=ana" });
+		const context = await browser.newContext({ userAgent: BROWSER });
+		await context.addCookies([{ name: "user", value: "ana", url: base("layouts") }]);
+		const page = await context.newPage();
+		const thrown: string[] = [];
+		page.on("pageerror", (error) => {
+			thrown.push(String(error));
+		});
+		await page.goto(`${base("layouts")}/gated/ward`, { waitUntil: "networkidle" });
+		const shown = await page.textContent("#ward");
+		await context.close();
+
+		// Why not `before + 1`: the query started before the gate's loader ended.
+		expect(texts(html).ward).toBe(`ward-data:${String(before)}`);
+		expect(html).toMatch(PAGE_DATA);
+		// Why not `browser`: the document holds the data, so the browser starts no request.
+		expect(shown).toMatch(/^ward-data:\d+$/u);
+		expect(thrown).toStrictEqual([]);
+	});
+
+	it("a late query under a dynamic layout that redirects ends with the layout's loader, and so does the document", async () => {
+		const started = performance.now();
+		const { html } = await documentOf("/gated/ward/held");
+		const tookMs = performance.now() - started;
+
+		// Why 5 s: the query never answers by itself, and its deadline is 30 s after its budget.
+		expect(tookMs).toBeLessThan(5000);
+		await expect(gateState()).resolves.toMatchObject({ heldQuery: "aborted" });
+		expect(html).not.toContain("ward-data:");
+	});
+
+	it("a late query under a dynamic layout whose component refuses at render time ends at once", async () => {
+		const { heldRuns: before } = await gateState();
+		const started = performance.now();
+		const { html, ...answer } = await documentOf("/gated/ward/held?render-gone", {
+			cookie: "user=ana",
+		});
+		const tookMs = performance.now() - started;
+		const handled: { url: string }[] = await (await fetch(`${base("layouts")}/handled`)).json();
+
+		// Why 200: the shell went out before the gate's component refused.
+		expect(answer).toStrictEqual({ status: 200, mode: "ppr" });
+		// Why 5 s: the query never answers by itself, and its deadline is 30 s after its budget.
+		expect(tookMs).toBeLessThan(5000);
+		await expect(gateState()).resolves.toMatchObject({
+			heldRuns: before + 1,
+			heldQuery: "aborted",
+		});
+		expect(html).not.toContain("the held query ended");
+		// Why: the refusal and the end of the query are no error of the server.
+		expect(handled.filter(({ url }) => url.includes("render-gone"))).toStrictEqual([]);
+	});
+
+	it("a query that ends after a dynamic layout's component refused is not in the document", async () => {
+		const shown = await documentOf("/gated/ward/slow", { cookie: "user=ana" });
+		const refused = await documentOf("/gated/ward/slow?render-gone", { cookie: "user=ana" });
+
+		expect(shown.html).toContain("after-gate-data");
+		expect(refused.html).not.toContain("after-gate-data");
+		expect({ status: refused.status, mode: refused.mode }).toStrictEqual({
+			status: 200,
+			mode: "ppr",
+		});
+	});
+
+	it("a document's queries start before its loaders end", async () => {
+		const { html, ...answer } = await documentOf("/beside");
+
+		// Why no `mode`: the page is not prerendered, so each request renders it whole.
+		expect(answer).toStrictEqual({ status: 200, mode: null });
+		expect(texts(html).beside).toBe("started:beside");
+	});
+
+	it.each([
+		["redirects", { path: "/gated/ward/held", cookie: "" }],
+		["fails", { path: "/gated/ward/held?gone", cookie: "user=ana" }],
+	])(
+		"a late query under a layout that %s ends with the layout's loader, in a document for a bot",
+		async (_name, { path, cookie }) => {
+			const { heldRuns: before } = await gateState();
+			const started = performance.now();
+			const { html } = await documentOf(path, {
+				cookie,
+				"user-agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
+			});
+			const tookMs = performance.now() - started;
+
+			expect(tookMs).toBeLessThan(5000);
+			// Why the run: the query started with the gate's loader, so the gate must end it.
+			await expect(gateState()).resolves.toMatchObject({
+				heldRuns: before + 1,
+				heldQuery: "aborted",
+			});
+			expect(html).not.toContain("ward-data:");
+		},
+	);
 });
 
 describe("held", () => {
@@ -5944,12 +7772,7 @@ export default function Write({ params, loaderData }) {
 			expect(outcome).toBe(BUILT);
 
 			const built = join(root, "build");
-			const shells = readFileSync(join(built, "server", "rsc", "__ebi_ppr.js"), "utf8");
-			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON.
-			const manifest = JSON.parse(shells.slice("export default ".length)) as Record<
-				string,
-				{ prelude: string } | null
-			>;
+			const manifest = readShells(built);
 
 			expect(readFileSync(join(built, "client", "pick", "b", "index.html"), "utf8")).toMatch(
 				/Pick (?:<!-- -->)?b/u,
@@ -6177,6 +8000,113 @@ export default function Write({ params, loaderData }) {
 		]);
 	});
 
+	it("the host gets an HTML render error once, as a framework error or as the handler's", async () => {
+		// Why the built handler: `onError` is the host's `frameworkErrors`, and this fixture has no host.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const serve = async (
+			path: string,
+			userAgent = "Mozilla/5.0",
+		): Promise<{ status?: number; framework: unknown[]; thrown: unknown[] }> => {
+			const framework: unknown[] = [];
+			const thrown: unknown[] = [];
+			let status: number | undefined;
+			try {
+				const response = await build.default.fetch(
+					new globalThis.Request(`http://app.example${path}`, {
+						headers: { "user-agent": userAgent },
+					}),
+					{
+						onError: (error) => {
+							framework.push(error);
+						},
+					},
+				);
+				status = response.status;
+				await response.text();
+			} catch (error) {
+				thrown.push(error);
+			}
+			const message = (error: unknown): string =>
+				error instanceof Error ? error.message : String(error);
+			return {
+				...(status != null && { status }),
+				framework: framework.map((error) => message(error)),
+				thrown: thrown.map((error) => message(error)),
+			};
+		};
+
+		expect({
+			rethrow: await serve("/rethrow"),
+			void: await serve("/void-throw"),
+			// A bot waits for the whole page, so an error under `Suspense` comes before the first byte.
+			voidSuspense: await serve("/void-suspense", "Googlebot/2.1"),
+		}).toStrictEqual({
+			// The boundary throws the widget's error again, so it goes to the host only as the handler's.
+			rethrow: { framework: [], thrown: ["the widget and its fallback failed"] },
+			// A thrown `undefined` is an error too, and the boundary renders in its place.
+			void: { status: 500, framework: ["undefined"], thrown: [] },
+			voidSuspense: { status: 500, framework: ["undefined"], thrown: [] },
+		});
+	});
+
+	it("a form body that does not parse sends a 400 with the boundary, and reports no server error", async () => {
+		const response = await fetch(`${base("errors")}/docs/act?probe=form`, {
+			method: "POST",
+			// Why: a multipart body needs a boundary, so `Request.formData()` throws for this one.
+			headers: { origin: base("errors"), "content-type": "multipart/form-data" },
+			body: "kind=created",
+		});
+		const html = await response.text();
+		const handled: { url: string }[] = await (await fetch(`${base("errors")}/handled`)).json();
+
+		// Why not a 500: the action did not run. With no `kind`, it throws an `Error`.
+		expect(response.status).toBe(400);
+		expect(html).toMatch(/id="docs-error">400 Bad Request/u);
+		expect(handled.filter((entry) => entry.url.endsWith("probe=form"))).toStrictEqual([]);
+	});
+
+	it("a form body that the host read already is a server error, not a 400", async () => {
+		// Why the built handler: the fixture's server gives the handler a body that no one read.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
+		const build = (await import(
+			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href
+		)) as {
+			default: {
+				fetch: (
+					request: globalThis.Request,
+					context: { onError: (error: unknown) => void },
+				) => Promise<Response>;
+			};
+		};
+		const request = new globalThis.Request("http://app.example/docs/act", {
+			method: "POST",
+			headers: { origin: "http://app.example" },
+			body: new URLSearchParams({ kind: "created" }),
+		});
+		await request.text();
+		const reported: unknown[] = [];
+
+		const response = await build.default.fetch(request, {
+			onError: (error) => {
+				reported.push(error);
+			},
+		});
+		await response.text();
+
+		expect(response.status).toBe(500);
+		expect(reported).toHaveLength(1);
+	});
+
 	it("an action that throws sends its status with the boundary and hides its message", async () => {
 		const post = async (kind: string, headers: Record<string, string> = {}): Promise<Response> =>
 			fetch(`${base("errors")}/docs/act`, {
@@ -6190,6 +8120,22 @@ export default function Write({ params, loaderData }) {
 		const busy = await post("busy");
 		const created = await post("created", { "x-ebi": "action" });
 		const busyHtml = await busy.text();
+		// Why: a 401 keeps the action's challenge, on a client submit too.
+		const challenge = await post("unauthorized", { "x-ebi": "action" });
+		await challenge.body?.cancel();
+		// Why: a log or a monitor reads the status of a client submit too, as in React Router.
+		const client = await Promise.all(
+			[
+				["error", {}],
+				["forbidden", {}],
+				["unauthorized", {}],
+				["forbidden", { "x-ebi-fetcher": "1" }],
+			].map(async ([kind, extra]) => {
+				const answer = await post(kind as string, { "x-ebi": "action", ...(extra as object) });
+				await answer.body?.cancel();
+				return answer.status;
+			}),
+		);
 
 		expect(failed.status).toBe(500);
 		expect(html).toMatch(/id="docs-error">error Unexpected Server Error/u);
@@ -6209,12 +8155,16 @@ export default function Write({ params, loaderData }) {
 			reset: (await post("reset")).status,
 			read: (await post("read")).status,
 			created: [created.status, created.headers.get("location")],
+			client,
+			challenge: [challenge.status, challenge.headers.get("www-authenticate")],
 		}).toStrictEqual({
 			busy: [429, "5", "private, no-store", null, "tries=1; Path=/"],
 			busyPage: true,
 			reset: 205,
 			read: 422,
 			created: [201, "/docs/act/1"],
+			client: [500, 403, 401, 403],
+			challenge: [401, 'Bearer realm="ebi"'],
 		});
 	});
 
@@ -6223,8 +8173,11 @@ export default function Write({ params, loaderData }) {
 			["#error", "error Unexpected Server Error"],
 			["#forbidden", "403 Forbidden"],
 			["#fetcher", "403 Forbidden"],
+			["#unauthorized", "401 Unauthorized"],
 		] as const) {
 			const { page } = await openPage("errors", "/docs/act");
+			// Why: a document load, as for a session that ended, would clear it.
+			await page.evaluate(() => Object.assign(globalThis, { kept: true }));
 			const posted = page.waitForRequest((request) => request.method() === "POST");
 			await page.click(`${form} button`);
 			await page.waitForSelector(`#docs-error:text('${text}')`);
@@ -6232,9 +8185,94 @@ export default function Write({ params, loaderData }) {
 			// The router sent the form, not the browser.
 			expect((await posted).headers()["x-ebi"]).toBe("action");
 			await expect(page.content()).resolves.not.toContain("the mail server is down");
+			await expect(page.evaluate(() => "kept" in globalThis)).resolves.toBe(true);
 
 			await page.close();
 		}
+	});
+
+	it("a loader's 401 renders on a client navigation, thrown to the boundary or returned as data", async () => {
+		const visit = async (
+			mode: string,
+			shown: string,
+		): Promise<{ kept: boolean; documents: string[] }> => {
+			const { page } = await openPage("errors", "/docs");
+			const documents: string[] = [];
+			page.on("request", (request) => {
+				if (request.resourceType() === "document") {
+					documents.push(new URL(request.url()).pathname);
+				}
+			});
+			const href = `/docs/signed-out?mode=${mode}`;
+			// Why: a document load clears it.
+			await page.evaluate((target) => {
+				Object.assign(globalThis, { kept: true });
+				const link = document.createElement("a");
+				link.href = target;
+				link.textContent = "Signed out";
+				document.body.append(link);
+			}, href);
+			await coldClick(page, href);
+			await page.waitForSelector(shown);
+			const result = { kept: await page.evaluate(() => "kept" in globalThis), documents };
+			await page.close();
+			return result;
+		};
+
+		// As in React Router: a thrown `Response` is the route's error, not a session that ended. An app
+		// that must leave the page throws `redirect()`, or answers the 401 from middleware.
+		await expect(visit("throw", "#docs-error:text('401 Unauthorized')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
+		// A 401 with ebi's payload type renders its page, as on a document load and in React Router.
+		await expect(visit("data", "#signed-out:text('Signed out as nobody')")).resolves.toStrictEqual({
+			kept: true,
+			documents: [],
+		});
+	});
+
+	it("keeps no prefetch of a loader's 401 page, so the click reads it again", async () => {
+		const { page, requests } = await openPage("errors", "/docs");
+		const href = "/docs/signed-out?mode=data";
+		await page.evaluate((target) => {
+			const link = document.createElement("a");
+			link.href = target;
+			link.textContent = "Signed out";
+			document.body.append(link);
+		}, href);
+		const isRead = (request: Request): boolean =>
+			new URL(request.url()).pathname === "/docs/signed-out/_ebi";
+		// Why failed too: the router aborts the hover's request when its 401 arrives.
+		const hovered = Promise.race([
+			page.waitForEvent("requestfinished", isRead),
+			page.waitForEvent("requestfailed", isRead),
+		]);
+		const documents: string[] = [];
+		page.on("request", (request) => {
+			if (request.resourceType() === "document") {
+				documents.push(request.url());
+			}
+		});
+		await page.hover(`a[href="${href}"]`);
+		await hovered;
+		// Why a timer in the page: the network can end the request before the page's code reads its
+		// 401, and a click in between takes the request and renders its answer, as it should.
+		await page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 100);
+			});
+		});
+		// The session changes before the click.
+		await page.context().addCookies([{ name: "who", value: "ada", url: base("errors") }]);
+		await page.click(`a[href="${href}"]`);
+		await page.waitForSelector("#signed-out");
+
+		await expect(page.textContent("#signed-out")).resolves.toBe("Signed out as ada");
+		expect(requests.filter((path) => path.startsWith("/docs/signed-out/_ebi?"))).toHaveLength(2);
+		expect(documents).toStrictEqual([]);
+
+		await page.close();
 	});
 
 	it("an action's answer that is not Flight shows its status, or leaves the page for a 2xx", async () => {
@@ -6489,6 +8527,17 @@ describe("site on app-server", () => {
 		expect(response.headers.get("content-encoding")).toBe("br");
 		expect(response.headers.get("cache-control")).toContain("public");
 		await expect(response.text()).resolves.toMatch(/<h1>About<\/h1>/u);
+	});
+
+	it("a page with a non-ASCII path answers the spelling of a request, as a file and from the server", async () => {
+		const prerendered = await fetch(`${base("site-app-server")}/caf%C3%A9`);
+		const rendered = await fetch(`${base("site-app-server")}/caf%C3%A9/t%C3%A9`);
+
+		// Why the header: the host sends it for a file of the client build.
+		expect(prerendered.headers.get("cache-control")).toContain("public");
+		await expect(prerendered.text()).resolves.toMatch(/<h1>Café<\/h1>/u);
+		expect(rendered.status).toBe(200);
+		await expect(rendered.text()).resolves.toMatch(/<h1>Dish <!-- -->té<\/h1>/u);
 	});
 
 	it("streams a partial prerender through the pipeline", async () => {
@@ -7037,6 +9086,21 @@ describe("mantle", () => {
 		);
 	}
 
+	it("after a navigation, the first Tab stop is mantle's skip link", async () => {
+		const page = await browser.newPage();
+		await page.goto(`${base("mantle")}/`, { waitUntil: "networkidle" });
+		// Why a real click: it focuses the link, which stays in the nav after the navigation.
+		await page.click('nav a[href="/account"]');
+		await page.waitForSelector("h1:text('Account')");
+		await page.keyboard.press("Tab");
+
+		await expect(page.evaluate(() => document.activeElement?.textContent)).resolves.toMatch(
+			/skip to main/iu,
+		);
+
+		await page.close();
+	});
+
 	it("the server renders the theme of the request's cookie", async () => {
 		const response = await fetch(`${base("mantle")}/account`, {
 			headers: { cookie: `session=secret; ${darkCookie}` },
@@ -7055,6 +9119,24 @@ describe("mantle", () => {
 		expect(logged).toStrictEqual([]);
 
 		await page.context().close();
+	});
+
+	it("a server page renders a mantle Label that works before React runs", async () => {
+		const { page, logged } = await openDark("/account");
+
+		expect(logged).toStrictEqual([]);
+
+		await page.context().close();
+
+		// Why no JavaScript: the server HTML alone must hold the label and tie it to its input.
+		const context = await browser.newContext({ javaScriptEnabled: false });
+		const noScript = await context.newPage();
+		await noScript.goto(`${base("mantle")}/account`);
+		await noScript.click("label[for=email]");
+
+		await expect(noScript.evaluate(() => document.activeElement?.id)).resolves.toBe("email");
+
+		await context.close();
 	});
 
 	it("a prerendered page paints the cookie's theme before first paint", async () => {

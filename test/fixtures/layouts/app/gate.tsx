@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 import { Outlet } from "../../../../dist/client/index.js";
-import { notFound, redirect } from "../../../../dist/server/index.js";
+import { notFound, redirect, request } from "../../../../dist/server/index.js";
 
 export { ErrorBoundary, HydrateFallback } from "./gate-fallback.tsx";
 
@@ -12,6 +12,8 @@ export { ErrorBoundary, HydrateFallback } from "./gate-fallback.tsx";
  */
 export async function loader({ request, url }: { request: Request; url: URL }): Promise<string> {
 	await new Promise((resolve) => setTimeout(resolve, 400));
+	// Why: a check must tell whether a query under the gate started before this loader ended.
+	Reflect.set(globalThis, "gateLoads", Number(Reflect.get(globalThis, "gateLoads") ?? 0) + 1);
 	if (url.searchParams.has("gone")) {
 		throw notFound();
 	}
@@ -30,7 +32,13 @@ export async function loader({ request, url }: { request: Request; url: URL }): 
 	return user;
 }
 
-export default function Gate({ loaderData }: { loaderData: string }): ReactNode {
+export default async function Gate({ loaderData }: { loaderData: string }): Promise<ReactNode> {
+	// A check at render time, which the loader must do. Why the wait: a query under the gate that
+	// takes 100 ms is not in the document yet, and one that takes no time is.
+	if (new URL(request().url).searchParams.has("render-gone")) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		throw notFound();
+	}
 	return (
 		<section id="gate">
 			<p id="user">{loaderData}</p>

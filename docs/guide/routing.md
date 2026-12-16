@@ -35,7 +35,11 @@ Each route has `server` or `client`, never both.
 | Forms                     | An `action`, with or without JavaScript    | Your own mutation code                     |
 | Use it for                | Content, marketing pages, forms            | Dashboards and other interactive pages     |
 
-A layout is always a server route. A client component inside a server route is a module with `"use client"` at the top, as in any RSC app.
+A layout is a server route or a client route, as a page is. A client layout renders on the server for the document and in the browser after that, and it keeps its state while a navigation stays under it. An app whose layouts and pages are all client routes has no server component.
+
+A client component inside a server route is a module with `"use client"` at the top, as in any RSC app. A client route needs no directive.
+
+A built document preloads the module of each client route that renders, with the stylesheets that the module imports and the route's `prefetch` chunk. The browser then loads the layouts and the page of a document together, not one after the other.
 
 A route module's default export is the page component. A server route's component gets `params`, `loaderData`, and `actionData`. A client route's component gets `params`.
 
@@ -100,6 +104,9 @@ A link is a plain `<a href>`. The router enhances it from a document listener, s
 - An island that hydrates after a navigation shows the document's first page, then moves to the current page. If an island inside it has not hydrated when it moves, React renders that inner island again in the browser, and its typed input is lost.
 - A navigation opens the next page at the top, or at the element of its fragment, such as `/pricing#plans`. Back and forward restore the offset of each page, also when the router fetches the page again. You add no component for it.
 - `<Link preventScrollReset>` and `navigate(to, { preventScrollReset: true })` keep the offset instead, such as for a tab or a filter that changes the URL of the page on screen. A fragment that the next page shows still wins, as in React Router, and a redirect keeps the offset too. Back and forward still restore each page's own offset.
+- `<Link viewTransition>`, `<NavLink viewTransition>`, and `navigate(to, { viewTransition: true })` show the next page in a [view transition](https://developer.mozilla.org/docs/Web/API/View_Transition_API) of the document, as in React Router. The default is a cross-fade; style it with `::view-transition-old()` and `::view-transition-new()`. `useViewTransitionState(href)` returns `true` while a view transition from or to that path runs. Give `href` as a path that starts with `/`. Use the hook to give an element on each page the same `view-transition-name`, such as a list item's image and its page's image. `NavLink`'s `className` function gets `isTransitioning`, as in React Router. In a browser with no `document.startViewTransition`, or when the visitor prefers reduced motion, the page shows with no animation. Back, forward, and a redirect show with no animation too. The router commits the page in a React transition, as with no view transition. Thus a page that suspends keeps the old snapshot on screen until it commits. The browser stops the animation if the commit takes too long, and the page still shows when it commits.
+- A screen reader hears each new page, as after a document load. When a navigation commits a new pathname, also on back and forward, the router writes the page's `<title>` into a hidden live region, after the new title is in the head. A page with no title gives its first `<h1>`, then its pathname. A change of only the search or the fragment reads out nothing. A redirect reads out its target, and a navigation that a blocker stops or that loads the document reads out nothing. The router adds the empty region after the page hydrates, because Chrome with NVDA and Safari with VoiceOver skip the text of a region that comes into the page with its text. The server HTML and the first paint have no extra node.
+- A navigation that opens the page at the top also moves the focus to the top, so the next Tab goes to the first stop of the page, such as mantle's `SkipToMainLink`. `preventScrollReset` keeps the focus with the offset, so the caret stays in a search box that writes the URL, if the box stays mounted. A page that renders again for each query, such as a server page with a `search` schema, mounts a new box: keep the box in a layout or a client component above the page. Back and forward, and a fragment, leave the focus where it is. You add no component and no option for it.
 - `useBlocker(shouldBlock)` stops a link, `navigate()`, and back or forward away from the page, such as with an unsaved form, as in React Router. The page shows its own prompt from `blocker.state === "blocked"`, then calls `blocker.proceed()` or `blocker.reset()`. It stops a form submit that leaves the page too, before its POST. A navigation that a blocker stops makes no request. A fetcher submit and its redirect, a document load, a resource route, a redirect that the router follows, and a move to a fragment on the same page are not blocked. A submit to the page on screen is a `REPLACE`, as in React Router. Back and forward are blocked in browsers with the Navigation API: Chrome and Edge 102+, Firefox 147+, and Safari 26.2+. In a browser without it, back and forward go through unblocked, with no error, and links, `navigate()`, and submits are still blocked. After a blocked one, history goes back to the page on screen, and a navigation that was still loading ends, so the draft stays. The predicate gets React Router's `currentLocation`, `nextLocation`, and `historyAction`. `currentLocation` includes the fragment on screen. If more than one blocker is mounted, only the last one blocks, as in React Router. Unlike React Router, the state never becomes `proceeding`: `proceed()` goes from `blocked` to `unblocked` and starts the navigation. A `proceed` or `reset` from an older prompt does nothing.
 - `Link` and `href` build typed URLs. See [Typed links and search params](#typed-links-and-search-params).
 
@@ -157,7 +164,7 @@ const { region } = useSearch<"/endpoints">();
 
 ## Head tags
 
-A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`.
+A server route or layout exports `meta`. It returns the page's title and its head tags, and gets the route's `loaderData`, `params`, and `url`. A client route or layout has no `meta`: render a `<title>` or a `<meta>` in its component, and React moves it into the head. No deeper route replaces such a tag, so render the title in one route of a page.
 
 ```tsx
 // app/endpoint.tsx
@@ -179,7 +186,8 @@ export function meta({ loaderData }) {
 - A JSON-LD entry renders as a script in the page, where it does not leave the page with its route.
 - A PPR shell holds no title, `<meta>`, or link of `meta` but a stylesheet link. Each request writes its own into the `<head>` of the shell, so a prerendered page can set a `robots` tag for one search param, and a prerendered route with params can put a param or the pathname in a tag, such as a canonical link.
 - A stylesheet link, a link with no `href`, an `itemProp` tag, and a JSON-LD entry render in the page, so a PPR shell holds those of the build. When `meta` returns others for a request, the server renders the whole page and sends no shell. A tag whose value is an object, such as a `URLSearchParams`, also gives the request a whole render. A param in one of them stops the build with `EBI_PRERENDER_PARAMS_LOADER`.
-- Do not put a `<title>` in the root layout's JSX. Return it from the root's `meta`, so a page can replace it.
+- A title, `<meta>`, or link that React refuses to render, such as a `<meta>` with text as its `style`, is a server error for the request. For a prerendered page whose PPR shell has a place for the document's tags, it stops the build with `EBI_META_TAG`, which names the route and the keys of the tag. A tag that renders in the page, such as an `itemProp` tag, stops the build with React's error.
+- Do not put a `<title>` in a server root layout's JSX. Return it from the root's `meta`, so a page can replace it.
 
 ## Response headers
 
@@ -204,10 +212,11 @@ export function headers({ parentHeaders, loaderHeaders }: HeadersArgs) {
 ```
 
 - `headers` gets `loaderHeaders` (what this route's loader set with `data()`), `parentHeaders` (the result of the nearest parent's `headers`), `actionHeaders` (the page's action, for the page route), and `errorHeaders` (the headers of a `Response` that a loader or the action threw, for the route whose `ErrorBoundary` renders it). Each is empty when it does not apply.
-- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply. A client page's error, such as invalid search params, does not stop the walk yet ([#190](https://github.com/ngrok/ebi/issues/190)).
+- On an error page, the walk stops at the route whose `ErrorBoundary` renders the error, as in React Router. The routes below it do not render, so their `headers` do not apply. A client page's error, such as invalid search params, stops it too. The build reads which names the client module exports; when it cannot, such as for an alias path, it prints a notice, and the walk goes past that page.
 - The deepest route that exports `headers` wins. To keep a layout's headers, return `parentHeaders` with your own. A layout's `Set-Cookie` stays either way. `headers` can also be a record of headers, as in React Router.
 - A request's `Set-Cookie` always goes out, also when `headers` does not return it, and the document is then `private, no-store`.
 - `headers` sets the document's headers only. A navigation payload and a redirect keep their own.
+- The answer to a navigation or a submit is `text/x-component` when it holds a rendered segment, or a value that JSON does not hold, such as a `Date`. An answer with neither, such as a redirect, is `application/vnd.ebi+json` when the request's `accept` names that type, as the router's requests do. Both have `Vary: Accept`. A `Response` that an action returns keeps its own type. App-server middleware that reads the `content-type` of an answer must take both.
 - A static prerendered page gets its headers once, at build time, with empty `loaderHeaders`. On `@ngrok/app-server`, the build writes them to `.app-server.json`, and the server and the Vercel output serve the file with them. A `Set-Cookie` at build time stops the build with `EBI_PRERENDER_SET_COOKIE`, because each visitor gets the same file. A PPR page and a dynamic page run `headers` on each request.
 - A client route has no `headers`. Its document gets the headers of the nearest server route's `headers`, or set them in app-server middleware.
 
@@ -243,6 +252,7 @@ export async function loader({ params }) {
 ```
 
 - `notFound()` sends a 404. A thrown `Response` sends its own status. A `search` schema that rejects the query sends a 400 with the issues in `error.data`. Each other error sends a 500, with the message hidden in production.
+- Refuse a visitor in a `loader`, not in a component. The component of a `dynamic` layout that throws a `Response`, such as `notFound()`, fails in development with `EBI_DYNAMIC_RENDER_RESPONSE`: the queries of the routes under it started before it rendered.
 - A URL that matches no route sends a 404 and renders the outer layout's `ErrorBoundary`. With no boundary, ebi renders its own error page.
 - The server renders the boundary and sends the status, so error pages work with no JavaScript.
 - A root layout's boundary renders in place of the layout, so it must render `<html>` too.
@@ -326,14 +336,14 @@ export const loader = sitemap({
 });
 ```
 
-- The list starts with each page that has `prerender: true` and no params. A prerender has no session, so a page that shows a visitor's data is never in it. A host can still guard a prerendered page, such as with app-server's `beforeStatic`: put such a page in `exclude`.
+- The list starts with each page that has `prerender: true` and no params. A prerender has no session, so the list has no page that needs one. A prerendered page can still differ for each visitor, such as a price for the visitor's region, and a host can guard one, such as with app-server's `beforeStatic`: put each page that a search engine must not list in `exclude`.
 - `entries` adds the rest, such as each page of a route with params, or a page that renders on each request. `exclude` takes paths out of both.
 - A prerendered sitemap leaves out each prerendered page that came out with `noindex`, from the deepest `robots` tag of its `meta` or an `X-Robots-Tag` header of its `headers`. The build renders the pages before it writes the sitemap, so it reads what each page rendered. A sitemap with no `prerender` renders on each request and has no such record: leave a `noindex` page out with `exclude`.
-- `lastmod` is a `Date`, or a date or date-time that the sitemap schema takes, such as `2026-12-05` or `2026-12-05T10:00:00Z` (with seconds and a zone).
-- The sitemap percent-encodes each path, such as `/café` to `/caf%C3%A9`, then escapes it for XML. It lists a URL once, also when two spellings name it, and sends `application/xml`.
-- The sitemap checks its input each time its loader runs, with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/` or with a control character (`EBI_SITEMAP_PATH`), a `lastmod` that is not a real date (`EBI_SITEMAP_LASTMOD`), or more than 50,000 URLs (`EBI_SITEMAP_LIMIT`). On a route with `prerender: true` and no params, that is at build time, so a bad entry stops the build. A sitemap with no `prerender` answers each request, and bad data gives that request a 500.
+- `lastmod` is a `Date`, or a date such as `2026-12-05`, or a date-time with seconds and a zone such as `2026-12-05T10:00:00Z`, in the years 0001 to 9999. That is a narrower set than the sitemap schema takes: ebi refuses a date with a zone (`2026-12-05Z`), the time `24:00:00`, and a year with a sign or more than four digits.
+- The sitemap percent-encodes each path, such as `/café` to `/caf%C3%A9`, `/50%-off` to `/50%25-off`, and `?tag[]=a` to `?tag%5B%5D=a`, then escapes it for XML. It lists a URL once, also when two spellings give the same URL after that encoding, such as `/café` and `/caf%C3%A9`, and sends `application/xml`. It keeps an escape as the app spelled it, and each character of the path that the URL parser keeps, such as the `[` of `/series/[v2]`, because the router matches a static path by its spelling. `exclude` takes out each spelling of a URL, such as `/caf%c3%a9` for `/café` and `/%7Eana` for `/~ana`.
+- The sitemap checks its input each time its loader runs, with an error code for an `origin` that is not absolute (`EBI_SITEMAP_ORIGIN`), a path with no leading `/`, with a control character, or whose URL has more than 2,048 characters (`EBI_SITEMAP_PATH`), a `lastmod` that is not a real date (`EBI_SITEMAP_LASTMOD`), a file with more than 50,000 URLs or more than 50 MiB (`EBI_SITEMAP_LIMIT`), or a file with no URL (`EBI_SITEMAP_EMPTY`). On a route with `prerender: true` and no params, that is at build time, so a bad entry stops the build. A sitemap with no `prerender` answers each request, and bad data gives that request a 500.
 
-A site with more than 50,000 URLs, or with a sitemap for each app, lists its sitemaps with `sitemapIndex()`:
+A site with more than 50,000 URLs, or with a sitemap for each app, lists its sitemaps with `sitemapIndex()`. An index has the same limits, so a site with more than 50,000 sitemaps needs more than one index, each on its own `Sitemap:` line of `robots.txt`:
 
 ```ts
 export const loader = sitemapIndex({
@@ -364,6 +374,11 @@ A component that throws in a streamed boundary after the first byte cannot chang
 A prerendered route with params, or with a splat, cannot read its params in a `loader`, or put one into the static part of its shell, because one shell serves each URL. Each stops the build with `EBI_PRERENDER_PARAMS_LOADER`. Read them only in a dynamic hole: after `await dynamic()` in a server component, or in a client route that declares `prefetch`, which the build leaves open.
 
 The URL of a prerender has a made-up origin, because the build has no visitor. A prerendered route that puts the origin of its `url` or its `request` into static output, such as a canonical link from `url.href`, stops the build with `EBI_PRERENDER_ORIGIN`. Make an absolute URL from the site's origin in the app's configuration, such as an environment value.
+
+A prerender runs loaders at build time, with the values of the app's `.env` files in `process.env`, as React Router loads them. A value that the build's environment sets wins. The page keeps the build's values, so a shell that you build once and promote from stage to production carries stage's values. When a prerender reads a `.env` value, in a route module, a loader, a component, `meta`, `headers`, or a resource, the build prints a notice that names the route and the keys. It is not an error, because a site can mean it, such as for its canonical origin. Otherwise:
+
+- Read public config, such as an analytics key, from `import.meta.env`. Vite puts it into the build on purpose.
+- Read per-deploy or per-request config in a [dynamic hole](./data-and-queries.md#dynamic-holes), or in a route or layout with `dynamic: true`. Both render on each request.
 
 ## Inspect the table
 

@@ -7,7 +7,19 @@ export const endpoints: Endpoint[] = Array.from({ length: 20 }, (_, index) => ({
 	region: regions[index % regions.length] ?? "us",
 }));
 
+/**
+ * The key of a `wait` that a caller can put on `globalThis` in place of the clock. Why:
+ * `test/count-requests.ts` counts instructions, and a timer that fires by the clock made each count
+ * differ by when it fired. Its `wait` counts turns of the event loop.
+ */
+export const WAIT_KEY = Symbol.for("ebi.fixture.wait");
+
 async function wait(ms: number): Promise<void> {
+	const injected = (globalThis as { [WAIT_KEY]?: (ms: number) => Promise<void> })[WAIT_KEY];
+	if (injected != null) {
+		await injected(ms);
+		return;
+	}
 	await new Promise((resolve) => {
 		setTimeout(resolve, ms);
 	});

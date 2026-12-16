@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EbiError } from "./errors.js";
-import { assertDropped, routeManifest, validateRoutes } from "./manifest.js";
+import { assertDropped, rootPrefetchWarnings, routeManifest, validateRoutes } from "./manifest.js";
 import {
 	compileRoutes,
 	layout,
@@ -93,6 +93,73 @@ describe("matchRoutes", () => {
 
 		expect(match("/a/b")?.at(-1)?.route.id).toBe("any");
 		expect(match("/c/")?.at(-1)?.key).toBe("other@/c/");
+	});
+
+	it("matches a static path in the spelling of a request, with one segment key", () => {
+		const match = compileRoutes([
+			route("cafe", "/café", { server }),
+			route("list", "/a list/{x}", { server }),
+			route("series", "/series/[v2]", { server }),
+			route("pipe", "/a|b", { server }),
+			route("drinks", "/hot drinks|tea", { server }),
+		]);
+
+		// Why: a browser and `new URL().pathname` never give `/café`.
+		expect(match("/caf%C3%A9")?.at(-1)?.key).toBe("cafe@/café");
+		expect(match("/caf%C3%A9")).toBe(match("/café"));
+		expect(match(new URL("http://ebi.test/a list/{x}").pathname)?.at(-1)?.route.id).toBe("list");
+		// Why not `%5B`: a browser keeps `[` in a path, so a request has the spelling of the table.
+		expect(match(new URL("http://ebi.test/series/[v2]").pathname)?.at(-1)?.route.id).toBe("series");
+		// Why `|` stays: the URL parser of Node.js and Firefox keeps it in a path.
+		expect(
+			["/a|b", new URL("http://ebi.test/hot drinks|tea").pathname].map(
+				(path) => match(path)?.at(-1)?.route.id,
+			),
+		).toStrictEqual(["pipe", "drinks"]);
+	});
+
+	it("gives one segment key for a static path in each spelling, with or without a query", () => {
+		const match = compileRoutes([route("cafe", "/café", { server })]);
+		const keyOf = (path: string): string | undefined => match(path)?.at(-1)?.key;
+
+		// Why `?&`: the server leaves out an empty query, so it asks for the key of the path alone.
+		expect(keyOf("/caf%C3%A9?&")).toBe(keyOf("/caf%C3%A9"));
+		expect(keyOf("/caf%C3%A9?b=2&a=1")).toBe("cafe@/café?a=1&b=2");
+		expect(keyOf("/café?b=2&a=1")).toBe("cafe@/café?a=1&b=2");
+	});
+
+	it("compiles a path with half of a surrogate pair and a param with a non-ASCII name", () => {
+		const match = compileRoutes([
+			route("half", "/a\uD83D", { server }),
+			route("year", "/:año/report", { server }),
+		]);
+
+		// Why: no request has half of a pair, so the path keeps its spelling and nothing throws.
+		expect(match("/a\uD83D")?.at(-1)?.route.id).toBe("half");
+		expect(match("/2026/report")?.at(-1)?.params).toStrictEqual({ año: "2026" });
+	});
+
+	it("matches a static part of a pattern with params in the spelling of a request", () => {
+		const match = compileRoutes([route("dish", "/café/:dish", { server })]);
+
+		expect(match("/caf%C3%A9/t%C3%A9")?.at(-1)?.params).toStrictEqual({ dish: "té" });
+		expect(match("/café/té")?.at(-1)?.params).toStrictEqual({ dish: "té" });
+		expect(match("/cafe/té")).toBeUndefined();
+	});
+
+	it("keeps an escape of a pattern, so two patterns that differ by one stay two pages", () => {
+		const match = compileRoutes([
+			route("tilde", "/~ana", { server }),
+			route("escape", "/%7Eana", { server }),
+			route("encoded", "/caf%C3%A9", { server }),
+			route("plain", "/café", { server }),
+		]);
+
+		expect(match("/~ana")?.at(-1)?.route.id).toBe("tilde");
+		expect(match("/%7Eana")?.at(-1)?.route.id).toBe("escape");
+		// Why `encoded`: it comes first, and a request for `/café` has its spelling.
+		expect(match("/caf%C3%A9")?.at(-1)?.route.id).toBe("encoded");
+		expect(match("/café")?.at(-1)?.route.id).toBe("plain");
 	});
 
 	it("does not throw on a bad escape in a URL that a static part rejects", () => {
@@ -269,6 +336,20 @@ describe("assertDropped", () => {
 		}).not.toThrow();
 	});
 
+	it("passes a client route whose module facts the rsc build wrote", () => {
+		const table: RouteDef[] = [
+			{
+				id: "root",
+				server: load,
+				children: [{ id: "page", path: "/", client: { exports: ["default"] } }],
+			},
+		];
+
+		expect(() => {
+			assertDropped(table, "client");
+		}).not.toThrow();
+	});
+
 	it("throws for an eager import promise on the dropped side", () => {
 		const table: RouteDef[] = [
 			{ id: "page", path: "/", client: load, server: Promise.resolve() as never },
@@ -313,7 +394,33 @@ describe("validateRoutes", () => {
 		expect(route("report", "/report", { ...off, server }).intent).toBe(false);
 	});
 
-	it("rejects a layout with no server module", () => {
+	it("takes a client layout, and a client layout under a server layout", () => {
+		const table = [
+			layout("root", { client }, [route("home", "/", { client })]),
+			layout("docs", { server }, [
+				layout("guide", { client }, [route("page", "/docs", { server })]),
+			]),
+		];
+
+		expect(() => {
+			validateRoutes(table);
+		}).not.toThrow();
+	});
+
+	it("rejects a layout with both modules", () => {
+		const bad = [layout("root", { server, client }, [route("home", "/", { server })])];
+
+		expect(() => {
+			validateRoutes(bad);
+		}).toThrow(
+			expect.objectContaining({
+				code: "EBI_ROUTE_BOTH_MODULES",
+				message: expect.stringContaining("layout `root`"),
+			}),
+		);
+	});
+
+	it("rejects a layout with no module", () => {
 		const bad = [layout("root", {}, [route("home", "/", { server })])];
 
 		expect(() => {
@@ -355,6 +462,8 @@ describe("validateRoutes", () => {
 				layout("root", { server }, [resource("feed", "/feed.xml", { server: feed })]),
 				route("page", "/feed.xml", { server }),
 			],
+			// Why: a request spells both paths as `/caf%C3%A9`, so the page takes each request.
+			[route("page", "/café", { server }), resource("feed", "/caf%C3%A9", { server: feed })],
 		]) {
 			expect(() => {
 				validateRoutes(bad);
@@ -376,6 +485,22 @@ describe("validateRoutes", () => {
 		expect(() => {
 			validateRoutes(routes);
 		}).not.toThrow();
+	});
+});
+
+describe("rootPrefetchWarnings", () => {
+	it("warns for a root layout that declares `prefetch`, and for no layout under a root or page", () => {
+		const prefetch = (): void => undefined;
+		const warnings = rootPrefetchWarnings([
+			route("top", "/top", { server, prefetch }),
+			layout("plain", { server }, [
+				layout("inner", { server, prefetch }, [route("page", "/page", { server, prefetch })]),
+			]),
+			layout("shell", { server, prefetch }, []),
+		]);
+
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("The root layout `shell` declares `prefetch`");
 	});
 });
 

@@ -1,15 +1,17 @@
 // The rsc environment entry: documents, segment payloads, actions, and the build-time prerender.
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { prerender as prerenderFlight } from "@vitejs/plugin-rsc/rsc/static";
 import { renderToReadableStream } from "@vitejs/plugin-rsc/rsc/server";
 import { isbot } from "isbot";
-import type { ComponentType, ReactElement } from "react";
+import type { ComponentType, ReactElement, ReactNode } from "react";
 import type { PostponedState } from "react-dom/static";
 // Why a static import: the build writes the manifest before the server starts, so the server reads it
 // once, when it loads. In development, the module is empty.
 import pprManifest from "virtual:ebi/ppr-manifest";
 import routes, { allowedActionOrigins, handleError, segmentDirectory } from "virtual:ebi/routes";
 
-import { CLIENT_RENDER_DIGEST, ClientRoute, RouteData } from "../client/router.js";
+import { RouteData } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { headKeys, isDocumentTag, segmentHead } from "../core/head.js";
 import {
@@ -29,6 +31,7 @@ import {
 	RELOAD_DOCUMENT_HEADER,
 	SEGMENT_FULL,
 	SEGMENT_PARTIAL,
+	routeExports,
 	segmentFile,
 	staticPaths,
 	walkRoutes,
@@ -45,13 +48,15 @@ import type {
 	QueryEntry,
 	ResourceModule,
 	RouteDef,
+	RouteQueries,
 	Segment,
 	ServerRouteModule,
 } from "../core/routes.js";
 import { routeSearch } from "../core/href.js";
-import { validateRoutes } from "../core/manifest.js";
+import { rootPrefetchWarnings, validateRoutes } from "../core/manifest.js";
 import { isAllowedOrigin } from "../core/origin.js";
 import { routeQueries } from "../query/stream.js";
+import type { RunningQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type {
 	prerenderHtml,
@@ -61,10 +66,11 @@ import type {
 	stitch,
 	tagsHtml,
 } from "./entry.ssr.js";
-import { isJson } from "./json.js";
+import { cloneJson, isJson } from "./json.js";
 import { READS_NOINDEX } from "./sitemap.js";
 import { addResponseInit, isPrerendering, loaderParams, scope } from "./request.js";
 import type { Scope } from "./request.js";
+import { payloadResponse } from "./transport.js";
 import { isData } from "../core/data.js";
 
 setErrorCatalog(errors);
@@ -105,6 +111,12 @@ async function serverModule<Module>(load: () => Promise<Module>): Promise<Module
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the map keys each promise by the function that made it.
 	return module as Promise<Module>;
 }
+
+/**
+ * The route that the build's prerender works on now: the route whose module, loader, or segment it
+ * runs, or else the page's leaf route.
+ */
+const prerenderRoute = new AsyncLocalStorage<string>();
 
 /**
  * The server exports of a route, such as `loader`, `action`, and `headers`, or `undefined` for a
@@ -206,7 +218,12 @@ async function routeHeaders(
 async function boundaryIndex(matches: readonly Match[], failing: number): Promise<number> {
 	for (let index = failing; index > 0; index--) {
 		const route = matches[index]?.route;
-		if (route != null && (await routeServerExports(route))?.ErrorBoundary != null) {
+		// Why the client route's facts: the rsc build has no client module to load.
+		if (
+			route != null &&
+			(routeExports(route, "client")?.includes("ErrorBoundary") === true ||
+				(await routeServerExports(route))?.ErrorBoundary != null)
+		) {
 			return index;
 		}
 	}
@@ -291,7 +308,8 @@ export type PprManifest = Record<
 	string,
 	{
 		prelude: string;
-		postponed: string;
+		/** React's state of the prerender. A request resumes a copy of it (see `cloneJson`). */
+		postponed: PostponedState;
 		placeholder: string;
 		/**
 		 * Where the document tags go in `prelude`, and the tags of the build: their `metaText` and
@@ -388,7 +406,12 @@ async function pprRobotsHeader(
 	matches: readonly Match[],
 	request: Request,
 ): Promise<string | undefined> {
-	const empty = { loader: new Map(), action: new Headers(), error: new Map() };
+	const empty = {
+		loader: new Map(),
+		action: new Headers(),
+		error: new Map(),
+		failed: new Set<string>(),
+	};
 	const prerender: NonNullable<Scope["prerender"]> = {
 		dynamicReached: false,
 		nonce: "",
@@ -558,7 +581,7 @@ function builtPage({
 		key: page.key,
 		url: payload.url,
 		client: true,
-		...(payload.queries != null && { sent: [] }),
+		...(payload.queries != null && { sent: [], queried: payload.queries.map((item) => item.id) }),
 		...(heads != null && { heads }),
 	};
 }
@@ -578,10 +601,17 @@ try {
 	tableError = error;
 }
 
+if (import.meta.env.DEV) {
+	for (const warning of rootPrefetchWarnings(routes)) {
+		// oxlint-disable-next-line no-console -- a dev warning; Vite shows the console output.
+		console.warn(warning);
+	}
+}
+
 /** The compiled route table. Each request matches with it and parses no pattern. */
 const findMatches = compileRoutes(routes);
 
-/** The server's default time budget for a page's streamed queries on a document load. */
+/** The server's default time budget for a route's streamed queries on a document load. */
 const QUERY_BUDGET_MS = 300;
 
 /**
@@ -619,11 +649,53 @@ function jsonLdElement({ index, text }: { index: number; text: string }): ReactE
 	);
 }
 
-type ServerComponent = ComponentType<{
-	params: Match["params"];
-	loaderData: unknown;
-	actionData: unknown;
-}>;
+type ServerProps = { params: Match["params"]; loaderData: unknown; actionData: unknown };
+type ServerComponent = ComponentType<ServerProps>;
+
+/**
+ * The component of a route, and for a `dynamic` route a report of a `Response` that it throws when it renders,
+ * such as with `notFound()`. Why: such a component refuses the visitor after the queries of the
+ * routes under it started. Flight gives its `onError` no component, so the report says which route
+ * refused, and the document ends those queries (#234). Why only a `Response`: each other thrown
+ * value passes through as it is, also the signal of a component that suspends with `use()`.
+ *
+ * In development, a `Response` from a layout becomes `EBI_DYNAMIC_RENDER_RESPONSE`. Why only a
+ * layout: the routes under it are behind its check. Why only in development: the page still works
+ * in production, and the error tells the developer to move the check into the loader.
+ */
+function watchRefusal(
+	Component: ServerComponent,
+	route: RouteDef,
+	report: ((refusal: Response) => void) | undefined,
+): ServerComponent {
+	// Why the check: with no reader of the report, only development has a use for the watch.
+	if (route.dynamic !== true || (report == null && !import.meta.env.DEV)) {
+		return Component;
+	}
+	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a server component is a function, also when its type says that a class can be one.
+	const render = Component as (props: ServerProps) => ReactNode | Promise<ReactNode>;
+	const thrown = (error: unknown): unknown => {
+		if (!(error instanceof Response)) {
+			return error;
+		}
+		report?.(error);
+		return import.meta.env.DEV && route.children != null
+			? new EbiError({ code: "EBI_DYNAMIC_RENDER_RESPONSE", detail: `route \`${route.id}\`` })
+			: error;
+	};
+	return function DynamicRoute(props): ReactNode | Promise<ReactNode> {
+		try {
+			const rendered = render(props);
+			return rendered instanceof Promise
+				? rendered.catch((error: unknown) => {
+						throw thrown(error);
+					})
+				: rendered;
+		} catch (error) {
+			throw thrown(error);
+		}
+	};
+}
 
 /** Whether a value is a `"use client"` export, which the browser can render. */
 function isClientReference(value: unknown): boolean {
@@ -660,7 +732,9 @@ async function checkServerModules(): Promise<boolean> {
 	let readsNoindex = false;
 	for (const route of walkRoutes(routes)) {
 		if (typeof route.server === "function") {
-			const module = await route.server();
+			// Why in the route's name: a module-level read of `process.env` runs here, once.
+			const load = route.server;
+			const module = await prerenderRoute.run(route.id, async () => load());
 			checkServerModule(route, module);
 			// oxlint-disable-next-line typescript/unbound-method -- the check reads a mark, and calls nothing.
 			const { loader } = module;
@@ -674,10 +748,13 @@ async function checkServerModules(): Promise<boolean> {
 	return readsNoindex;
 }
 
-/** The segment of a client route: the browser renders it, after the server checks its search params. */
+/**
+ * The segment of a client route: the router renders it from the route's module, after the server
+ * checks its search params. It has no element, so it is the same from the server and in the browser.
+ */
 function clientSegment(match: Match, url: URL): Segment {
 	const { route, params, key } = match;
-	const segment = { id: route.id, key, element: <ClientRoute id={route.id} params={params} /> };
+	const segment = { id: route.id, key, element: null };
 	// Why check here: the browser renders a client route, but the server must send the 400 for
 	// invalid search params before a PPR shell goes out with a 200.
 	try {
@@ -693,6 +770,8 @@ function clientSegment(match: Match, url: URL): Segment {
 			console.error(error);
 			throw new EbiError({ code: "EBI_PRERENDER_ROUTE_ERROR", detail: `route \`${route.id}\`` });
 		}
+		// Why: the routes' `headers` then stop at the boundary that renders this error.
+		scope.getStore()?.routeHeaders?.failed.add(route.id);
 		// Why: a `search` schema that rejects the query is a 400, but one that throws is a server error.
 		return {
 			...segment,
@@ -733,6 +812,7 @@ async function routeSegment({
 	actionData,
 	actionError,
 	sample = false,
+	onRefusal,
 }: {
 	match: Match;
 	url: URL;
@@ -742,6 +822,8 @@ async function routeSegment({
 	actionError?: { thrown: unknown } | undefined;
 	/** Whether the params are stand-ins of the build. A loader that reads one fails the build. */
 	sample?: boolean;
+	/** Gets the `Response` that the component of a `dynamic` route throws when it renders (see `watchRefusal`). */
+	onRefusal?: ((refusal: Response) => void) | undefined;
 }): Promise<Segment> {
 	const { route, params, key } = match;
 	if (route.client != null) {
@@ -779,12 +861,17 @@ async function routeSegment({
 	}
 	let loaderData: unknown;
 	try {
-		loaderData = await module.loader?.({
-			params: sample ? loaderParams(params, route.id) : params,
-			search: routeSearch(route, url.search),
-			request,
-			url,
-		});
+		const load = async (): Promise<unknown> =>
+			module.loader?.({
+				params: sample ? loaderParams(params, route.id) : params,
+				search: routeSearch(route, url.search),
+				request,
+				url,
+			});
+		// Why only in a prerender: the build notes which `.env` values each loader reads.
+		loaderData = await (scope.getStore()?.prerender == null
+			? load()
+			: prerenderRoute.run(route.id, load));
 	} catch (error) {
 		// A redirect goes to the handler. Each other error renders the nearest `ErrorBoundary`.
 		if (isRedirect(error)) {
@@ -814,7 +901,8 @@ async function routeSegment({
 		throw new EbiError({ code: "EBI_NOT_A_COMPONENT", detail: `route \`${route.id}\`` });
 	}
 	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `import()` in the route table loses the module type; the check above proves a function.
-	const Component = module.default as ServerComponent;
+	const own = module.default as ServerComponent;
+	const Component = watchRefusal(own, route, onRefusal);
 	const jsonLd = jsonLdTexts(meta);
 	const segment: Segment = {
 		id: route.id,
@@ -935,32 +1023,53 @@ function ignoreRejection(): void {
 	// The reader of the promise gets its error.
 }
 
-/** The page's declared queries, with the route's time budget. */
-// oxlint-disable-next-line typescript/promise-function-async -- `null` means the page declares no queries, so it has no hole to wait for.
-function serverQueries(leaf: Match, search: string): Promise<QueryEntry[]> | null {
-	const { route } = leaf;
-	if (route.prefetch == null) {
-		return null;
-	}
-	let parsed: unknown;
-	try {
-		parsed = routeSearch(leaf.route, search);
-	} catch {
-		// Invalid search params: the page's segment already carries the 400, so no query runs.
-		return null;
-	}
-	const queries = routeQueries({
-		prefetch: (args) => {
-			route.prefetch?.(args);
-		},
-		params: leaf.params,
-		search: parsed,
-		budgetMs: leaf.route.queryTimeoutMs ?? QUERY_BUDGET_MS,
+/**
+ * The declared queries of each matched route that declares some, layouts first, each with its
+ * route's time budget. Why a layout's too: the browser runs the `prefetch` of each route of a path,
+ * and the document must hold the same data. Why a promise for each route: a route waits for its own
+ * queries only, and the error of a `prefetch` that threw goes to that route's boundary.
+ *
+ * `signalAt` gives the signal that ends the queries of the route at a place in `matches`, when
+ * that is not the request's signal alone (see `holeQueries`).
+ */
+function serverQueries(
+	matches: readonly Match[],
+	{
+		url,
+		request,
+		signalAt,
+	}: { url: URL; request: Request; signalAt?: (index: number) => AbortSignal | undefined },
+): RouteQueries[] | null {
+	const declaring = matches.flatMap((match, index) =>
+		match.route.prefetch == null ? [] : [{ ...match, index }],
+	);
+	// Why only for two routes or more: one route's queries then need no text of their keys.
+	const running: RunningQueries | undefined = declaring.length > 1 ? new Map() : undefined;
+	const queries = declaring.flatMap(({ route, params, index }): RouteQueries[] => {
+		let parsed: unknown;
+		try {
+			parsed = routeSearch(route, url.search);
+		} catch {
+			// Invalid search params: the page's segment already carries the 400, so its queries do not run.
+			return [];
+		}
+		const entries = routeQueries({
+			// Why no async function: it adds a promise for each route that returns nothing.
+			prefetch: (args): void | Promise<void> => route.prefetch?.(args),
+			params,
+			search: parsed,
+			budgetMs: route.queryTimeoutMs ?? QUERY_BUDGET_MS,
+			// Why: a late query that ignores its own signal must not hold a response that has no reader.
+			signal: signalAt?.(index) ?? request.signal,
+			running,
+		});
+		// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
+		// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
+		entries.catch(ignoreRejection);
+		return [{ id: route.id, entries }];
 	});
-	// Why: the render reads the promise later, such as after the ssr module loads, and a rejection
-	// with no handler until then stops Node. The render still gets the error of a `prefetch` that threw.
-	queries.catch(ignoreRejection);
-	return queries;
+	// `null` means no route declares queries, so the document has no hole to wait for.
+	return queries.length === 0 ? null : queries;
 }
 
 async function documentPayload({
@@ -983,8 +1092,15 @@ async function documentPayload({
 	/** Whether the params of the leaf are stand-ins of the build. A layout has no params. */
 	sample?: boolean;
 }): Promise<Payload> {
-	return {
-		segments: await renderInOrder(matches, async (match) =>
+	// Why before the loaders: the queries start with them, so a document loses no time. Why none in
+	// a prerender: the build has no data, and the ssr side puts the hole in their place. Why not the
+	// page's after an action's error: the error is on the page's segment, so the page does not render.
+	const gated = prerendering
+		? null
+		: gatedQueries(actionError == null ? matches : matches.slice(0, -1), { url, request });
+	let segments: Segment[];
+	try {
+		segments = await renderInOrder(matches, async (match) =>
 			renderSegment({
 				match,
 				url,
@@ -992,13 +1108,92 @@ async function documentPayload({
 				...(match === leaf && { actionData, actionError }),
 				sample: sample && match === leaf,
 			}),
-		),
+		);
+	} catch (error) {
+		// Why: a redirect or a server error sends no document, so no query has a reader.
+		gated?.closeFrom(0);
+		throw error;
+	}
+	// Why only the routes above the first segment that failed: that route and each route under it do
+	// not render. A layout whose loader refuses the visitor, such as with a 403, must not send the
+	// data of the pages under it. The routes above render.
+	const failedAt = segments.findIndex((segment) => segment.error != null);
+	return {
+		segments,
 		leaf: { id: leaf.route.id, params: leaf.params },
-		// Why none after an action's error: the page does not render, so its queries must not run. Why
-		// none in a prerender: the build has no data, and the ssr side puts the hole in their place.
-		queries: actionError == null && !prerendering ? serverQueries(leaf, url.search) : null,
+		queries: (failedAt === -1 ? gated?.queries : gated?.closeFrom(failedAt)) ?? null,
 		url: url.pathname + url.search,
 		segmentDirectory,
+	};
+}
+
+/**
+ * Why a gate's queries end: a route above them did not render. Why one value: the error report of a
+ * render must tell it from an error of the app (see `holeDocument`).
+ */
+const GATE_CLOSED = new DOMException("A route above the query did not render.", "AbortError");
+
+/**
+ * The signal of a gate's queries: it aborts when `gate` aborts, and when the request ends. Why not
+ * `AbortSignal.any`: in Node 26 one call takes about 5 µs, against 0.3 µs for a listener (200,000
+ * calls of each in a loop), and its weak references add work for the garbage collector. Each
+ * document with queries would pay that.
+ */
+function gateSignal(request: Request, gate: AbortController): AbortSignal {
+	const { signal } = request;
+	if (signal.aborted) {
+		gate.abort(signal.reason);
+	} else {
+		signal.addEventListener(
+			"abort",
+			() => {
+				gate.abort(signal.reason);
+			},
+			{ once: true },
+		);
+	}
+	return gate.signal;
+}
+
+/**
+ * The queries of a full render, with a way to end those behind a gate. They start before the
+ * loaders end. A route whose loader redirects or fails is a gate, as a `dynamic` route is in
+ * `holeQueries`: `closeFrom` aborts the queries of the route at that place in `matches` and of each
+ * route under it, and returns the queries of the routes above. So the visitor does not get the data
+ * of a route that did not render, and a query that misses its budget ends with the gate and not at
+ * its deadline. Returns `null` when no route declares queries.
+ */
+function gatedQueries(
+	matches: readonly Match[],
+	{ url, request }: { url: URL; request: Request },
+): { queries: RouteQueries[]; closeFrom: (index: number) => RouteQueries[] | null } | null {
+	// Why not made until a route declares queries: most documents have none.
+	let gates: Map<number, AbortController> | undefined;
+	const queries = serverQueries(matches, {
+		url,
+		request,
+		signalAt: (index) => {
+			const gate = new AbortController();
+			(gates ??= new Map()).set(index, gate);
+			return gateSignal(request, gate);
+		},
+	});
+	if (queries == null) {
+		return null;
+	}
+	return {
+		queries,
+		closeFrom: (from) => {
+			for (const [index, gate] of gates ?? []) {
+				if (index >= from) {
+					gate.abort(GATE_CLOSED);
+				}
+			}
+			const open = queries.filter(
+				({ id }) => matches.findIndex((match) => match.route.id === id) < from,
+			);
+			return open.length === 0 ? null : open;
+		},
 	};
 }
 
@@ -1070,12 +1265,6 @@ async function renderInOrder(
 	return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 }
 
-// Why `no-store` on each payload: it holds what the server rendered for one visitor, and the router
-// keeps its own cache in memory. A prerendered segment is a file under the assets directory instead.
-const flightHeaders = {
-	"content-type": "text/x-component;charset=utf-8",
-	"cache-control": "private, no-store",
-};
 const htmlHeaders = {
 	"content-type": "text/html;charset=utf-8",
 	"cache-control": "private, no-store",
@@ -1085,9 +1274,8 @@ const htmlHeaders = {
 type ReportScope = Pick<Scope, "request" | "onError" | "reported">;
 
 /**
- * Whether an error is not a new server error: a thrown `Response`, the planned client-render
- * handoff, or an error whose digest ebi wrote. Why: React gives the HTML render a new copy of each
- * Flight error.
+ * Whether an error is not a new server error: a thrown `Response`, or an error whose digest ebi
+ * wrote. Why: React gives the HTML render a new copy of each Flight error.
  */
 function isRouteOutcome(error: unknown): boolean {
 	if (error instanceof Response) {
@@ -1095,10 +1283,7 @@ function isRouteOutcome(error: unknown): boolean {
 	}
 	const digest = digestOf(error);
 	return (
-		digest != null &&
-		(digest === CLIENT_RENDER_DIGEST ||
-			digest.startsWith(SERVER_ERROR_DIGEST) ||
-			decodeErrorDigest(digest) != null)
+		digest != null && (digest.startsWith(SERVER_ERROR_DIGEST) || decodeErrorDigest(digest) != null)
 	);
 }
 
@@ -1236,21 +1421,33 @@ function htmlErrorReporter(): (error: unknown) => void {
  * missed its budget, and the error of a `prefetch` that threw.
  */
 async function queryData(
-	queries: Promise<QueryEntry[]>,
+	queries: readonly RouteQueries[],
 ): Promise<string | ReadableStream<Uint8Array>> {
+	const lists: QueryEntry[][] = [];
 	try {
-		const entries = await queries;
-		if (entries.every((entry) => entry.ok) && isJson(entries)) {
-			return JSON.stringify(entries);
+		// Why in order: each promise runs already and has a rejection handler (see `serverQueries`).
+		for (const item of queries) {
+			// oxlint-disable-next-line no-await-in-loop -- see above.
+			lists.push(await item.entries);
+		}
+		if (lists.every((entries) => entries.every((entry) => entry.ok)) && isJson(lists)) {
+			return JSON.stringify(lists);
 		}
 	} catch {
-		// Flight sends the error to the page's boundary.
+		// Flight sends the error to the boundary of the route.
 	}
-	return renderToReadableStream(queries, flightOptions());
+	return renderToReadableStream(
+		Array.from(queries, async (item) => item.entries),
+		flightOptions(),
+	);
 }
 
-function flightResponse(payload: NavPayload): Response {
-	return new Response(renderToReadableStream(payload, flightOptions()), { headers: flightHeaders });
+/** The answer to a navigation or a submit, in the format that `payloadResponse` picks. */
+function answerResponse(payload: NavPayload, request: Request): Response {
+	return payloadResponse(payload, {
+		request,
+		flight: (answer) => renderToReadableStream(answer, flightOptions()),
+	});
 }
 
 /**
@@ -1273,13 +1470,14 @@ function withResponseInit(
 	const headers = new Headers(response.headers);
 	headers.delete("set-cookie");
 	for (const [name, value] of init.headers) {
-		// Why not the content type: the render sets it, and the client reads a Flight redirect by it.
+		// Why not the content type: the render sets it, and the client reads a payload by it.
 		if (
 			name !== "set-cookie" &&
 			name !== "content-type" &&
 			!(keepsOwn && response.headers.has(name))
 		) {
-			headers.set(name, value);
+			// Why `Vary` adds: a payload varies on `Accept`, and a loader's `Vary` must not end that.
+			headers[name === "vary" ? "append" : "set"](name, value);
 		}
 	}
 	// Why this order: the layouts' cookies first, so a leaf redirect that clears one wins.
@@ -1365,11 +1563,11 @@ function privateResponse(response: Response): Response {
 }
 
 /**
- * The Flight answer for a redirect that a loader or action returned or threw, or `null` for any
+ * The answer for a redirect that a loader or action returned or threw, or `null` for any
  * other value. Why the cookies: a redirect after a login or a logout sets the session, and the
  * client router follows only the location.
  */
-function redirectPayload(value: unknown): Response | null {
+function redirectPayload(value: unknown, request: Request): Response | null {
 	const location = value instanceof Response ? value.headers.get("location") : null;
 	// Why the status check: a 201 has a `Location` too, and it is not a redirect.
 	if (!isRedirect(value) || location == null) {
@@ -1377,7 +1575,10 @@ function redirectPayload(value: unknown): Response | null {
 	}
 	// A `redirectDocument` response asks the client for a document load.
 	const reload = value.headers.has(RELOAD_DOCUMENT_HEADER);
-	const response = flightResponse({ segments: [], redirect: location, ...(reload && { reload }) });
+	const response = answerResponse(
+		{ segments: [], redirect: location, ...(reload && { reload }) },
+		request,
+	);
 	for (const cookie of value.headers.getSetCookie()) {
 		response.headers.append("set-cookie", cookie);
 	}
@@ -1401,16 +1602,15 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 	}
 	// A resource renders no segment. The client loads it as a document; a redirect to itself says so.
 	if (matches.at(-1)?.route.kind === "resource") {
-		return flightResponse({ segments: [], redirect: target.pathname + target.search });
+		return answerResponse({ segments: [], redirect: target.pathname + target.search }, request);
 	}
 	// Why a document load before the loaders: a cookie they set with no `Path` must get the page's
 	// path, and no `Path` attribute can hold this one.
 	if (documentCookiePath(target.pathname) == null) {
-		return flightResponse({
-			segments: [],
-			redirect: target.pathname + target.search,
-			reload: true,
-		});
+		return answerResponse(
+			{ segments: [], redirect: target.pathname + target.search, reload: true },
+			request,
+		);
 	}
 	// Why one param for each key: a key holds its path, and a path can hold a comma.
 	const keys = new Set(url.searchParams.getAll(PAYLOAD_KEY));
@@ -1425,9 +1625,9 @@ async function navigationPayload(request: Request, url: URL): Promise<Response> 
 				request: new Request(target, { headers: request.headers }),
 			}),
 		);
-		return flightResponse({ segments });
+		return answerResponse({ segments }, request);
 	} catch (error) {
-		const redirect = redirectPayload(error);
+		const redirect = redirectPayload(error, request);
 		if (redirect != null) {
 			return redirect;
 		}
@@ -1449,9 +1649,21 @@ async function runAction(request: Request, url: URL, leaf: Match): Promise<unkno
 	}
 	// Why a clone: the action may read the body itself, as React Router's actions do. Why only a form
 	// body: a JSON or binary body is not form data, and the action reads it from `request`.
-	const formData = FORM_BODY.test(request.headers.get("content-type") ?? "")
-		? await request.clone().formData()
-		: new FormData();
+	let formData = new FormData();
+	if (FORM_BODY.test(request.headers.get("content-type") ?? "")) {
+		// Why outside the `try`: a clone throws for a body that the host read already. That is a
+		// server error, which goes to `handleError`.
+		const copy = request.clone();
+		try {
+			formData = await copy.formData();
+		} catch {
+			// Why a 400: a body that does not parse as its `Content-Type` says, such as a multipart body
+			// with no boundary, is the sender's mistake. The action does not run, and no server error
+			// goes to `handleError`.
+			// oxlint-disable-next-line typescript/only-throw-error -- the caller renders a thrown `Response` as the leaf's error, with its status.
+			throw new Response(null, { status: 400 });
+		}
+	}
 	try {
 		const result = await module.action({ params: leaf.params, request, formData, url });
 		if (isData(result)) {
@@ -1478,9 +1690,12 @@ function keepErrorHeaders(response: Response, route: RouteDef): void {
 	for (const cookie of response.headers.getSetCookie()) {
 		headers.append("set-cookie", cookie);
 	}
-	const retryAfter = response.headers.get("retry-after");
-	if (retryAfter != null) {
-		headers.set("retry-after", retryAfter);
+	// Why these: a client retries by `Retry-After`, and a 401 carries its challenge (RFC 9110).
+	for (const name of ["retry-after", "www-authenticate"]) {
+		const value = response.headers.get(name);
+		if (value != null) {
+			headers.set(name, value);
+		}
 	}
 	addResponseInit({ headers }, `route \`${route.id}\``);
 	// Why the catch: the action can have read the body, and a read body refuses to cancel.
@@ -1696,7 +1911,10 @@ async function actionAnswer({
 	// needs no segment.
 	if (request.headers.has("x-ebi-fetcher") && actionError == null) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
-		return flightResponse({ segments: [], actionData, ...(changed && { revalidate: true }) });
+		return answerResponse(
+			{ segments: [], actionData, ...(changed && { revalidate: true }) },
+			request,
+		);
 	}
 	// A POST from another page asks for each segment, since it shows none of them.
 	const all = changed || request.headers.get("x-ebi-page") === "all";
@@ -1716,21 +1934,34 @@ async function actionAnswer({
 		);
 	// Why the Flight stream in the scope too: a server component that reads `request()` renders while
 	// it streams, and must see the same request as the loaders.
-	const answer = async (): Promise<Response> =>
-		flightResponse({
-			segments: await render(),
-			...(actionError == null && { actionData }),
-			// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
-			...(changed && { revalidate: true }),
-		});
+	const answer = async (): Promise<Response> => {
+		const segments = await render();
+		// Why: a log, a proxy, and a monitor read the status, as for the document POST and in React
+		// Router. The client reads the body by its type, so a 401 or 403 here still renders the boundary.
+		// Why only the action's own error: a layout that fails after a successful action keeps the
+		// action's status, such as a 201, as in React Router, and a loader's 204 or 304 cannot have a body.
+		const failed = actionError == null ? undefined : segments.at(-1)?.error;
+		if (failed != null && statusOf(failed) >= 400) {
+			addResponseInit({ status: statusOf(failed) }, `route \`${leaf.route.id}\``);
+		}
+		return answerResponse(
+			{
+				segments,
+				...(actionError == null && { actionData }),
+				// Why: a submit that a newer one replaced does not show this answer, but must reload the page.
+				...(changed && { revalidate: true }),
+			},
+			request,
+		);
+	};
 	const store = scope.getStore();
 	return store == null ? answer() : scope.run({ ...store, request: read }, answer);
 }
 
 /** The answer to a client submit: the redirect, the action's own `Response`, or the segments. */
 async function clientActionAnswer(args: Parameters<typeof actionAnswer>[0]): Promise<Response> {
-	const { leaf, actionData, actionInit } = args;
-	const redirect = redirectPayload(actionData);
+	const { leaf, actionData, actionInit, request } = args;
+	const redirect = redirectPayload(actionData, request);
 	if (redirect != null) {
 		addResponseInit(actionInit, `route \`${leaf.route.id}\``);
 		return redirect;
@@ -1931,18 +2162,25 @@ async function redirectSegment(match: Match, redirect: Response | undefined): Pr
  * The segments of a request's `dynamic` routes, one for each place in `holes`. Why each settles: a
  * failed route renders its boundary and the others hydrate. Why the outermost redirect wins over
  * each result, also above it: as on a document with no shell, the page is not shown.
+ *
+ * `closedAt` is the place in `matches` of the outermost `dynamic` route that does not render its
+ * route: one whose loader failed, or the outermost one of all after a redirect. `undefined` when
+ * each one renders.
  */
 async function holeSegments({
 	holes,
 	matches,
 	url,
 	request,
+	onRefusal,
 }: {
 	holes: readonly number[];
 	matches: readonly Match[];
 	url: URL;
 	request: Request;
-}): Promise<Segment[]> {
+	/** Gets the place in `matches` of a `dynamic` route whose component threw a `Response`. */
+	onRefusal: (index: number) => void;
+}): Promise<{ segments: Segment[]; closedAt: number | undefined }> {
 	const placed = holes.map((index) => {
 		const match = matches[index];
 		if (match == null) {
@@ -1951,7 +2189,16 @@ async function holeSegments({
 		return match;
 	});
 	const settled = await Promise.allSettled(
-		placed.map(async (match) => renderSegment({ match, url, request })),
+		placed.map(async (match, at) =>
+			renderSegment({
+				match,
+				url,
+				request,
+				onRefusal: () => {
+					onRefusal(holes[at] ?? 0);
+				},
+			}),
+		),
 	);
 	const redirectAt = settled.findIndex(
 		(result) => result.status === "rejected" && isRedirect(result.reason),
@@ -1991,7 +2238,89 @@ async function holeSegments({
 			segment.dynamic = { ...segment.dynamic, errorPage: true };
 		}
 	}
-	return segments;
+	const closed = redirectAt === -1 ? segments.findIndex((segment) => segment.error != null) : 0;
+	return { segments, closedAt: holes[closed] };
+}
+
+/**
+ * The queries of a document with holes: those of each route of the page that declares some. The
+ * queries start with the loaders of the `dynamic` routes, so a request loses no time.
+ *
+ * A route at or under a `dynamic` route gets its queries only after each `dynamic` route at or
+ * above it rendered. Why: such a route is a gate, as one that reads the session. When its loader
+ * redirects or fails, the routes under it do not render, and the visitor must not get their data.
+ * Those routes then get an empty list, and the signal of their queries aborts, so a query that
+ * misses its budget ends with the gate and not at its deadline. A route above each `dynamic` route
+ * is not behind a gate, and its queries are those of each other document.
+ *
+ * `closeFrom` closes the gate of the `dynamic` route at a place in `matches`, and of each one under
+ * it, at once. A component that throws a `Response` when it renders calls it. Why that is late: the
+ * queries are in the stream of the segments, so data that left before the component threw is with
+ * the visitor. The data of a query that ends after it is not sent.
+ */
+function holeQueries({
+	holes,
+	matches,
+	rendered,
+	url,
+	request,
+}: {
+	holes: readonly number[];
+	matches: readonly Match[];
+	/** The result of `holeSegments`. */
+	rendered: Promise<{ closedAt: number | undefined }>;
+	url: URL;
+	request: Request;
+}): { queries: RouteQueries[] | null; closeFrom: (index: number) => void } {
+	// One for each `dynamic` route: it ends the queries from that route down to the next one.
+	const gates = holes.map(() => new AbortController());
+	const signals = gates.map((gate) => gateSignal(request, gate));
+	const queries = serverQueries(matches, {
+		url,
+		request,
+		signalAt: (index) => signals[holes.findLastIndex((hole) => hole <= index)],
+	});
+	/** The place in `matches` of the outermost `dynamic` route that did not render its route. */
+	let closedAt = Infinity;
+	const closeFrom = (index: number): void => {
+		closedAt = Math.min(closedAt, index);
+		for (const [at, gate] of gates.entries()) {
+			if ((holes[at] ?? 0) >= index) {
+				gate.abort(GATE_CLOSED);
+			}
+		}
+	};
+	const closing = rendered
+		.then(
+			(segments) => segments.closedAt,
+			// Why the outermost: with no segments, no `dynamic` route renders.
+			() => holes[0],
+		)
+		.then((loaderClosedAt) => {
+			if (loaderClosedAt != null) {
+				closeFrom(loaderClosedAt);
+			}
+			return null;
+		});
+	const outer = holes[0] ?? 0;
+	return {
+		closeFrom,
+		queries:
+			queries?.map((own) => {
+				const index = matches.findIndex((match) => match.route.id === own.id);
+				if (index < outer) {
+					return own;
+				}
+				// Why the check two times: a loader closes the gate before the queries end, so the list
+				// must not wait for a query that never answers. A component can close it after that.
+				const entries = closing
+					.then(async () => (index >= closedAt ? [] : own.entries))
+					.then((list) => (index >= closedAt ? [] : list));
+				// Why: the render reads the promise later (see `serverQueries`).
+				entries.catch(ignoreRejection);
+				return { id: own.id, entries };
+			}) ?? null,
+	};
 }
 
 /** Whether a route among `matches` has an `ErrorBoundary` in its server module. */
@@ -2007,7 +2336,8 @@ async function hasBoundary(matches: readonly Match[]): Promise<boolean> {
 /**
  * The document of a PPR page with `dynamic` routes (see `BuiltPage.holes`): the shell goes out at
  * once, and only the `dynamic` segments render for the request, then stream in. The other segments,
- * their loaders and `meta` included, are the build's.
+ * their loaders and `meta` included, are the build's. The queries of each route are the request's:
+ * the build has no data of a query (see `holeQueries`).
  */
 async function holeDocument({
 	shell,
@@ -2028,10 +2358,18 @@ async function holeDocument({
 	request: Request;
 	nonce: string | undefined;
 }): Promise<Response> {
-	const data: HoleData = {
-		segments: holeSegments({ holes, matches, url, request }),
-		queries: serverQueries(leaf, url.search),
-	};
+	// Why a holder: the segments start first, and their components render after the queries exist.
+	const gate: { closeFrom?: (index: number) => void } = {};
+	const rendered = holeSegments({
+		holes,
+		matches,
+		url,
+		request,
+		onRefusal: (index) => gate.closeFrom?.(index),
+	});
+	const { queries, closeFrom } = holeQueries({ holes, matches, rendered, url, request });
+	gate.closeFrom = closeFrom;
+	const data: HoleData = { segments: rendered.then(({ segments }) => segments), queries };
 	data.segments.catch(ignoreRejection);
 	const page: BuiltPage = {
 		leaf: { id: leaf.route.id, params: leaf.params },
@@ -2041,10 +2379,11 @@ async function holeDocument({
 		...(leaf.route.client != null && { client: true }),
 	};
 	const html = await ssr();
+	const flight = flightOptions();
 	const body = html.resumeBuilt({
 		shell,
-		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
-		postponed: JSON.parse(shell.postponed) as PostponedState,
+		// Why a copy for each request: React writes to the state while it resumes.
+		postponed: cloneJson(shell.postponed),
 		nonce,
 		// Why the build's tags: the request renders only the `dynamic` segments, after the shell.
 		tags: shell.tags?.html,
@@ -2052,8 +2391,12 @@ async function holeDocument({
 		built,
 		page,
 		queries: null,
-		// Why a prefix: the build's Flight render made its own `useId()` values, and the document holds both.
-		holes: renderToReadableStream(data, { ...flightOptions(), identifierPrefix: "h" }),
+		holes: renderToReadableStream(data, {
+			// Why not a report: a query that a closed gate ended is no error of the app.
+			onError: (error: unknown) => (error === GATE_CLOSED ? "" : flight.onError(error)),
+			// Why a prefix: the build's Flight render made its own `useId()` values, and the document holds both.
+			identifierPrefix: "h",
+		}),
 	});
 	// Why: the routes' `headers` apply, as to each PPR shell. A `dynamic` loader sets none.
 	markRendered(scope.getStore());
@@ -2137,9 +2480,8 @@ async function shellDocument({
 			return renderDocument(payload);
 		}
 	}
-	// Why a parse for each request: React writes to the state while it resumes.
-	// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build wrote this JSON from React's own `PostponedState`.
-	const postponed = JSON.parse(shell.postponed) as PostponedState;
+	// Why a copy for each request: React writes to the state while it resumes.
+	const postponed = cloneJson(shell.postponed);
 	const page = builtPage({ shell, payload, sameTags });
 	const report = htmlErrorReporter();
 	if (page == null || shell.built == null) {
@@ -2183,20 +2525,27 @@ function waitsForAll(request: Request | undefined): boolean {
  * status too. A streamed boundary that throws after the first byte keeps the status, and the browser
  * renders the route's error boundary in its place, as for a PPR hole.
  */
-async function renderDocument(payload: Payload): Promise<Response> {
+async function renderDocument(
+	payload: Payload,
+	retry?: { held: unknown[]; decided: boolean },
+): Promise<Response> {
 	const html = await ssr();
 	const store = scope.getStore();
 	const failed = payload.segments.find((segment) => segment.error != null)?.error;
+	// Why a flag apart from `thrown`: a component can throw `undefined` or `null`.
+	let threw = false;
 	let thrown: unknown;
 	let thrownAt: number | undefined;
 	// Why held until the outcome is known: an error before the first byte can end in a rethrow, and
-	// the host reports that one itself.
+	// the host reports that one itself. Why one record for the retry too: its boundary can throw an
+	// error that the first render held.
 	const report = htmlErrorReporter();
-	const held: unknown[] = [];
-	let decided = false;
-	const release = (except?: unknown): void => {
-		decided = true;
-		for (const error of held.filter((candidate) => candidate !== except)) {
+	const outcome = retry ?? { held: [], decided: false };
+	const { held } = outcome;
+	// Why a rest parameter: an error can be `undefined`, so `release()` must not except it.
+	const release = (...except: unknown[]): void => {
+		outcome.decided = true;
+		for (const error of held.filter((candidate) => !except.includes(candidate))) {
 			report(error);
 		}
 	};
@@ -2205,20 +2554,21 @@ async function renderDocument(payload: Payload): Promise<Response> {
 			allReady: waitsForAll(store?.request),
 			nonce: store?.nonce,
 			onServerError: (error) => {
-				if (decided) {
+				if (outcome.decided) {
 					report(error);
 				} else {
 					held.push(error);
 				}
 			},
 			onRenderError: (error, depth) => {
-				if (thrown == null) {
+				if (!threw) {
+					threw = true;
 					thrown = error;
 					thrownAt = depth;
 				}
 			},
 		});
-		if (thrown == null) {
+		if (!threw) {
 			release();
 			markRendered(store);
 			return new Response(stream, {
@@ -2244,14 +2594,19 @@ async function renderDocument(payload: Payload): Promise<Response> {
 		release(thrown);
 		throw thrown;
 	}
-	release();
 	// Why: the routes' `headers` then stop at the boundary that renders this error.
 	store?.routeHeaders?.failed.add(segment.id);
-	return renderDocument({
-		...payload,
-		segments: payload.segments.with(depth, { ...segment, element: null, error }),
-		queries: null,
-	});
+	// Why the queries of the routes above only: the segment and each route under it do not render.
+	// A route above keeps the data that its query gave, and the query does not run again.
+	const above = new Set(payload.segments.slice(0, depth).map((item) => item.id));
+	return renderDocument(
+		{
+			...payload,
+			segments: payload.segments.with(depth, { ...segment, element: null, error }),
+			queries: payload.queries?.filter((item) => above.has(item.id)) ?? null,
+		},
+		outcome,
+	);
 }
 
 /** The id of the segment that stands in for a page when no route matches the URL. */
@@ -2328,7 +2683,8 @@ async function handler(
 				if (!(error instanceof Response)) {
 					throw error;
 				}
-				const redirect = request.headers.get("x-ebi") === "action" ? redirectPayload(error) : null;
+				const redirect =
+					request.headers.get("x-ebi") === "action" ? redirectPayload(error, request) : null;
 				return redirect ?? privateResponse(error);
 			}
 		});
@@ -2472,7 +2828,9 @@ async function resourceFiles(
 		const leaf = findMatches(path)?.at(-1);
 		if (leaf?.route.kind === "resource") {
 			const url = new URL(path, origin);
-			const file = await resourceFile({ path, url, request: new Request(url), leaf, noindex });
+			const file = await prerenderRoute.run(leaf.route.id, async () =>
+				resourceFile({ path, url, request: new Request(url), leaf, noindex }),
+			);
 			check(file.data, leaf.route);
 			out.push(file);
 		}
@@ -2604,7 +2962,7 @@ function hasOpenHoles(flight: { partial: boolean; holes: boolean }): boolean {
 
 /**
  * Whether a request can take its layouts from a document of the build (see `builtPage`). Why only a
- * client page: the request then makes one segment, `ClientRoute`, with no render. Why `partial`
+ * client page: the request then makes one segment, with no element and no render. Why `partial`
  * shows a hole of a layout: a client page renders nothing here, and the queries are not in this
  * render. Why not after a read of `isPrerendering()`: the app can render other output for a request
  * than for the build, such as a value that a layout gives to its `Outlet`.
@@ -2634,8 +2992,8 @@ function isReusable(
 }
 
 /**
- * The shell of a page with holes. `null`, with a notice, when a request cannot tell whether the tags
- * in its segments are the tags in the shell (see `metaText`).
+ * The shell of a page with holes. `null`, with a notice, when the shell has no HTML, and when a
+ * request cannot tell whether the tags in its segments are the tags in the shell (see `metaText`).
  */
 function shellOf({
 	path,
@@ -2656,6 +3014,15 @@ function shellOf({
 	/** Where the document tags go in `prelude`, and the HTML of the build's tags. */
 	tags: { at: number; html: string } | undefined;
 }): PprManifest[string] {
+	if (prelude === "") {
+		// Why no shell: with no HTML before its first hole, a resume renders the whole document, and
+		// an error at its root ends the response after a 200. A render gives the error its status.
+		// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+		console.warn(
+			`[ebi] ${path}: no Suspense boundary is above the first hole of the page, so each request renders the page (no PPR).`,
+		);
+		return null;
+	}
 	const holes = payload.segments.flatMap((segment, index) =>
 		segment.dynamic == null ? [] : [index],
 	);
@@ -2670,7 +3037,7 @@ function shellOf({
 	}
 	const shell = {
 		prelude,
-		postponed: JSON.stringify(postponed),
+		postponed,
 		placeholder,
 		placed,
 		...(keyed && { keyed }),
@@ -2703,9 +3070,47 @@ function shellOf({
  * - a static HTML file for each fully static page (CDN),
  * - one `.rsc` file per server segment, prefixed `F` (full) or `P` (partial, holes still open),
  * - the PPR manifest: the HTML prelude and postponed state of each page with holes.
+ *
+ * `prefetch` is whether a route declares one, so the plugin can check that Query is on.
+ * `dotenvKeys` are the names that came from the app's `.env` files: `envReads` lists those that each
+ * route read while it prerendered, since its output keeps the build's value.
  */
-/** `prefetch` is whether a route declares one, so the plugin can check that Query is on. */
-export async function build(): Promise<{
+export async function build({ dotenvKeys = [] }: { dotenvKeys?: readonly string[] } = {}): Promise<
+	Awaited<ReturnType<typeof prerenderPages>> & { envReads: Record<string, string[]> }
+> {
+	const watched = new Set(dotenvKeys);
+	const reads = new Map<string, Set<string>>();
+	const note = (key: string | symbol): void => {
+		const routeId = prerenderRoute.getStore();
+		if (typeof key === "string" && routeId != null && watched.has(key)) {
+			reads.set(routeId, (reads.get(routeId) ?? new Set()).add(key));
+		}
+	};
+	const env = process.env;
+	// Why a proxy for the build only: an app reads `process.env` directly, and a request at run time
+	// must not pay for it.
+	process.env = new Proxy(env, {
+		get: (target, key) => {
+			note(key);
+			const value: unknown = Reflect.get(target, key);
+			return value;
+		},
+		has: (target, key) => {
+			note(key);
+			return Reflect.has(target, key);
+		},
+		set: (target, key, value) => Reflect.set(target, key, value),
+	});
+	try {
+		const result = await prerenderPages();
+		const envReads = Object.fromEntries([...reads].map(([id, keys]) => [id, [...keys].toSorted()]));
+		return { ...result, envReads };
+	} finally {
+		process.env = env;
+	}
+}
+
+async function prerenderPages(): Promise<{
 	files: BuildFile[];
 	ppr: PprManifest;
 	prefetch: boolean;
@@ -2756,99 +3161,107 @@ export async function build(): Promise<{
 		if (matches == null || leaf == null) {
 			throw new EbiError({ code: "EBI_NOT_FOUND", detail: path });
 		}
-		const url = new URL(path, origin);
-		const request = new Request(url);
-		const isParam = sampleOf != null;
-		const oneUrl = isOneUrl(leaf, sampleOf);
-		// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
-		// each request's nonce. The build makes it after the content exists.
-		const placeholder = crypto.randomUUID();
-		const flight = await prerenderPayload({
-			render: async () =>
-				documentPayload({ url, request, matches, leaf, prerendering: true, sample: isParam }),
-			request,
-			nonce: placeholder,
-		});
-		const page = await html.prerenderHtml({
-			flight: flight.bytes,
-			partial: hasOpenHoles(flight),
-			queries: leaf.route.prefetch != null,
-			reusable: isReusable(leaf, flight),
-			placeholder,
-		});
-		if (
-			readsNoindex &&
-			!isParam &&
-			(await pageNoindex({
-				payload: flight.value,
-				matches,
-				request,
-				partial: page?.postponed != null,
-			}))
-		) {
-			noindex.add(path);
-		}
-		if (page == null) {
-			ppr[leaf.route.id] = null;
-			// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
-			console.warn(
-				`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
-			);
-		} else if (rendersPerRequest({ postponed: page.postponed, oneUrl, flight, isParam })) {
-			ppr[leaf.route.id] = null;
-		} else if (page.postponed != null) {
-			checkStatic(page.prelude, leaf.route);
-			ppr[leaf.route.id] = shellOf({
-				path,
-				prelude: page.prelude,
-				postponed: page.postponed,
-				placeholder,
-				payload: flight.value,
-				built: page.built,
-				tags: page.tags,
-			});
-		} else if (!isParam) {
-			// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
-			// UTF-8 is base64 there.
-			checkStatic(flight.bytes, leaf.route);
-			checkStatic(page.prelude, leaf.route);
-			const own = await staticHeaders(path, matches, request);
-			Object.assign(headers, own);
-			if (readsNoindex && Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))) {
-				noindex.add(path);
-			}
-			files.push({
-				path: path === "/" ? "/index.html" : `${path}/index.html`,
-				data: page.prelude,
-				log: `static html ${path}`,
-			});
-		}
-		// Segment files for client navigation from a CDN. Client routes need none.
-		// A `dynamic` segment renders for each request, so it gets no file.
-		const segments = matches.filter(
-			(match) =>
-				match.route.client == null &&
-				match.route.dynamic !== true &&
-				!segmentsDone.has(match.key) &&
-				!(isParam && match === leaf),
-		);
-		for (const match of segments) {
-			segmentsDone.add(match.key);
-			const out = await prerenderPayload({
-				render: async () => renderSegment({ match, url, request }),
+		// Why the leaf's name: a component, `meta`, or `headers` read counts for the page.
+		await prerenderRoute.run(leaf.route.id, async () => {
+			const url = new URL(path, origin);
+			const request = new Request(url);
+			const isParam = sampleOf != null;
+			const oneUrl = isOneUrl(leaf, sampleOf);
+			// Why random: raw HTML of the page, such as CMS content, must not hold the placeholder and so get
+			// each request's nonce. The build makes it after the content exists.
+			const placeholder = crypto.randomUUID();
+			const flight = await prerenderPayload({
+				render: async () =>
+					documentPayload({ url, request, matches, leaf, prerendering: true, sample: isParam }),
 				request,
 				nonce: placeholder,
 			});
-			checkStatic(out.bytes, match.route);
-			const data = new Uint8Array(out.bytes.length + 1);
-			data[0] = hasOpenHoles(out) ? SEGMENT_PARTIAL : SEGMENT_FULL;
-			data.set(out.bytes, 1);
-			files.push({
-				path: segmentFile(match.key, { directory: segmentDirectory }),
-				data,
-				log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
+			const page = await html.prerenderHtml({
+				flight: flight.bytes,
+				partial: hasOpenHoles(flight),
+				queries: matches.flatMap(({ route }) => (route.prefetch == null ? [] : [route.id])),
+				reusable: isReusable(leaf, flight),
+				placeholder,
 			});
-		}
+			if (
+				readsNoindex &&
+				!isParam &&
+				(await pageNoindex({
+					payload: flight.value,
+					matches,
+					request,
+					partial: page?.postponed != null,
+				}))
+			) {
+				noindex.add(path);
+			}
+			if (page == null) {
+				ppr[leaf.route.id] = null;
+				// oxlint-disable-next-line no-console -- a build-time notice; Vite shows the console output.
+				console.warn(
+					`[ebi] ${path}: React wrote a reveal script into the shell, so each request renders the page (no PPR).`,
+				);
+			} else if (rendersPerRequest({ postponed: page.postponed, oneUrl, flight, isParam })) {
+				ppr[leaf.route.id] = null;
+			} else if (page.postponed != null) {
+				checkStatic(page.prelude, leaf.route);
+				ppr[leaf.route.id] = shellOf({
+					path,
+					prelude: page.prelude,
+					postponed: page.postponed,
+					placeholder,
+					payload: flight.value,
+					built: page.built,
+					tags: page.tags,
+				});
+			} else if (!isParam) {
+				// Why the Flight data too: the page holds it for hydration, and a chunk with bytes that are not
+				// UTF-8 is base64 there.
+				checkStatic(flight.bytes, leaf.route);
+				checkStatic(page.prelude, leaf.route);
+				const own = await staticHeaders(path, matches, request);
+				Object.assign(headers, own);
+				if (
+					readsNoindex &&
+					Object.values(own).some((record) => isNoindex(record["x-robots-tag"]))
+				) {
+					noindex.add(path);
+				}
+				files.push({
+					path: path === "/" ? "/index.html" : `${path}/index.html`,
+					data: page.prelude,
+					log: `static html ${path}`,
+				});
+			}
+			// Segment files for client navigation from a CDN. Client routes need none.
+			// A `dynamic` segment renders for each request, so it gets no file.
+			const segments = matches.filter(
+				(match) =>
+					match.route.client == null &&
+					match.route.dynamic !== true &&
+					!segmentsDone.has(match.key) &&
+					!(isParam && match === leaf),
+			);
+			for (const match of segments) {
+				segmentsDone.add(match.key);
+				const out = await prerenderRoute.run(match.route.id, async () =>
+					prerenderPayload({
+						render: async () => renderSegment({ match, url, request }),
+						request,
+						nonce: placeholder,
+					}),
+				);
+				checkStatic(out.bytes, match.route);
+				const data = new Uint8Array(out.bytes.length + 1);
+				data[0] = hasOpenHoles(out) ? SEGMENT_PARTIAL : SEGMENT_FULL;
+				data.set(out.bytes, 1);
+				files.push({
+					path: segmentFile(match.key, { directory: segmentDirectory }),
+					data,
+					log: `segment ${match.key}${out.partial ? " (partial)" : ""} ${data.length} B`,
+				});
+			}
+		});
 	}
 	// Why the loaders after the pages: `sitemap()` leaves out each page that came out with `noindex`.
 	// Why their files first: the host writes the list in order, so a page's file wins over a
