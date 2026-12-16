@@ -22,7 +22,9 @@ export type Metric =
  * The room over the measured bytes of the first-load JS, for all changes together and not for each
  * one: the change that goes past it measures again and names its bytes. Why not 0: a change with no
  * feature, such as a rename, moves the gzip size by a few bytes. Why 50 B: the smallest change that
- * the history below names is 56 B, so each such change must raise the budget.
+ * the history below names is 56 B, so each such change must raise the budget. A branch that changes
+ * a `jsGzipBytes` line must name the bytes that it measures: `test/bench.ts --base` fails otherwise.
+ * Keep the form `jsGzipBytes: <bytes> + JS_ALLOWANCE_BYTES`; the check reads it from the text.
  */
 const JS_ALLOWANCE_BYTES = 50;
 
@@ -98,10 +100,13 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// link to it does not load a document (#229). Why 101,192 B: view transitions, 224 B (100,968 →
 		// 101,192 bytes), so `<Link viewTransition>` and `navigate(to, { viewTransition: true })`
 		// animate as in React Router. Not `flushSync`: it brings `react-dom`'s index into the router, 459 B.
-		// Why 101,289 B: CI measures `main` at 101,223 B after #238. Each payload request and answer
-		// name their build, 66 B (101,223 → 101,289 bytes), so a payload from another build or another
-		// app on the origin loads the document in place of a page the tab cannot show (G7).
-		jsGzipBytes: 101_289 + JS_ALLOWANCE_BYTES,
+		// Why 101,245 B: CI measures `main` at 101,223 B after #238. A prefetch drops its page when its
+		// payload gets a 401, 22 B (101,223 → 101,245 bytes), so a click after a hover reads the page
+		// again when the session changed (#239). Why 101,260 B: CI measures `main` at 101,260 B after
+		// #264; its line named 15 B less. Why 101,328 B: each payload request and answer name their
+		// build, 68 B (101,260 → 101,328 bytes), so a payload from another build or another app on the
+		// origin loads the document in place of a page the tab cannot show (G7).
+		jsGzipBytes: 101_328 + JS_ALLOWANCE_BYTES,
 		// Why 45, not 60: a click with no hover starts its two requests in its own task (see
 		// `jsGzipBytes`), and CI measured 36 and 40. It was 50 to 52 while each request started after the frame
 		// of the click.
@@ -145,29 +150,53 @@ export const budgets: Record<"desktop" | "mobile", Record<Metric, number>> = {
 		// context adds 0.1 KB (11,155 → 11,255 bytes of router), so a layout passes a value to its child
 		// route, as in React Router. Why 95.6: the next page reads `idle` in its own render, 0.1 KB, so
 		// a page that waits for `idle` keeps the old page in place of a fallback (#98). Why 96.3, 96.4,
-		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, 100,968 B, 101,192 B, and 101,289 B: see desktop.
-		jsGzipBytes: 101_289 + JS_ALLOWANCE_BYTES,
+		// 97.5, 97.7, 97.8, 97.9, 98, 100,441 B, 100,510 B, 100,607 B, 100,879 B, 100,968 B, 101,192 B, 101,245 B, 101,260 B, and 101,328 B: see desktop.
+		jsGzipBytes: 101_328 + JS_ALLOWANCE_BYTES,
 		// Why 215, not 250: CI measured 180 and 193 with the click's requests in its own task (see
 		// desktop), and the budget is the higher one plus 10%. The run of 193 had a slower runner:
 		// TanStack Start, with no change, went from 191 to 216. It was 182 to 206 before.
 		coldMs: 215,
 		coldRequests: 2,
-		// Why 40, not 30: #75 reverted #59's instant commit (see desktop).
-		prefetchedMs: 40,
+		// Why over 30: #75 reverted #59's instant commit (see desktop). Why 46: on this profile a
+		// slower runner moves each timing row at once, so `prefetchedVsStartMs` gates the click against
+		// TanStack Start's in the same run. This ceiling still catches a regression that a faster
+		// TanStack Start would hide. In 67 CI runs, TanStack Start read 17 to 36 ms, so 46 is its
+		// highest plus the 10 ms of `prefetchedVsStartMs`. The ceiling then fails no run that the
+		// relative gate passes on a runner seen so far. The slowest runner read ebi 42, Start 36.
+		prefetchedMs: 46,
 		prefetchedRequests: 0,
 	},
 };
 
 /**
+ * The most that ebi's prefetched click on the mobile profile may take over TanStack Start's prefetched
+ * click in the same run. Why: the profile slows the CPU 4×, so the runner's speed moves each timing
+ * row. In 67 CI runs ebi read 23 to 42 ms, but ebi minus TanStack Start read 0 to 6 ms, with 6 on
+ * the slowest runner. With each core busy on one machine, the two moved from 40 and 39 to 89 and
+ * 94 ms. Why 10: the highest difference, 6, plus a 4 ms margin. A TanStack Start version bump moves
+ * this reference: whoever bumps it must check this difference again.
+ */
+export const prefetchedVsStartMs = 10;
+
+/**
  * The most that ebi's Googlebot row may measure: `/endpoints` loaded with a Googlebot user agent.
  * Why: a crawler gets the bot path, which can wait for each loader before the first byte, so it must
- * not get slower with no one seeing it. Each budget is the highest of three CI runs with #179 plus
- * about 10%. The runs measured TTFB 3, 3, 3 and LCP 72, 72, 68 on desktop, and TTFB 151, 151, 151
- * and LCP 208, 220, 212 on mobile. Why 10 ms for desktop TTFB, not 4: one runner pause of a few
- * milliseconds would fail a 4 ms budget, and a bot path that waits for a loader adds tens of ms.
+ * not get slower with no one seeing it. TTFB here and `botFirstByteBudgetMs` guard the server's
+ * path: a wait for a loader before the first byte fails them. LCP guards the paint, such as a script
+ * that blocks it. The mobile budgets and desktop TTFB are the highest of three CI runs with #179 plus
+ * about 10%: TTFB 3, 3, 3 on desktop, and TTFB 151, 151, 151 and LCP 208, 220, 212 on mobile. Why 10
+ * ms for desktop TTFB, not 4: one runner pause of a few milliseconds would fail a 4 ms budget, and a
+ * bot path that waits for a loader adds tens of ms.
+ *
+ * Why 92 ms for desktop LCP: the document's last byte arrives at 54 to 57 ms, and the paint after it
+ * takes 7 to 28 ms. That part waits for Chrome's next frame, about 16.7 ms, and the browser reports
+ * it in steps of 4 ms, so it moves by one frame with no change in the code. 92 is the usual 72, plus one frame, plus one
+ * 4 ms step for a slower runner. 43 CI runs (medians of 5) read 60 ×3, 68 ×10, 72 ×25, 76 ×2,
+ * 80 ×2, and 84 ×1. The old budget, 80, was less than one frame over 72, and the frame alone failed
+ * it.
  */
 export const botBudgets: Record<"desktop" | "mobile", { ttfbMs: number; lcpMs: number }> = {
-	desktop: { ttfbMs: 10, lcpMs: 80 },
+	desktop: { ttfbMs: 10, lcpMs: 92 },
 	mobile: { ttfbMs: 166, lcpMs: 242 },
 };
 

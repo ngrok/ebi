@@ -178,6 +178,9 @@ async function fetchPayload(
 		// oxlint-disable-next-line ebi/prefer-null-check -- `null` is another build's payload, `undefined` none.
 		throw new NoPayloadError(response.status, payload !== undefined);
 	}
+	if (response.status === 401) {
+		dropSignedOut(init.signal);
+	}
 	return payload;
 }
 
@@ -832,6 +835,18 @@ function dropHandoff(): void {
 	handoff?.abort.abort();
 	clearTimeout(handoff?.timer);
 	handoff = null;
+}
+
+/**
+ * Drops the prefetch whose request got a 401 page, such as a loader's `data(value, { status: 401 })`,
+ * when the 401 arrives. Why then and not when the page settles: a click while a module or a static
+ * file still loads would take it. Why by the signal: a click that took the request cleared `handoff`,
+ * so it renders the 401, and a 401 of another request leaves the prefetch.
+ */
+function dropSignedOut(signal: AbortSignal | null | undefined): void {
+	if (signal != null && handoff?.abort.signal === signal) {
+		dropHandoff();
+	}
 }
 
 /**

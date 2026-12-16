@@ -4,12 +4,14 @@
 // with a Googlebot user agent. `test/bench-cpu.ts` measures each server's CPU. Run `pnpm run build`
 // first.
 //
-//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check]
+//   node ./test/bench.ts [--rounds 5] [--slow] [--json <file>] [--check] [--base <ref>]
 //
 // `--slow` emulates a mobile device as Lighthouse does: a 412 × 823 viewport, 150 ms round trip,
 // 1.6 Mbps down, and a 4x slower CPU. `--check` exits with 1 when ebi misses a budget in
-// `test/bench-budgets.ts`.
-import { writeFileSync } from "node:fs";
+// `test/bench-budgets.ts`. With `--base`, the git ref of the merge base, it also fails when this
+// branch changes a `jsGzipBytes` line to a number that is not ebi's measured bytes.
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
@@ -22,6 +24,7 @@ import {
 	budgets,
 	chainBudgetMs,
 	noShellFirstByteBudgetMs,
+	prefetchedVsStartMs,
 } from "./bench-budgets.ts";
 import type { Metric } from "./bench-budgets.ts";
 import { buildFixture, serveFixture, startCommand } from "./harness.ts";
@@ -34,8 +37,38 @@ const { values } = parseArgs({
 		slow: { type: "boolean", default: false },
 		json: { type: "string" },
 		check: { type: "boolean", default: false },
+		base: { type: "string" },
 	},
 });
+/**
+ * The measured bytes that each `jsGzipBytes` line of a `test/bench-budgets.ts` names, desktop first.
+ * Why from the text: the merge base's file is only text here, and each line has this form.
+ */
+function jsLines(text: string): number[] {
+	const lines = [...text.matchAll(/jsGzipBytes: (?<bytes>\d[\d_]*) \+ JS_ALLOWANCE_BYTES/gu)].map(
+		(match) => Number(match.groups?.bytes?.replaceAll("_", "")),
+	);
+	// Why: a line in another form would turn the check off with no sign.
+	if (lines.length !== 2) {
+		throw new Error(
+			"test/bench-budgets.ts must have two lines `jsGzipBytes: <bytes> + JS_ALLOWANCE_BYTES`.",
+		);
+	}
+	return lines;
+}
+/**
+ * Why: a branch that changes the line must name its own measured bytes. A number under them hides
+ * bytes in the allowance, and a number over them gives later changes room that no one measured.
+ * The allowance still covers a branch that does not change the line. Why before the run: a bad
+ * ref then fails at once, not after the measurements.
+ */
+const headLines = jsLines(readFileSync(new URL("bench-budgets.ts", import.meta.url), "utf8"));
+const baseLines =
+	values.base == null
+		? undefined
+		: jsLines(
+				execFileSync("git", ["show", `${values.base}:test/bench-budgets.ts`], { encoding: "utf8" }),
+			);
 const rounds = Number(values.rounds);
 const profile = values.slow ? "mobile" : "desktop";
 
@@ -64,8 +97,11 @@ type Sample = Vitals & {
 	chainColdMs: number;
 	/** ebi only: a prefetched click while an island in the page's layout waits to hydrate. */
 	hydratingMs: number;
-	/** The same document load with a Googlebot user agent. */
-	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs">;
+	/**
+	 * The same document load with a Googlebot user agent. `doneMs` is the time to the document's last
+	 * byte, which the server's wait sets and the browser's frames do not.
+	 */
+	bot: Pick<Vitals, "ttfbMs" | "fcpMs" | "lcpMs"> & { doneMs: number };
 };
 
 /** How long the island of the hydrating row waits to hydrate after the click. */
@@ -222,6 +258,11 @@ async function measure(
 		userAgent: googlebotUserAgent(browser),
 	});
 	const { ttfbMs, fcpMs, lcpMs } = await readVitals(crawled.page);
+	const doneMs = await crawled.page.evaluate(
+		() =>
+			(performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)
+				?.responseEnd ?? 0,
+	);
 	await crawled.page.context().close();
 	// Why ebi only: the other variants have no `/deep` route. Why a chain: a dashboard route imports
 	// shared chunks that import more chunks, and a cold click must load them all at once.
@@ -309,7 +350,7 @@ async function measure(
 		prefetchedRequests,
 		chainColdMs,
 		hydratingMs,
-		bot: { ttfbMs, fcpMs, lcpMs },
+		bot: { ttfbMs, fcpMs, lcpMs, doneMs },
 	};
 }
 
@@ -437,6 +478,7 @@ const botRows = variants.map((variant) => {
 		ttfbMs: pick("ttfbMs"),
 		fcpMs: pick("fcpMs"),
 		lcpMs: pick("lcpMs"),
+		doneMs: pick("doneMs"),
 	};
 });
 
@@ -462,10 +504,18 @@ const columns: { metric: Metric; label: string; unit: string }[] = [
 const budget = budgets[profile];
 const ebiRow = rows[0];
 const misses = columns.filter(({ metric }) => ebiRow != null && ebiRow[metric] > budget[metric]);
+const jsLine = headLines[profile === "desktop" ? 0 : 1];
+const jsLineChanged = baseLines != null && baseLines.join(",") !== headLines.join(",");
+const jsLineMiss = jsLineChanged && jsLine !== ebiRow?.jsGzipBytes;
 const chainMs = Math.round(
 	median(samples.filter((sample) => sample.variant === "ebi").map((sample) => sample.chainColdMs)),
 );
 const chainMiss = chainMs > chainBudgetMs[profile];
+// Why mobile only: see `prefetchedVsStartMs`. `NaN` fails the check when a row is missing.
+const startRow = rows.find((row) => row.variant === "tanstack start");
+const prefetchedOverStart =
+	(ebiRow?.prefetchedMs ?? Number.NaN) - (startRow?.prefetchedMs ?? Number.NaN);
+const prefetchedOverStartMiss = values.slow && !(prefetchedOverStart <= prefetchedVsStartMs);
 const hydratingMs = Math.round(
 	median(
 		samples
@@ -512,14 +562,17 @@ process.stdout.write(
 		"",
 		"The same document load with a Googlebot user agent, which a server may answer with its bot path.",
 		"",
-		tableRow(["Variant", "TTFB", "FCP", "LCP"]),
-		tableRow(["---", "---:", "---:", "---:"]),
+		"Last byte is the time to the document's last byte. It has no budget yet.",
+		"",
+		tableRow(["Variant", "TTFB", "FCP", "LCP", "Last byte"]),
+		tableRow(["---", "---:", "---:", "---:", "---:"]),
 		...botRows.map((row) =>
 			tableRow([
 				row.variant,
 				`${String(row.ttfbMs)} ms`,
 				`${String(row.fcpMs)} ms`,
 				`${String(row.lcpMs)} ms`,
+				`${String(row.doneMs)} ms`,
 			]),
 		),
 		tableRow([
@@ -527,12 +580,25 @@ process.stdout.write(
 			`${String(botBudget.ttfbMs)} ms${botMisses.includes("ttfbMs") ? " ❌" : ""}`,
 			"",
 			`${String(botBudget.lcpMs)} ms${botMisses.includes("lcpMs") ? " ❌" : ""}`,
+			"",
 		]),
 		"",
 		botMisses.length === 0
 			? "ebi's Googlebot row is within its budgets."
 			: `ebi's Googlebot row misses its budget for ${botMisses.map((metric) => (metric === "ttfbMs" ? "TTFB" : "LCP")).join(", ")}.`,
 		"",
+		...(jsLineChanged
+			? [
+					`This branch changes the first-load JS line to ${String(jsLine)} B. ebi measures ${String(ebiRow?.jsGzipBytes)} B; the line must name that number${jsLineMiss ? " ❌" : ""}.`,
+					"",
+				]
+			: []),
+		...(values.slow
+			? [
+					`ebi: its prefetched click minus TanStack Start's in this run is ${String(prefetchedOverStart)} ms; the budget is ${String(prefetchedVsStartMs)} ms${prefetchedOverStartMiss ? " ❌" : ""}.`,
+					"",
+				]
+			: []),
 		`ebi: a cold click into \`/deep\`, a client route that imports a chain of three chunks, takes ${String(chainMs)} ms; the budget is ${String(chainBudgetMs[profile])} ms${chainMiss ? " ❌" : ""}.`,
 		"",
 		`ebi: a prefetched click while an island in the page's layout waits ${String(HYDRATE_MS)} ms to hydrate takes ${String(hydratingMs)} ms, in the ${String(hydratingRuns)} of ${String(rounds)} runs where the island was held until the page showed or the page waited for it. A time near ${String(HYDRATE_MS)} ms means that the navigation waits for the island.`,
@@ -565,7 +631,13 @@ if (values.json != null) {
 }
 if (
 	values.check &&
-	(misses.length > 0 || botMisses.length > 0 || botFirstByteMiss || chainMiss || noShellMiss)
+	(misses.length > 0 ||
+		botMisses.length > 0 ||
+		botFirstByteMiss ||
+		chainMiss ||
+		prefetchedOverStartMiss ||
+		noShellMiss ||
+		jsLineMiss)
 ) {
 	process.exitCode = 1;
 }
