@@ -706,8 +706,16 @@ function applyScroll({ mode, index }: { mode: ScrollMode; index: number }): bool
 
 /** The live region that names each new page. */
 let announcer: HTMLElement | undefined;
-/** The pathname that the visitor heard last. */
-let spokenPath = isBrowser ? location.pathname : "";
+/**
+ * The pathname of the page that committed last. Why not the one read out last: a page can commit
+ * and go before it is read out, such as back from a shell whose holes did not fill.
+ */
+let shownPath = isBrowser ? location.pathname : "";
+/**
+ * The committed page that is not read out yet. Why an object: a task reads out only the commit that
+ * scheduled it, also when a later commit has the same pathname.
+ */
+let unspoken: { path: string } | undefined;
 
 /**
  * Adds the empty live region. Why before the first navigation: Chrome with NVDA and Safari with
@@ -731,8 +739,7 @@ function addAnnouncer(): HTMLElement {
 
 /**
  * Does for a committed page what a document load does for a screen reader: a navigation that resets
- * the scroll starts the next Tab at the top of the page, and a new pathname is read out. Why the
- * title: React writes the new page's `<title>` before this layout effect, as Next.js reads it.
+ * the scroll starts the next Tab at the top of the page, and `speak` reads out a new pathname.
  */
 function announce(href: string, mode: ScrollMode | undefined): void {
 	// Why read first: the focus below runs blur handlers, and one can start the next navigation. Why
@@ -752,12 +759,11 @@ function announce(href: string, mode: ScrollMode | undefined): void {
 			body.setAttribute("tabindex", own);
 		}
 	}
-	if (pathname === spokenPath) {
-		return;
+	// Why a same-path commit keeps the read: a shell's fill or a revalidation commits the page again.
+	if (pathname !== shownPath) {
+		shownPath = pathname;
+		unspoken = { path: pathname };
 	}
-	spokenPath = pathname;
-	addAnnouncer().textContent =
-		document.title || document.querySelector("h1")?.textContent || pathname;
 }
 
 /** The element of a fragment: by id, then an `<a>` by `name`, first as written, then decoded. */
@@ -801,6 +807,28 @@ type Loaded = Segment[] | Redirect;
  * a page that the visitor leaves before its fill lands keeps its shells, and back fills them.
  */
 const shells = new WeakSet<Segment>();
+
+/**
+ * Reads out the committed page that `announce` left unspoken. Why a task after the commit: an error
+ * boundary removes its route's head tags in a second render of the same entry. Why only with no
+ * shell on screen: a hole can redirect, fail, or set the title, so the page is not final yet.
+ */
+function speak(segments: readonly Segment[]): void {
+	const page = unspoken;
+	if (page == null || segments.some((segment) => shells.has(segment))) {
+		return;
+	}
+	// Why the check in the task: a newer page can commit first, and its own commit reads it out.
+	setTimeout(() => {
+		if (unspoken !== page) {
+			return;
+		}
+		unspoken = undefined;
+		const h1 = document.querySelector("h1");
+		addAnnouncer().textContent =
+			document.title || h1?.ariaLabel?.trim() || h1?.textContent?.trim() || page.path;
+	}, 0);
+}
 
 /** The one prefetched page. A new intent replaces it, a click takes it, and it expires. */
 let handoff: {
@@ -3367,6 +3395,7 @@ export function Router({ initial }: { initial: Payload }): ReactNode {
 			spokenAt.current = state.at;
 			announce(state.at.href, waiting?.mode);
 		}
+		speak(state.segments);
 		// Why the check after `announce`: a blur handler that its focus runs can start the next
 		// navigation, which owns the scroll then.
 		if (waiting == null || waiting !== pendingScroll) {

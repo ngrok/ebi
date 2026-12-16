@@ -1502,11 +1502,17 @@ describe("site", () => {
 		await page.close();
 	});
 
-	/** The text of the router's live region, or null when the page has none. */
+	/**
+	 * The text of the router's live region, or null when the page has none. Why a task first: the
+	 * router reads out a page in a task after its commit, and this task runs after that one.
+	 */
 	async function announced(page: Page): Promise<string | null> {
-		return page.evaluate(
-			() => document.querySelector('[aria-live="assertive"]')?.textContent ?? null,
-		);
+		return page.evaluate(async () => {
+			await new Promise((resolve) => {
+				setTimeout(resolve, 0);
+			});
+			return document.querySelector('[aria-live="assertive"]')?.textContent ?? null;
+		});
 	}
 
 	async function focused(page: Page): Promise<string> {
@@ -1534,10 +1540,46 @@ describe("site", () => {
 		await page.close();
 	});
 
+	it("a PPR page is read out once its holes fill, not from its shell", async () => {
+		const { page } = await openPage("site", "/about");
+		const hold = await holdPayload(page, "/pricing");
+		await page.click('a[href="/pricing"]');
+		await page.waitForSelector("h1:text('Pricing')");
+		await hold.sent;
+
+		// Why nothing yet: a hole can still redirect, fail, or set the title.
+		await expect(announced(page)).resolves.toBe("");
+
+		hold.release();
+		await page.waitForSelector("#region:text('Prices for everywhere')");
+
+		await expect(announced(page)).resolves.toBe("ebi site fixture");
+
+		await page.close();
+	});
+
+	it("back from a PPR page whose holes did not fill reads out the page before", async () => {
+		const { page } = await openPage("site", "/about");
+		await holdPayload(page, "/pricing");
+		await page.click('a[href="/pricing"]');
+		await page.waitForSelector("h1:text('Pricing')");
+
+		await expect(announced(page)).resolves.toBe("");
+
+		await page.goBack();
+		await page.waitForSelector("h1:text('About')");
+
+		// Why: the visitor heard nothing at Pricing, so the page they came back to is new to them.
+		await expect(announced(page)).resolves.toBe("About");
+
+		await page.close();
+	});
+
 	it("preventScrollReset keeps the focus, and a search-only change reads out nothing", async () => {
 		const { page } = await openPage("site", "/search");
 		await page.locator("#search").pressSequentially("ab");
-		await page.waitForFunction(() => location.search === "?q=ab");
+		// Why the page's own text: the address bar moves before React commits the search.
+		await page.waitForSelector('#search[data-query="?q=ab"]');
 
 		await expect(focused(page)).resolves.toBe("search");
 		await expect(page.inputValue("#search")).resolves.toBe("ab");
@@ -1554,8 +1596,8 @@ describe("site", () => {
 				?.setAttribute("href", "/moved");
 		});
 		await coldClick(page, "/moved");
-		// Why the page's own element: the address bar moves before the page renders.
-		await page.waitForSelector("#region");
+		// Why the filled hole: the shell's fallback has the same id, and the page is read out after the fill.
+		await page.waitForSelector("#region:text('Prices for everywhere')");
 
 		await expect(announced(page)).resolves.toBe("ebi site fixture");
 		await expect(focused(page)).resolves.toBe("BODY");
@@ -5014,6 +5056,30 @@ describe("app", () => {
 		await page.waitForSelector("#usage");
 
 		await expect(head()).resolves.toStrictEqual([["Console"], ["index"], [], []]);
+
+		await page.close();
+	});
+
+	it("a page that its boundary replaces in the browser reads out the layout's title", async () => {
+		const { page } = await openPage("app", "/usage");
+		await page.evaluate(() => {
+			const link = document.createElement("a");
+			link.href = "/slow/broken";
+			link.textContent = "Broken";
+			document.body.append(link);
+		});
+		await page.click('a[href="/slow/broken"]');
+		await page.waitForSelector("#report-error");
+
+		// Why not "Broken report": the boundary removes the failed page's title in a second render.
+		await expect(
+			page.evaluate(async () => {
+				await new Promise((resolve) => {
+					setTimeout(resolve, 0);
+				});
+				return document.querySelector('[aria-live="assertive"]')?.textContent;
+			}),
+		).resolves.toBe("Console");
 
 		await page.close();
 	});
