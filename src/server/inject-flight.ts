@@ -132,20 +132,18 @@ export async function* flightScripts(
 	}
 }
 
-async function writeFlight(
-	flight: ReadableStream<Uint8Array>,
+async function writeScripts(
+	scripts: AsyncIterable<Uint8Array>,
 	controller: TransformStreamDefaultController<Uint8Array>,
-	nonce: string | undefined,
 ): Promise<void> {
-	for await (const item of flightScripts(flight, nonce)) {
+	for await (const item of scripts) {
 		controller.enqueue(item);
 	}
 }
 
 /**
  * A transform for an HTML stream that adds the Flight stream as scripts and ends with the closing
- * tags. Why batches: React can split a tag over two chunks that it writes in the same turn, so a
- * script goes only between batches.
+ * tags.
  *
  * @example
  * html.pipeThrough(injectFlight(flight, { nonce }));
@@ -154,9 +152,23 @@ export function injectFlight(
 	flight: ReadableStream<Uint8Array>,
 	{ nonce }: { nonce?: string | undefined } = {},
 ): TransformStream<Uint8Array, Uint8Array> {
+	return injectScripts(flightScripts(flight, nonce));
+}
+
+/**
+ * A transform for an HTML stream that adds each item of `scripts`, one or more whole script
+ * elements, after the first HTML, and ends with the closing tags. Why batches: React can split a
+ * tag over two chunks that it writes in the same turn, so a script goes only between batches.
+ *
+ * @example
+ * html.pipeThrough(injectScripts(queryScripts(sent, nonce, DATA_PAGE)));
+ */
+export function injectScripts(
+	scripts: AsyncIterable<Uint8Array>,
+): TransformStream<Uint8Array, Uint8Array> {
 	let batch: Uint8Array[] = [];
 	let scheduled = false;
-	let flightDone: Promise<void> | undefined;
+	let scriptsDone: Promise<void> | undefined;
 	function flushBatch(controller: TransformStreamDefaultController<Uint8Array>): void {
 		for (const chunk of batch) {
 			controller.enqueue(withoutTrailer(chunk));
@@ -178,7 +190,7 @@ export function injectFlight(
 					controller.error(error);
 					return;
 				}
-				flightDone ??= writeFlight(flight, controller, nonce).catch((error: unknown) => {
+				scriptsDone ??= writeScripts(scripts, controller).catch((error: unknown) => {
 					controller.error(error);
 				});
 			});
@@ -186,8 +198,8 @@ export function injectFlight(
 		async flush(controller) {
 			// Why first: the HTML ended, so the batch is whole, and the scripts go after the first HTML.
 			flushBatch(controller);
-			flightDone ??= writeFlight(flight, controller, nonce);
-			await flightDone;
+			scriptsDone ??= writeScripts(scripts, controller);
+			await scriptsDone;
 			// Why a copy: a host can transfer a chunk, and that detaches its memory for each later document.
 			controller.enqueue(new Uint8Array(TRAILER));
 		},

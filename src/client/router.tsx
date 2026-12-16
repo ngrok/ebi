@@ -56,6 +56,7 @@ import type { ErrorPlan } from "./route-error.js";
 import { readPayload } from "./transport.js";
 import type {
 	BuiltPage,
+	DataPage,
 	Match,
 	MetaDescriptor,
 	NavPayload,
@@ -479,18 +480,39 @@ export function builtPayload({
 		segments: [...layouts, { id: leaf.id, key, element: null }],
 		leaf,
 		url,
-		queries:
-			lists == null
-				? null
-				: queried.map((id, index) => {
-						// Why no async function: it adds a promise, and `then` takes the list or its promise.
-						// oxlint-disable-next-line typescript/promise-function-async -- see above.
-						const own: RouteQueries = { id, entries: lists.then((sent) => sent[index] ?? []) };
-						// Why now: the route reads the promise in its render, and a rejection with no
-						// handler until then stops Node.
-						void settledOf(own);
-						return own;
-					}),
+		queries: sentRouteQueries(queried, lists),
+	};
+}
+
+/** The queries of each id of `queried`, from the lists that the document sends. */
+function sentRouteQueries(
+	queried: readonly string[],
+	lists: Promise<SentLists> | null,
+): RouteQueries[] | null {
+	return lists == null
+		? null
+		: queried.map((id, index) => {
+				// Why no async function: it adds a promise, and `then` takes the list or its promise.
+				// oxlint-disable-next-line typescript/promise-function-async -- see above.
+				const own: RouteQueries = { id, entries: lists.then((sent) => sent[index] ?? []) };
+				// Why now: the route reads the promise in its render, and a rejection with no
+				// handler until then stops Node.
+				void settledOf(own);
+				return own;
+			});
+}
+
+/**
+ * The payload of a document that sends a `DataPage` in place of Flight data. Why here: the server
+ * and the browser must build the same payload, or hydration fails.
+ */
+export function dataPayload(page: DataPage, lists: Promise<SentLists> | null): Payload {
+	const { segments, queried = [], sent: _sent, ...rest } = page;
+	return {
+		...rest,
+		// Why a write to each segment: the caller parsed the page for this payload alone.
+		segments: segments.map((segment) => Object.assign(segment, { element: null })),
+		queries: sentRouteQueries(queried, lists),
 	};
 }
 

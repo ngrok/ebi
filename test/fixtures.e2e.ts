@@ -5171,7 +5171,7 @@ describe("app", () => {
 });
 
 describe("app with client layouts", () => {
-	it("a document renders each client layout on the server, with its `handle`, and hydrates with no error", async () => {
+	it("a document renders each client layout on the server, with its `handle`, and hydrates with no Flight data and no error", async () => {
 		const html = await (await fetch(`${base("app-client")}/live/endpoints`)).text();
 		const page = await browser.newPage();
 		const errors: string[] = [];
@@ -5182,6 +5182,9 @@ describe("app with client layouts", () => {
 		expect(html).toContain('<p id="crumbs">Console / Shell</p>');
 		expect(html.match(/<li>/gu)).toHaveLength(20);
 		expect(/<head>.*<title>Console<\/title>.*<\/head>/su.test(html)).toBe(true);
+		// The page of client routes renders once, to HTML: JSON carries its data, not Flight.
+		expect(html).toContain("self.__EBI_DATA=");
+		expect(html).not.toContain("__FLIGHT_DATA");
 
 		await expect(page.textContent("#shell-counter")).resolves.toBe("shell 1");
 		expect(errors).toStrictEqual([]);
