@@ -251,7 +251,7 @@ export async function renderData(
 		return dataPayload(parsed, sent == null ? null : listsOf(sent));
 	};
 	const html = await renderToReadableStream(root(read, nonce), {
-		bootstrapScriptContent: `self.${DATA_PAGE}=JSON.parse(${JSON.stringify(pageText)});${bootstrapScriptContent()}`,
+		bootstrapScriptContent: `self.${DATA_PAGE}=JSON.parse(${scriptString(pageText)});${bootstrapScriptContent()}`,
 		nonce,
 		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
 		onError(error, info) {
@@ -357,6 +357,19 @@ function withoutPaintMark(prelude: string): string {
 	return mark == null
 		? prelude
 		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
+}
+
+/**
+ * `text` as a JS string literal with no `<`, U+2028, or U+2029. Why: the text can come from a
+ * visitor, such as a URL or a query's data, and a script must not end, start a comment, or start
+ * another script in the HTML parser. Why not only `escapeScript`: a literal with no `<` needs no
+ * HTML rule at all, and it does not rely on React's own escape of bootstrap text.
+ */
+function scriptString(text: string): string {
+	return JSON.stringify(text)
+		.replaceAll("<", String.raw`\u003c`)
+		.replaceAll("\u2028", String.raw`\u2028`)
+		.replaceAll("\u2029", String.raw`\u2029`);
 }
 
 /** An inline script. Why `escapeScript`: the text can hold `</script`. */
@@ -633,9 +646,7 @@ async function* queryScripts(
 ): AsyncGenerator<Uint8Array, void, undefined> {
 	const data = await sent;
 	if ("text" in data) {
-		yield encoder.encode(
-			inlineScript(`self.${page}.sent.push(${JSON.stringify(data.text)})`, nonce),
-		);
+		yield encoder.encode(inlineScript(`self.${page}.sent.push(${scriptString(data.text)})`, nonce));
 		return;
 	}
 	// Why 0: the browser then reads the queries from the Flight data.

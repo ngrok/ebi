@@ -1,5 +1,5 @@
 import { layout, resource, route } from "../../../dist/core/index.js";
-import { endpointQueries } from "../app/app/queries.ts";
+import { endpointQueries, whoQueries } from "../app/app/queries.ts";
 import { regionSearch } from "../app/app/search.ts";
 
 export default [
@@ -8,6 +8,7 @@ export default [
 	resource("api-endpoint", "/api/endpoints/:endpointId", {
 		server: () => import("../app/app/api.ts"),
 	}),
+	resource("api-who", "/api/who/:name", { server: () => import("../app/app/api.ts") }),
 	layout("root", { client: () => import("./app/root.tsx") }, [
 		layout("shell", { client: () => import("./app/shell.tsx") }, [
 			route("endpoints", "/endpoints", {
@@ -30,6 +31,13 @@ export default [
 				client: () => import("../app/app/endpoints.tsx"),
 				prefetch: ({ prefetch }) => {
 					prefetch(endpointQueries.list());
+				},
+			}),
+			// The page's data and its query echo the URL, so a visitor puts any text into the document.
+			route("who", "/who/:name", {
+				client: () => import("../app/app/who.tsx"),
+				prefetch: ({ params, prefetch }) => {
+					prefetch(whoQueries.get(params.name ?? ""));
 				},
 			}),
 			// This page has no boundary of its own, so the shell's boundary gets its error.
