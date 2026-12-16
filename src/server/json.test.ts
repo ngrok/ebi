@@ -18,6 +18,7 @@ describe("isJson", () => {
 		["`undefined` in an array", [undefined]],
 		["a hole in an array", Object.assign([], { 0: 1, 2: 3 })],
 		["a property on an array", Object.assign([1], { extra: 1 })],
+		["a string with a lone surrogate", { name: "a\uD800" }],
 		["a hole in an array with a property", Object.assign([], { 1: 1, extra: 1 })],
 		[
 			"a plain object that is an iterable",
@@ -57,7 +58,6 @@ describe("isJson", () => {
 		["a hidden `then`", Object.defineProperty({ id: 1 }, "then", { value: () => 42 })],
 		["a hidden property on an array", Object.defineProperty([1], "extra", { value: 1 })],
 		["a cycle", ((row: { self?: unknown }) => Object.assign(row, { self: [row] }))({})],
-		["a lone surrogate", { name: "a\uD800" }],
 	])("with `exact`, refuses %s", (_name, value) => {
 		expect(isJson(value, { exact: true })).toBe(false);
 	});

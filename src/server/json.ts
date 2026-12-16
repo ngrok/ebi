@@ -36,9 +36,9 @@ function ownData(value: object): unknown[] | undefined {
 
 function holds(value: unknown, walk: Walk): boolean {
 	if (typeof value === "string") {
-		// Why: Flight sends text as UTF-8, which gives U+FFFD for a lone surrogate. JSON keeps it, so
-		// the browser's text differs from the HTML's, and hydration fails.
-		return walk.seen == null || value.isWellFormed();
+		// Why: Flight and the HTML send text as UTF-8, which gives U+FFFD for a lone surrogate. JSON
+		// keeps it, so the browser's text differs from the HTML's, and hydration fails.
+		return value.isWellFormed();
 	}
 	if (typeof value === "boolean") {
 		return true;
@@ -128,14 +128,14 @@ export function cloneJson<T>(value: T): T {
  * Whether `JSON.parse(JSON.stringify(value))` gives the value back: a string, a boolean, a finite
  * number but `-0`, `null`, an array with no hole, or a plain object, with no cycle. Not a `bigint`,
  * a `Date`, a `Map`, `undefined`, a class instance, or an object with a symbol key, such as an
- * iterable, which JSON changes or does not hold.
+ * iterable, which JSON changes or does not hold. Not a string with a lone surrogate either: JSON
+ * keeps it, but the HTML of a render holds U+FFFD in its place, so hydration fails.
  *
  * With `exact`, the browser also gets from the JSON text what it gets from Flight, and the check
  * runs no code of the value. It then refuses one object in two places, which Flight sends as one
  * object; an object with no prototype, which Flight refuses; an own `__proto__` key, which Flight
  * drops; and an accessor or a property that is not enumerable, such as a hidden `toJSON` or `then`,
- * which JSON and Flight read in different ways; and a string with a lone surrogate, which Flight
- * sends as U+FFFD.
+ * which JSON and Flight read in different ways.
  *
  * @example
  * isJson({ id: "ep_1", tags: ["a"] }); // => true

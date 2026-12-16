@@ -1433,10 +1433,7 @@ async function queryData(
 			// oxlint-disable-next-line no-await-in-loop -- see above.
 			lists.push(await item.entries);
 		}
-		if (
-			lists.every((entries) => entries.every((entry) => entry.ok)) &&
-			isJson(lists, { exact: true })
-		) {
+		if (lists.every((entries) => entries.every((entry) => entry.ok)) && isJson(lists)) {
 			return JSON.stringify(lists);
 		}
 	} catch {
