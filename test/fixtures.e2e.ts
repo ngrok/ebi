@@ -8001,7 +8001,7 @@ export default function Write({ params, loaderData }) {
 	});
 
 	it("the host gets an HTML render error once, as a framework error or as the handler's", async () => {
-		// Why the built handler: `onError` is the host's `frameworkErrors`, and this fixture has no host.
+		// Why the built handler: `onError` is the host's `reportFrameworkError`, and this fixture has no host.
 		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the build's entry has this shape.
 		const build = (await import(
 			pathToFileURL(join(import.meta.dirname, "fixtures/errors/build/server/rsc/index.js")).href

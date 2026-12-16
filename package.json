@@ -123,7 +123,7 @@
   },
   "peerDependencies": {
     "@mdx-js/rollup": "^3.1.0",
-    "@ngrok/app-server": "^0.5.4",
+    "@ngrok/app-server": "^0.7.0",
     "@tanstack/react-query": "^5.100.0",
     "@vitejs/plugin-rsc": "^0.5.41",
     "react": "^19.2.0",

@@ -8,7 +8,7 @@ export type Scope = {
 	request: Request;
 	/** The CSP nonce of the document, from the host. */
 	nonce?: string | undefined;
-	/** Gives the host each server error that ebi catches, such as app-server's `frameworkErrors`. */
+	/** Gives the host each server error that ebi catches, such as app-server's `reportFrameworkError`. */
 	onError?: ((error: unknown) => void) | undefined;
 	/** Each error that the request reported, with its digest, so each one goes out once. */
 	reported?: Map<unknown, string | undefined>;

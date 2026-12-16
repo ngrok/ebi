@@ -31,20 +31,6 @@ function isEbiServerModule(value: unknown): value is EbiServerModule {
 	);
 }
 
-/** The error for app-server's sink. Why the catch: `String()` throws for an object with no prototype. */
-function asError(error: unknown): Error {
-	if (error instanceof Error) {
-		return error;
-	}
-	let text: string;
-	try {
-		text = String(error);
-	} catch {
-		text = typeof error;
-	}
-	return new Error(`A non-Error value was thrown: ${text}`, { cause: error });
-}
-
 /**
  * Makes the framework runtime of an ebi app for `@ngrok/app-server`.
  *
@@ -60,18 +46,16 @@ export function runtime(serverModule: unknown, _options: { mode: Mode }): Framew
 		name: "ebi",
 		// Why the nonce from the context: the rsc handler runs in another environment, so it gets the
 		// nonce as an argument. Not `cspNonce()`: it reads request storage, which a host can lack.
-		// Why `frameworkErrors`: app-server's `errors()` sink reports each one with `source: "framework"`,
-		// as for React Router's `handleError`.
-		fetch: async (request, context) =>
-			fetch(request, {
+		// Why `reportFrameworkError`: app-server's `errors()` sink reports each error with
+		// `source: "framework"` when it comes, also on a 200 and after the answer starts. Why read it
+		// now: a sub-app with its own `errors()` puts back the parent's reporter when it returns.
+		fetch: async (request, context) => {
+			const reportError = context.get("reportFrameworkError");
+			return fetch(request, {
 				nonce: context.get("cspNonce"),
-				onError: (error) => {
-					context.set("frameworkErrors", [
-						...(context.get("frameworkErrors") ?? []),
-						asError(error),
-					]);
-				},
-			}),
+				...(reportError != null && { onError: reportError }),
+			});
+		},
 		// Why: navigation payloads are per user, so they get `Cache-Control: private`, and the trailing
 		// slash plugin leaves their path as it is.
 		isDataRequest: (pathname) => pathname === "/_ebi" || pathname.endsWith("/_ebi"),
