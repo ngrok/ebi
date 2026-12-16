@@ -3,9 +3,16 @@ import { createFromFetch, createFromReadableStream } from "@vitejs/plugin-rsc/br
 import { hydrateRoot } from "react-dom/client";
 import { rscStream } from "rsc-html-stream/client";
 
-import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, HoleData, NavPayload, Payload, Segment } from "../core/routes.js";
-import { builtPayload, loadHole, Router, setDecoder } from "./router.js";
+import { BUILT_DOCUMENT, BUILT_PAGE, DATA_PAGE } from "../core/routes.js";
+import type {
+	BuiltPage,
+	DataPage,
+	HoleData,
+	NavPayload,
+	Payload,
+	Segment,
+} from "../core/routes.js";
+import { builtPayload, dataPayload, loadHole, Router, setDecoder } from "./router.js";
 import type { SentLists } from "./router.js";
 
 setDecoder({
@@ -55,6 +62,16 @@ async function builtDocument(page: BuiltPage): Promise<Payload> {
 
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server writes this value.
 const page = Reflect.get(globalThis, BUILT_PAGE) as BuiltPage | undefined;
-const initial =
-	page == null ? await createFromReadableStream<Payload>(stream) : await builtDocument(page);
+// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the server writes this value.
+const data = Reflect.get(globalThis, DATA_PAGE) as DataPage | undefined;
+
+/** The payload of the document: from its `DataPage`, from the build's document, or from its Flight data. */
+async function initialPayload(): Promise<Payload> {
+	if (data != null) {
+		return dataPayload(data, data.sent == null ? null : sentQueries(data.sent));
+	}
+	return page == null ? createFromReadableStream<Payload>(stream) : builtDocument(page);
+}
+
+const initial = await initialPayload();
 hydrateRoot(document, <Router initial={initial} />);

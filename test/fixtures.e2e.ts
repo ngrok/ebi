@@ -5189,6 +5189,34 @@ describe("app with client layouts", () => {
 		await page.close();
 	});
 
+	it("a document of client routes sends its data as JSON, and no text that a visitor sends leaves its script", async () => {
+		// Each part can end a script, start an HTML comment, or end a JS line in an older engine.
+		const name = "</script><script>self.__hostile=1</script><!--<script>\u2028\u2029";
+		const path = `/who/${encodeURIComponent(name)}`;
+		const handler = await builtHandler();
+		const response = await handler.fetch(new globalThis.Request(`http://app.example${path}`), {
+			nonce: "bm9uY2U",
+		});
+		const html = await response.text();
+		const page = await browser.newPage();
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		await page.goto(`${base("app-client")}${path}`, { waitUntil: "networkidle" });
+
+		// The page renders once, to HTML: JSON carries its data, not Flight.
+		expect({
+			json: html.includes("self.__EBI_DATA="),
+			flight: html.includes("__FLIGHT_DATA"),
+		}).toStrictEqual({ json: true, flight: false });
+		// Each script of the document is one that ebi or React wrote, with the request's nonce.
+		expect(html.match(/<script(?![^>]*nonce="bm9uY2U")[^>]*>/gu)).toBeNull();
+		await expect(page.textContent("#who")).resolves.toBe(name);
+		await expect(page.evaluate(() => "__hostile" in globalThis)).resolves.toBe(false);
+		expect(errors).toStrictEqual([]);
+
+		await page.close();
+	});
+
 	it("the modules of a document's client routes load together, not each after its layout's", async () => {
 		const page = await browser.newPage();
 		const early: string[] = [];

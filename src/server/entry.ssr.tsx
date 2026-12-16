@@ -10,6 +10,7 @@ import preloads from "virtual:ebi/preloads";
 
 import {
 	builtPayload,
+	dataPayload,
 	DOCUMENT_NONCE,
 	documentTags,
 	NonceContext,
@@ -21,10 +22,10 @@ import type { SentLists } from "../client/router.js";
 import { EbiError, errors, setErrorCatalog } from "../core/errors.js";
 import { isDocumentTag, segmentHead } from "../core/head.js";
 import { decodeErrorDigest, SERVER_ERROR_DIGEST } from "../core/route-error.js";
-import { BUILT_DOCUMENT, BUILT_PAGE } from "../core/routes.js";
-import type { BuiltPage, HoleData, Payload, Segment } from "../core/routes.js";
+import { BUILT_DOCUMENT, BUILT_PAGE, DATA_PAGE } from "../core/routes.js";
+import type { BuiltPage, DataPage, HoleData, Payload, Segment } from "../core/routes.js";
 import { holePayload } from "../client/hole.js";
-import { escapeScript, flightScripts, injectFlight } from "./inject-flight.js";
+import { escapeScript, flightScripts, injectFlight, injectScripts } from "./inject-flight.js";
 import { queriesHole } from "./queries-hole.js";
 import { shellStream } from "./shell-stream.js";
 
@@ -220,6 +221,55 @@ export async function renderHtml(
 	return html.pipeThrough(injectFlight(forBrowser, { nonce }));
 }
 
+/**
+ * Renders the HTML of a document from its `DataPage`, with no Flight data: one render, not a Flight
+ * render that this render decodes again. The bootstrap script sets the page for the browser first.
+ * `queries` settles to the JSON text of the page's queries, or to their Flight data when JSON
+ * cannot hold them, as in `resumeBuilt`. The options are those of `renderHtml`.
+ */
+export async function renderData(
+	page: DataPage,
+	{
+		queries,
+		allReady = false,
+		nonce,
+		onRenderError,
+		onServerError,
+	}: {
+		queries: Promise<string | ReadableStream<Uint8Array>> | null;
+		allReady?: boolean;
+		nonce?: string | undefined;
+		onRenderError?: (error: unknown, depth: number | undefined) => void;
+		onServerError?: (error: unknown) => void;
+	},
+): Promise<ReadableStream<Uint8Array>> {
+	const pageText = JSON.stringify(page);
+	const sent = queries == null ? null : sentQueries(queries);
+	const read = async (): Promise<Payload> => {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the text is of a `DataPage`.
+		const parsed = JSON.parse(pageText) as DataPage;
+		return dataPayload(parsed, sent == null ? null : listsOf(sent));
+	};
+	const html = await renderToReadableStream(root(read, nonce), {
+		bootstrapScriptContent: `self.${DATA_PAGE}=JSON.parse(${scriptString(pageText)});${bootstrapScriptContent()}`,
+		nonce,
+		...(allReady && { progressiveChunkSize: Number.MAX_SAFE_INTEGER }),
+		onError(error, info) {
+			const digest = onError(error, onServerError);
+			onRenderError?.(error, segmentDepth(info.componentStack));
+			return digest;
+		},
+	});
+	if (allReady) {
+		await html.allReady;
+	}
+	// Why `injectScripts`: it writes each script after a whole batch of the HTML, so no script comes
+	// before the doctype or splits a tag.
+	return html.pipeThrough(
+		injectScripts(sent == null ? noScripts() : queryScripts(sent, nonce, DATA_PAGE)),
+	);
+}
+
 /** An inline script with no attribute, or only an `id`, and its text. */
 const INLINE_SCRIPT = /<script(?<attributes>(?: id="[^"]*")?)>(?<text>[^<]*)<\/script>/gu;
 
@@ -307,6 +357,19 @@ function withoutPaintMark(prelude: string): string {
 	return mark == null
 		? prelude
 		: prelude.slice(0, mark.index) + prelude.slice(mark.index + mark[0].length);
+}
+
+/**
+ * `text` as a JS string literal with no `<`, U+2028, or U+2029. Why: the text can come from a
+ * visitor, such as a URL or a query's data, and a script must not end, start a comment, or start
+ * another script in the HTML parser. Why not only `escapeScript`: a literal with no `<` needs no
+ * HTML rule at all, and it does not rely on React's own escape of bootstrap text.
+ */
+function scriptString(text: string): string {
+	return JSON.stringify(text)
+		.replaceAll("<", String.raw`\u003c`)
+		.replaceAll("\u2028", String.raw`\u2028`)
+		.replaceAll("\u2029", String.raw`\u2029`);
 }
 
 /** An inline script. Why `escapeScript`: the text can hold `</script`. */
@@ -536,29 +599,58 @@ export async function resumeHtml(
 
 const encoder = new TextEncoder();
 
+/** @yields Nothing. */
+async function* noScripts(): AsyncGenerator<Uint8Array, void, undefined> {
+	// A document with no queries sends no script after its HTML.
+}
+
 /** The queries of a `BuiltPage` for the two readers: their JSON text, or one Flight stream for each. */
 type SentQueries =
 	| { text: string }
 	| { forHtml: ReadableStream<Uint8Array>; forBrowser: ReadableStream<Uint8Array> };
 
+/** The queries of a document for its two readers. Why a tee: the HTML render reads them too. */
+async function sentQueries(
+	queries: Promise<string | ReadableStream<Uint8Array>>,
+): Promise<SentQueries> {
+	const data = await queries;
+	if (typeof data === "string") {
+		return { text: data };
+	}
+	const [forHtml, forBrowser] = data.tee();
+	return { forHtml, forBrowser };
+}
+
 /**
- * The scripts that give the queries of a `BuiltPage` to the browser.
+ * The lists of the queries for the HTML render. Call it in the render: the Flight client gives each
+ * preload of the data that it decodes to the render that is current.
+ */
+async function listsOf(sent: Promise<SentQueries>): Promise<SentLists> {
+	const data = await sent;
+	return "text" in data
+		? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
+			(JSON.parse(data.text) as SentLists)
+		: createFromReadableStream<SentLists>(data.forHtml);
+}
+
+/**
+ * The scripts that give a document's queries to the browser. `page` is the global of the page,
+ * whose `sent` gets the queries: `BUILT_PAGE` or `DATA_PAGE`.
  *
  * @yields The script that pushes to `sent`, then one script for each chunk of Flight data.
  */
 async function* queryScripts(
 	sent: Promise<SentQueries>,
 	nonce: string | undefined,
+	page: string,
 ): AsyncGenerator<Uint8Array, void, undefined> {
 	const data = await sent;
 	if ("text" in data) {
-		yield encoder.encode(
-			inlineScript(`self.${BUILT_PAGE}.sent.push(${JSON.stringify(data.text)})`, nonce),
-		);
+		yield encoder.encode(inlineScript(`self.${page}.sent.push(${scriptString(data.text)})`, nonce));
 		return;
 	}
 	// Why 0: the browser then reads the queries from the Flight data.
-	yield encoder.encode(inlineScript(`self.${BUILT_PAGE}.sent.push(0)`, nonce));
+	yield encoder.encode(inlineScript(`self.${page}.sent.push(0)`, nonce));
 	yield* flightScripts(data.forBrowser, nonce);
 }
 
@@ -609,13 +701,7 @@ export function resumeBuilt({
 			},
 		}),
 	);
-	const sent = queries?.then((data): SentQueries => {
-		if (typeof data === "string") {
-			return { text: data };
-		}
-		const [forHtml, forBrowser] = data.tee();
-		return { forHtml, forBrowser };
-	});
+	const sent = queries == null ? undefined : sentQueries(queries);
 	const [holesForHtml, holesForBrowser] = holes?.tee() ?? [];
 	const read = async (): Promise<Payload> => {
 		const built = await createFromReadableStream<Payload>(
@@ -635,13 +721,7 @@ export function resumeBuilt({
 		}
 		// Why here, in the render: the Flight client gives each preload of the data that it decodes
 		// to the render that is current, and a callback runs in the context that made it.
-		const lists = sent?.then(async (data) =>
-			"text" in data
-				? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rsc side wrote this JSON from its entries.
-					(JSON.parse(data.text) as SentLists)
-				: createFromReadableStream<SentLists>(data.forHtml),
-		);
-		return builtPayload({ built, page: parsed, lists: lists ?? null });
+		return builtPayload({ built, page: parsed, lists: sent == null ? null : listsOf(sent) });
 	};
 	const html = resume(root(read, nonce), postponed, {
 		nonce,
@@ -656,7 +736,7 @@ export function resumeBuilt({
 	if (holesForBrowser != null) {
 		return shellStream(head, html, flightScripts(holesForBrowser, nonce));
 	}
-	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce));
+	return shellStream(head, html, sent == null ? undefined : queryScripts(sent, nonce, BUILT_PAGE));
 }
 
 /**

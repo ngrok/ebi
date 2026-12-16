@@ -35,7 +35,12 @@ function ownData(value: object): unknown[] | undefined {
 }
 
 function holds(value: unknown, walk: Walk): boolean {
-	if (typeof value === "string" || typeof value === "boolean") {
+	if (typeof value === "string") {
+		// Why: Flight and the HTML send text as UTF-8, which gives U+FFFD for a lone surrogate. JSON
+		// keeps it, so the browser's text differs from the HTML's, and hydration fails.
+		return value.isWellFormed();
+	}
+	if (typeof value === "boolean") {
 		return true;
 	}
 	if (typeof value === "number") {
@@ -123,7 +128,8 @@ export function cloneJson<T>(value: T): T {
  * Whether `JSON.parse(JSON.stringify(value))` gives the value back: a string, a boolean, a finite
  * number but `-0`, `null`, an array with no hole, or a plain object, with no cycle. Not a `bigint`,
  * a `Date`, a `Map`, `undefined`, a class instance, or an object with a symbol key, such as an
- * iterable, which JSON changes or does not hold.
+ * iterable, which JSON changes or does not hold. Not a string with a lone surrogate either: JSON
+ * keeps it, but the HTML of a render holds U+FFFD in its place, so hydration fails.
  *
  * With `exact`, the browser also gets from the JSON text what it gets from Flight, and the check
  * runs no code of the value. It then refuses one object in two places, which Flight sends as one

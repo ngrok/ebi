@@ -18,6 +18,7 @@ describe("isJson", () => {
 		["`undefined` in an array", [undefined]],
 		["a hole in an array", Object.assign([], { 0: 1, 2: 3 })],
 		["a property on an array", Object.assign([1], { extra: 1 })],
+		["a string with a lone surrogate", { name: "a\uD800" }],
 		["a hole in an array with a property", Object.assign([], { 1: 1, extra: 1 })],
 		[
 			"a plain object that is an iterable",

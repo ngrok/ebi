@@ -38,6 +38,7 @@ import {
 } from "../core/routes.js";
 import type {
 	BuiltPage,
+	DataPage,
 	HeadersArgs,
 	HoleData,
 	Match,
@@ -60,6 +61,7 @@ import type { RunningQueries } from "../query/stream.js";
 import { devErrorDocument } from "./dev-error.js";
 import type {
 	prerenderHtml,
+	renderData,
 	renderHtml,
 	resumeBuilt,
 	resumeHtml,
@@ -77,6 +79,7 @@ setErrorCatalog(errors);
 
 type Ssr = {
 	renderHtml: typeof renderHtml;
+	renderData: typeof renderData;
 	prerenderHtml: typeof prerenderHtml;
 	resumeHtml: typeof resumeHtml;
 	resumeBuilt: typeof resumeBuilt;
@@ -2550,24 +2553,32 @@ async function renderDocument(
 		}
 	};
 	try {
-		const stream = await html.renderHtml(renderToReadableStream(payload, flightOptions()), {
+		const page = dataPage(payload);
+		const options = {
 			allReady: waitsForAll(store?.request),
 			nonce: store?.nonce,
-			onServerError: (error) => {
+			onServerError: (error: unknown) => {
 				if (outcome.decided) {
 					report(error);
 				} else {
 					held.push(error);
 				}
 			},
-			onRenderError: (error, depth) => {
+			onRenderError: (error: unknown, depth: number | undefined) => {
 				if (!threw) {
 					threw = true;
 					thrown = error;
 					thrownAt = depth;
 				}
 			},
-		});
+		};
+		const stream =
+			page == null
+				? await html.renderHtml(renderToReadableStream(payload, flightOptions()), options)
+				: await html.renderData(page, {
+						...options,
+						queries: payload.queries == null ? null : queryData(payload.queries),
+					});
 		if (!threw) {
 			release();
 			markRendered(store);
@@ -2607,6 +2618,46 @@ async function renderDocument(
 		},
 		outcome,
 	);
+}
+
+/**
+ * The `DataPage` of a document whose payload JSON holds, or `undefined`. Why: such a document needs
+ * no Flight render, which the HTML render then decodes again. A segment with an element, a
+ * boundary, a handle, or a `dynamic` value holds a React element or a reference, so only a page of
+ * client routes gets one. Why the keys with `undefined` drop: JSON does not hold them, and a read
+ * of a missing key gives the same value.
+ */
+function dataPage(payload: Payload): DataPage | undefined {
+	const { segments, leaf, url, segmentDirectory: directory, queries, ...rest } = payload;
+	if (Object.keys(rest).length > 0) {
+		return undefined;
+	}
+	const page: DataPage = { leaf, url, segmentDirectory: directory, segments: [] };
+	for (const segment of segments) {
+		// Why `!= null`: the router reads each of these with `== null`, so a `null` is no value.
+		const { element, boundary, handle: routeHandle, dynamic, ...data } = segment;
+		if (element != null || boundary != null || routeHandle != null || dynamic != null) {
+			return undefined;
+		}
+		page.segments.push(
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the keys are of `data`.
+			Object.fromEntries(
+				// oxlint-disable-next-line ebi/prefer-null-check -- a loader can return `null`, which JSON holds.
+				Object.entries(data).filter(([, value]) => value !== undefined),
+			) as DataPage["segments"][number],
+		);
+	}
+	// Why Flight for queries of more than one route: JSON sends them in one script when the last one
+	// settles, and Flight sends each route's queries when they settle. So a layout's fast query
+	// does not wait for the page's slow one.
+	if (queries != null && queries.length > 1) {
+		return undefined;
+	}
+	if (queries != null) {
+		page.sent = [];
+		page.queried = queries.map((item) => item.id);
+	}
+	return isJson(page, { exact: true }) ? page : undefined;
 }
 
 /** The id of the segment that stands in for a page when no route matches the URL. */

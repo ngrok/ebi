@@ -915,6 +915,21 @@ export type HoleData = {
 	queries: RouteQueries[] | null;
 };
 
+/**
+ * What a document sends in place of Flight data when JSON holds its whole payload, such as a page
+ * whose routes are all client routes. Why: the request then renders once, to HTML, and does not
+ * render Flight and decode it again. The server and the browser build the payload from this value.
+ * `sent` and `queried` are as in `BuiltPage`.
+ */
+export type DataPage = Pick<Payload, "leaf" | "url" | "segmentDirectory"> & {
+	segments: Pick<Segment, "id" | "key" | "data" | "error" | "head">[];
+	sent?: (string | 0)[] | undefined;
+	queried?: string[] | undefined;
+};
+
+/** The global with the `DataPage` of a document. */
+export const DATA_PAGE = "__EBI_DATA";
+
 /** The global with the Flight text of the build's document, which holds the layouts of a `BuiltPage`. */
 export const BUILT_DOCUMENT = "__EBI_BUILT";
 /** The global with the `BuiltPage` of a document. */
