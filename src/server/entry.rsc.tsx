@@ -1433,7 +1433,10 @@ async function queryData(
 			// oxlint-disable-next-line no-await-in-loop -- see above.
 			lists.push(await item.entries);
 		}
-		if (lists.every((entries) => entries.every((entry) => entry.ok)) && isJson(lists)) {
+		if (
+			lists.every((entries) => entries.every((entry) => entry.ok)) &&
+			isJson(lists, { exact: true })
+		) {
 			return JSON.stringify(lists);
 		}
 	} catch {
@@ -2646,6 +2649,12 @@ function dataPage(payload: Payload): DataPage | undefined {
 				Object.entries(data).filter(([, value]) => value !== undefined),
 			) as DataPage["segments"][number],
 		);
+	}
+	// Why Flight for queries of more than one route: JSON sends them in one script when the last one
+	// settles, and Flight sends each route's queries when they settle. So a layout's fast query
+	// does not wait for the page's slow one.
+	if (queries != null && queries.length > 1) {
+		return undefined;
 	}
 	if (queries != null) {
 		page.sent = [];

@@ -35,7 +35,12 @@ function ownData(value: object): unknown[] | undefined {
 }
 
 function holds(value: unknown, walk: Walk): boolean {
-	if (typeof value === "string" || typeof value === "boolean") {
+	if (typeof value === "string") {
+		// Why: Flight sends text as UTF-8, which gives U+FFFD for a lone surrogate. JSON keeps it, so
+		// the browser's text differs from the HTML's, and hydration fails.
+		return walk.seen == null || value.isWellFormed();
+	}
+	if (typeof value === "boolean") {
 		return true;
 	}
 	if (typeof value === "number") {
@@ -129,7 +134,8 @@ export function cloneJson<T>(value: T): T {
  * runs no code of the value. It then refuses one object in two places, which Flight sends as one
  * object; an object with no prototype, which Flight refuses; an own `__proto__` key, which Flight
  * drops; and an accessor or a property that is not enumerable, such as a hidden `toJSON` or `then`,
- * which JSON and Flight read in different ways.
+ * which JSON and Flight read in different ways; and a string with a lone surrogate, which Flight
+ * sends as U+FFFD.
  *
  * @example
  * isJson({ id: "ep_1", tags: ["a"] }); // => true

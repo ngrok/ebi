@@ -57,6 +57,7 @@ describe("isJson", () => {
 		["a hidden `then`", Object.defineProperty({ id: 1 }, "then", { value: () => 42 })],
 		["a hidden property on an array", Object.defineProperty([1], "extra", { value: 1 })],
 		["a cycle", ((row: { self?: unknown }) => Object.assign(row, { self: [row] }))({})],
+		["a lone surrogate", { name: "a\uD800" }],
 	])("with `exact`, refuses %s", (_name, value) => {
 		expect(isJson(value, { exact: true })).toBe(false);
 	});
