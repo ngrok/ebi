@@ -334,6 +334,11 @@ export type PprManifest = Record<
 					flight: string;
 					data: string;
 					at: number;
+					/**
+					 * Each hole of `prelude` is a segment that waits for its queries, so a request starts
+					 * the render of the holes when the queries settle (see `resumeBuilt`).
+					 */
+					queryHolesOnly?: true;
 					/** The place of each `dynamic` segment: a request renders only those (see `holeDocument`). */
 					holes?: number[];
 					/** The key of each segment of the build, with `holes`: a request with other keys renders each segment. */
@@ -3010,7 +3015,7 @@ function shellOf({
 	placeholder: string;
 	payload: Payload;
 	/** The build's document, when a request can take its layouts from it. */
-	built: { flight: string; script: string; at: number } | undefined;
+	built: { flight: string; script: string; at: number; queryHolesOnly: boolean } | undefined;
 	/** Where the document tags go in `prelude`, and the HTML of the build's tags. */
 	tags: { at: number; html: string } | undefined;
 }): PprManifest[string] {
@@ -3054,6 +3059,7 @@ function shellOf({
 					flight: built.flight,
 					data: layoutData(payload),
 					at: built.at + built.script.length,
+					...(built.queryHolesOnly && { queryHolesOnly: true as const }),
 					// Why not after an error, such as a failed search check: the request would replace the
 					// error with the page.
 					...(holes.length > 0 &&

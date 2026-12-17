@@ -113,7 +113,7 @@ describe("shellStream", () => {
 	it("sends the head, then a script in one chunk with the first HTML", async () => {
 		const { html, flush, end } = render();
 		const { scripts, send, end: endScripts } = scriptSource();
-		const { chunks, done } = collect(shellStream(head, Promise.resolve(html), scripts));
+		const { chunks, done } = collect(shellStream(head, { render: async () => html, scripts }));
 		send("<script>1</script>");
 		endScripts();
 		// Why a wait: the script must wait for the HTML, not go out by itself.
@@ -130,7 +130,7 @@ describe("shellStream", () => {
 	it("sends HTML that is ready before a script is", async () => {
 		const { html, flush, end } = render();
 		const { scripts, send, end: endScripts } = scriptSource();
-		const { chunks, done } = collect(shellStream(head, Promise.resolve(html), scripts));
+		const { chunks, done } = collect(shellStream(head, { render: async () => html, scripts }));
 		flush("<p>early</p>");
 
 		// Why: a boundary that needs no script must not wait for a slow query.
@@ -156,7 +156,7 @@ describe("shellStream", () => {
 	it("puts no script between two chunks that the render wrote in one turn", async () => {
 		const { html, flush, end } = render();
 		const { scripts, send, end: endScripts } = scriptSource();
-		const { chunks, done } = collect(shellStream(head, Promise.resolve(html), scripts));
+		const { chunks, done } = collect(shellStream(head, { render: async () => html, scripts }));
 		flush("<p>first</p>");
 		await vi.waitFor(() => {
 			expect(chunks).toHaveLength(2);
@@ -174,7 +174,7 @@ describe("shellStream", () => {
 	it("sends each script that comes after the HTML ended, then ends", async () => {
 		const { html, end } = render();
 		const { scripts, send, end: endScripts } = scriptSource();
-		const { chunks, done } = collect(shellStream(head, Promise.resolve(html), scripts));
+		const { chunks, done } = collect(shellStream(head, { render: async () => html, scripts }));
 		end();
 		await vi.waitFor(() => {
 			expect(chunks).toStrictEqual(["<head>"]);
@@ -189,7 +189,7 @@ describe("shellStream", () => {
 
 	it("gives the head a chunk of its own, so no later chunk can change it", async () => {
 		const { html } = render();
-		const reader = shellStream(head, Promise.resolve(html)).getReader();
+		const reader = shellStream(head, { render: async () => html }).getReader();
 
 		const first = await reader.read();
 
@@ -198,7 +198,7 @@ describe("shellStream", () => {
 
 	it("reads the HTML only as fast as the client reads the document", async () => {
 		const { html, flush, state } = render();
-		const reader = shellStream(head, Promise.resolve(html)).getReader();
+		const reader = shellStream(head, { render: async () => html }).getReader();
 		await reader.read();
 
 		// Why 1 and not 0: the stream holds one chunk for the client, as each web stream does. A stream
@@ -222,7 +222,7 @@ describe("shellStream", () => {
 		const opening = new Promise<ReadableStream<Uint8Array>>((resolve) => {
 			open = resolve;
 		});
-		const reader = shellStream(head, opening, scripts).getReader();
+		const reader = shellStream(head, { render: async () => opening, scripts }).getReader();
 		await reader.read();
 		// The stream now waits for the HTML to open.
 		const pending = reader.read();
@@ -241,7 +241,7 @@ describe("shellStream", () => {
 	it("cancels the HTML while a script is not ready, such as a slow query", async () => {
 		const { html, flush, state } = render();
 		const { scripts, state: scriptState } = scriptSource();
-		const reader = shellStream(head, Promise.resolve(html), scripts).getReader();
+		const reader = shellStream(head, { render: async () => html, scripts }).getReader();
 		await reader.read();
 		flush("<p>one</p>");
 		await reader.read();
@@ -251,10 +251,76 @@ describe("shellStream", () => {
 		expect(scriptState.returned).toBe(true);
 	});
 
+	it("sends the head at once, and starts the render when the wait ends", async () => {
+		const { html, flush, end } = render();
+		const start = vi.fn<() => Promise<ReadableStream<Uint8Array>>>(async () => html);
+		const { promise: queries, resolve: settle } = Promise.withResolvers<undefined>();
+		const { chunks, done } = collect(shellStream(head, { render: start, after: queries }));
+		await vi.waitFor(() => {
+			expect(chunks).toStrictEqual(["<head>"]);
+		});
+
+		// Why a turn of the event loop: a render that starts with no wait starts before it.
+		await new Promise((resolve) => {
+			setImmediate(resolve);
+		});
+
+		expect(start).not.toHaveBeenCalled();
+
+		settle(undefined);
+		flush("<p>hole</p>");
+		end();
+		await done;
+
+		expect(start).toHaveBeenCalledTimes(1);
+		expect(chunks).toStrictEqual(["<head>", "<p>hole</p>"]);
+	});
+
+	it("starts the render when the wait ends with an error", async () => {
+		const { html, flush, end } = render();
+		const { promise: queries, reject: fail } = Promise.withResolvers<undefined>();
+		const { chunks, done } = collect(
+			shellStream(head, { render: async () => html, after: queries }),
+		);
+
+		fail(new Error("a query failed"));
+		flush("<p>error boundary</p>");
+		end();
+		await done;
+
+		expect(chunks).toStrictEqual(["<head>", "<p>error boundary</p>"]);
+	});
+
+	it("starts no render when the client leaves in the wait", async () => {
+		const start = vi.fn<() => Promise<ReadableStream<Uint8Array>>>();
+		const { scripts, state } = scriptSource();
+		const { promise: queries, resolve: settle } = Promise.withResolvers<undefined>();
+		const reader = shellStream(head, { render: start, scripts, after: queries }).getReader();
+		await reader.read();
+		const pending = reader.read();
+		await reader.cancel("gone");
+		settle(undefined);
+
+		await expect(pending).resolves.toStrictEqual({ done: true, value: undefined });
+
+		// Why a turn of the event loop: the wait ends in a microtask after `settle`.
+		await new Promise((resolve) => {
+			setImmediate(resolve);
+		});
+
+		expect(start).not.toHaveBeenCalled();
+		expect(state.returned).toBe(true);
+	});
+
 	it("fails with the error of a render that does not open, and stops the scripts", async () => {
 		const failure = new Error("render failed");
 		const { scripts, state } = scriptSource();
-		const reader = shellStream(head, Promise.reject(failure), scripts).getReader();
+		const reader = shellStream(head, {
+			render: async () => {
+				throw failure;
+			},
+			scripts,
+		}).getReader();
 		await reader.read();
 
 		await expect(reader.read()).rejects.toBe(failure);
@@ -266,7 +332,7 @@ describe("shellStream", () => {
 		const failure = new Error("scripts failed");
 		const { html, state } = render();
 		const { scripts, fail } = scriptSource();
-		const reader = shellStream(head, Promise.resolve(html), scripts).getReader();
+		const reader = shellStream(head, { render: async () => html, scripts }).getReader();
 		await reader.read();
 		const pending = reader.read();
 		fail(failure);

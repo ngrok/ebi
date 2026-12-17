@@ -14,6 +14,7 @@ import {
 	slowQuery,
 	stuckQuery,
 	tardyQuery,
+	turnQuery,
 	wardQuery,
 	whereQuery,
 } from "./app/queries.ts";
@@ -153,6 +154,18 @@ export default [
 				}),
 			],
 		),
+		// The layout reads data of its own in a boundary beside its page, and the page declares a query.
+		// Why the budget: the query can take 1 s, and it must answer inside its budget.
+		layout("tally", { server: () => import("./app/tally.tsx") }, [
+			route("tallied", "/tallied", {
+				client: () => import("./app/tallied.tsx"),
+				prefetch: ({ prefetch }) => {
+					prefetch(turnQuery);
+				},
+				queryTimeoutMs: 5000,
+				prerender: true,
+			}),
+		]),
 		layout("frame", { server: () => import("./app/frame.tsx") }, [
 			// The server sends this page's query as JSON text.
 			route("plain", "/plain", {
